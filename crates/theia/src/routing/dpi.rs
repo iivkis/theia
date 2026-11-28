@@ -64,6 +64,7 @@ pub(crate) struct Engine {
     cache: Arc<strategy::Cache>,
     scheduler: Arc<ProbeScheduler>,
     standalone: bool,
+    standalone_tun: bool,
 }
 
 /// Bounded, process-local evidence for one immutable local publication.
@@ -126,6 +127,11 @@ impl UdpStrategy {
     pub(crate) fn accepted_for_standalone(self) -> bool {
         // Independent F-20 evidence is mandatory, especially an actually
         // transformed QUIC probe (ordinary reachability is insufficient).
+        const ACCEPTED: &[UdpStrategy] = &[];
+        !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
+    }
+
+    pub(crate) fn accepted_for_tun(self) -> bool {
         const ACCEPTED: &[UdpStrategy] = &[];
         !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
     }
@@ -368,6 +374,7 @@ impl Engine {
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
             standalone: false,
+            standalone_tun: false,
         }
     }
 
@@ -376,10 +383,35 @@ impl Engine {
         Self {
             policy,
             standalone: true,
+            standalone_tun: false,
             cache: evidence.cache.clone(),
             scheduler: evidence.scheduler.clone(),
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn new_standalone_tun(policy: Arc<PolicyState>, evidence: &StandaloneEvidence) -> Self {
+        Self {
+            standalone_tun: true,
+            ..Self::new_standalone(policy, evidence)
+        }
+    }
+
+    fn tcp_allowed(&self, strategy: Strategy) -> bool {
+        if self.standalone_tun {
+            strategy.accepted_for_tun()
+        } else {
+            !self.standalone || strategy.available_for_standalone()
+        }
+    }
+
+    fn udp_allowed(&self, strategy: UdpStrategy) -> bool {
+        if self.standalone_tun {
+            strategy.accepted_for_tun()
+        } else {
+            !self.standalone || strategy.available_for_standalone()
+        }
+    }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.policy.set_enabled(enabled);
     }
@@ -590,7 +622,7 @@ impl Engine {
         pin: &PolicyLease,
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
-        if !self.standalone || !strategy.available_for_standalone() {
+        if !self.standalone || !self.udp_allowed(strategy) {
             return Ok(None);
         }
         self.open_udp_pinned(name, port, ips, pin, strategy).await
@@ -605,7 +637,7 @@ impl Engine {
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
         pin.check_owner(&self.policy)?;
-        if self.standalone && !strategy.available_for_standalone() {
+        if !self.udp_allowed(strategy) {
             return Ok(None);
         }
         let policy = pin.digest();
@@ -958,10 +990,7 @@ impl Engine {
         if !self.enabled()
             || !matches!(port, 443 | 8443)
             || ips.is_empty()
-            || (self.standalone
-                && !Strategy::ALL
-                    .into_iter()
-                    .any(Strategy::available_for_standalone))
+            || !Strategy::ALL.into_iter().any(|strategy| self.tcp_allowed(strategy))
         {
             return Ok(None);
         }
@@ -1000,6 +1029,7 @@ impl Engine {
                 }
                 let (strategy, lease) = match self.cache.evidence(&key) {
                     Some((Verdict::Verified(strategy), lease)) => {
+                        if !self.tcp_allowed(strategy) { continue; }
                         crate::traffic::dpi_cache_hit();
                         (strategy, lease)
                     }
@@ -1017,9 +1047,7 @@ impl Engine {
                             .cache
                             .ranked(&key)
                             .into_iter()
-                            .filter(|strategy| {
-                                !self.standalone || strategy.available_for_standalone()
-                            })
+                            .filter(|strategy| self.tcp_allowed(*strategy))
                             .collect::<Vec<_>>();
                         if let Some((
                             Verdict::Avoid {
