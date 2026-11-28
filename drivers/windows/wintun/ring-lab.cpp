@@ -1,0 +1,280 @@
+// Isolated Gate B primitive test, NOT a production ingress or Guard proof.
+// Only documentation prefixes on a newly created adapter; no default routes,
+// DNS settings, foreign adapters, remote egress or policy bypass.
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <objbase.h>
+#include <wintun.h>
+#include <array>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Driver {
+    HMODULE dll;
+    WINTUN_CREATE_ADAPTER_FUNC* create;
+    WINTUN_CLOSE_ADAPTER_FUNC* close;
+    WINTUN_GET_ADAPTER_LUID_FUNC* luid;
+    WINTUN_START_SESSION_FUNC* start;
+    WINTUN_END_SESSION_FUNC* end;
+    WINTUN_GET_READ_WAIT_EVENT_FUNC* event;
+    WINTUN_RECEIVE_PACKET_FUNC* receive;
+    WINTUN_RELEASE_RECEIVE_PACKET_FUNC* release;
+    WINTUN_ALLOCATE_SEND_PACKET_FUNC* allocate;
+    WINTUN_SEND_PACKET_FUNC* send;
+    template<class T> T* symbol(const char* name) {
+        auto p = reinterpret_cast<T*>(GetProcAddress(dll, name));
+        require(p != nullptr, "missing pinned Wintun ABI export");
+        return p;
+    }
+    explicit Driver(const wchar_t* path) {
+        // Caller verifies the absolute package path and Authenticode.
+        dll = LoadLibraryExW(path, nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        require(dll != nullptr, "LoadLibraryExW failed");
+        try {
+            create = symbol<WINTUN_CREATE_ADAPTER_FUNC>("WintunCreateAdapter");
+            close = symbol<WINTUN_CLOSE_ADAPTER_FUNC>("WintunCloseAdapter");
+            luid = symbol<WINTUN_GET_ADAPTER_LUID_FUNC>("WintunGetAdapterLUID");
+            start = symbol<WINTUN_START_SESSION_FUNC>("WintunStartSession");
+            end = symbol<WINTUN_END_SESSION_FUNC>("WintunEndSession");
+            event = symbol<WINTUN_GET_READ_WAIT_EVENT_FUNC>("WintunGetReadWaitEvent");
+            receive = symbol<WINTUN_RECEIVE_PACKET_FUNC>("WintunReceivePacket");
+            release = symbol<WINTUN_RELEASE_RECEIVE_PACKET_FUNC>("WintunReleaseReceivePacket");
+            allocate = symbol<WINTUN_ALLOCATE_SEND_PACKET_FUNC>("WintunAllocateSendPacket");
+            send = symbol<WINTUN_SEND_PACKET_FUNC>("WintunSendPacket");
+        } catch (...) { FreeLibrary(dll); throw; }
+    }
+    ~Driver() { FreeLibrary(dll); }
+    Driver(const Driver&) = delete;
+};
+struct Adapter {
+    Driver& d;
+    WINTUN_ADAPTER_HANDLE handle;
+    NET_LUID luid{};
+    explicit Adapter(Driver& driver) : d(driver) {
+        GUID guid{};
+        require(SUCCEEDED(CoCreateGuid(&guid)), "adapter GUID");
+        wchar_t name[40]{};
+        require(StringFromGUID2(guid, name, 40) != 0, "adapter name");
+        handle = d.create(name, L"TheiaGateB", &guid);
+        require(handle != nullptr, "WintunCreateAdapter");
+        d.luid(handle, &luid);
+    }
+    ~Adapter() { d.close(handle); }
+    Adapter(const Adapter&) = delete;
+};
+struct Session {
+    Driver& d;
+    WINTUN_SESSION_HANDLE handle;
+    explicit Session(Adapter& a) : d(a.d), handle(d.start(a.handle, 0x200000)) {
+        require(handle != nullptr, "WintunStartSession");
+    }
+    ~Session() { d.end(handle); }
+    Session(const Session&) = delete;
+};
+struct Address {
+    MIB_UNICASTIPADDRESS_ROW row{};
+    Address(Adapter& a, SOCKADDR_INET ip, UINT8 prefix) {
+        InitializeUnicastIpAddressEntry(&row);
+        row.InterfaceLuid = a.luid;
+        row.Address = ip;
+        row.OnLinkPrefixLength = prefix;
+        require(CreateUnicastIpAddressEntry(&row) == NO_ERROR, "create lab address");
+        try {
+            const auto deadline = GetTickCount64() + 10000;
+            for (;;) {
+                require(GetUnicastIpAddressEntry(&row) == NO_ERROR, "read lab address");
+                if (row.DadState == IpDadStatePreferred) break;
+                require(row.DadState == IpDadStateTentative && GetTickCount64() < deadline,
+                    "lab address DAD failed or timed out");
+                Sleep(100);
+            }
+        } catch (...) { DeleteUnicastIpAddressEntry(&row); throw; }
+    }
+    ~Address() { DeleteUnicastIpAddressEntry(&row); }
+    Address(const Address&) = delete;
+};
+struct Socket {
+    SOCKET s;
+    explicit Socket(int family) : s(socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
+        require(s != INVALID_SOCKET, "socket");
+    }
+    ~Socket() { closesocket(s); }
+    Socket(const Socket&) = delete;
+};
+struct Winsock {
+    Winsock() {
+        WSADATA data{};
+        require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "WSAStartup");
+    }
+    ~Winsock() { WSACleanup(); }
+};
+
+static SOCKADDR_INET ip(int family, const wchar_t* value) {
+    SOCKADDR_INET result{};
+    result.si_family = static_cast<ADDRESS_FAMILY>(family);
+    void* dest = family == AF_INET ? static_cast<void*>(&result.Ipv4.sin_addr)
+                                  : static_cast<void*>(&result.Ipv6.sin6_addr);
+    require(InetPtonW(family, value, dest) == 1, "invalid fixture address");
+    return result;
+}
+static void check_unused(SOCKADDR_INET target) {
+    MIB_IPFORWARD_ROW2 route{};
+    SOCKADDR_INET source{};
+    auto result = GetBestRoute2(nullptr, 0, nullptr, &target, 0, &route, &source);
+    require(result == ERROR_NOT_FOUND ||
+            (result == NO_ERROR && route.DestinationPrefix.PrefixLength == 0),
+            "fixture prefix already routed or route state unknown");
+}
+static unsigned read16(const uint8_t* p) { return (unsigned(p[0]) << 8) | p[1]; }
+static void put16(uint8_t* p, unsigned n) {
+    p[0] = static_cast<uint8_t>(n >> 8); p[1] = static_cast<uint8_t>(n);
+}
+static unsigned words(const uint8_t* p, size_t n) {
+    unsigned sum = 0;
+    for (; n >= 2; n -= 2, p += 2) sum += read16(p);
+    if (n) sum += unsigned(*p) << 8;
+    return sum;
+}
+static unsigned checksum(unsigned sum) {
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return ~sum & 0xffff;
+}
+
+static void udp_roundtrip(Adapter& adapter, Session& session, int family,
+    SOCKADDR_INET local, SOCKADDR_INET remote) {
+    const bool v4 = family == AF_INET;
+    const int addrlen = v4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    Address owned(adapter, local, v4 ? 30 : 126);
+    MIB_IPFORWARD_ROW2 route{};
+    SOCKADDR_INET source{};
+    require(GetBestRoute2(nullptr, 0, &local, &remote, 0, &route, &source) == NO_ERROR
+        && route.InterfaceLuid.Value == adapter.luid.Value, "fixture route not owned");
+    NET_IFINDEX ifindex = 0;
+    require(ConvertInterfaceLuidToIndex(&adapter.luid, &ifindex) == NO_ERROR, "ifindex");
+    Socket app(family);
+    DWORD pinned = v4 ? htonl(ifindex) : ifindex;
+    require(setsockopt(app.s, v4 ? IPPROTO_IP : IPPROTO_IPV6,
+        v4 ? IP_UNICAST_IF : IPV6_UNICAST_IF,
+        reinterpret_cast<const char*>(&pinned), sizeof(pinned)) == 0, "pin fixture interface");
+    require(bind(app.s, reinterpret_cast<sockaddr*>(&local), addrlen) == 0, "bind app");
+    int boundlen = addrlen;
+    require(getsockname(app.s, reinterpret_cast<sockaddr*>(&local), &boundlen) == 0, "getsockname");
+    unsigned port = ntohs(v4 ? local.Ipv4.sin_port : local.Ipv6.sin6_port);
+    if (v4) remote.Ipv4.sin_port = htons(49001);
+    else remote.Ipv6.sin6_port = htons(49001);
+    require(connect(app.s, reinterpret_cast<sockaddr*>(&remote), addrlen) == 0, "connect app");
+    GUID nonce{};
+    require(SUCCEEDED(CoCreateGuid(&nonce)), "fixture nonce");
+    require(::send(app.s, reinterpret_cast<const char*>(&nonce), sizeof(nonce), 0)
+        == sizeof(nonce), "send fixture");
+    const size_t h = v4 ? 20 : 40, size = h + 8 + sizeof(nonce);
+    const auto* src = v4 ? reinterpret_cast<const uint8_t*>(&local.Ipv4.sin_addr)
+                         : reinterpret_cast<const uint8_t*>(&local.Ipv6.sin6_addr);
+    const auto* dst = v4 ? reinterpret_cast<const uint8_t*>(&remote.Ipv4.sin_addr)
+                         : reinterpret_cast<const uint8_t*>(&remote.Ipv6.sin6_addr);
+    const size_t a = v4 ? 12 : 8, alen = v4 ? 4 : 16;
+    std::vector<uint8_t> packet;
+    auto& d = adapter.d;
+    const auto deadline = GetTickCount64() + 5000;
+    while (GetTickCount64() < deadline) {
+        DWORD len = 0;
+        BYTE* received = d.receive(session.handle, &len);
+        if (!received) {
+            require(GetLastError() == ERROR_NO_MORE_ITEMS, "receive ring failure");
+            const auto now = GetTickCount64();
+            if (now >= deadline) break;
+            auto wait = WaitForSingleObject(d.event(session.handle), static_cast<DWORD>(deadline - now));
+            require(wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT, "read wait failure");
+            continue;
+        }
+        // Copy only the one exact expected datagram; always release the ring.
+        bool matches = len == size && received[0] == (v4 ? 0x45 : received[0])
+            && (received[0] >> 4) == (v4 ? 4 : 6)
+            && received[v4 ? 9 : 6] == 17
+            && std::memcmp(received + a, src, alen) == 0
+            && std::memcmp(received + a + alen, dst, alen) == 0
+            && read16(received + h) == port
+            && read16(received + h + 2) == 49001
+            && read16(received + h + 4) == 8 + sizeof(nonce)
+            && std::memcmp(received + h + 8, &nonce, sizeof(nonce)) == 0;
+        // Fixed storage avoids allocating while owning the receive buffer.
+        std::array<uint8_t, 64> copy{};
+        if (matches) std::copy_n(received, size, copy.begin());
+        d.release(session.handle, received);
+        if (matches) { packet.assign(copy.begin(), copy.begin() + size); break; }
+    }
+    require(packet.size() == size, "expected application packet absent from Wintun RX");
+    std::swap_ranges(packet.begin() + a, packet.begin() + a + alen,
+        packet.begin() + a + alen);
+    put16(packet.data() + h, 49001);
+    put16(packet.data() + h + 2, port);
+    put16(packet.data() + h + 6, 0);
+    const unsigned udp_len = static_cast<unsigned>(size - h);
+    const unsigned pseudo = words(packet.data() + a, 2 * alen) + 17 + udp_len;
+    unsigned udp_check = checksum(pseudo + words(packet.data() + h, udp_len));
+    put16(packet.data() + h + 6, udp_check ? udp_check : 0xffff);
+    if (v4) {
+        put16(packet.data() + 10, 0);
+        put16(packet.data() + 10, checksum(words(packet.data(), h)));
+    }
+    BYTE* output = d.allocate(session.handle, static_cast<DWORD>(size));
+    require(output != nullptr, "send ring allocation failure");
+    std::copy(packet.begin(), packet.end(), output);
+    d.send(session.handle, output);
+    DWORD ms = 5000;
+    require(setsockopt(app.s, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char*>(&ms), sizeof(ms)) == 0, "receive timeout");
+    std::array<uint8_t, 64> response{};
+    require(recv(app.s, reinterpret_cast<char*>(response.data()),
+        static_cast<int>(response.size()), 0) == sizeof(nonce)
+        && std::memcmp(response.data(), &nonce, sizeof(nonce)) == 0,
+        "application did not receive exact injected UDP reply");
+    std::cout << (v4 ? "IPv4" : "IPv6") << " Wintun UDP application roundtrip PASS\n";
+}
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        require(argc == 3 && std::wstring(argv[2]) == L"--isolated-vm",
+            "explicit isolated VM acknowledgment and verified absolute DLL required");
+        Winsock winsock;
+        auto local4 = ip(AF_INET, L"192.0.2.1");
+        auto remote4 = ip(AF_INET, L"192.0.2.2");
+        auto local6 = ip(AF_INET6, L"2001:db8:7468:6569::1");
+        auto remote6 = ip(AF_INET6, L"2001:db8:7468:6569::2");
+        check_unused(local4); check_unused(remote4);
+        check_unused(local6); check_unused(remote6);
+        Driver d(argv[1]);
+        NET_LUID owned{};
+        {
+            Adapter adapter(d);
+            owned = adapter.luid;
+            Session session(adapter);
+            udp_roundtrip(adapter, session, AF_INET, local4, remote4);
+            udp_roundtrip(adapter, session, AF_INET6, local6, remote6);
+        }
+        // Closing a created adapter must remove it; never remove a foreign one.
+        auto deadline = GetTickCount64() + 10000;
+        NET_IFINDEX remaining = 0;
+        while (ConvertInterfaceLuidToIndex(&owned, &remaining) == NO_ERROR
+            && GetTickCount64() < deadline) Sleep(100);
+        require(ConvertInterfaceLuidToIndex(&owned, &remaining) == ERROR_FILE_NOT_FOUND,
+            "owned adapter removal not confirmed; inspect VM");
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Gate B primitive FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}
