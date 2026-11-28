@@ -40,6 +40,11 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+#[cfg(target_arch = "x86_64")]
+#[path = "standalone/tun_actor.rs"]
+#[allow(dead_code)] // Machine owner supplies the concrete protected OS scope.
+mod tun_actor;
+
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
 }
@@ -96,6 +101,7 @@ impl Runtime {
         if !self.live()
             || !old.matches_path(candidate.path())
             || old.document().anti_dpi.id != candidate.document().anti_dpi.id
+            || old.document().anti_dpi.ingress_mode != candidate.document().anti_dpi.ingress_mode
             || old.document().anti_dpi.proxy != candidate.document().anti_dpi.proxy
         {
             return Err("Wrong owner/configuration or listener changes require Disconnect".into());
@@ -1114,13 +1120,13 @@ impl NativeDatagram {
 
     #[allow(dead_code)]
     fn deliver(
-        self,
+        &self,
         key: FlowKey,
         incarnation: u64,
         frame: &[u8],
         inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
-    ) {
-        let result = carrier_socket::with_captured_registrar(&self.registrar, || {
+    ) -> Result<(), ClientError> {
+        carrier_socket::with_captured_registrar(&self.registrar, || {
             self.check(key, incarnation)?;
             let meta = native_reply_meta(key, frame)?;
             if meta.flow.transport != Transport::Udp
@@ -1131,8 +1137,11 @@ impl NativeDatagram {
             }
             inject(frame)
         })
-        .unwrap_or_else(|_| Err(denied()));
-        let _ = self.ack.send(result);
+        .unwrap_or_else(|_| Err(denied()))
+    }
+
+    fn complete(self) {
+        let _ = self.ack.send(Ok(()));
     }
 }
 
