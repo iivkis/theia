@@ -3,6 +3,7 @@
 //! The caller must attest the official archive/signature and protect its
 //! installation directory before loading the pinned DLL.
 pub mod capture;
+pub(super) mod device;
 pub use super::windows_carrier::PhysicalInterface;
 
 use super::tun_stack::{PacketRing, MTU};
@@ -175,20 +176,10 @@ impl Driver {
         if same_guid(&guid, &GUID::default()) {
             return Err(denied());
         }
-        let name = format!(
-            "Theia-{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            guid.data1,
-            guid.data2,
-            guid.data3,
-            guid.data4[0],
-            guid.data4[1],
-            guid.data4[2],
-            guid.data4[3],
-            guid.data4[4],
-            guid.data4[5],
-            guid.data4[6],
-            guid.data4[7]
-        );
+        if device::present(&guid)? {
+            return Err(denied());
+        }
+        let name = adapter_name(&guid);
         let name = wide(std::ffi::OsStr::new(&name))?;
         let kind = wide(std::ffi::OsStr::new("Theia"))?;
         let mut existing: NET_LUID_LH = unsafe { std::mem::zeroed() };
@@ -230,6 +221,23 @@ impl Drop for Adapter {
         }
     }
 }
+fn adapter_name(guid: &GUID) -> String {
+    format!(
+        "Theia-{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7]
+    )
+}
+
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
