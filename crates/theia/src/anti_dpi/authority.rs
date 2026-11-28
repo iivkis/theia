@@ -179,15 +179,15 @@ impl Candidate {
         let config = &self.document.anti_dpi;
         let mut text = self.preview();
         use std::fmt::Write as _;
-        let _ = writeln!(
-            text,
-            "\nWindows System Proxy development mode: Pass/Modify/Drop; experimental Modify, independent acceptance not claimed."
-        );
-        let _ = writeln!(
-            text,
-            "HTTP: {}; SOCKS5: {}",
-            config.proxy.http_listen, config.proxy.socks5_listen
-        );
+        match config.ingress_mode {
+            crate::config::IngressMode::SystemProxy => {
+                let _ = writeln!(text, "\nWindows System Proxy: Pass/Modify/Drop.");
+                let _ = writeln!(text, "HTTP: {}; SOCKS5: {}", config.proxy.http_listen, config.proxy.socks5_listen);
+            }
+            crate::config::IngressMode::Tun => {
+                let _ = writeln!(text, "\nWindows TUN: machine-wide IPv4/IPv6 TCP/UDP capture. Requires the protected Windows owner service, signed Wintun and explicit host-scope consent. During recovery the network may remain blocked.");
+            }
+        }
         if let Some(resolver) = &config.resolver {
             let _ = writeln!(
                 text,
@@ -197,7 +197,10 @@ impl Candidate {
         } else {
             text.push_str("Resolver not configured; connection will be refused.\n");
         }
-        text.push_str("Local egress discloses your IP. Only WinINet proxy settings are changed; this is not TUN or host-wide protection. Ctrl+C requests conditional restoration. A saved and explicitly applied revision is required.\n");
+        match config.ingress_mode {
+            crate::config::IngressMode::SystemProxy => text.push_str("Local egress discloses your IP. Only WinINet proxy settings are changed; this is not host-wide protection. Ctrl+C requests conditional restoration. A saved and explicitly applied revision is required.\n"),
+            crate::config::IngressMode::Tun => text.push_str("Local egress discloses your IP. TUN changes routes and DNS under persistent WFP protection, not WinINet proxy settings. Explicit Disconnect releases the protected scope; an interrupted service retains Guard. Confirm only the applied TUN policy.\n"),
+        }
         text
     }
 

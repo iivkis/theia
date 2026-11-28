@@ -7,6 +7,7 @@
 mod link_control;
 pub mod journal;
 pub mod owner;
+pub mod service;
 pub mod recovery;
 mod permit;
 pub mod registrar;

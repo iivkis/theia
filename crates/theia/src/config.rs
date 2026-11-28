@@ -217,12 +217,14 @@ pub struct LocalProxy {
 }
 
 /// Saved ingress selection, not an instruction to change OS settings.
-/// Future TUN and packet modes are deliberately rejected by the MVP parser.
+/// TUN is supported only by standalone Windows Anti-DPI. SmartTheia
+/// validation explicitly refuses it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngressMode {
     #[default]
     SystemProxy,
+    Tun,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -596,6 +598,8 @@ pub(crate) fn valid_remote(raw: &str) -> bool {
 impl ClientDocument {
     fn validate(&self) -> Check {
         validate_shared(self.schema_version, &self.management, &self.ui)?;
+        ensure(self.client.ingress_mode == IngressMode::SystemProxy,
+            "client.ingress_mode", "TUN is not supported by SmartTheia")?;
         ensure(
             !self.client.profiles.is_empty(),
             "client.profiles",

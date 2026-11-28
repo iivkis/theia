@@ -1,0 +1,219 @@
+//! Verify actual protected SCM configuration and installation handles.
+//! No caller-supplied executable, DLL, policy path or ledger location.
+use super::{denied, digest, hex};
+use super::super::{exact_admin_acl, Security};
+use crate::{anti_dpi::{authority::Candidate, Document}, windows_mode::known_folder};
+use serde::Deserialize;
+use std::{fs::{File, OpenOptions}, io::{self, Read},
+    os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle},
+    path::{Path, PathBuf}, ptr};
+use windows_sys::Win32::{
+    Foundation::GENERIC_READ,
+    Security::{
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSID,
+    },
+    Storage::FileSystem::{FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL},
+    System::{Services::*, Threading::GetCurrentProcessId},
+    UI::Shell::FOLDERID_ProgramFiles,
+};
+
+pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
+const DIR: &str = "TheiaF20";
+const SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+fn root() -> io::Result<PathBuf> { Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR)) }
+fn command(image: &Path) -> io::Result<std::ffi::OsString> {
+    let path = image.as_os_str();
+    if path.encode_wide().any(|c| c == 0 || c == u16::from(b'"')) { return Err(denied()); }
+    let mut result = std::ffi::OsString::from("\"");
+    result.push(path);
+    result.push("\" anti-dpi tun-owner-service");
+    Ok(result)
+}
+fn protected(path: &Path, directory: bool) -> io::Result<File> {
+    if !path.is_absolute() { return Err(denied()); }
+    for part in path.ancestors() {
+        if part.as_os_str().is_empty() { break; }
+        if std::fs::symlink_metadata(part)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied());
+        }
+    }
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if directory { 0 } else { GENERIC_READ })
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 })
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(denied());
+    }
+    let mut descriptor = Security(ptr::null_mut());
+    let (mut owner, mut group): (PSID, PSID) = (ptr::null_mut(), ptr::null_mut());
+    let mut acl: *mut ACL = ptr::null_mut();
+    let result = unsafe { GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, SECURITY_INFO,
+        &mut owner, &mut group, &mut acl, ptr::null_mut(), &mut descriptor.0) };
+    if result != 0 || !exact_admin_acl(descriptor.0, owner, group, acl, FILE_ALL_ACCESS) {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
+pub(super) struct ServiceHandle(SC_HANDLE);
+impl Drop for ServiceHandle {
+    fn drop(&mut self) { unsafe { CloseServiceHandle(self.0); } }
+}
+impl ServiceHandle {
+    fn open(access: u32) -> io::Result<Self> {
+        let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() { return Err(io::Error::last_os_error()); }
+        let manager = Self(manager);
+        let service = unsafe { OpenServiceW(manager.0, wide(SERVICE_NAME).as_ptr(),
+            access | SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | READ_CONTROL) };
+        if service.is_null() { return Err(io::Error::last_os_error()); }
+        let service = Self(service);
+        service.verify(&root()?.join("theia.exe"))?;
+        Ok(service)
+    }
+    pub(super) fn open_for_start() -> io::Result<Self> { Self::open(SERVICE_START) }
+    pub(super) fn open_for_status() -> io::Result<Self> { Self::open(0) }
+
+    fn verify(&self, image: &Path) -> io::Result<()> {
+        // Fixed bounded SCM buffers. Pointers returned in QUERY_SERVICE_CONFIG
+        // must be inside the allocation and NUL terminated.
+        let mut buffer = vec![0usize; 8192];
+        let size = std::mem::size_of_val(buffer.as_slice()) as u32;
+        let mut needed = 0;
+        let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        if unsafe { QueryServiceConfigW(self.0, config, size, &mut needed) } == 0 { return Err(denied()); }
+        let config = unsafe { &*config };
+        if config.dwServiceType != SERVICE_WIN32_OWN_PROCESS || config.dwStartType != SERVICE_DEMAND_START
+            || read_wide(&buffer, config.lpBinaryPathName)? != command(image)?
+            || read_wide(&buffer, config.lpServiceStartName)? != std::ffi::OsString::from("LocalSystem") {
+            return Err(denied());
+        }
+        let mut sid = SERVICE_SID_INFO { dwServiceSidType: 0 };
+        if unsafe { QueryServiceConfig2W(self.0, SERVICE_CONFIG_SERVICE_SID_INFO,
+            (&mut sid as *mut SERVICE_SID_INFO).cast(), std::mem::size_of_val(&sid) as u32, &mut needed) } == 0
+            || sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED {
+            return Err(denied());
+        }
+        let mut descriptor = vec![0usize; 8192];
+        let bytes = std::mem::size_of_val(descriptor.as_slice()) as u32;
+        let sd = descriptor.as_mut_ptr().cast();
+        if unsafe { QueryServiceObjectSecurity(self.0, SECURITY_INFO, sd, bytes, &mut needed) } == 0 {
+            return Err(denied());
+        }
+        let (mut owner, mut group): (PSID, PSID) = (ptr::null_mut(), ptr::null_mut());
+        let mut acl: *mut ACL = ptr::null_mut();
+        let (mut present, mut defaulted) = (0, 0);
+        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) } == 0
+            || unsafe { GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted) } == 0
+            || unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) } == 0
+            || present == 0 || !exact_admin_acl(sd, owner, group, acl, SERVICE_ALL_ACCESS) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub(super) fn status(&self) -> io::Result<SERVICE_STATUS_PROCESS> {
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0;
+        if unsafe { QueryServiceStatusEx(self.0, SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of_val(&status) as u32, &mut needed) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if status.dwServiceType != SERVICE_WIN32_OWN_PROCESS { return Err(denied()); }
+        Ok(status)
+    }
+
+    pub(super) fn start(&self, action: &str, digest: [u8; 32]) -> io::Result<()> {
+        let action = wide(action);
+        let expected = wide(&hex(digest));
+        let args = [action.as_ptr(), expected.as_ptr()];
+        if unsafe { StartServiceW(self.0, args.len() as u32, args.as_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn read_wide(buffer: &[usize], raw: *const u16) -> io::Result<std::ffi::OsString> {
+    let start = buffer.as_ptr() as usize;
+    let end = start + std::mem::size_of_val(buffer);
+    let at = raw as usize;
+    if at < start || at >= end || at % 2 != 0 { return Err(denied()); }
+    let units = unsafe { std::slice::from_raw_parts(raw, (end - at) / 2) };
+    let length = units.iter().position(|v| *v == 0).ok_or_else(denied)?;
+    if length > 32767 { return Err(denied()); }
+    Ok(std::ffi::OsString::from_wide(&units[..length]))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest { version: u8, dll_sha256: String, lineage: String }
+
+pub(super) struct Installed {
+    pub image: PathBuf,
+    pub dll: PathBuf,
+    pub ledger: PathBuf,
+    pub dll_sha256: [u8; 32],
+    pub lineage: [u8; 32],
+    root: PathBuf,
+    _directory: File,
+    _image: File,
+    _dll: File,
+    _ledger: File,
+}
+impl Installed {
+    pub(super) fn verify_current() -> io::Result<Self> {
+        let root = root()?;
+        let directory = protected(&root, true)?;
+        let image = root.join("theia.exe");
+        let image_file = protected(&image, false)?;
+        if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)? {
+            return Err(denied());
+        }
+        super::super::registrar::WindowsRegistrar::check_service_image(&image)?;
+        let service = ServiceHandle::open_for_status()?;
+        if service.status()?.dwProcessId != unsafe { GetCurrentProcessId() } { return Err(denied()); }
+        let dll = root.join("wintun.dll");
+        let dll_file = protected(&dll, false)?;
+        let ledger = root.join("ledger");
+        let ledger_file = protected(&ledger, true)?;
+        let mut manifest = protected(&root.join("install.toml"), false)?;
+        if !(1..=4096).contains(&manifest.metadata()?.len()) { return Err(denied()); }
+        let mut text = String::new();
+        (&mut manifest).take(4097).read_to_string(&mut text)?;
+        if text.len() > 4096 { return Err(denied()); }
+        let manifest: Manifest = toml::from_str(&text).map_err(|_| denied())?;
+        if manifest.version != 1 { return Err(denied()); }
+        Ok(Self {
+            image, dll, ledger, dll_sha256: digest(&manifest.dll_sha256).ok_or_else(denied)?,
+            lineage: digest(&manifest.lineage).ok_or_else(denied)?, root,
+            _directory: directory, _image: image_file, _dll: dll_file, _ledger: ledger_file,
+        })
+    }
+
+    pub(super) fn candidate(&self) -> io::Result<Candidate> {
+        let path = self.root.join("anti-dpi.toml");
+        let _config = protected(&path, false)?;
+        let document = Document::read(&path).map_err(|_| denied())?;
+        // Never allow a user-controlled privileged DAT path. Setup may stage
+        // the pinned pair into the protected installation's geodata folder.
+        if let Some(data) = &document.anti_dpi.geodata {
+            let expected = self.root.join("geodata");
+            let _directory = protected(&expected, true)?;
+            if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(expected)? {
+                return Err(denied());
+            }
+        }
+        Candidate::read(&path).map_err(|_| denied())
+    }
+}

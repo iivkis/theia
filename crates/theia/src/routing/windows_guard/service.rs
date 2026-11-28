@@ -1,0 +1,269 @@
+//! Protected SCM service entry point for standalone TUN. Service start
+//! arguments contain only an operation and an exact policy digest.
+//! No arbitrary path, route, socket, executable or filter IPC.
+mod installation;
+mod pipe;
+use super::{denied, owner::MachineOwner};
+use crate::{anti_dpi::{authority::Candidate, session::Control}, config::IngressMode,
+    routing::{carrier_socket::windows_route_binding, tun_ledger::store::Store, wintun::{Driver, PhysicalInterface}}};
+use installation::{Installed, ServiceHandle, SERVICE_NAME};
+use std::{io, net::SocketAddr, path::Path, ptr,
+    sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
+use windows_sys::Win32::{
+    Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_SPECIFIC_ERROR},
+    System::Services::*,
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static SERVICE_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub(super) fn hex(bytes: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(64);
+    for b in bytes { let _ = write!(result, "{b:02x}"); }
+    result
+}
+pub(super) fn digest(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, b) in bytes.iter_mut().enumerate() { *b = u8::from_str_radix(&s[i*2..i*2+2],16).ok()?; }
+    (bytes != [0; 32]).then_some(bytes)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operation { Connect, Enroll, Apply }
+fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
+    match args {
+        [] => Ok(None), // no auto-connect, including after reboot
+        [action, expected] => {
+            let action = match action.as_str() {
+                "connect" => Operation::Connect, "enroll" => Operation::Enroll,
+                "apply" => Operation::Apply, _ => return Err(denied()),
+            };
+            Ok(Some((action, digest(expected).ok_or_else(denied)?)))
+        }
+        _ => Err(denied()),
+    }
+}
+
+fn report(handle: SERVICE_STATUS_HANDLE, state: u32, failed: bool) -> io::Result<()> {
+    let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS, dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwWin32ExitCode: if failed { ERROR_SERVICE_SPECIFIC_ERROR } else { 0 },
+        dwServiceSpecificExitCode: u32::from(failed),
+        dwCheckPoint: u32::from(pending), dwWaitHint: if pending { 60000 } else { 0 },
+    };
+    if unsafe { SetServiceStatus(handle, &status) } == 0 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+unsafe extern "system" fn handler(control: u32, _: u32, _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => { STOP.store(true, Ordering::Release); 0 }
+        SERVICE_CONTROL_INTERROGATE => 0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+
+fn read_args(argc: u32, argv: *mut *mut u16) -> io::Result<Vec<String>> {
+    if !(1..=3).contains(&argc) || argv.is_null() { return Err(denied()); }
+    let mut args = Vec::new();
+    for i in 1..argc as usize {
+        let p = unsafe { *argv.add(i) };
+        if p.is_null() { return Err(denied()); }
+        let mut len = 0;
+        while len < 128 && unsafe { *p.add(len) } != 0 { len += 1; }
+        if len == 128 { return Err(denied()); }
+        let value = String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) }).map_err(|_| denied())?;
+        if !value.is_ascii() { return Err(denied()); }
+        args.push(value);
+    }
+    Ok(args)
+}
+unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
+    let name = wide(SERVICE_NAME);
+    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), ptr::null()) };
+    if handle.is_null() { SERVICE_FAILED.store(true, Ordering::Release); return; }
+    let result = std::panic::catch_unwind(|| -> io::Result<()> {
+        report(handle, SERVICE_START_PENDING, false)?;
+        let args = read_args(argc, argv)?;
+        let installed = Installed::verify_current()?;
+        let Some((action, expected)) = operation(&args)? else { return Ok(()); };
+        run_operation(installed, action, expected, handle)
+    });
+    let failed = !matches!(result, Ok(Ok(())));
+    SERVICE_FAILED.store(failed, Ordering::Release);
+    let _ = report(handle, SERVICE_STOPPED, failed);
+}
+
+pub fn dispatch() -> io::Result<()> {
+    let mut name = wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: ptr::null_mut(), lpServiceProc: None },
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 { return Err(io::Error::last_os_error()); }
+    if SERVICE_FAILED.load(Ordering::Acquire) { return Err(denied()); }
+    Ok(())
+}
+
+fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
+    handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+    let candidate = installed.candidate()?;
+    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+        return Err(denied());
+    }
+    match action {
+        Operation::Enroll => {
+            let _mode = crate::windows_mode::ModeLease::machine()?;
+            let journal = super::journal::MachineJournal::acquire()?;
+            if journal.read()?.is_some() { return Err(denied()); }
+            // Explicit initial enrollment; no missing-ledger reset on Connect.
+            let store = Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())?;
+            candidate.enroll(expected).map_err(|_| denied())?;
+            drop(store);
+            return Ok(());
+        }
+        Operation::Apply => {
+            let _mode = crate::windows_mode::ModeLease::machine()?;
+            let journal = super::journal::MachineJournal::acquire()?;
+            if journal.read()?.is_some() { return Err(denied()); }
+            let _store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
+            candidate.apply(expected).map_err(|_| denied())?;
+            return Ok(());
+        }
+        Operation::Connect => {}
+    }
+    let active = Arc::new(candidate.activate().map_err(|_| denied())?);
+    let settings = &active.document().anti_dpi;
+    if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) { return Err(denied()); }
+    let resolver = settings.resolver.as_ref().ok_or_else(denied)?;
+    let controls: Vec<_> = resolver.bootstrap.iter().map(|ip| SocketAddr::new(*ip, 443)).collect();
+    let mut index = None;
+    for peer in &controls {
+        let (_, actual) = windows_route_binding(*peer).ok_or_else(denied)?;
+        if index.is_some_and(|prior| prior != actual) { return Err(denied()); }
+        index = Some(actual);
+    }
+    let physical = PhysicalInterface::pin(index.ok_or_else(denied)?)?;
+    // Refuse existing foreign VPN/forwarding scopes before native mutation.
+    physical.verify()?;
+    let store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
+    let driver = unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256)? };
+    let (control, commands) = Control::channel().map_err(|_| denied())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let server = pipe::Server::bind(control.clone())?;
+        let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
+        let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
+        tokio::pin!(work);
+        let serving = server.serve();
+        tokio::pin!(serving);
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        let mut running = false;
+        let mut stopping = false;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return result.map_err(|_| denied()),
+                result = &mut serving => {
+                    control.disconnect();
+                    let _ = result;
+                    return Err(denied());
+                }
+                _ = interval.tick() => {
+                    if STOP.load(Ordering::Acquire) {
+                        if !stopping { report(handle, SERVICE_STOP_PENDING, false)?; stopping = true; }
+                        control.disconnect(); // SCM stop is not scope release
+                    } else if control.ready() && !running {
+                        report(handle, SERVICE_RUNNING, false)?;
+                        running = true;
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
+    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+        return Err(denied());
+    }
+    // Caller-side exact saved/applied policy is checked before invoking SCM.
+    // The service independently reads the fixed protected installation.
+    let _active = candidate.activate().map_err(|_| denied())?;
+    let service = ServiceHandle::open_for_start()?;
+    let state = service.status()?;
+    if state.dwCurrentState == SERVICE_STOPPED {
+        service.start("connect", expected)?;
+    } else if state.dwCurrentState != SERVICE_RUNNING && state.dwCurrentState != SERVICE_START_PENDING {
+        return Err(denied());
+    }
+    for _ in 0..600 {
+        let state = service.status()?;
+        if state.dwCurrentState == SERVICE_RUNNING {
+            let status = pipe::query(&service, "status").await?;
+            if status.split(' ').nth(4) == Some(hex(expected).as_str()) {
+                return Ok("Windows TUN connected; machine WFP and capture ready.".into());
+            }
+            return Err(denied());
+        }
+        if state.dwCurrentState == SERVICE_STOPPED { return Err(denied()); }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+/// Administrative publication of the fixed protected machine policy.
+/// Setup does not start capture or change WFP.
+pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> io::Result<String> {
+    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+        return Err(denied());
+    }
+    let service = ServiceHandle::open_for_start()?;
+    if service.status()?.dwCurrentState != SERVICE_STOPPED { return Err(denied()); }
+    service.start(if enroll { "enroll" } else { "apply" }, expected)?;
+    for _ in 0..600 {
+        let status = service.status()?;
+        if status.dwCurrentState == SERVICE_STOPPED {
+            return if status.dwWin32ExitCode == 0 {
+                Ok("Protected TUN policy published; no capture or WFP changes.".into())
+            } else { Err(denied()) };
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+pub async fn disconnect(confirm: Option<[u8; 32]>) -> io::Result<String> {
+    let service = ServiceHandle::open_for_status()?;
+    pipe::disconnect(&service, confirm).await
+}
+
+pub async fn status() -> io::Result<String> {
+    let service = ServiceHandle::open_for_status()?;
+    let state = service.status()?;
+    if state.dwCurrentState != SERVICE_RUNNING {
+        return Ok("TUN not connected. If protection remains, use elevated anti-dpi tun-recover.".into());
+    }
+    pipe::query(&service, "status").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scm_never_autoconnects_or_accepts_unbounded_parameters() {
+        assert_eq!(operation(&[]).unwrap(), None);
+        let pin = hex([7; 32]);
+        assert_eq!(operation(&["connect".into(), pin.clone()]).unwrap(), Some((Operation::Connect, [7;32])));
+        assert!(operation(&["connect".into(), pin.clone(), "C:\\foreign".into()]).is_err());
+        assert!(operation(&["connect".into(), "00".repeat(32)]).is_err());
+        assert!(operation(&["release".into(), pin]).is_err());
+    }
+}

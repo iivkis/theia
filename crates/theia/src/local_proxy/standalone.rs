@@ -1642,7 +1642,9 @@ async fn run_inner(
     mut commands: mpsc::Receiver<Command>,
     review: Option<crate::windows_system_proxy::ApplyReview>,
 ) -> Result<(), ClientError> {
-    if candidate.digest() != expected {
+    if candidate.digest() != expected
+        || candidate.document().anti_dpi.ingress_mode != crate::config::IngressMode::SystemProxy
+    {
         return Err(ClientError::Configuration);
     }
     let reservation = crate::windows_system_proxy::ReservedProxy::acquire()
