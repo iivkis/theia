@@ -129,7 +129,16 @@ pub(super) fn cleanup_capture(
         if current.is_some() && current != capture {
             return Err(denied());
         }
-        device::remove_owned(&guid, kind, || guard() && record.live_capture().is_ok_and(|identity| identity.is_none() || identity == capture))?;
+        device::remove_owned(&guid, kind, || {
+            if !guard() { return false; }
+            match record.live_capture() {
+                Ok(None) => true,
+                Ok(Some(identity)) if Some(identity) == capture && kind == DeviceKind::Installed =>
+                    OwnedCapture::for_recovery(guid, identity.luid, identity.index)
+                        .and_then(|owned| owned.verify_cleaned()).is_ok(),
+                _ => false,
+            }
+        })?;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

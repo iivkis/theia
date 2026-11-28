@@ -176,6 +176,11 @@ mod tests {
         assert!(!fence.live());
     }
     #[test]
+    fn native_observers_can_register_without_changing_machine_state() {
+        arm().unwrap();
+        assert!(live());
+    }
+    #[test]
     fn concurrent_observation_cannot_restore_revoked_scope() {
         let fence = Fence::default();
         std::thread::scope(|scope| {
