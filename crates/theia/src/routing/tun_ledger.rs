@@ -64,8 +64,25 @@ fn index(ip: IpAddr) -> Option<(Family, usize)> {
             )))?,
         ),
     };
-    (offset > 0 && offset <= LAB_CAPACITY_PER_FAMILY as u128)
-        .then(|| (family, offset as usize - 1))
+    if offset == 0 || offset > LAB_CAPACITY_PER_FAMILY as u128 {
+        None
+    } else {
+        Some((family, offset as usize - 1))
+    }
+}
+
+/// Entire candidate prefixes are reserved; unused slots and network
+/// addresses must never fall through to a real literal-IP dial.
+fn reserved(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            u32::from(ip) >> 17 == u32::from(Ipv4Addr::new(198, 18, 0, 0)) >> 17
+        }
+        IpAddr::V6(ip) => {
+            u128::from(ip) >> 64
+                == u128::from(Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0)) >> 64
+        }
+    }
 }
 
 fn canonical(name: &str) -> bool {
@@ -152,7 +169,7 @@ impl Ledger {
         let source = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
         let value: Snapshot = toml::from_str(source).map_err(|_| Error::Invalid)?;
         let ledger = Self::validate(value)?;
-        if ledger.snapshot.lineage != lineage || ledger.encode()? != bytes {
+        if ledger.snapshot.lineage != lineage || ledger.encode()?.as_slice() != bytes {
             return Err(Error::Stale);
         }
         Ok(ledger)
@@ -167,6 +184,7 @@ impl Ledger {
                 };
                 names.get(i).map_or(Target::Unassigned, |name| Target::Mapped(name))
             }
+            None if reserved(ip) => Target::Unassigned,
             None => Target::Literal(ip),
         }
     }
@@ -228,6 +246,9 @@ mod tests {
         let (c, ip6) = b.propose(Family::V6, "a.example").unwrap();
         assert_ne!(ip_a, ip_b);
         assert_eq!(empty.target(ip_a), Target::Unassigned);
+        assert_eq!(empty.target("198.18.0.0".parse().unwrap()), Target::Unassigned);
+        assert_eq!(empty.target("198.19.255.254".parse().unwrap()), Target::Unassigned);
+        assert_eq!(empty.target("fd54:6865:6961::ffff".parse().unwrap()), Target::Unassigned);
         assert_eq!(c.target(ip_a), Target::Mapped("a.example"));
         assert_eq!(c.target(ip_b), Target::Mapped("b.example"));
         assert_eq!(c.target(ip6), Target::Mapped("a.example"));

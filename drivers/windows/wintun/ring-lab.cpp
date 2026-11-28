@@ -156,7 +156,7 @@ static unsigned checksum(unsigned sum) {
 static void udp_roundtrip(Adapter& adapter, Session& session, int family,
     SOCKADDR_INET local, SOCKADDR_INET remote) {
     const bool v4 = family == AF_INET;
-    const int addrlen = v4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+    const int addrlen = static_cast<int>(v4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
     Address owned(adapter, local, v4 ? 30 : 126);
     MIB_IPFORWARD_ROW2 route{};
     SOCKADDR_INET source{};
@@ -201,7 +201,7 @@ static void udp_roundtrip(Adapter& adapter, Session& session, int family,
             continue;
         }
         // Copy only the one exact expected datagram; always release the ring.
-        bool matches = len == size && received[0] == (v4 ? 0x45 : received[0])
+        bool matches = len == size && (!v4 || received[0] == 0x45)
             && (received[0] >> 4) == (v4 ? 4 : 6)
             && received[v4 ? 9 : 6] == 17
             && std::memcmp(received + a, src, alen) == 0
