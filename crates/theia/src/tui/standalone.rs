@@ -4396,6 +4396,29 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn tun_setup_menu_is_local_and_declining_open_never_launches_worker() {
+        let root = std::env::temp_dir().join(format!("theia-f20-tun-setup-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("anti-dpi.toml");
+        let text = include_str!("../../../../examples/anti-dpi.toml").replace("system_proxy", "tun");
+        std::fs::write(&path, &text).unwrap();
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.open_page(CONNECTION);
+        panel.tun_state = TunState::Unavailable(SetupIssue::MissingInstallation);
+        assert!(panel.actions().iter().any(|a| a.key == 'i' && a.label == "Установить TUN"));
+        assert!(!panel.actions().iter().any(|a| matches!(a.key, 'p' | 'a' | 'e')));
+        panel.tun_state = TunState::Unavailable(SetupIssue::WrongPolicy);
+        panel.key(KeyCode::Char('i')).unwrap();
+        assert!(matches!(panel.review, Some(Review::TunSetupOpen)));
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(panel.review.is_none());
+        assert!(panel.tun_task.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn wizard_never_saves_without_review_and_preview_is_localized() {
         let root = std::env::temp_dir().join(format!("theia-f20-wizard-{}", std::process::id()));

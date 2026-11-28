@@ -13,7 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0},
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ},
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
     System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         Services::SERVICE_STOPPED, Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW}},
     UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, FOLDERID_System},
@@ -39,7 +39,7 @@ fn read_pinned(path: &Path, max: u64) -> io::Result<(File, Vec<u8>)> {
             return Err(denied());
         }
     }
-    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
+    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     let meta = file.metadata()?;
     if !crate::bounded_input::regular_file(&meta) || meta.len() == 0 || meta.len() > max {
         return Err(denied());
@@ -131,7 +131,7 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         return Err(if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            "Запрос UAC отменён. Установка не запускалась.".into()
+            "Запрос UAC отменён. Операция не запускалась.".into()
         } else { "Не удалось получить права администратора.".into() });
     }
     let handle = info.hProcess;
@@ -164,7 +164,7 @@ fn encoded_script() -> String {
     let wrapper = format!(r#"
 $ErrorActionPreference = 'Stop'
 try {{
-    $env:PSModulePath = Join-Path $PSHOME 'Modules'
+    $env:PSModulePath = $PSHOME + '\Modules'
     $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{source}'))
     $params = @{{
         TheiaExe = $env:THEIA_SETUP_EXE
@@ -212,10 +212,13 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<
     let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     let encoded = encoded_script();
     if encoded.len() > 28000 { return Err(denied()); }
+    let modules = powershell.parent().ok_or_else(denied)?.join("Modules");
     let mut command = Command::new(powershell);
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .current_dir(&system).env_clear()
         .env("SystemRoot", windows).env("windir", windows).env("PATH", &system)
+        .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        .env("PSModulePath", modules)
         .env("TEMP", windows.join("Temp")).env("TMP", windows.join("Temp"))
         .env("THEIA_SETUP_EXE", image).env("THEIA_SETUP_EXE_SHA", hex(image_hash))
         .env("THEIA_SETUP_CONFIG_SHA", hex(hash(config.as_bytes())))
@@ -251,11 +254,26 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     let mut bytes = Vec::new();
     (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE || image_hash.is_some_and(|expected| hash(&bytes) != expected) { return Err(denied()); }
-    let _dll = installation::protected(&root.join("wintun.dll"), false)?;
-    let _manifest = installation::protected(&root.join("install.toml"), false)?;
+    let mut dll = installation::protected(&root.join("wintun.dll"), false)?;
+    let mut manifest = installation::protected(&root.join("install.toml"), false)?;
+    let mut text = String::new();
+    (&mut manifest).take(4097).read_to_string(&mut text)?;
+    if text.len() > 4096 { return Err(denied()); }
+    let manifest = installation::parse_manifest(&text)?;
+    let mut dll_bytes = Vec::new();
+    (&mut dll).take(16 * 1024 * 1024 + 1).read_to_end(&mut dll_bytes)?;
+    if !(4096..=16 * 1024 * 1024).contains(&dll_bytes.len()) || hash(&dll_bytes) != manifest.0 { return Err(denied()); }
     let _ledger = installation::protected(&root.join("ledger"), true)?;
     let policy = root.join("anti-dpi.toml");
     let _policy = installation::protected(&policy, false)?;
+    let doc = Document::read(&policy).map_err(|_| denied())?;
+    if let Some(data) = &doc.anti_dpi.geodata {
+        let expected = root.join("geodata");
+        let _dir = installation::protected(&expected, true)?;
+        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? { return Err(denied()); }
+        let _site = installation::protected(&expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))), false)?;
+        let _ip = installation::protected(&expected.join(format!("{}-geoip-lite.dat", hex(data.manifest.geoip_sha256))), false)?;
+    }
     crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())?;
     ServiceHandle::open_for_status()?;
     Ok((image, policy))

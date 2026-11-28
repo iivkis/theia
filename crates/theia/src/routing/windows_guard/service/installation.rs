@@ -289,6 +289,12 @@ struct Manifest {
     lineage: String,
 }
 
+pub(super) fn parse_manifest(text: &str) -> io::Result<([u8; 32], [u8; 32])> {
+    let manifest: Manifest = toml::from_str(text).map_err(|_| denied())?;
+    if manifest.version != 1 { return Err(denied()); }
+    Ok((digest(&manifest.dll_sha256).ok_or_else(denied)?, digest(&manifest.lineage).ok_or_else(denied)?))
+}
+
 pub(super) struct Installed {
     pub image: PathBuf,
     pub dll: PathBuf,
@@ -328,16 +334,13 @@ impl Installed {
         if text.len() > 4096 {
             return Err(denied());
         }
-        let manifest: Manifest = toml::from_str(&text).map_err(|_| denied())?;
-        if manifest.version != 1 {
-            return Err(denied());
-        }
+        let (dll_sha256, lineage) = parse_manifest(&text)?;
         Ok(Self {
             image,
             dll,
             ledger,
-            dll_sha256: digest(&manifest.dll_sha256).ok_or_else(denied)?,
-            lineage: digest(&manifest.lineage).ok_or_else(denied)?,
+            dll_sha256,
+            lineage,
             root,
             _directory: directory,
             _image: image_file,

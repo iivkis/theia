@@ -99,7 +99,7 @@ function Fetch-PinnedWintun {
             $memory.Write($buffer, 0, $count)
         }
         if ($memory.Length -le 0 -or ($response.ContentLength -ge 0 -and $memory.Length -ne $response.ContentLength)) { throw 'Incomplete Wintun download.' }
-        return ,$memory.ToArray()
+        return ,($memory.ToArray())
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
         if ($null -ne $response) { $response.Dispose() }
@@ -108,7 +108,7 @@ function Fetch-PinnedWintun {
     }
 }
 $exe = Resolve-Leaf $TheiaExe
-if ($DownloadWintun -eq (![string]::IsNullOrWhiteSpace($WintunArchive))) { throw 'Choose the pinned download or an offline archive, not both.' }
+if ([bool]$DownloadWintun -eq (![string]::IsNullOrWhiteSpace($WintunArchive))) { throw 'Choose the pinned download or an offline archive, not both.' }
 if ($PSBoundParameters.ContainsKey('ConfigBytes')) {
     if (![string]::IsNullOrWhiteSpace($Config) -or [string]::IsNullOrWhiteSpace($ConfigSha256)) { throw 'Ambiguous policy input.' }
     Assert-BytesHash $ConfigBytes $ConfigSha256
@@ -150,17 +150,20 @@ Assert-BytesHash $archiveBytes $official
 # Recheck after the network wait. An unknown existing root is never reused.
 if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) { throw 'Installation appeared during preparation.' }
 if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
-[void][IO.Directory]::CreateDirectory($root, (New-ProtectedAcl $true))
+$stage = $root + '.setup-' + [Guid]::NewGuid().ToString('N')
+if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
+[void][IO.Directory]::CreateDirectory($stage, (New-ProtectedAcl $true))
+$published = $false
 try {
-    $image = Join-Path $root 'theia.exe'
-    $dll = Join-Path $root 'wintun.dll'
-    $policy = Join-Path $root 'anti-dpi.toml'
+    $image = Join-Path $stage 'theia.exe'
+    $dll = Join-Path $stage 'wintun.dll'
+    $policy = Join-Path $stage 'anti-dpi.toml'
     Write-Protected $image $exeBytes
     Assert-Hash $image $TheiaSha256
     Write-Protected $policy $ConfigBytes
     if ($ConfigSha256) { Assert-Hash $policy $ConfigSha256 }
     if ($hasGeoBytes) {
-        $geoRoot = Join-Path $root 'geodata'
+        $geoRoot = Join-Path $stage 'geodata'
         [void][IO.Directory]::CreateDirectory($geoRoot, (New-ProtectedAcl $true))
         $site = Join-Path $geoRoot ($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat')
         $ip = Join-Path $geoRoot ($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat')
@@ -170,7 +173,7 @@ try {
         Assert-Hash $ip $GeoIpSha256
     }
     # Work from the copied, rehashed archive in the protected installation.
-    $zip = Join-Path $root 'wintun.zip'
+    $zip = Join-Path $stage 'wintun.zip'
     Write-Protected $zip $archiveBytes
     Assert-Hash $zip $official
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -196,21 +199,27 @@ try {
         try {
             $input.CopyTo($memory)
             if ($memory.Length -ne $license.Length) { throw 'License length mismatch.' }
-            Write-Protected (Join-Path $root 'LICENSE-Wintun.txt') ($memory.ToArray())
+            Write-Protected (Join-Path $stage 'LICENSE-Wintun.txt') ($memory.ToArray())
         } finally { $input.Dispose(); $memory.Dispose() }
     } finally { $reader.Dispose() }
     if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') {
         throw 'Wintun Authenticode validation failed.'
     }
     Remove-Item -LiteralPath $zip -Force
-    [void][IO.Directory]::CreateDirectory((Join-Path $root 'ledger'), (New-ProtectedAcl $true))
+    [void][IO.Directory]::CreateDirectory((Join-Path $stage 'ledger'), (New-ProtectedAcl $true))
     $random = [byte[]]::new(32)
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($random) } finally { $rng.Dispose() }
     $lineage = [BitConverter]::ToString($random).Replace('-', '').ToLowerInvariant()
     $dllHash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
     $manifest = "version = 1"+[Environment]::NewLine+'dll_sha256 = "'+$dllHash+'"'+[Environment]::NewLine+'lineage = "'+$lineage+'"'+[Environment]::NewLine
-    Write-Protected (Join-Path $root 'install.toml') ([Text.Encoding]::UTF8.GetBytes($manifest))
+    Write-Protected (Join-Path $stage 'install.toml') ([Text.Encoding]::UTF8.GetBytes($manifest))
+    # Publish only a complete, verified package; never overwrite a root.
+    # The config's protected GeoData path already names the final root.
+    [IO.Directory]::Move($stage, $root)
+    $published = $true
+    $image = Join-Path $root 'theia.exe'
+    $policy = Join-Path $root 'anti-dpi.toml'
     # Validate only after copying and verifying the exact executable/config.
     & $image anti-dpi validate --config $policy
     if ($LASTEXITCODE -ne 0) { throw 'Invalid standalone configuration.' }
@@ -225,7 +234,35 @@ try {
     Write-Host "Installed without capture. Open elevated TUI using: $image anti-dpi tui --config $policy"
     Write-Host 'Select TUN, explicitly enroll the protected policy, then review Connect.'
 } catch {
-    # Do not delete unknown service state or recursively reset system files.
-    # Preserve the protected installation for explicit administrative repair.
-    throw "Installation incomplete; no Connect was requested. Inspect protected installation before retry: $_"
+    # Before publication, remove only our known files from the fresh,
+    # ACL-protected staging directory. Never recurse or follow a reparse point.
+    # After publication, SCM state may be uncertain: retain exact installation.
+    if (!$published -and (Test-Path -LiteralPath $stage)) {
+        try {
+            $stageItem = Get-Item -LiteralPath $stage -Force
+            if ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected stage reparse point.' }
+            foreach ($name in @('theia.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml')) {
+                $leaf = Join-Path $stage $name
+                if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
+            }
+            $geoRoot = Join-Path $stage 'geodata'
+            if ($hasGeoBytes -and (Test-Path -LiteralPath $geoRoot)) {
+                $geoItem = Get-Item -LiteralPath $geoRoot -Force
+                if ($geoItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected GeoData reparse point.' }
+                foreach ($name in @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))) {
+                    $leaf = Join-Path $geoRoot $name
+                    if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
+                }
+                [IO.Directory]::Delete($geoRoot,$false)
+            }
+            $ledger = Join-Path $stage 'ledger'
+            if (Test-Path -LiteralPath $ledger) {
+                $item = Get-Item -LiteralPath $ledger -Force
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected ledger reparse point.' }
+                [IO.Directory]::Delete($ledger,$false)
+            }
+            [IO.Directory]::Delete($stage,$false)
+        } catch { }
+    }
+    throw 'Installation incomplete; no Connect was requested. Existing service or unknown files were not reset.'
 }
