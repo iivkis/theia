@@ -9,6 +9,16 @@ pub enum State {
     GuardedRecovery,
     /// A native failure prevented confirmation of guard coverage.
     UnconfirmedRecovery,
+    /// Durable release was authorized; exact readback confirms no owned
+    /// capture or Guard remains. Journal completion still requires recovery.
+    ReleasedRecovery,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JournalState {
+    #[default]
+    Absent,
+    Pending,
+    ReleaseAuthorized,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -23,6 +33,8 @@ pub enum Error {
 /// can occur after an OS mutation. Cleanup must compare recorded intent
 /// with observed owned objects; no blind restore or foreign deletion.
 pub trait PlatformOwner {
+    /// Must be read from the protected, exact owner journal, not memory.
+    fn journal_state(&mut self) -> Result<JournalState, Error>;
     fn preflight(&mut self) -> Result<(), Error>;
     fn record_intent(&mut self) -> Result<(), Error>;
     fn install_guard(&mut self) -> Result<(), Error>;
@@ -38,6 +50,11 @@ pub trait PlatformOwner {
     /// Must restore DNS/routes/adapter by exact CAS in reverse dependency
     /// order, under the retained Guard, and verify absence of owned capture.
     fn cleanup_capture(&mut self) -> Result<(), Error>;
+    /// Positive exact absence, not merely a failed verification query.
+    fn capture_absent(&mut self) -> bool;
+    fn guard_absent(&mut self) -> bool;
+    /// Durable release marker, CAS against the exact pending journal.
+    fn record_release_intent(&mut self) -> Result<(), Error>;
     /// Only after explicit scope release and confirmed cleanup. Must never
     /// delete a foreign filter or turn an uncertain cleanup into success.
     fn release_guard(&mut self) -> Result<(), Error>;
@@ -60,6 +77,12 @@ impl<P: PlatformOwner> Lifecycle<P> {
             accepted: false,
         }
     }
+    /// Reopen an existing owner for recovery, never for auto-activation.
+    pub fn recovering(owner: P) -> Self {
+        let mut this = Self::unavailable(owner);
+        this.fail_closed();
+        this
+    }
     pub fn state(&self) -> State {
         self.state
     }
@@ -70,6 +93,10 @@ impl<P: PlatformOwner> Lifecycle<P> {
         }
         if !self.accepted {
             return Err(Error::NotAccepted);
+        }
+        if self.owner.journal_state()? != JournalState::Absent {
+            self.fail_closed();
+            return Err(Error::RecoveryRequired);
         }
         self.owner.preflight()?;
         // From the first durable intent operation onward, any failure is
@@ -106,6 +133,11 @@ impl<P: PlatformOwner> Lifecycle<P> {
         let _ = self.owner.close_flows();
         self.state = if self.owner.guard_verified() {
             State::GuardedRecovery
+        } else if self.owner.journal_state() == Ok(JournalState::ReleaseAuthorized)
+            && self.owner.capture_absent()
+            && self.owner.guard_absent()
+        {
+            State::ReleasedRecovery
         } else {
             State::UnconfirmedRecovery
         };
@@ -129,15 +161,55 @@ impl<P: PlatformOwner> Lifecycle<P> {
         let stopped = self.owner.stop_admission();
         let retired = self.owner.revoke_carriers();
         let closed = self.owner.close_flows();
-        if stopped.is_err() || retired.is_err() || closed.is_err() || !self.owner.guard_verified() {
-            self.fail_closed();
-            return Err(Error::RecoveryRequired);
-        }
-        if self.owner.cleanup_capture().is_err() || !self.owner.guard_verified() {
-            self.fail_closed();
-            return Err(Error::RecoveryRequired);
-        }
-        if self.owner.release_guard().is_err() || self.owner.finish_intent().is_err() {
+        let result = (|| {
+            stopped?;
+            retired?;
+            closed?;
+            let journal = self.owner.journal_state()?;
+            if journal == JournalState::Absent {
+                // A failed intent write may have left no transaction. Only
+                // positive absence allows reconciliation without deletion.
+                return if self.owner.capture_absent() && self.owner.guard_absent() {
+                    Ok(())
+                } else {
+                    Err(Error::RecoveryRequired)
+                };
+            }
+            if self.owner.guard_verified() {
+                self.owner.cleanup_capture()?;
+                if !self.owner.capture_absent() || !self.owner.guard_verified() {
+                    return Err(Error::RecoveryRequired);
+                }
+                if journal == JournalState::Pending {
+                    self.owner.record_release_intent()?;
+                }
+                if self.owner.journal_state()? != JournalState::ReleaseAuthorized {
+                    return Err(Error::RecoveryRequired);
+                }
+                self.owner.release_guard()?;
+            } else {
+                // Crash after release, or activation before guard install.
+                // No mutation is permitted without exact positive absence.
+                if !self.owner.capture_absent() || !self.owner.guard_absent() {
+                    return Err(Error::RecoveryRequired);
+                }
+                if journal == JournalState::Pending {
+                    self.owner.record_release_intent()?;
+                }
+            }
+            if self.owner.journal_state()? != JournalState::ReleaseAuthorized
+                || !self.owner.capture_absent()
+                || !self.owner.guard_absent()
+            {
+                return Err(Error::RecoveryRequired);
+            }
+            self.owner.finish_intent()?;
+            if self.owner.journal_state()? != JournalState::Absent {
+                return Err(Error::RecoveryRequired);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
             self.fail_closed();
             return Err(Error::RecoveryRequired);
         }
@@ -154,6 +226,9 @@ mod tests {
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
         guard: bool,
+        capture: bool,
+        unknown: bool,
+        journal: JournalState,
     }
     impl Fixture {
         fn step(&mut self, name: &'static str) -> Result<(), Error> {
@@ -166,11 +241,16 @@ mod tests {
         }
     }
     impl PlatformOwner for Fixture {
+        fn journal_state(&mut self) -> Result<JournalState, Error> {
+            Ok(self.journal)
+        }
         fn preflight(&mut self) -> Result<(), Error> {
             self.step("preflight")
         }
         fn record_intent(&mut self) -> Result<(), Error> {
-            self.step("intent")
+            self.step("intent")?;
+            self.journal = JournalState::Pending;
+            Ok(())
         }
         fn install_guard(&mut self) -> Result<(), Error> {
             self.step("guard")?;
@@ -179,10 +259,12 @@ mod tests {
         }
         fn guard_verified(&mut self) -> bool {
             self.calls.push("verify guard");
-            self.guard
+            self.guard && !self.unknown
         }
         fn create_adapter(&mut self) -> Result<(), Error> {
-            self.step("adapter")
+            self.step("adapter")?;
+            self.capture = true;
+            Ok(())
         }
         fn install_routes(&mut self) -> Result<(), Error> {
             self.step("routes")
@@ -206,7 +288,20 @@ mod tests {
             self.step("close")
         }
         fn cleanup_capture(&mut self) -> Result<(), Error> {
-            self.step("cleanup")
+            self.step("cleanup")?;
+            self.capture = false;
+            Ok(())
+        }
+        fn capture_absent(&mut self) -> bool {
+            !self.capture && !self.unknown
+        }
+        fn guard_absent(&mut self) -> bool {
+            !self.guard && !self.unknown
+        }
+        fn record_release_intent(&mut self) -> Result<(), Error> {
+            self.step("release intent")?;
+            self.journal = JournalState::ReleaseAuthorized;
+            Ok(())
         }
         fn release_guard(&mut self) -> Result<(), Error> {
             self.step("release")?;
@@ -214,7 +309,9 @@ mod tests {
             Ok(())
         }
         fn finish_intent(&mut self) -> Result<(), Error> {
-            self.step("finish")
+            self.step("finish")?;
+            self.journal = JournalState::Absent;
+            Ok(())
         }
     }
     fn accepted() -> Lifecycle<Fixture> {
@@ -262,6 +359,7 @@ mod tests {
                 "verify guard",
                 "cleanup",
                 "verify guard",
+                "release intent",
                 "release",
                 "finish"
             ]
@@ -303,5 +401,46 @@ mod tests {
         model.owner.fail = None;
         model.disconnect(true).unwrap();
         assert_eq!(model.state(), State::Idle);
+    }
+
+    #[test]
+    fn release_marker_failure_retains_guard() {
+        let mut model = accepted();
+        model.connect().unwrap();
+        model.owner.fail = Some("release intent");
+        assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));
+        assert!(model.owner.guard);
+        assert_eq!(model.owner.journal, JournalState::Pending);
+        assert!(!model.owner.calls.contains(&"release"));
+    }
+
+    #[test]
+    fn restart_after_release_completes_journal_without_second_release() {
+        let mut model = accepted();
+        model.connect().unwrap();
+        model.owner.fail = Some("finish");
+        assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));
+        assert_eq!(model.state(), State::ReleasedRecovery);
+        assert!(!model.owner.guard);
+        let mut owner = model.owner;
+        owner.fail = None;
+        let mut recovered = Lifecycle::recovering(owner);
+        assert_eq!(recovered.state(), State::ReleasedRecovery);
+        assert_eq!(recovered.connect(), Err(Error::Busy));
+        assert_eq!(recovered.disconnect(false), Err(Error::ConfirmationRequired));
+        recovered.disconnect(true).unwrap();
+        assert_eq!(recovered.state(), State::Idle);
+        assert_eq!(recovered.owner.calls.iter().filter(|&&c| c == "release").count(), 1);
+    }
+
+    #[test]
+    fn uncertain_readback_never_allows_release_or_journal_completion() {
+        let mut model = accepted();
+        model.connect().unwrap();
+        model.owner.unknown = true;
+        assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));
+        assert_eq!(model.state(), State::UnconfirmedRecovery);
+        assert!(!model.owner.calls.contains(&"release"));
+        assert!(!model.owner.calls.contains(&"finish"));
     }
 }

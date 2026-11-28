@@ -29,8 +29,22 @@ pub struct Tuple {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FlowId(u64);
+impl FlowId {
+    pub fn incarnation(self) -> u64 { self.0 }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputTicket(u64);
+/// The owner distinguishes local transport control from actual peer data.
+/// A zero-length UDP datagram is still a payload delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputKind { TcpControl, Payload }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputMeta {
+    pub flow: FlowId,
+    pub tuple: Tuple,
+    pub ticket: OutputTicket,
+    pub kind: OutputKind,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ingress {
     New(FlowId, Tuple),
@@ -53,7 +67,7 @@ pub enum Error {
     Stack,
 }
 
-fn packet(frame: &[u8]) -> Result<(Tuple, bool), Error> {
+fn packet(frame: &[u8]) -> Result<(Tuple, bool, OutputKind), Error> {
     if frame.is_empty() || frame.len() > MTU { return Err(Error::Invalid); }
     let (src, dst, proto, payload) = match frame[0] >> 4 {
         4 => {
@@ -80,21 +94,22 @@ fn packet(frame: &[u8]) -> Result<(Tuple, bool), Error> {
     {
         return Err(Error::Invalid);
     }
-    let (source, destination, transport, initial) = match proto {
+    let (source, destination, transport, initial, kind) = match proto {
         IpProtocol::Tcp => {
             let p = TcpPacket::new_checked(payload).map_err(|_| Error::Invalid)?;
             if !p.verify_checksum(&src, &dst) { return Err(Error::Invalid); }
             // No TCP Fast Open/early data until the owner can prove the
             // pre-SYN reservation and first-payload contract for it.
             let initial = p.syn() && !p.ack() && !p.rst() && !p.fin() && p.payload().is_empty();
-            (p.src_port(), p.dst_port(), Transport::Tcp, initial)
+            (p.src_port(), p.dst_port(), Transport::Tcp, initial,
+                if p.payload().is_empty() { OutputKind::TcpControl } else { OutputKind::Payload })
         }
         IpProtocol::Udp => {
             let p = UdpPacket::new_checked(payload).map_err(|_| Error::Invalid)?;
             if usize::from(p.len()) != payload.len() || !p.verify_checksum(&src, &dst) {
                 return Err(Error::Invalid);
             }
-            (p.src_port(), p.dst_port(), Transport::Udp, true)
+            (p.src_port(), p.dst_port(), Transport::Udp, true, OutputKind::Payload)
         }
         _ => return Err(Error::Unsupported),
     };
@@ -103,7 +118,7 @@ fn packet(frame: &[u8]) -> Result<(Tuple, bool), Error> {
         source: SocketAddr::new(src.into(), source),
         destination: SocketAddr::new(dst.into(), destination),
         transport,
-    }, initial))
+    }, initial, kind))
 }
 
 struct Slot {
@@ -112,6 +127,8 @@ struct Slot {
     sockets: SocketSet<'static>,
     handle: SocketHandle,
     link: Link,
+    admitted: bool,
+    revoked: bool,
     closing: bool,
     abort_pending: bool,
 }
@@ -152,10 +169,12 @@ impl Slot {
                 sockets.add(socket)
             }
         };
-        Ok(Self { tuple, iface, sockets, handle, link, closing: false, abort_pending: false })
+        Ok(Self { tuple, iface, sockets, handle, link, admitted: false, revoked: false,
+            closing: false, abort_pending: false })
     }
 
     fn poll(&mut self, now: Instant) -> Result<(), Error> {
+        if self.revoked || !self.admitted { return Ok(()); }
         if self.link.fault { return Err(Error::Stack); }
         let _ = self.iface.poll(now, &mut self.link, &mut self.sockets);
         self.abort_pending = false;
@@ -199,7 +218,7 @@ impl FlowStack {
     /// No SYN/ACK is emitted here; poll() is a distinct step after bounded
     /// reservation and notification of the native owner.
     pub fn ingest(&mut self, frame: &[u8], allow_new: bool) -> Result<Ingress, Error> {
-        let (tuple, initial) = packet(frame)?;
+        let (tuple, initial, _) = packet(frame)?;
         if !self.sources.contains(&Some(tuple.source.ip())) { return Err(Error::Invalid); }
         if let Some(id) = self.by_tuple.get(&tuple).copied() {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stack)?;
@@ -219,6 +238,34 @@ impl FlowStack {
         Ok(Ingress::New(id, tuple))
     }
 
+    /// Called only after the owner's current policy and scoped carrier
+    /// preparation accept this exact incarnation. Until then no SYN/ACK,
+    /// datagram, or application data leaves the stack.
+    pub fn admit(&mut self, id: FlowId) -> Result<(), Error> {
+        let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
+        if slot.revoked || slot.closing { return Err(Error::Closed); }
+        slot.admitted = true;
+        Ok(())
+    }
+
+    /// Terminal policy/owner revocation. No RST or other packet may escape
+    /// afterwards, even if a ring retry held an old ticket. Keep the tuple
+    /// reserved until the owner joins the relay and explicitly reaps it.
+    pub fn revoke(&mut self, id: FlowId) -> Result<(), Error> {
+        let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
+        slot.revoked = true;
+        slot.closing = true;
+        slot.abort_pending = false;
+        slot.link.rx.clear();
+        slot.link.tx.clear();
+        if self.pending.is_some_and(|(flow, _)| flow == id) { self.pending = None; }
+        match slot.tuple.transport {
+            Transport::Tcp => slot.tcp().abort(),
+            Transport::Udp => slot.udp().close(),
+        }
+        Ok(())
+    }
+
     pub fn poll(&mut self, ms: i64) -> Result<(), Error> {
         if ms < self.now { return Err(Error::Invalid); }
         self.now = ms;
@@ -232,6 +279,7 @@ impl FlowStack {
     pub fn read(&mut self, id: FlowId, out: &mut [u8]) -> Result<Read, Error> {
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
         if slot.closing { return Err(Error::Closed); }
+        if !slot.admitted { return Err(Error::Backpressure); }
         match slot.tuple.transport {
             Transport::Tcp => {
                 let s = slot.tcp();
@@ -267,6 +315,7 @@ impl FlowStack {
     pub fn write(&mut self, id: FlowId, data: &[u8]) -> Result<usize, Error> {
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
         if slot.closing { return Err(Error::Closed); }
+        if !slot.admitted { return Err(Error::Backpressure); }
         match slot.tuple.transport {
             Transport::Tcp => {
                 let s = slot.tcp();
@@ -295,6 +344,7 @@ impl FlowStack {
     pub fn write_capacity(&mut self, id: FlowId) -> Result<usize, Error> {
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
         if slot.closing { return Err(Error::Closed); }
+        if !slot.admitted { return Ok(0); }
         Ok(match slot.tuple.transport {
             Transport::Tcp => {
                 let s = slot.tcp();
@@ -312,6 +362,7 @@ impl FlowStack {
     pub fn finish_tx(&mut self, id: FlowId) -> Result<(), Error> {
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
         if slot.tuple.transport != Transport::Tcp || slot.closing { return Err(Error::Closed); }
+        if !slot.admitted { return Err(Error::Backpressure); }
         let s = slot.tcp();
         if matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived) {
             return Err(Error::Backpressure);
@@ -323,6 +374,9 @@ impl FlowStack {
     /// Abort is terminal. Drop old staged data before sending a possible TCP
     /// RST; do not make room by evicting an unrelated live flow.
     pub fn abort(&mut self, id: FlowId) -> Result<(), Error> {
+        if self.slots.get(&id).is_some_and(|s| !s.admitted || s.revoked) {
+            return self.revoke(id);
+        }
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
         slot.closing = true;
         slot.link.rx.clear();
@@ -339,7 +393,7 @@ impl FlowStack {
     /// and all queued output has been committed or explicitly aborted.
     pub fn reap(&mut self, id: FlowId) -> Result<(), Error> {
         let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-        let finished = match slot.tuple.transport {
+        let finished = slot.revoked || match slot.tuple.transport {
             Transport::Tcp => slot.tcp().state() == tcp::State::Closed,
             Transport::Udp => slot.closing,
         };
@@ -356,13 +410,13 @@ impl FlowStack {
 
     /// Fair round-robin output with a stable ticket until the driver reports
     /// successful allocation+send. A full ring leaves this exact packet queued.
-    pub fn peek_output(&mut self) -> Result<Option<(OutputTicket, &[u8])>, Error> {
+    pub fn peek_output(&mut self) -> Result<Option<(OutputMeta, &[u8])>, Error> {
         let (id, ticket) = if let Some(pending) = self.pending {
             pending
         } else {
             let id = self.slots.range((Excluded(self.cursor), Unbounded))
                 .chain(self.slots.range(..=self.cursor))
-                .find(|(_, slot)| !slot.link.tx.is_empty())
+                .find(|(_, slot)| slot.admitted && !slot.revoked && !slot.link.tx.is_empty())
                 .map(|(id, _)| *id);
             let Some(id) = id else { return Ok(None); };
             self.ticket = self.ticket.checked_add(1).ok_or(Error::Capacity)?;
@@ -370,8 +424,15 @@ impl FlowStack {
             self.pending = Some((id, ticket));
             (id, ticket)
         };
-        let packet = self.slots.get(&id).and_then(|s| s.link.tx.front()).ok_or(Error::Stack)?;
-        Ok(Some((ticket, packet)))
+        let slot = self.slots.get(&id).ok_or(Error::Stack)?;
+        if !slot.admitted || slot.revoked { return Err(Error::Stale); }
+        let frame = slot.link.tx.front().ok_or(Error::Stack)?;
+        let (reverse, _, kind) = packet(frame)?;
+        if reverse.source != slot.tuple.destination || reverse.destination != slot.tuple.source
+            || reverse.transport != slot.tuple.transport {
+            return Err(Error::Stack);
+        }
+        Ok(Some((OutputMeta { flow: id, tuple: slot.tuple, ticket, kind }, frame)))
     }
 
     pub fn commit_output(&mut self, ticket: OutputTicket) -> Result<(), Error> {
@@ -406,13 +467,16 @@ mod tests {
         sockets: &mut SocketSet<'_>, ms: i64) {
         let _ = iface.poll(Instant::from_millis(ms), link, sockets);
         while let Some(frame) = link.tx.pop_front() {
-            stack.ingest(&frame, true).unwrap();
+            if let Ingress::New(id, _) = stack.ingest(&frame, true).unwrap() {
+                stack.admit(id).unwrap();
+            }
         }
         stack.poll(ms).unwrap();
-        while let Some((ticket, frame)) = stack.peek_output().unwrap() {
+        while let Some((meta, frame)) = stack.peek_output().unwrap() {
             assert!(link.push(frame));
-            stack.commit_output(ticket).unwrap();
-            assert_eq!(stack.commit_output(ticket), Err(Error::Stale));
+            assert_eq!(stack.tuple(meta.flow), Some(meta.tuple));
+            stack.commit_output(meta.ticket).unwrap();
+            assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
         }
     }
 
@@ -489,13 +553,21 @@ mod tests {
         for _ in 1..QUEUE { stack.ingest(&frame, true).unwrap(); }
         assert_eq!(stack.ingest(&frame, true), Err(Error::Backpressure));
         stack.poll(1).unwrap();
+        assert_eq!(stack.read(id, &mut []), Err(Error::Backpressure));
+        assert!(stack.peek_output().unwrap().is_none());
+        assert_eq!(stack.write(id, &[]), Err(Error::Backpressure));
+        stack.admit(id).unwrap();
+        stack.poll(1).unwrap();
         assert_eq!(stack.read(id, &mut []).unwrap(), Read::Data(0));
         assert_eq!(stack.write(id, &[]).unwrap(), 0);
         stack.poll(2).unwrap();
-        let (ticket, original) = stack.peek_output().unwrap().unwrap();
+        let (meta, original) = stack.peek_output().unwrap().unwrap();
         let original = original.to_vec();
+        assert_eq!(meta.flow, id);
+        assert_eq!(meta.kind, OutputKind::Payload);
+        let ticket = meta.ticket;
         let (same, packet) = stack.peek_output().unwrap().unwrap();
-        assert_eq!(same, ticket);
+        assert_eq!(same, meta);
         assert_eq!(packet, original.as_slice());
         assert_eq!(stack.reap(id), Err(Error::Backpressure));
         stack.commit_output(ticket).unwrap();
@@ -508,5 +580,24 @@ mod tests {
         let Ingress::New(next, _) = stack.ingest(&frame, true).unwrap() else { panic!() };
         assert_ne!(next, id);
         assert_eq!(stack.write(id, &[1]), Err(Error::Stale));
+        // Revocation while a reply is waiting on the Wintun send ring
+        // invalidates both the queued packet and the old output ticket.
+        stack.admit(next).unwrap();
+        stack.poll(4).unwrap();
+        assert_eq!(stack.read(next, &mut []).unwrap(), Read::Data(0));
+        stack.write(next, &[]).unwrap();
+        stack.poll(5).unwrap();
+        let pending = stack.peek_output().unwrap().unwrap().0;
+        assert_eq!(pending.flow, next);
+        stack.revoke(next).unwrap();
+        assert_eq!(stack.commit_output(pending.ticket), Err(Error::Stale));
+        assert_eq!(stack.admit(next), Err(Error::Closed));
+        assert_eq!(stack.ingest(&frame, true), Err(Error::Closed));
+        stack.poll(6).unwrap();
+        assert!(stack.peek_output().unwrap().is_none());
+        stack.reap(next).unwrap();
+        let Ingress::New(third, _) = stack.ingest(&frame, true).unwrap() else { panic!() };
+        assert_ne!(third, next);
+        assert_eq!(stack.read(third, &mut []), Err(Error::Backpressure));
     }
 }

@@ -95,7 +95,7 @@ pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
         target_arch = "x86_64"
     ))]
     if active() {
-        return super::windivert::prepare_carrier_tcp(socket);
+        return super::windows_carrier::prepare_carrier_tcp(socket);
     }
     #[cfg(not(any(feature = "native-ingress-lab", test)))]
     if active() {
@@ -111,7 +111,7 @@ pub(crate) async fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
         target_arch = "x86_64"
     ))]
     if active() {
-        return super::windivert::bind_carrier_udp(address);
+        return super::windows_carrier::bind_carrier_udp(address);
     }
     #[cfg(not(any(feature = "native-ingress-lab", test)))]
     if active() {

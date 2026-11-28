@@ -6,12 +6,14 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <objbase.h>
 #include <wintun.h>
 #include <array>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -63,14 +65,20 @@ struct Adapter {
     Driver& d;
     WINTUN_ADAPTER_HANDLE handle;
     NET_LUID luid{};
+    GUID guid{};
     explicit Adapter(Driver& driver) : d(driver) {
-        GUID guid{};
         require(SUCCEEDED(CoCreateGuid(&guid)), "adapter GUID");
         wchar_t name[40]{};
         require(StringFromGUID2(guid, name, 40) != 0, "adapter name");
         handle = d.create(name, L"TheiaGateB", &guid);
         require(handle != nullptr, "WintunCreateAdapter");
         d.luid(handle, &luid);
+        GUID actual{};
+        if (luid.Value == 0 || ConvertInterfaceLuidToGuid(&luid, &actual) != NO_ERROR
+            || !InlineIsEqualGUID(guid, actual)) {
+            d.close(handle);
+            throw std::runtime_error("created adapter GUID/LUID mismatch");
+        }
     }
     ~Adapter() { d.close(handle); }
     Adapter(const Adapter&) = delete;
@@ -138,6 +146,8 @@ static void check_unused(SOCKADDR_INET target) {
             (result == NO_ERROR && route.DestinationPrefix.PrefixLength == 0),
             "fixture prefix already routed or route state unknown");
 }
+// Native scoped route and DNS operations on a freshly created adapter.
+#include "capture-lab.hpp"
 static unsigned read16(const uint8_t* p) { return (unsigned(p[0]) << 8) | p[1]; }
 static void put16(uint8_t* p, unsigned n) {
     p[0] = static_cast<uint8_t>(n >> 8); p[1] = static_cast<uint8_t>(n);
@@ -435,7 +445,8 @@ int wmain(int argc, wchar_t** argv) {
         #ifdef THEIA_STACK_LAB
         require(argc == 4 && std::wstring(argv[2]) == L"--isolated-vm",
 #else
-        require(argc == 3 && std::wstring(argv[2]) == L"--isolated-vm",
+        require((argc == 3 || (argc == 4 && std::wstring(argv[3]) == L"--capture-settings"))
+                && std::wstring(argv[2]) == L"--isolated-vm",
 #endif
             "explicit isolated VM acknowledgment and verified absolute DLL required");
         Winsock winsock;
@@ -456,8 +467,12 @@ int wmain(int argc, wchar_t** argv) {
             stack_roundtrip(adapter, session, stack, AF_INET, local4, remote4);
             stack_roundtrip(adapter, session, stack, AF_INET6, local6, remote6);
 #else
-            udp_roundtrip(adapter, session, AF_INET, local4, remote4);
-            udp_roundtrip(adapter, session, AF_INET6, local6, remote6);
+            if (argc == 4) {
+                capture_settings_fixture(adapter, local4, local6);
+            } else {
+                udp_roundtrip(adapter, session, AF_INET, local4, remote4);
+                udp_roundtrip(adapter, session, AF_INET6, local6, remote6);
+            }
 #endif
         }
         // Closing a created adapter must remove it; never remove a foreign one.

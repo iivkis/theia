@@ -4,10 +4,12 @@
 param(
     [Parameter(Mandatory=$true)][string]$Archive,
     [Parameter(Mandatory=$true)][switch]$IsolatedVm,
-    [switch]$Stack
+    [switch]$Stack,
+    [switch]$CaptureSettings
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm) { throw 'Explicit isolated VM acknowledgment required' }
+if ($Stack -and $CaptureSettings) { throw 'Select one isolated fixture per invocation.' }
 if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
     throw 'x64 PowerShell required'
 }
@@ -58,6 +60,7 @@ try {
     Write-Host ('Windows build: ' + [Environment]::OSVersion.Version)
     Write-Host ('Wintun DLL SHA256: ' + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash)
     if ($Stack) { & $exe $dll --isolated-vm $stackDll }
+    elseif ($CaptureSettings) { & $exe $dll --isolated-vm --capture-settings }
     else { & $exe $dll --isolated-vm }
     if ($LASTEXITCODE -ne 0) { throw 'Wintun primitive test failed' }
 } finally {
