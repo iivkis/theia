@@ -81,7 +81,7 @@ impl Device {
     fn open(guid: &GUID) -> io::Result<Self> {
         let node = locate(guid)?.ok_or_else(denied)?;
         let set = unsafe { SetupDiCreateDeviceInfoList(&NET_CLASS, ptr::null_mut()) };
-        if set as isize == -1 {
+        if set == -1 {
             return Err(io::Error::last_os_error());
         }
         let set = InfoSet(set);
