@@ -422,13 +422,13 @@ impl StatusPanel {
             .name("theia-tui-local-proxy".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-            use crate::{client::ClientError, local_proxy::PreparedLocalProxy};
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| ClientError::Io)
-                .and_then(|runtime| {
-                    runtime.block_on(Box::pin(async move {
+                use crate::{client::ClientError, local_proxy::PreparedLocalProxy};
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| ClientError::Io)
+                    .and_then(|runtime| {
+                        runtime.block_on(Box::pin(async move {
                         let mut rx = rx;
                         let prepared = tokio::select! {
                             result=PreparedLocalProxy::start_selected(&path,digest,&id)=>result?,
@@ -436,9 +436,9 @@ impl StatusPanel {
                         };
                         prepared.serve_selected_observed(rx, monitor).await
                     }))
-                });
-            let _ = tx.send(result);
-        });
+                    });
+                let _ = tx.send(result);
+            });
         if worker.is_err() {
             self.client_run = None;
             self.client_confirm = None;
