@@ -1688,7 +1688,7 @@ mod tests {
 
     #[test]
     fn product_quic_requires_transformed_authenticated_application_exchange() {
-        use diagnostic::{Failure, UdpObservation};
+        use super::diagnostic::{Failure, UdpObservation};
         let verified = UdpObservation {
             received: true,
             verified_tls: true,

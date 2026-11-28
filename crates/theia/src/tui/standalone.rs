@@ -2639,8 +2639,7 @@ impl Panel {
             OVERVIEW => {
                 let _ = writeln!(
                     text,
-                    "{}\n{}",
-                    "Anti-DPI: TCP, QUIC, STUN (отдельное согласие).",
+                    "Anti-DPI: TCP, QUIC, STUN (отдельное согласие).\n{}",
                     self.owner_text()
                 );
                 if let Some(local) = local {
