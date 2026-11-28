@@ -672,6 +672,7 @@ async fn run() {
                 #[cfg(windows)]
                 CliError::SystemProxy(_) => "system_proxy",
                 CliError::Tui(_) => "tui",
+                CliError::TunRecovery => "tun_recovery",
             };
             theia::diag!(
                 Error,
