@@ -78,7 +78,7 @@ fn servers(physical: PhysicalInterface) -> io::Result<[Option<IpAddr>; 2]> {
                 return Err(denied());
             }
             let item = unsafe { &*row };
-            if unsafe { item.Anonymous1.Anonymous.Length } as usize
+            if (unsafe { item.Anonymous1.Anonymous.Length } as usize)
                 < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>() { return Err(denied()); }
             if unsafe { item.Luid.Value } == physical.luid() {
                 let v4 = server_address(&data, item.Dhcpv4Server, true)?;

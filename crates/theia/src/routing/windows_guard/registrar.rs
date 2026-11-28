@@ -170,6 +170,10 @@ impl Drop for Permit {
 pub struct WindowsRegistrar { inner: Arc<Inner> }
 
 impl WindowsRegistrar {
+    pub(super) fn check_service_image(image: &Path) -> io::Result<()> {
+        Identity::current(image).map(|_| ())
+    }
+
     /// # Safety
     /// The caller attests protected installation ancestry, executable and
     /// service configuration. The plan is the current durable pending

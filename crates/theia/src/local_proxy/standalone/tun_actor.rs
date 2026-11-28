@@ -530,7 +530,7 @@ impl<R: PacketRing> Actor<'_, R> {
 /// the same verified capture plan, never from an IPC-supplied tuple.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_wintun(
-    candidate: Candidate, expected: [u8; 32], control: Arc<Control>,
+    active: Arc<Active>, expected: [u8; 32], control: Arc<Control>,
     ring: &mut crate::routing::wintun::Ring,
     owned_capture: &crate::routing::wintun::capture::OwnedCapture,
     store: &mut Store, registrar: Arc<dyn carrier_socket::Registrar>,
@@ -541,7 +541,7 @@ pub(super) async fn serve_wintun(
     owned_capture.verify_ring(ring).map_err(|_| denied())?;
     let capture = Capture { interface: ring.interface_index().map_err(|_| denied())?,
         source4: SOURCE4.into(), source6: SOURCE6.into(), dns4: DNS4.into(), dns6: DNS6.into() };
-    serve_owned(candidate, expected, control, ring, store, capture, registrar, guard).await
+    serve_owned(active, expected, control, ring, store, capture, registrar, guard).await
 }
 
 /// Called by the protected machine owner only after installing and reading
@@ -550,15 +550,14 @@ pub(super) async fn serve_wintun(
 /// belong to PlatformOwner, including after a task error or cancellation.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_owned<R: PacketRing>(
-    candidate: Candidate, expected: [u8; 32], control: Arc<Control>,
+    active: Arc<Active>, expected: [u8; 32], control: Arc<Control>,
     ring: &mut R, store: &mut Store, capture: Capture,
     registrar: Arc<dyn carrier_socket::Registrar>, guard: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<(), ClientError> {
-    if candidate.digest() != expected || !capture.valid() || !guard()
+    if active.policy().digest() != expected || !active.live() || !capture.valid() || !guard()
         || control.stop.load(Ordering::Acquire) {
         return Err(denied());
     }
-    let active = Arc::new(candidate.activate().map_err(|_| ClientError::Configuration)?);
     if !active.document().anti_dpi.consent.direct_egress || active.document().anti_dpi.resolver.is_none() {
         return Err(ClientError::Configuration);
     }

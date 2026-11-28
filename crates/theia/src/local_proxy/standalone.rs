@@ -1786,6 +1786,71 @@ async fn run_inner(
         .and(job_cleanup.map_err(|_| ClientError::Timeout))
 }
 
+
+// The machine-owner path is intentionally distinct from the ordinary
+// WinINet owner. It shares the relay actor, but never applies proxy settings.
+#[cfg(target_arch = "x86_64")]
+pub(crate) async fn run_owned_tun(
+    active: Arc<Active>, expected: [u8; 32],
+    mut owner: routing::windows_guard::owner::MachineOwner,
+    mut store: routing::tun_ledger::store::Store,
+    control: Arc<Control>,
+    mut commands: mpsc::Receiver<Command>,
+) -> Result<(), ClientError> {
+    let (result, explicit_release) = {
+        let (ring, capture, registrar) = owner.parts().map_err(|_| denied())?;
+        let monitor = registrar.clone();
+        let guard: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || monitor.verify_live().is_ok());
+        let serving = tun_actor::serve_wintun(
+            active, expected, control.clone(), ring, capture, &mut store, registrar, guard,
+        );
+        tokio::pin!(serving);
+        let mut explicit_release = false;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut serving => break result,
+                command = commands.recv(), if !explicit_release => {
+                    match command {
+                        Some(Command::Disconnect { prior, reply, ack }) => {
+                            if !control.matches(prior) {
+                                let _ = reply.send(Err("TUN owner or policy changed".into()));
+                                continue;
+                            }
+                            // The caller must independently obtain scope-release
+                            // confirmation before sending this owner command.
+                            explicit_release = true;
+                            control.disconnect();
+                            let _ = reply.send(Ok(()));
+                            let _ = timeout(Duration::from_secs(1), ack).await;
+                        }
+                        Some(Command::Apply { reply, .. }) => {
+                            let _ = reply.send(Err("Disconnect and review the new TUN policy before Apply".into()));
+                        }
+                        Some(Command::Diagnose(job)) => {
+                            let _ = job.updates.send(DiagnosticUpdate::Done(Err("Owned diagnostics are unavailable during TUN capture".into())));
+                        }
+                        None => {
+                            control.disconnect();
+                            break timeout(Duration::from_secs(3), &mut serving).await
+                                .map_err(|_| ClientError::Timeout)?;
+                        }
+                    }
+                }
+            }
+        };
+        (result, explicit_release)
+    };
+    control.set_phase(Phase::Stopping);
+    let result = result.and_then(|_| {
+        if explicit_release { owner.release().map_err(|_| denied()) }
+        else { Err(denied()) }
+    });
+    control.set_phase(if result.is_ok() { Phase::Stopped } else { Phase::Failed });
+    result
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod native_output_tests {
     use super::*;
