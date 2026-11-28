@@ -657,6 +657,33 @@ impl OwnedCapture {
         {
             return Err(denied());
         }
+        // Check all known objects before changing any of them. Missing
+        // objects are expected after interrupted prepare/stop.
+        for row in &self.routes {
+            self.owner.verify()?;
+            let mut observed = *row;
+            let result = unsafe { GetIpForwardEntry2(&mut observed) };
+            if result != ERROR_NOT_FOUND {
+                status(result)?;
+                if !same_route(row, &observed) {
+                    return Err(denied());
+                }
+            }
+        }
+        for row in &self.addresses {
+            self.owner.verify()?;
+            let mut observed = *row;
+            let result = unsafe { GetUnicastIpAddressEntry(&mut observed) };
+            if result != ERROR_NOT_FOUND {
+                status(result)?;
+                if !same_address(row, &observed) {
+                    return Err(denied());
+                }
+            }
+        }
+        if !guard() || effective_dns(self.owner)? != servers {
+            return Err(denied());
+        }
         if servers.contains(&IpAddr::V6(DNS6)) {
             self.dns.set(self.owner, true, "")?;
         }
@@ -665,6 +692,21 @@ impl OwnedCapture {
         }
         if servers.contains(&IpAddr::V4(DNS4)) {
             self.dns.set(self.owner, false, "")?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.owner.verify()?;
+            if !guard() {
+                return Err(denied());
+            }
+            let remaining = effective_dns(self.owner)?;
+            if remaining.is_empty() {
+                break;
+            }
+            if remaining.iter().any(|ip| !servers.contains(ip)) || Instant::now() >= deadline {
+                return Err(denied());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         for row in self.routes.iter().rev() {
             self.owner.verify()?;
