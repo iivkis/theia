@@ -7,10 +7,10 @@ use super::{denied, owner::MachineOwner};
 use crate::{anti_dpi::{authority::Candidate, session::Control}, config::IngressMode,
     routing::{carrier_socket::windows_route_binding, tun_ledger::store::Store, wintun::{Driver, PhysicalInterface}}};
 use installation::{Installed, ServiceHandle, SERVICE_NAME};
-use std::{io, net::SocketAddr, path::Path, ptr,
+use std::{io, net::SocketAddr, ptr,
     sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_SPECIFIC_ERROR},
+    Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
     System::Services::*,
 };
 
@@ -196,7 +196,7 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
     }
     // Caller-side exact saved/applied policy is checked before invoking SCM.
     // The service independently reads the fixed protected installation.
-    let _active = candidate.activate().map_err(|_| denied())?;
+    // Only LocalSystem verifies the protected applied floor.
     let service = ServiceHandle::open_for_start()?;
     let state = service.status()?;
     if state.dwCurrentState == SERVICE_STOPPED {
@@ -208,7 +208,7 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
         let state = service.status()?;
         if state.dwCurrentState == SERVICE_RUNNING {
             let status = pipe::query(&service, "status").await?;
-            if status.split(' ').nth(4) == Some(hex(expected).as_str()) {
+            if pipe::connected_binding(&status).is_some_and(|binding| binding.digest == expected) {
                 return Ok("Windows TUN connected; machine WFP and capture ready.".into());
             }
             return Err(denied());
@@ -240,6 +240,13 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     Err(io::ErrorKind::TimedOut.into())
 }
 
+pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {
+    let service = ServiceHandle::open_for_status()?;
+    let status = pipe::query(&service, "status").await?;
+    let binding = pipe::connected_binding(&status).ok_or_else(denied)?;
+    Ok(pipe::confirm(binding))
+}
+
 pub async fn disconnect(confirm: Option<[u8; 32]>) -> io::Result<String> {
     let service = ServiceHandle::open_for_status()?;
     pipe::disconnect(&service, confirm).await
@@ -249,7 +256,11 @@ pub async fn status() -> io::Result<String> {
     let service = ServiceHandle::open_for_status()?;
     let state = service.status()?;
     if state.dwCurrentState != SERVICE_RUNNING {
-        return Ok("TUN not connected. If protection remains, use elevated anti-dpi tun-recover.".into());
+        return if crate::windows_mode::recovery_pending()? {
+            Ok("TUN recovery required: protected machine intent remains; traffic may be blocked. Use elevated anti-dpi tun-recover.".into())
+        } else {
+            Ok("TUN disconnected; no recorded machine protection.".into())
+        };
     }
     pipe::query(&service, "status").await
 }

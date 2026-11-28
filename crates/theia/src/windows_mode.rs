@@ -43,7 +43,7 @@ pub(crate) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     path
 }
 
-fn recovery_pending() -> io::Result<bool> {
+pub(crate) fn recovery_pending() -> io::Result<bool> {
     // Read only the presence of the protected record, never the contents.
     // Unknown access/query results are not absence.
     let mut key = ptr::null_mut();

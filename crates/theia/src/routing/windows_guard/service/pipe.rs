@@ -16,7 +16,7 @@ const NAME: &str = r"\\.\pipe\theia-f20-machine-v1";
 const LIMIT: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-fn confirm(binding: Binding) -> [u8; 32] {
+pub(super) fn confirm(binding: Binding) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"theia/f20/live-scope-release/v1\0");
     h.update(binding.instance);
@@ -142,7 +142,7 @@ pub(super) async fn disconnect(service: &ServiceHandle, expected: Option<[u8; 32
     for _ in 0..150 {
         let state = service.status()?;
         if state.dwCurrentState == SERVICE_STOPPED {
-            return if state.dwWin32ExitCode == 0 {
+            return if state.dwWin32ExitCode == 0 && !crate::windows_mode::recovery_pending()? {
                 Ok("TUN stopped; exact owned capture restored and Guard released.".into())
             } else { Err(denied()) };
         }
