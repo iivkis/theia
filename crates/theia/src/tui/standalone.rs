@@ -10,8 +10,7 @@ use crate::anti_dpi::{
     authority::Candidate,
     catalog::{Catalog, Overlay, MAX_JOB_DOMAINS, VERSION},
     diagnostic::{
-        recommend_tcp, strategy_columns, CellResult, CellStatus, Plan,
-        Reason, Report, Stage,
+        recommend_tcp, strategy_columns, CellResult, CellStatus, Plan, Reason, Report, Stage,
     },
     Document,
 };
@@ -1761,9 +1760,7 @@ impl Panel {
         let direct = self.results.get(&(host.clone(), "direct"))?;
         recommend_tcp(
             direct,
-            self.results.values().filter(|cell| {
-                cell.domain == *host
-            }),
+            self.results.values().filter(|cell| cell.domain == *host),
         )
     }
 

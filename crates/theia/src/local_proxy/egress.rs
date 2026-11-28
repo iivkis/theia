@@ -269,9 +269,8 @@ pub(super) fn udp_strategy(
         udp::{BindingStrategy, Candidate},
         UdpStrategy,
     };
-    let transformable = |sni: &str| {
-        crate::routing::packet_modify::quic_initial_transform(first, sni).is_some()
-    };
+    let transformable =
+        |sni: &str| crate::routing::packet_modify::quic_initial_transform(first, sni).is_some();
     // The classified name must match the explicit target, and the actual
     // first datagram must be transformable. A probe alone is not consent.
     match (address, candidate) {

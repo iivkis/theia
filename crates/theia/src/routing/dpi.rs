@@ -96,12 +96,15 @@ fn active_quic_evidence(
         Ok(Some(200..=299))
             if observation.received && observation.transformed && observation.verified_tls =>
         {
-            Ok(Some(udp::ProbeTiming { rtt: observation.rtt }))
+            Ok(Some(udp::ProbeTiming {
+                rtt: observation.rtt,
+            }))
         }
         Err(Failure::Denied) => Err(stale_policy()),
         Err(Failure::Tls | Failure::Protocol) => Err(ClientError::Tls),
-        Err(Failure::Timeout | Failure::Network | Failure::Unavailable)
-            if observation.received => Err(ClientError::Tls),
+        Err(Failure::Timeout | Failure::Network | Failure::Unavailable) if observation.received => {
+            Err(ClientError::Tls)
+        }
         _ => Ok(None),
     }
 }
@@ -903,10 +906,7 @@ impl Engine {
     ) -> Result<Option<Tunnel>, ClientError> {
         pin.check_owner(&self.policy)?;
         let policy = pin.digest();
-        if !self.enabled()
-            || !matches!(port, 443 | 8443)
-            || ips.is_empty()
-        {
+        if !self.enabled() || !matches!(port, 443 | 8443) || ips.is_empty() {
             return Ok(None);
         }
         if ips.len() > 64
@@ -1696,31 +1696,64 @@ mod tests {
             rtt: Some(Duration::from_millis(40)),
             result: Ok(Some(200)),
         };
-        assert_eq!(active_quic_evidence(verified).unwrap().unwrap().rtt, verified.rtt);
+        assert_eq!(
+            active_quic_evidence(verified).unwrap().unwrap().rtt,
+            verified.rtt
+        );
         for observation in [
-            UdpObservation { transformed: false, ..verified },
-            UdpObservation { verified_tls: false, ..verified },
-            UdpObservation { received: false, ..verified },
-            UdpObservation { result: Ok(Some(302)), ..verified },
-            UdpObservation { result: Ok(None), ..verified },
+            UdpObservation {
+                transformed: false,
+                ..verified
+            },
+            UdpObservation {
+                verified_tls: false,
+                ..verified
+            },
+            UdpObservation {
+                received: false,
+                ..verified
+            },
+            UdpObservation {
+                result: Ok(Some(302)),
+                ..verified
+            },
+            UdpObservation {
+                result: Ok(None),
+                ..verified
+            },
         ] {
             assert!(active_quic_evidence(observation).unwrap().is_none());
         }
-        for failure in [Failure::Tls, Failure::Protocol, Failure::Timeout, Failure::Network] {
+        for failure in [
+            Failure::Tls,
+            Failure::Protocol,
+            Failure::Timeout,
+            Failure::Network,
+        ] {
             assert!(matches!(
-                active_quic_evidence(UdpObservation { result: Err(failure), ..verified }),
+                active_quic_evidence(UdpObservation {
+                    result: Err(failure),
+                    ..verified
+                }),
                 Err(ClientError::Tls)
             ));
         }
         assert!(matches!(
-            active_quic_evidence(UdpObservation { result: Err(Failure::Denied), ..verified }),
+            active_quic_evidence(UdpObservation {
+                result: Err(Failure::Denied),
+                ..verified
+            }),
             Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
         ));
         assert!(active_quic_evidence(UdpObservation {
-            received: false, verified_tls: false, transformed: false,
+            received: false,
+            verified_tls: false,
+            transformed: false,
             rtt: None,
             result: Err(Failure::Timeout),
-        }).unwrap().is_none());
+        })
+        .unwrap()
+        .is_none());
     }
 
     #[tokio::test]
@@ -1756,7 +1789,9 @@ mod tests {
             UdpStrategy::StunBinding(udp::BindingStrategy::Plain),
         ] {
             assert!(matches!(
-                engine.open_proxy_udp_checked("example.org", 3478, &[public], policy, strategy).await,
+                engine
+                    .open_proxy_udp_checked("example.org", 3478, &[public], policy, strategy)
+                    .await,
                 Ok(None)
             ));
         }
