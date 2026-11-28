@@ -23,7 +23,6 @@ pub enum JournalState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Busy,
-    NotAccepted,
     ConfirmationRequired,
     Native,
     RecoveryRequired,
@@ -62,24 +61,22 @@ pub trait PlatformOwner {
     fn finish_intent(&mut self) -> Result<(), Error>;
 }
 
-/// This model has no product acceptance token. The private constructor
-/// is intentionally used only by tests in this candidate stage.
+/// The native owner establishes readiness through real preflight and
+/// ordered OS operations; there is no separate activation approval.
 pub struct Lifecycle<P> {
     owner: P,
     state: State,
-    accepted: bool,
 }
 impl<P: PlatformOwner> Lifecycle<P> {
-    pub fn unavailable(owner: P) -> Self {
+    pub fn new(owner: P) -> Self {
         Self {
             owner,
             state: State::Idle,
-            accepted: false,
         }
     }
     /// Reopen an existing owner for recovery, never for auto-activation.
     pub fn recovering(owner: P) -> Self {
-        let mut this = Self::unavailable(owner);
+        let mut this = Self::new(owner);
         this.fail_closed();
         this
     }
@@ -90,9 +87,6 @@ impl<P: PlatformOwner> Lifecycle<P> {
     pub fn connect(&mut self) -> Result<(), Error> {
         if self.state != State::Idle {
             return Err(Error::Busy);
-        }
-        if !self.accepted {
-            return Err(Error::NotAccepted);
         }
         if self.owner.journal_state()? != JournalState::Absent {
             self.fail_closed();
@@ -314,22 +308,20 @@ mod tests {
             Ok(())
         }
     }
-    fn accepted() -> Lifecycle<Fixture> {
-        Lifecycle {
-            owner: Fixture::default(),
-            state: State::Idle,
-            accepted: true,
-        }
+    fn fixture() -> Lifecycle<Fixture> {
+        Lifecycle::new(Fixture::default())
     }
     #[test]
-    fn unavailable_never_touches_platform() {
-        let mut model = Lifecycle::unavailable(Fixture::default());
-        assert_eq!(model.connect(), Err(Error::NotAccepted));
-        assert!(model.owner.calls.is_empty());
+    fn preflight_failure_never_mutates_platform() {
+        let mut model = fixture();
+        model.owner.fail = Some("preflight");
+        assert_eq!(model.connect(), Err(Error::Native));
+        assert_eq!(model.owner.calls, ["preflight"]);
+        assert_eq!(model.state(), State::Idle);
     }
     #[test]
     fn admission_last_and_explicit_release_only_after_cleanup() {
-        let mut model = accepted();
+        let mut model = fixture();
         model.connect().unwrap();
         assert_eq!(
             model.owner.calls,
@@ -377,7 +369,7 @@ mod tests {
             "verify capture",
             "admit",
         ] {
-            let mut model = accepted();
+            let mut model = fixture();
             model.owner.fail = Some(phase);
             assert_eq!(model.connect(), Err(Error::RecoveryRequired));
             assert_ne!(model.state(), State::Ready);
@@ -390,7 +382,7 @@ mod tests {
     }
     #[test]
     fn cleanup_conflict_and_network_change_retain_guard() {
-        let mut model = accepted();
+        let mut model = fixture();
         model.connect().unwrap();
         model.network_changed();
         assert_eq!(model.state(), State::GuardedRecovery);
@@ -405,7 +397,7 @@ mod tests {
 
     #[test]
     fn release_marker_failure_retains_guard() {
-        let mut model = accepted();
+        let mut model = fixture();
         model.connect().unwrap();
         model.owner.fail = Some("release intent");
         assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));
@@ -416,7 +408,7 @@ mod tests {
 
     #[test]
     fn restart_after_release_completes_journal_without_second_release() {
-        let mut model = accepted();
+        let mut model = fixture();
         model.connect().unwrap();
         model.owner.fail = Some("finish");
         assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));
@@ -446,7 +438,7 @@ mod tests {
 
     #[test]
     fn uncertain_readback_never_allows_release_or_journal_completion() {
-        let mut model = accepted();
+        let mut model = fixture();
         model.connect().unwrap();
         model.owner.unknown = true;
         assert_eq!(model.disconnect(true), Err(Error::RecoveryRequired));

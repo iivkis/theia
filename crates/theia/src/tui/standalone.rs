@@ -10,7 +10,7 @@ use crate::anti_dpi::{
     authority::Candidate,
     catalog::{Catalog, Overlay, MAX_JOB_DOMAINS, VERSION},
     diagnostic::{
-        recommend_tcp, strategy_columns, strategy_unavailable, CellResult, CellStatus, Plan,
+        recommend_tcp, strategy_columns, CellResult, CellStatus, Plan,
         Reason, Report, Stage,
     },
     Document,
@@ -92,7 +92,6 @@ fn stage(value: Stage) -> &'static str {
 fn reason(value: Reason) -> &'static str {
     match value {
         Reason::None => "Нет ошибки",
-        Reason::AwaitingAcceptance => "Способ пока не доступен в этой версии",
         Reason::MissingEndpointMetadata => "Нет сведений о поддержке протокола этим сервером",
         Reason::ConsentRequired => "Нужно отдельное разрешение STUN в настройках",
         Reason::Budget => "Исчерпан бюджет задания",
@@ -331,8 +330,8 @@ impl Draft {
                 "Чтобы проверить сайты или подключаться к ним напрямую, требуется ваше разрешение.\nDNS-провайдер и сайты могут видеть ваш публичный IP. Anti-DPI не является VPN.\nЕсли не разрешить прямой выход, рабочий трафик не будет отправляться.\nЭто не запускает подключение. Разрешение можно изменить в настройках.".into(),
                 vec![item('1', "Пока не разрешать"), item('2', "Разрешить прямое подключение")]),
             SetupStep::Modify => (if self.first_run() { if self.flags[3] { "Шаг 5 из 5 · Разрешить Anti-DPI?" } else { "Шаг 4 из 4 · Разрешить Anti-DPI?" } } else { "Разрешения 2 из 2 · Anti-DPI" },
-                "Разрешить изменение трафика только для сайтов, указанных в правилах.\nЭкспериментальная сборка: способы доступны, независимая приёмка не подтверждена.\nПри невозможности применить Anti-DPI соединение блокируется, а не отправляется напрямую.\nSTUN не включается этим шагом. Его отдельное разрешение доступно в расширенных настройках.".into(),
-                vec![item('1', "Пока не разрешать · Anti-DPI не активен"), item('2', "Разрешить Anti-DPI (экспериментальные способы)")]),
+                "Разрешить изменение трафика только для сайтов, указанных в правилах.\nПри невозможности применить Anti-DPI соединение блокируется, а не отправляется напрямую.\nSTUN не включается этим шагом. Его отдельное разрешение доступно в расширенных настройках.".into(),
+                vec![item('1', "Пока не разрешать · Anti-DPI не активен"), item('2', "Разрешить Anti-DPI")]),
             SetupStep::DomainInput | SetupStep::CustomDns | SetupStep::Advanced | SetupStep::RulePick => ("", String::new(), Vec::new()),
         };
         let mut text = text;
@@ -492,7 +491,7 @@ impl Draft {
             Field { id: 2, label: "Локальный HTTP-прокси", value: self.values[2].clone(), hint: "Только loopback. Изменение требует отключения активной сессии." },
             Field { id: 3, label: "Локальный SOCKS5-прокси", value: self.values[3].clone(), hint: "Только loopback. UDP ASSOCIATE не означает перехват всего UDP системы." },
             Field { id: 4, label: "Прямой выход в сеть (Пробел)", value: yes(self.flags[0]).into(), hint: "Ваш IP виден DNS-провайдеру и получателям. По умолчанию запрещено." },
-            Field { id: 5, label: "Anti-DPI (Пробел)", value: yes(self.flags[1]).into(), hint: "Только принятые стратегии. При отказе нет перехода на прямой маршрут." },
+            Field { id: 5, label: "Anti-DPI (Пробел)", value: yes(self.flags[1]).into(), hint: "При отказе нет перехода на прямой маршрут." },
             Field { id: 6, label: "STUN (отдельное разрешение)", value: yes(self.flags[2]).into(), hint: "Только совместимый credential-free Binding; отдельное согласие." },
         ];
         Form {
@@ -690,18 +689,6 @@ fn policy_text(doc: &Document) -> String {
     let _ = writeln!(text, "По умолчанию: напрямую только если ни одно правило не совпало.\nНеопределённость или отказ Anti-DPI: блокировать, не переключать на прямой маршрут.");
     if local.rules.is_empty() || !local.consent.direct_dpi {
         let _ = writeln!(text, "ВНИМАНИЕ: Anti-DPI не активен.");
-    } else if strategy_columns()
-        .into_iter()
-        .filter(|id| *id != "direct" && !id.ends_with("_direct"))
-        .all(|id| strategy_unavailable(id) == Some(Reason::AwaitingAcceptance))
-    {
-        let _ = writeln!(text, "ВНИМАНИЕ: ни одна стратегия Anti-DPI ещё не принята; соответствующие соединения будут блокироваться.");
-    }
-    if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-        let _ = writeln!(
-            text,
-            "Экспериментальные способы Anti-DPI. Независимая приёмка не подтверждена."
-        );
     }
     if local.resolver.is_none() || !local.consent.direct_egress {
         let _ = writeln!(
@@ -1775,7 +1762,7 @@ impl Panel {
         recommend_tcp(
             direct,
             self.results.values().filter(|cell| {
-                cell.domain == *host && strategy_unavailable(cell.strategy_id).is_none()
+                cell.domain == *host
             }),
         )
     }
@@ -2644,7 +2631,7 @@ impl Panel {
             if local.consent.direct_egress { "OK" } else { "!" }, yes(local.consent.direct_egress),
             if applied { "OK" } else { "!" }, if applied { "подтверждено этой панелью" } else { "нужно подтвердить" },
             if cfg!(windows) { "?" } else { "—" }, self.owner_text(),
-            if crate::routing::dpi::STANDALONE_EXPERIMENTAL { "экспериментальные стратегии доступны после согласия" } else { "только принятые стратегии" })
+            if local.consent.direct_dpi { "разрешён" } else { "выключен" })
     }
 
     fn draw_page(&self, frame: &mut Frame<'_>, area: Rect, document: Option<&Document>) {
@@ -2656,11 +2643,7 @@ impl Panel {
                 let _ = writeln!(
                     text,
                     "{}\n{}",
-                    if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-                        "Anti-DPI: экспериментальные стратегии TCP/QUIC/STUN доступны."
-                    } else {
-                        "Anti-DPI: используются только принятые стратегии."
-                    },
+                    "Anti-DPI: TCP, QUIC, STUN (отдельное согласие).",
                     self.owner_text()
                 );
                 if let Some(local) = local {
@@ -3076,12 +3059,6 @@ impl Panel {
                         } else {
                             status(Some(c)).into()
                         }
-                    } else if result.is_none()
-                        && id.is_some_and(|id| {
-                            strategy_unavailable(id) == Some(Reason::AwaitingAcceptance)
-                        })
-                    {
-                        "н/п".into()
                     } else {
                         status(result).into()
                     };
@@ -3138,12 +3115,6 @@ impl Panel {
             format!("Подошёл способ {} ({} мс). u — подготовить правило; выбор способа в работе автоматический.", column_label(cell.strategy_id), cell.duration_ms)
         } else if self.worker.is_some() {
             "Дождитесь завершения проверки.".into()
-        } else if strategy_columns()
-            .iter()
-            .filter(|id| **id != "direct" && !id.ends_with("_direct"))
-            .all(|id| strategy_unavailable(id).is_some())
-        {
-            "Anti-DPI пока недоступен: проверка только прямого подключения.".into()
         } else {
             "Нет подтверждённого улучшения относительно прямого подключения.".into()
         };
@@ -3193,10 +3164,6 @@ impl Panel {
         } else {
             text.push_str(if id.is_none() {
                 "Нет данных о совместимом UDP-сервере для выбранного протокола."
-            } else if id
-                .is_some_and(|id| strategy_unavailable(id) == Some(Reason::AwaitingAcceptance))
-            {
-                "Этот способ пока недоступен в данной версии. Проверка не выполнялась."
             } else {
                 "Нет результата. Для UDP проверьте сведения о поддержке протокола в каталоге."
             });
@@ -3652,7 +3619,8 @@ mod tests {
             );
             assert!(preview.contains("Esc — отменить"));
             assert!(preview.contains("SHA256 плана"));
-            assert!(!preview.contains("приёмка не завершена"));
+            assert!(!preview.contains("приёмк"));
+            assert!(runnable >= 6 * 4);
         }
         capture("anti-dpi-diagnostic-consent", &mut panel);
         panel.review = None;

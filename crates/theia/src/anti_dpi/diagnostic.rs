@@ -72,7 +72,6 @@ pub enum Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     None,
-    AwaitingAcceptance,
     MissingEndpointMetadata,
     ConsentRequired,
     Budget,
@@ -133,18 +132,6 @@ impl Column {
         }
     }
 
-    fn unavailable(self) -> Option<Reason> {
-        match self {
-            Self::Tcp(Some(strategy)) if !strategy.available_for_standalone() => {
-                Some(Reason::AwaitingAcceptance)
-            }
-            Self::Udp(Some(strategy), _) if !strategy.available_for_standalone() => {
-                Some(Reason::AwaitingAcceptance)
-            }
-            _ => None,
-        }
-    }
-
     fn supported(self, endpoint: &EndpointMetadata) -> bool {
         match self.protocol() {
             Protocol::TcpHttps => true,
@@ -162,15 +149,13 @@ impl Column {
     }
 
     fn reason(self, endpoint: &EndpointMetadata, stun_allowed: bool) -> Option<Reason> {
-        self.unavailable().or_else(|| {
-            if !self.supported(endpoint) {
-                Some(Reason::MissingEndpointMetadata)
-            } else if self.protocol() == Protocol::Stun && !stun_allowed {
-                Some(Reason::ConsentRequired)
-            } else {
-                None
-            }
-        })
+        if !self.supported(endpoint) {
+            Some(Reason::MissingEndpointMetadata)
+        } else if self.protocol() == Protocol::Stun && !stun_allowed {
+            Some(Reason::ConsentRequired)
+        } else {
+            None
+        }
     }
 
     fn cell(self, domain: &str, endpoint: &EndpointMetadata, stun_allowed: bool) -> CellResult {
@@ -179,11 +164,7 @@ impl Column {
             domain: domain.to_owned(),
             protocol: self.protocol(),
             strategy_id: self.id(),
-            status: if reason == Reason::AwaitingAcceptance {
-                CellStatus::Unsupported
-            } else {
-                CellStatus::NotChecked
-            },
+            status: CellStatus::NotChecked,
             network: Stage::NotRun,
             tls: Stage::NotRun,
             application: Stage::NotRun,
@@ -225,13 +206,6 @@ fn columns() -> Vec<Column> {
 /// Canonical diagnostic columns are shared by all presentations.
 pub fn strategy_columns() -> Vec<&'static str> {
     columns().into_iter().map(Column::id).collect()
-}
-
-pub(crate) fn strategy_unavailable(id: &str) -> Option<Reason> {
-    columns()
-        .into_iter()
-        .find(|column| column.id() == id)
-        .and_then(Column::unavailable)
 }
 
 #[derive(Debug)]
@@ -349,11 +323,7 @@ impl Plan {
             ));
         }
         let mut hash = Sha256::new();
-        field(&mut hash, b"theia/standalone/diagnostic/v2");
-        field(
-            &mut hash,
-            &[u8::from(crate::routing::dpi::STANDALONE_EXPERIMENTAL)],
-        );
+        field(&mut hash, b"theia/standalone/diagnostic/v3");
         field(&mut hash, b"quic-initial-decoalesce-or-crypto-split/v1");
         saved.hash(&mut hash);
         if let Some(overlay) = &overlay {
@@ -485,17 +455,10 @@ impl Plan {
         for column in columns() {
             let _ = writeln!(
                 result,
-                "{:?} {}: {:?}; runnable targets={}",
+                "{:?} {}; runnable targets={}",
                 column.protocol(),
                 column.id(),
-                column.unavailable(),
                 self.target_count(column)
-            );
-        }
-        if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-            let _ = writeln!(
-                result,
-                "Experimental standalone strategies; independent acceptance is not claimed."
             );
         }
         let _ = writeln!(result,
@@ -519,12 +482,6 @@ impl Plan {
             );
         }
         let _ = writeln!(result, "\n←/→ — выбрать «Запустить проверку», Enter — подтвердить. Esc — отменить.\nДо подтверждения запросов нет. DNS и сайты получат ваш публичный IP.\nПрокси Windows, правила и разрешения рабочего трафика не изменятся.");
-        if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-            let _ = writeln!(
-                result,
-                "Экспериментальные стратегии: независимая приёмка ещё не подтверждена."
-            );
-        }
         let _ = writeln!(result, "\nСпособы проверки:");
         for column in columns() {
             let name = match column.id() {
@@ -543,8 +500,6 @@ impl Plan {
             let count = self.target_count(column);
             let state = if count > 0 {
                 format!("целей: {count}")
-            } else if column.unavailable().is_some() {
-                "пока недоступно".into()
             } else if column.protocol() == Protocol::Stun
                 && !self.document.anti_dpi.consent.direct_dpi_stun
             {
@@ -1260,11 +1215,7 @@ mod tests {
             columns[1]
                 .cell("example.com", &EndpointMetadata::default(), false)
                 .status,
-            if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-                CellStatus::NotChecked
-            } else {
-                CellStatus::Unsupported
-            }
+            CellStatus::NotChecked
         );
         let missing = columns
             .iter()
@@ -1274,11 +1225,7 @@ mod tests {
             missing
                 .cell("example.com", &EndpointMetadata::default(), false)
                 .reason,
-            if crate::routing::dpi::STANDALONE_EXPERIMENTAL {
-                Reason::MissingEndpointMetadata
-            } else {
-                Reason::AwaitingAcceptance
-            }
+            Reason::MissingEndpointMetadata
         );
     }
 

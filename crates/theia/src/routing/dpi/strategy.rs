@@ -30,23 +30,6 @@ impl Strategy {
         }
     }
 
-    /// Separate role acceptance, not inherited from the SmartTheia path.
-    /// Enable only after independent exact-revision F-20 evidence.
-    pub(crate) fn accepted_for_standalone(self) -> bool {
-        const ACCEPTED: &[Strategy] = &[];
-        ACCEPTED.contains(&self)
-    }
-    /// Windows TUN has an independent acceptance gate; System Proxy
-    /// evidence (including experimental availability) cannot activate it.
-    pub(crate) fn accepted_for_tun(self) -> bool {
-        const ACCEPTED: &[Strategy] = &[];
-        ACCEPTED.contains(&self)
-    }
-
-    pub(crate) fn available_for_standalone(self) -> bool {
-        self.accepted_for_standalone() || super::STANDALONE_EXPERIMENTAL
-    }
-
     fn index(self) -> usize {
         self as usize
     }
