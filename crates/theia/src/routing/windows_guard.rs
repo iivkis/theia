@@ -4,6 +4,8 @@
 //! No product activation here: the machine owner must establish the
 //! control-plane, live permits and capture before opening admission.
 
+pub mod journal;
+
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{ffi::c_void, io, ptr};
@@ -238,8 +240,17 @@ fn exact_security(engine: &Engine, key: &GUID, sublayer: bool) -> io::Result<boo
                 &mut dacl, ptr::null_mut(), &mut descriptor.0)
         }
     })?;
-    if descriptor.0.is_null() || owner.is_null() || group.is_null() || dacl.is_null() {
-        return Ok(false);
+    Ok(exact_admin_acl(descriptor.0, owner, group, dacl, FWPM_ALL))
+}
+
+// Also used by the protected registry/mutex owner; the allocator remains
+// the responsibility of the caller of the native security query.
+fn exact_admin_acl(
+    descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
+    dacl: *mut ACL, expected_access: u32,
+) -> bool {
+    if descriptor.is_null() || owner.is_null() || group.is_null() || dacl.is_null() {
+        return false;
     }
     // SAFETY: BFE owns this entire returned descriptor and its ACL/SIDs
     // until Allocated drops; validate before traversing the two ACEs.
@@ -248,26 +259,26 @@ fn exact_security(engine: &Engine, key: &GUID, sublayer: bool) -> io::Result<boo
             || IsWellKnownSid(group, WinBuiltinAdministratorsSid) == 0
             || IsValidAcl(dacl) == 0 || (*dacl).AceCount != 2
         {
-            return Ok(false);
+            return false;
         }
         let mut control = 0;
         let mut revision = 0;
-        if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
+        if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0
             || control & SE_DACL_PROTECTED == 0
         {
-            return Ok(false);
+            return false;
         }
         let (mut system, mut admins) = (false, false);
         for i in 0..2 {
             let mut raw = ptr::null_mut();
             if GetAce(dacl, i, &mut raw) == 0 || raw.is_null() {
-                return Ok(false);
+                return false;
             }
             let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
             if ace.Header.AceType != 0 || ace.Header.AceFlags != 0
-                || (ace.Mask != GENERIC_ALL && ace.Mask != FWPM_ALL)
+                || (ace.Mask != GENERIC_ALL && ace.Mask != expected_access)
             {
-                return Ok(false);
+                return false;
             }
             let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
             if IsWellKnownSid(sid, WinLocalSystemSid) != 0 && !system {
@@ -275,10 +286,10 @@ fn exact_security(engine: &Engine, key: &GUID, sublayer: bool) -> io::Result<boo
             } else if IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 && !admins {
                 admins = true;
             } else {
-                return Ok(false);
+                return false;
             }
         }
-        Ok(system && admins)
+        system && admins
     }
 }
 
