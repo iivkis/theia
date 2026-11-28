@@ -1,7 +1,9 @@
 //! Dynamic WFP carrier registrar for the protected machine service.
-use super::{check, denied, fresh, guid, inspect, Allocated, Engine, GuardPlan, Key, Observation, Security};
-use super::permit::{valid_local, with_filter, verify, Identity, Tuple, MAX_BLOB};
+use super::{check, denied, fresh, guid, inspect, same, Allocated, Engine, GuardPlan, Key, Observation, Security};
+use super::permit::{valid_local, with_filter, with_capture_filter, verify, Identity, Tuple, MAX_BLOB};
+use super::journal::{Phase, Record};
 use crate::{net::address::allowed_destination, routing::{
+    wintun::{capture::OwnedCapture, Ring},
     carrier_socket::{Lease, Registrar}, windows_carrier::{verify_carrier_socket, PhysicalInterface},
 }};
 use ring::rand::SystemRandom;
@@ -85,13 +87,18 @@ struct Entry { tuple: Tuple, keys: [Key; 2], _socket: OwnedSocket }
 // A transaction begins and ends on the same thread.
 struct Dynamic(Engine);
 unsafe impl Send for Dynamic {}
-struct State { engine: Option<Dynamic>, retired: bool, next: u64, live: HashMap<u64, Entry> }
+struct CapturePermits { luid: u64, keys: [Key; 8] }
+struct State {
+    engine: Option<Dynamic>, retired: bool, next: u64, live: HashMap<u64, Entry>,
+    capture: Option<CapturePermits>,
+}
 impl State {
     fn retire(&mut self) -> io::Result<()> {
         self.retired = true;
         if let Some(engine) = self.engine.as_mut() { engine.0.close()?; }
         self.engine = None;
         self.live.clear();
+        self.capture = None;
         Ok(())
     }
 }
@@ -178,9 +185,57 @@ impl WindowsRegistrar {
         Ok(Self { inner: Arc::new(Inner {
             plan, identity, physical, control: control.iter().copied().collect(),
             state: Mutex::new(State { engine: Some(Dynamic(engine)), retired: false,
-                next: 0, live: HashMap::new() }),
+                next: 0, live: HashMap::new(), capture: None }),
         }) })
     }
+    /// Called only after owned route and DNS readback, on the exact ring
+    /// and journaled GUID/LUID/index. All user capture permits are
+    /// dynamic and disappear with the same session as carrier permits.
+    pub fn authorize_capture(&self, record: &Record, capture: &OwnedCapture, ring: &Ring) -> io::Result<()> {
+        if record.phase() != Phase::Pending || record.guard() != &self.inner.plan
+            || !same(record.adapter_guid(), *ring.guid()) {
+            return Err(denied());
+        }
+        capture.verify_ring(ring)?;
+        let luid = unsafe { ring.luid().Value };
+        let index = ring.interface_index()?;
+        if luid == self.inner.physical.luid() || !record.recorded_capture_matches(luid, index)
+            || record.observed_capture()?.is_none() {
+            return Err(denied());
+        }
+        let mut state = self.inner.lock()?;
+        if state.retired || state.capture.is_some() { return Err(denied()); }
+        let rng = SystemRandom::new();
+        let mut keys = [[0; 16]; 8];
+        for key in &mut keys { *key = fresh(&rng)?; }
+        if keys.iter().copied().collect::<HashSet<_>>().len() != keys.len() {
+            return Err(denied());
+        }
+        let result = (|| {
+            let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
+            let security = Security::new()?;
+            let tx = engine.transaction(false)?;
+            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            for (i, key) in keys.into_iter().enumerate() {
+                with_capture_filter(&self.inner.plan, luid, key, i, |rule| {
+                    check(unsafe { FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut()) })?;
+                    verify(engine, &self.inner.plan, rule)
+                })?;
+            }
+            tx.commit()?;
+            let tx = engine.transaction(true)?;
+            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            for (i, key) in keys.into_iter().enumerate() {
+                with_capture_filter(&self.inner.plan, luid, key, i, |rule| verify(engine, &self.inner.plan, rule))?;
+            }
+            tx.commit()?;
+            capture.verify_ring(ring)
+        })();
+        if let Err(error) = result { state.retire()?; return Err(error); }
+        state.capture = Some(CapturePermits { luid, keys });
+        Ok(())
+    }
+
     fn register(&self, socket: &impl AsRawSocket, local: SocketAddr, peer: SocketAddr,
         protocol: u8) -> io::Result<Lease> {
         let tuple = Tuple { local, peer, protocol, luid: self.inner.physical.luid() };
@@ -231,6 +286,12 @@ impl WindowsRegistrar {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(true)?;
             if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if let Some(capture) = &state.capture {
+                for (i, key) in capture.keys.into_iter().enumerate() {
+                    with_capture_filter(&self.inner.plan, capture.luid, key, i,
+                        |rule| verify(engine, &self.inner.plan, rule))?;
+                }
+            }
             tx.commit()?;
             self.inner.physical.verify()
         })();

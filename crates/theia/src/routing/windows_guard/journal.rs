@@ -56,9 +56,15 @@ fn check_acl(handle: HANDLE, object: SE_OBJECT_TYPE, access: u32) -> io::Result<
     Ok(())
 }
 
+thread_local! {
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 struct Lock(HANDLE);
 impl Lock {
     fn acquire() -> io::Result<Self> {
+        if HELD.with(std::cell::Cell::get) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let sd = Security::new()?;
         let attrs = attributes(&sd);
         let handle = unsafe { CreateMutexW(&attrs, 0, wide(MUTEX_NAME).as_ptr()) };
@@ -76,12 +82,14 @@ impl Lock {
             unsafe { CloseHandle(handle); }
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        HELD.with(|held| held.set(true));
         Ok(Self(handle))
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
         unsafe { ReleaseMutex(self.0); CloseHandle(self.0); }
+        HELD.with(|held| held.set(false));
     }
 }
 
@@ -175,6 +183,9 @@ impl Record {
     }
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+    pub(super) fn recorded_capture_matches(&self, luid: u64, index: u32) -> bool {
+        self.capture == Some(CaptureIdentity { luid, index })
     }
     pub fn policy_digest(&self) -> [u8; 32] {
         self.policy_digest

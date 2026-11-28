@@ -78,6 +78,35 @@ pub(super) fn with_filter<T>(plan: &GuardPlan, identity: &Identity, tuple: Tuple
     f(&rule)
 }
 
+/// An application can traverse only the exact captured Wintun path.
+/// A physical NIC is never granted this exception. No raw target bypass.
+pub(super) fn with_capture_filter<T>(plan: &GuardPlan, luid: u64, key: Key, index: usize,
+    f: impl FnOnce(&FWPM_FILTER0) -> io::Result<T>) -> io::Result<T> {
+    use crate::routing::wintun::capture::{SOURCE4, SOURCE6};
+    if luid == 0 || index >= 8 { return Err(denied()); }
+    let layer = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6][index / 2];
+    let local: IpAddr = if index < 4 { SOURCE4.into() } else { SOURCE6.into() };
+    let mut local6 = FWP_BYTE_ARRAY16::default();
+    let mut luid = luid;
+    let mut conditions = [
+        ip_condition(FWPM_CONDITION_IP_LOCAL_ADDRESS, local, &mut local6),
+        cond(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64, FWP_CONDITION_VALUE0_0 { uint64: &mut luid }),
+        cond(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8,
+            FWP_CONDITION_VALUE0_0 { uint8: if index % 2 == 0 { 6 } else { 17 } }),
+    ];
+    let mut display = name();
+    let mut weight = PERMIT_WEIGHT;
+    let rule = FWPM_FILTER0 { filterKey: guid(key),
+        displayData: FWPM_DISPLAY_DATA0 { name: display.as_mut_ptr(), description: ptr::null_mut() },
+        providerData: marker(plan), layerKey: layer, subLayerKey: plan.sublayer_key(),
+        weight: FWP_VALUE0 { r#type: FWP_UINT64, Anonymous: FWP_VALUE0_0 { uint64: &mut weight } },
+        numFilterConditions: conditions.len() as u32, filterCondition: conditions.as_mut_ptr(),
+        action: FWPM_ACTION0 { r#type: FWP_ACTION_PERMIT, ..Default::default() },
+        ..Default::default() };
+    f(&rule)
+}
+
 fn equal_blob(a: *const FWP_BYTE_BLOB, b: *const FWP_BYTE_BLOB) -> bool {
     unsafe {
         let (Some(a), Some(b)) = (a.as_ref(), b.as_ref()) else { return false; };
@@ -143,6 +172,26 @@ mod tests {
         assert!(Tuple { luid: 0, ..tuple }.validate().is_err());
         assert!(Tuple { peer: "192.168.1.4:443".parse().unwrap(), ..tuple }.validate().is_err());
     }
+    #[test]
+    fn capture_permits_require_exact_interface_and_virtual_source() {
+        let plan = GuardPlan::fresh().unwrap();
+        let key = super::super::fresh(&SystemRandom::new()).unwrap();
+        assert!(with_capture_filter(&plan, 0, key, 0, |_| Ok(())).is_err());
+        assert!(with_capture_filter(&plan, 1, key, 8, |_| Ok(())).is_err());
+        for index in 0..8 {
+            with_capture_filter(&plan, 42, key, index, |rule| {
+                assert_eq!(rule.flags, 0);
+                assert_eq!(rule.numFilterConditions, 3);
+                let conditions = unsafe { std::slice::from_raw_parts(rule.filterCondition, 3) };
+                assert!(same(conditions[0].fieldKey, FWPM_CONDITION_IP_LOCAL_ADDRESS));
+                assert!(same(conditions[1].fieldKey, FWPM_CONDITION_IP_LOCAL_INTERFACE));
+                assert_eq!(unsafe { *conditions[1].conditionValue.Anonymous.uint64 }, 42);
+                assert_eq!(unsafe { conditions[2].conditionValue.Anonymous.uint8 }, if index % 2 == 0 { 6 } else { 17 });
+                Ok(())
+            }).unwrap();
+        }
+    }
+
     #[test]
     fn soft_permits_have_all_eight_exact_conditions() {
         let plan = GuardPlan::fresh().unwrap();
