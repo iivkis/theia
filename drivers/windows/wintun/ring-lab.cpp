@@ -108,7 +108,7 @@ struct Address {
 };
 struct Socket {
     SOCKET s;
-    explicit Socket(int family) : s(socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
+    explicit Socket(int family, int type = SOCK_DGRAM) : s(socket(family, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP)) {
         require(s != INVALID_SOCKET, "socket");
     }
     ~Socket() { closesocket(s); }
@@ -245,9 +245,179 @@ static void udp_roundtrip(Adapter& adapter, Session& session, int family,
     std::cout << (v4 ? "IPv4" : "IPv6") << " Wintun UDP application roundtrip PASS\n";
 }
 
+
+#ifdef THEIA_STACK_LAB
+// Native Winsock is the independent peer; only the remote fixture endpoint
+// is implemented by the candidate stack. All ring buffers are released
+// before inspecting the candidate result. No physical socket is opened.
+struct StackDll {
+    HMODULE dll;
+    using New = void* (__cdecl*)(uint32_t, uint64_t);
+    using Free = void (__cdecl*)(void*);
+    using Input = int (__cdecl*)(void*, const uint8_t*, size_t);
+    using Poll = int (__cdecl*)(void*, int64_t);
+    using Output = int (__cdecl*)(void*, uint8_t*, size_t);
+    New create; Free destroy; Input input; Poll poll; Output output;
+    template<class T> T symbol(const char* name) {
+        auto p = reinterpret_cast<T>(GetProcAddress(dll, name));
+        require(p != nullptr, "missing stack fixture ABI");
+        return p;
+    }
+    explicit StackDll(const wchar_t* path) {
+        dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        require(dll != nullptr, "load local stack fixture");
+        try {
+            create = symbol<New>("theia_lab_new");
+            destroy = symbol<Free>("theia_lab_free");
+            input = symbol<Input>("theia_lab_input");
+            poll = symbol<Poll>("theia_lab_poll");
+            output = symbol<Output>("theia_lab_output");
+        } catch (...) { FreeLibrary(dll); throw; }
+    }
+    ~StackDll() { FreeLibrary(dll); }
+    StackDll(const StackDll&) = delete;
+};
+struct StackInstance {
+    StackDll& api;
+    void* handle;
+    StackInstance(StackDll& api, uint32_t family) : api(api), handle(nullptr) {
+        GUID seed{};
+        require(SUCCEEDED(CoCreateGuid(&seed)), "stack seed");
+        uint64_t value = 0;
+        std::memcpy(&value, &seed, sizeof(value));
+        handle = api.create(family, value);
+        require(handle != nullptr, "stack fixture creation");
+    }
+    ~StackInstance() { api.destroy(handle); }
+};
+static void pump(Session& session, StackInstance& stack, ULONGLONG start) {
+    auto& d = session.d;
+    for (unsigned i = 0; i < 32; ++i) {
+        DWORD n = 0;
+        BYTE* p = d.receive(session.handle, &n);
+        if (!p) {
+            require(GetLastError() == ERROR_NO_MORE_ITEMS, "stack ring RX failure");
+            break;
+        }
+        std::array<uint8_t, 1500> copy{};
+        if (n <= copy.size()) std::copy_n(p, n, copy.data());
+        d.release(session.handle, p);
+        require(n > 0 && n <= copy.size(), "stack fixture MTU exceeded");
+        require(stack.api.input(stack.handle, copy.data(), n) >= 0, "stack RX queue exhausted");
+    }
+    require(stack.api.poll(stack.handle, static_cast<int64_t>(GetTickCount64() - start)) == 1,
+        "stack poll failure");
+    for (unsigned i = 0; i < 32; ++i) {
+        std::array<uint8_t, 1500> copy{};
+        int n = stack.api.output(stack.handle, copy.data(), copy.size());
+        require(n >= 0 && static_cast<size_t>(n) <= copy.size(), "stack TX failure");
+        if (!n) break;
+        BYTE* p = d.allocate(session.handle, static_cast<DWORD>(n));
+        require(p != nullptr, "stack send ring full (fixture fails, never retries unknown send)");
+        std::copy_n(copy.data(), n, p);
+        d.send(session.handle, p);
+    }
+}
+static void stack_roundtrip(Adapter& adapter, Session& session, StackDll& api, int family,
+    SOCKADDR_INET local, SOCKADDR_INET remote) {
+    const bool v4 = family == AF_INET;
+    const int addrlen = static_cast<int>(v4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
+    Address owned(adapter, local, v4 ? 30 : 126);
+    MIB_IPFORWARD_ROW2 route{};
+    SOCKADDR_INET source{};
+    require(GetBestRoute2(nullptr, 0, &local, &remote, 0, &route, &source) == NO_ERROR
+        && route.InterfaceLuid.Value == adapter.luid.Value, "stack fixture route not owned");
+    NET_IFINDEX ifindex = 0;
+    require(ConvertInterfaceLuidToIndex(&adapter.luid, &ifindex) == NO_ERROR, "stack ifindex");
+    DWORD pinned = v4 ? htonl(ifindex) : ifindex;
+    if (v4) remote.Ipv4.sin_port = htons(49002);
+    else remote.Ipv6.sin6_port = htons(49002);
+    StackInstance stack(api, v4 ? 4 : 6);
+    Socket tcp(family, SOCK_STREAM), udp(family);
+    for (SOCKET s : {tcp.s, udp.s}) {
+        require(setsockopt(s, v4 ? IPPROTO_IP : IPPROTO_IPV6,
+            v4 ? IP_UNICAST_IF : IPV6_UNICAST_IF,
+            reinterpret_cast<const char*>(&pinned), sizeof(pinned)) == 0, "pin stack interface");
+        require(bind(s, reinterpret_cast<sockaddr*>(&local), addrlen) == 0, "bind stack app");
+        u_long nonblocking = 1;
+        require(ioctlsocket(s, FIONBIO, &nonblocking) == 0, "nonblocking stack app");
+    }
+    int result = connect(tcp.s, reinterpret_cast<sockaddr*>(&remote), addrlen);
+    bool connected = result == 0;
+    require(connected || WSAGetLastError() == WSAEWOULDBLOCK, "start native TCP");
+    require(connect(udp.s, reinterpret_cast<sockaddr*>(&remote), addrlen) == 0, "connect native UDP");
+    GUID nonce{};
+    require(SUCCEEDED(CoCreateGuid(&nonce)), "stack fixture nonce");
+    std::array<char, 8192> request{}, reply{};
+    for (size_t i = 0; i < request.size(); ++i)
+        request[i] = reinterpret_cast<const char*>(&nonce)[i % sizeof(nonce)] ^ static_cast<char>(i / sizeof(nonce));
+    require(::send(udp.s, request.data(), 16, 0) == 16, "native UDP fixture send");
+    size_t sent = 0, received = 0;
+    bool fin_sent = false, fin_received = false, udp_received = false;
+    const auto start = GetTickCount64();
+    while (GetTickCount64() - start < 10000) {
+        pump(session, stack, start);
+        if (!connected) {
+            fd_set writable, errors;
+            FD_ZERO(&writable); FD_ZERO(&errors);
+            FD_SET(tcp.s, &writable); FD_SET(tcp.s, &errors);
+            timeval timeout{};
+            int ready = select(0, nullptr, &writable, &errors, &timeout);
+            require(ready >= 0, "native connect select");
+            if (ready) {
+                int err = 0, len = sizeof(err);
+                require(getsockopt(tcp.s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0
+                    && err == 0 && FD_ISSET(tcp.s, &writable), "native TCP connect refused");
+                connected = true;
+            }
+        }
+        if (connected && sent < request.size()) {
+            int n = ::send(tcp.s, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+            if (n > 0) sent += static_cast<size_t>(n);
+            else require(n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, "native TCP send");
+        }
+        if (sent == request.size() && !fin_sent) {
+            require(shutdown(tcp.s, SD_SEND) == 0, "native TCP half-close");
+            fin_sent = true;
+        }
+        if (connected && !fin_received) {
+            char byte = 0;
+            int n = received < reply.size()
+                ? recv(tcp.s, reply.data() + received, static_cast<int>(reply.size() - received), 0)
+                : recv(tcp.s, &byte, 1, 0);
+            if (n > 0) {
+                require(received < reply.size(), "extra TCP echo bytes");
+                received += static_cast<size_t>(n);
+            } else if (n == 0) fin_received = true;
+            else require(WSAGetLastError() == WSAEWOULDBLOCK, "native TCP recv");
+        }
+        if (!udp_received) {
+            std::array<char, 32> datagram{};
+            int n = recv(udp.s, datagram.data(), static_cast<int>(datagram.size()), 0);
+            if (n >= 0) {
+                require(n == 16 && std::memcmp(datagram.data(), request.data(), 16) == 0,
+                    "native UDP echo mismatch");
+                udp_received = true;
+            } else require(WSAGetLastError() == WSAEWOULDBLOCK, "native UDP recv");
+        }
+        if (fin_received && udp_received) break;
+        Sleep(1);
+    }
+    require(fin_sent && fin_received && received == request.size() && reply == request && udp_received,
+        "native TCP/UDP echo or half-close failed");
+    // Process the final native ACK before discarding the isolated instance.
+    pump(session, stack, start);
+    std::cout << (v4 ? "IPv4" : "IPv6") << " Wintun smoltcp TCP/UDP + half-close PASS\n";
+}
+#endif
+
 int wmain(int argc, wchar_t** argv) {
     try {
+        #ifdef THEIA_STACK_LAB
+        require(argc == 4 && std::wstring(argv[2]) == L"--isolated-vm",
+#else
         require(argc == 3 && std::wstring(argv[2]) == L"--isolated-vm",
+#endif
             "explicit isolated VM acknowledgment and verified absolute DLL required");
         Winsock winsock;
         auto local4 = ip(AF_INET, L"192.0.2.1");
@@ -262,8 +432,14 @@ int wmain(int argc, wchar_t** argv) {
             Adapter adapter(d);
             owned = adapter.luid;
             Session session(adapter);
+#ifdef THEIA_STACK_LAB
+            StackDll stack(argv[3]);
+            stack_roundtrip(adapter, session, stack, AF_INET, local4, remote4);
+            stack_roundtrip(adapter, session, stack, AF_INET6, local6, remote6);
+#else
             udp_roundtrip(adapter, session, AF_INET, local4, remote4);
             udp_roundtrip(adapter, session, AF_INET6, local6, remote6);
+#endif
         }
         // Closing a created adapter must remove it; never remove a foreign one.
         auto deadline = GetTickCount64() + 10000;

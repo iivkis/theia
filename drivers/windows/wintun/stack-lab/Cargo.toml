@@ -1,0 +1,15 @@
+[package]
+name = "theia-wintun-stack-lab"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+
+# Deliberately separate from product workspace and release dependency graph.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+smoltcp = { version = "=0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }

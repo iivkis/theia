@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$Archive,
-    [Parameter(Mandatory=$true)][switch]$IsolatedVm
+    [Parameter(Mandatory=$true)][switch]$IsolatedVm,
+    [switch]$Stack
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm) { throw 'Explicit isolated VM acknowledgment required' }
@@ -34,11 +35,29 @@ try {
     $source = Join-Path $PSScriptRoot 'ring-lab.cpp'
     $exe = Join-Path $root 'ring-lab.exe'
     $obj = Join-Path $root 'ring-lab.obj'
-    & $compiler /nologo /std:c++17 /EHsc /W4 /DUNICODE /D_UNICODE "/I$include" "/Fo$obj" "/Fe$exe" $source /link Ws2_32.lib Iphlpapi.lib Ole32.lib
+    $flags = @()
+    $stackDll = $null
+    if ($Stack) {
+        $manifest = Join-Path $PSScriptRoot 'stack-lab\Cargo.toml'
+        $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+        # The candidate is separate from the product lockfile. Resolve only
+        # from a pre-populated offline Cargo cache; preserve the generated lock
+        # and build identity for review before any production dependency choice.
+        & $cargo test --offline --manifest-path $manifest --target-dir (Join-Path $root 'target')
+        if ($LASTEXITCODE -ne 0) { throw 'Stack fixture tests failed' }
+        & $cargo build --offline --release --locked --manifest-path $manifest --target-dir (Join-Path $root 'target')
+        if ($LASTEXITCODE -ne 0) { throw 'Stack fixture build failed' }
+        $stackDll = Join-Path $root 'target\release\theia_wintun_stack_lab.dll'
+        Write-Host ('Stack DLL SHA256: ' + (Get-FileHash -LiteralPath $stackDll -Algorithm SHA256).Hash)
+        Write-Host ('Stack lock SHA256: ' + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'stack-lab\Cargo.lock') -Algorithm SHA256).Hash)
+        $flags += '/DTHEIA_STACK_LAB'
+    }
+    & $compiler @flags /nologo /std:c++17 /EHsc /W4 /DUNICODE /D_UNICODE "/I$include" "/Fo$obj" "/Fe$exe" $source /link Ws2_32.lib Iphlpapi.lib Ole32.lib
     if ($LASTEXITCODE -ne 0) { throw 'Native Gate B harness compile failed' }
     Write-Host ('Windows build: ' + [Environment]::OSVersion.Version)
     Write-Host ('Wintun DLL SHA256: ' + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash)
-    & $exe $dll --isolated-vm
+    if ($Stack) { & $exe $dll --isolated-vm $stackDll }
+    else { & $exe $dll --isolated-vm }
     if ($LASTEXITCODE -ne 0) { throw 'Wintun primitive test failed' }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
