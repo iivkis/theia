@@ -35,19 +35,17 @@ pub mod packet_modify;
 pub(crate) mod policy_lease;
 mod settings;
 pub mod snapshot;
-#[cfg(any(feature = "native-ingress-lab", test))]
+#[cfg(any(windows, feature = "native-ingress-lab", test))]
 pub mod tun_ledger;
-#[cfg(any(feature = "native-ingress-lab", test))]
+#[cfg(any(windows, feature = "native-ingress-lab", test))]
 pub mod tun_lifecycle;
 pub mod tun_stack;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]
 pub mod windivert;
-#[cfg(all(
-    any(feature = "native-ingress-lab", test),
-    target_os = "windows",
-    target_arch = "x86_64"
-))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) mod windows_carrier;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub mod wintun;
 pub use settings::Settings;
 
 use regex::{Regex, RegexBuilder};

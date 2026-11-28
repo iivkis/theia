@@ -7,6 +7,16 @@ use smoltcp::{
 use std::collections::VecDeque;
 
 pub const MTU: usize = 1500;
+
+/// One L3 ring, owned exclusively by the adapter actor. A full transmit
+/// ring returns Ok(false) without consuming the caller's output ticket.
+/// Receive releases native buffers before returning; Some(0) is a dropped
+/// oversized/invalid frame, None is an empty receive ring.
+pub trait PacketRing: Send {
+    fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>>;
+    fn try_send(&mut self, frame: &[u8]) -> std::io::Result<bool>;
+}
+
 const QUEUE: usize = 32;
 const TCP_BYTES: usize = 16 * 1024;
 const UDP_BYTES: usize = 8 * MTU;

@@ -406,14 +406,14 @@ async fn modify_tcp(
 
 // Resolve a native tuple into an owned logical target before starting an
 // asynchronous relay. The ledger actor is not borrowed during network IO.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeTarget {
     key: FlowKey,
     incarnation: u64,
     address: Address,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl NativeTarget {
     #[allow(dead_code)]
     fn resolve(
@@ -449,7 +449,7 @@ impl NativeTarget {
 // Verify the actual L3 frame at the ring boundary, not the tuple claimed
 // by an asynchronous staging callback. No synthetic target is used to
 // authorize physical egress. The identity belongs to this adapter actor.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 fn native_reply_meta(
     key: FlowKey,
     frame: &[u8],
@@ -467,7 +467,7 @@ fn native_reply_meta(
     Ok(meta)
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeTcpPermit {
     registrar: Arc<dyn carrier_socket::Registrar>,
@@ -481,7 +481,7 @@ struct NativeTcpPermit {
     live: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl NativeTcpPermit {
     // The owner retains this permit until the adapter has drained or
@@ -534,12 +534,12 @@ impl NativeTcpPermit {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 struct NativeTcpLife {
     live: Arc<std::sync::atomic::AtomicBool>,
     drained: bool,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl Drop for NativeTcpLife {
     fn drop(&mut self) {
         // Cancellation/error is not permission to drain stale bytes. A
@@ -551,7 +551,7 @@ impl Drop for NativeTcpLife {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 fn publish_tcp_permit(
     ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
@@ -585,8 +585,8 @@ fn publish_tcp_permit(
 
 // The TUN driver owns the bounded application stream/packet buffers. It
 // supplies the accepted native tuple, not a guessed SNI or a proxy hop.
-// This entry point stays unavailable until a native owner is accepted.
-#[cfg(feature = "native-ingress-lab")]
+// The native owner must supply the actual isolated ring and scoped registrar.
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     runtime: Arc<Runtime>,
@@ -687,7 +687,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct PreparedVirtualDns {
     runtime: Arc<Runtime>,
@@ -701,7 +701,7 @@ struct PreparedVirtualDns {
     pins: Option<dns::Pins>,
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl PreparedVirtualDns {
     fn live(&self) -> bool {
         self.runtime.native_tun
@@ -750,13 +750,13 @@ impl PreparedVirtualDns {
 /// The virtual DNS answer carries the protected resolver, current policy,
 /// exact native incarnation and publication evidence to the output actor.
 /// No raw Vec is returned from durable allocation without this fence.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeDnsReply {
     prepared: PreparedVirtualDns,
     answer: Vec<u8>,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl NativeDnsReply {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
@@ -813,7 +813,7 @@ impl NativeDnsReply {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn prepare_virtual_dns(
     runtime: Arc<Runtime>,
@@ -1055,7 +1055,7 @@ enum UdpDown {
         source: SocketAddr,
         packet: Vec<u8>,
     },
-    #[cfg(feature = "native-ingress-lab")]
+    #[cfg(target_arch = "x86_64")]
     Tun {
         key: FlowKey,
         incarnation: u64,
@@ -1064,7 +1064,7 @@ enum UdpDown {
     },
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeDatagram {
     registrar: Arc<dyn carrier_socket::Registrar>,
@@ -1077,7 +1077,7 @@ struct NativeDatagram {
     delivery: Option<Arc<dpi::FallbackPolicy>>,
     ack: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl NativeDatagram {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
         if key != self.key
@@ -1170,7 +1170,7 @@ impl UdpDown {
                 }
                 Ok(())
             }
-            #[cfg(feature = "native-ingress-lab")]
+            #[cfg(target_arch = "x86_64")]
             Self::Tun {
                 key,
                 incarnation,
@@ -1207,7 +1207,7 @@ impl UdpDown {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn relay_tun_udp(
     runtime: Arc<Runtime>,
@@ -1777,7 +1777,7 @@ async fn run_inner(
         .and(job_cleanup.map_err(|_| ClientError::Timeout))
 }
 
-#[cfg(all(test, feature = "native-ingress-lab"))]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod native_output_tests {
     use super::*;
 
