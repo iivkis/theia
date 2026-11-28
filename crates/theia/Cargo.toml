@@ -45,6 +45,8 @@ rcgen = "=0.13.2"
 time = "=0.3.55"
 tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 tokio-rustls = "=0.26.6"
+# Shared bounded L3 TCP/UDP termination, no physical socket backend.
+smoltcp = { version = "=0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [dev-dependencies]
 # Independent reference baseline only; not included in the product graph.
