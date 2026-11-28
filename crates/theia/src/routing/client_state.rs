@@ -523,15 +523,15 @@ pub(crate) async fn relay_direct_guarded(
 }
 
 pub(crate) async fn relay_direct_after_first(
-    client: TcpStream,
+    client: impl AsyncRead + AsyncWrite + Unpin,
     target: TcpStream,
     upload: usize,
     download: usize,
     flow: Option<&super::flow::FlowLease>,
     scope: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> (Result<(), ClientError>, bool, bool) {
-    relay_direct_inner(
-        client,
+    relay_direct_parts(
+        tokio::io::split(client),
         target,
         upload,
         download,

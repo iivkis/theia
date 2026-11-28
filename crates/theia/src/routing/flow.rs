@@ -50,6 +50,7 @@ struct State {
 pub(crate) struct FlowTable {
     state: Mutex<State>,
     capacity: usize,
+    allow_redirect: bool,
 }
 
 impl FlowTable {
@@ -57,12 +58,21 @@ impl FlowTable {
         Self {
             state: Mutex::new(State::default()),
             capacity,
+            allow_redirect: true,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn local_only(capacity: usize) -> Self {
+        Self {
+            allow_redirect: false,
+            ..Self::new(capacity)
         }
     }
 
     #[cfg(windows)]
     pub(crate) fn standalone() -> Arc<Self> {
-        Arc::new(Self::new(MAX_FLOWS))
+        Arc::new(Self::local_only(MAX_FLOWS))
     }
 
     pub(crate) fn shared() -> Arc<Self> {
@@ -115,8 +125,26 @@ impl FlowTable {
     pub(crate) fn begin_native(
         self: &Arc<Self>,
         engine: Arc<PolicyState>,
-        mut key: FlowKey,
+        key: FlowKey,
         digest: [u8; 32],
+        configured: PacketAction,
+    ) -> Result<FlowLease, ClientError> {
+        let target = match key.destination.ip() {
+            std::net::IpAddr::V4(ip) => Address::V4(ip.octets()),
+            std::net::IpAddr::V6(ip) => Address::V6(ip.octets()),
+        };
+        self.begin_native_target_pinned(engine.pin(digest)?, key, target, configured)
+    }
+
+    /// Keep the native tuple separate from the logical target, so a TUN
+    /// adapter can use a validated virtual DNS mapping without dialing the
+    /// synthetic IP. The caller must classify and validate DNS/ACL first;
+    /// this table does not grant network or kernel ownership.
+    pub(crate) fn begin_native_target_pinned(
+        self: &Arc<Self>,
+        policy: PolicyLease,
+        mut key: FlowKey,
+        target: Address,
         configured: PacketAction,
     ) -> Result<FlowLease, ClientError> {
         // Single native owner in one isolated namespace/compartment. A
@@ -129,12 +157,8 @@ impl FlowTable {
             Transport::Tcp => Protocol::Tcp,
             Transport::Udp => Protocol::Udp,
         };
-        let target = match key.destination.ip() {
-            std::net::IpAddr::V4(ip) => Address::V4(ip.octets()),
-            std::net::IpAddr::V6(ip) => Address::V6(ip.octets()),
-        };
         self.begin_inner(
-            engine.pin(digest)?,
+            policy,
             protocol,
             target,
             key.destination.port(),
@@ -153,7 +177,10 @@ impl FlowTable {
         configured: PacketAction,
         native: Option<FlowKey>,
     ) -> Result<FlowLease, ClientError> {
-        if port == 0 || configured == PacketAction::Drop {
+        if port == 0
+            || configured == PacketAction::Drop
+            || (!self.allow_redirect && configured == PacketAction::Redirect)
+        {
             return Err(denied());
         }
         policy.check()?;
@@ -328,7 +355,8 @@ impl FlowLease {
         }
         if action == PacketAction::Drop
             || (action != self.identity.configured
-                && !(self.identity.configured == PacketAction::Modify
+                && !(self.table.allow_redirect
+                    && self.identity.configured == PacketAction::Modify
                     && action == PacketAction::Redirect))
         {
             return Err(denied());
@@ -469,6 +497,45 @@ mod tests {
         let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
         flow.commit(PacketAction::Redirect).unwrap();
         assert!(flow.commit(PacketAction::Modify).is_err());
+    }
+
+    #[test]
+    fn standalone_native_mapping_preserves_tuple_and_disallows_redirect() {
+        use super::super::tun_ledger::{Family, Ledger, Target};
+        let (_, engine) = setup();
+        let table = Arc::new(FlowTable::local_only(2));
+        let ledger = Ledger::new([7; 32]).unwrap();
+        let (ledger, virtual_ip) = ledger.propose(Family::V4, "example.org").unwrap();
+        let Target::Mapped(name) = ledger.target(virtual_ip) else {
+            panic!("mapped target");
+        };
+        let key = FlowKey {
+            source: "192.0.2.1:1234".parse().unwrap(),
+            destination: std::net::SocketAddr::new(virtual_ip, 443),
+            transport: super::super::packet::Transport::Tcp,
+            interface: 1,
+        };
+        let flow = table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                Address::Dns(name.to_owned()),
+                PacketAction::Modify,
+            )
+            .unwrap();
+        assert_eq!(flow.identity.target, Address::Dns("example.org".into()));
+        assert!(table
+            .begin_native(engine.clone(), key, [1; 32], PacketAction::Pass)
+            .is_err());
+        assert!(flow.commit(PacketAction::Redirect).is_err());
+        assert!(flow.commit(PacketAction::Pass).is_err());
+        flow.commit(PacketAction::Modify).unwrap();
+        engine.authorize_policy(None);
+        assert!(flow.check_delivery().is_err());
+        drop(flow);
+        assert!(table
+            .begin_native(engine, key, [1; 32], PacketAction::Redirect)
+            .is_err());
     }
 
     #[test]

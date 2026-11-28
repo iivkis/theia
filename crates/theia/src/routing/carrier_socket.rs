@@ -23,6 +23,24 @@ impl Lease {
 pub(crate) trait Registrar: Send + Sync {
     fn tcp(&self, socket: &TcpSocket, peer: SocketAddr) -> io::Result<Lease>;
     fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease>;
+    /// Control traffic has a separate admission contract. Existing native
+    /// registrars must explicitly opt in; a user-flow permit is not enough.
+    fn control_tcp(&self, _socket: &TcpSocket, _peer: SocketAddr) -> io::Result<Lease> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+    /// Native owners may select an explicitly pinned physical route rather
+    /// than the default route, which can point into a TUN.
+    fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+        #[cfg(windows)]
+        {
+            windows_route_binding(peer).map(|(source, _)| source)
+                .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+        }
+        #[cfg(not(windows))]
+        {
+            ordinary_source(peer)
+        }
+    }
     #[cfg(target_os = "linux")]
     fn udp_reply(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
         self.udp(socket, peer)
@@ -47,6 +65,23 @@ pub(crate) async fn scope<T>(
         None => future.await,
     }
 }
+#[cfg(all(windows, feature = "native-ingress-lab"))]
+pub(crate) fn capture_registrar() -> Option<Arc<dyn Registrar>> {
+    CURRENT.try_with(Clone::clone).ok().flatten()
+}
+
+#[cfg(all(windows, feature = "native-ingress-lab"))]
+pub(crate) fn with_captured_registrar<T>(
+    registrar: &Arc<dyn Registrar>,
+    f: impl FnOnce() -> T,
+) -> io::Result<T> {
+    match CURRENT.try_with(|current| current.as_ref().is_some_and(|r| Arc::ptr_eq(r, registrar))) {
+        Ok(true) => Ok(f()),
+        Ok(false) => Err(io::ErrorKind::PermissionDenied.into()),
+        Err(_) => Ok(CURRENT.sync_scope(Some(registrar.clone()), f)),
+    }
+}
+
 pub(crate) fn active() -> bool {
     CURRENT.try_with(|_| ()).is_ok()
 }
@@ -143,6 +178,10 @@ pub(crate) fn new_tcp(peer: SocketAddr) -> io::Result<TcpSocket> {
 /// Admission must precede the SYN. The caller retains the returned lease
 /// for the full lifetime of the connected socket.
 pub(crate) fn admit_tcp_dial(socket: &TcpSocket, peer: SocketAddr) -> io::Result<Lease> {
+    admit_tcp_dial_for(socket, peer, false)
+}
+
+fn admit_tcp_dial_for(socket: &TcpSocket, peer: SocketAddr, control: bool) -> io::Result<Lease> {
     if active() {
         prepare_tcp(socket).map_err(|_| io::ErrorKind::PermissionDenied)?;
         let mut source = selected_source(peer).map_err(|_| io::ErrorKind::PermissionDenied)?;
@@ -152,12 +191,33 @@ pub(crate) fn admit_tcp_dial(socket: &TcpSocket, peer: SocketAddr) -> io::Result
         source.set_port(0);
         socket.bind(source)?;
     }
-    tcp(socket, peer).map_err(|_| io::ErrorKind::PermissionDenied.into())
+    let lease = if control {
+        CURRENT.try_with(|r| match r {
+            Some(r) => r.control_tcp(socket, peer),
+            None => Err(io::ErrorKind::PermissionDenied.into()),
+        }).unwrap_or_else(|_| Ok(Lease::default()))
+    } else {
+        tcp(socket, peer)
+    };
+    lease.map_err(|_| io::ErrorKind::PermissionDenied.into())
 }
 
 pub(crate) async fn connect_tcp(peer: SocketAddr, nodelay: bool) -> io::Result<(TcpStream, Lease)> {
+    connect_tcp_for(peer, nodelay, false).await
+}
+
+/// Protected resolver/bootstrap traffic cannot inherit a user-target permit.
+pub(crate) async fn connect_control_tcp(peer: SocketAddr) -> io::Result<(TcpStream, Lease)> {
+    connect_tcp_for(peer, false, true).await
+}
+
+async fn connect_tcp_for(peer: SocketAddr, nodelay: bool, control: bool) -> io::Result<(TcpStream, Lease)> {
     let socket = new_tcp(peer)?;
-    let lease = admit_tcp_dial(&socket, peer)?;
+    let lease = if control {
+        admit_tcp_dial_for(&socket, peer, true)?
+    } else {
+        admit_tcp_dial(&socket, peer)?
+    };
     let stream = socket.connect(peer).await?;
     if nodelay {
         stream.set_nodelay(true)?;
@@ -236,12 +296,13 @@ fn wildcard(peer: SocketAddr) -> SocketAddr {
 /// Route observation selects a source without sending a datagram. On
 /// Windows under native capture use the existing read-only OS query.
 pub(crate) fn selected_source(peer: SocketAddr) -> io::Result<SocketAddr> {
-    #[cfg(target_os = "windows")]
-    if active() {
-        return windows_route_binding(peer)
-            .map(|(source, _)| source)
-            .ok_or_else(|| io::ErrorKind::PermissionDenied.into());
-    }
+    CURRENT.try_with(|r| match r {
+        Some(r) => r.source(peer),
+        None => Err(io::ErrorKind::PermissionDenied.into()),
+    }).unwrap_or_else(|_| ordinary_source(peer))
+}
+
+fn ordinary_source(peer: SocketAddr) -> io::Result<SocketAddr> {
     let socket = std::net::UdpSocket::bind(wildcard(peer))?;
     socket.connect(peer)?;
     socket.local_addr()
@@ -252,6 +313,20 @@ pub(crate) fn selected_source(peer: SocketAddr) -> io::Result<SocketAddr> {
 /// pins GUID/LUID and revalidates the network epoch.
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_route_binding(remote: SocketAddr) -> Option<(SocketAddr, u32)> {
+    windows_route_binding_inner(remote, None)
+}
+
+/// Resolve a route constrained to the interface selected by the native
+/// machine owner. The owner must independently verify GUID/LUID and epoch.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)] // Wintun owner integration is gated by independent acceptance.
+pub(crate) fn windows_route_binding_on(remote: SocketAddr, interface: u32) -> Option<(SocketAddr, u32)> {
+    if interface == 0 { return None; }
+    windows_route_binding_inner(remote, Some(interface))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_route_binding_inner(remote: SocketAddr, selected: Option<u32>) -> Option<(SocketAddr, u32)> {
     use std::{
         mem,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -285,12 +360,13 @@ pub(crate) fn windows_route_binding(remote: SocketAddr) -> Option<(SocketAddr, u
             raw[8..24].copy_from_slice(&v6.ip().octets());
         }
     }
-    let mut interface = 0u32;
-    if unsafe { GetBestInterfaceEx((&mut dst as *mut SOCKADDR_INET).cast(), &mut interface) } != 0
-        || interface == 0
+    let mut interface = selected.unwrap_or(0);
+    if selected.is_none()
+        && unsafe { GetBestInterfaceEx((&mut dst as *mut SOCKADDR_INET).cast(), &mut interface) } != 0
     {
         return None;
     }
+    if interface == 0 { return None; }
     let mut route: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
     if unsafe {
         GetBestRoute2(
@@ -345,6 +421,7 @@ mod tests {
         let udp_target = udp_peer.local_addr().unwrap();
         scope(Some(Arc::new(Refuse)), async {
             assert!(connect_plain_tcp(tcp_target).await.is_err());
+            assert!(connect_control_tcp(tcp_target).await.is_err());
             assert!(connect_plain_udp(udp_target).await.is_err());
             assert!(bind_plain_udp("127.0.0.1:0".parse().unwrap())
                 .await
@@ -365,6 +442,7 @@ mod tests {
         })
         .await;
         assert!(connect_plain_tcp(tcp_target).await.is_ok());
+        assert!(connect_control_tcp(tcp_target).await.is_ok());
         assert!(connect_plain_udp(udp_target).await.is_ok());
         assert_eq!(selected_source(udp_target).unwrap().ip(), udp_target.ip());
         let reserved = bind_std_udp_listener("127.0.0.1:0".parse().unwrap()).unwrap();

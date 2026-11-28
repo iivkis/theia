@@ -42,7 +42,7 @@ use std::{
 };
 pub(crate) use strategy::Strategy;
 use strategy::{Key, Lease, Verdict};
-use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, net::TcpStream, time::timeout};
 
 // Owner-directed experimental standalone development build. Availability
 // is not independent F-20 acceptance. Stable/product acceptance still
@@ -64,6 +64,7 @@ pub(crate) struct Engine {
     cache: Arc<strategy::Cache>,
     scheduler: Arc<ProbeScheduler>,
     standalone: bool,
+    standalone_tun: bool,
 }
 
 /// Bounded, process-local evidence for one immutable local publication.
@@ -126,6 +127,11 @@ impl UdpStrategy {
     pub(crate) fn accepted_for_standalone(self) -> bool {
         // Independent F-20 evidence is mandatory, especially an actually
         // transformed QUIC probe (ordinary reachability is insufficient).
+        const ACCEPTED: &[UdpStrategy] = &[];
+        !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
+    }
+
+    pub(crate) fn accepted_for_tun(self) -> bool {
         const ACCEPTED: &[UdpStrategy] = &[];
         !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
     }
@@ -368,6 +374,7 @@ impl Engine {
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
             standalone: false,
+            standalone_tun: false,
         }
     }
 
@@ -376,10 +383,35 @@ impl Engine {
         Self {
             policy,
             standalone: true,
+            standalone_tun: false,
             cache: evidence.cache.clone(),
             scheduler: evidence.scheduler.clone(),
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn new_standalone_tun(policy: Arc<PolicyState>, evidence: &StandaloneEvidence) -> Self {
+        Self {
+            standalone_tun: true,
+            ..Self::new_standalone(policy, evidence)
+        }
+    }
+
+    fn tcp_allowed(&self, strategy: Strategy) -> bool {
+        if self.standalone_tun {
+            strategy.accepted_for_tun()
+        } else {
+            !self.standalone || strategy.available_for_standalone()
+        }
+    }
+
+    fn udp_allowed(&self, strategy: UdpStrategy) -> bool {
+        if self.standalone_tun {
+            strategy.accepted_for_tun()
+        } else {
+            !self.standalone || strategy.available_for_standalone()
+        }
+    }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.policy.set_enabled(enabled);
     }
@@ -590,7 +622,7 @@ impl Engine {
         pin: &PolicyLease,
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
-        if !self.standalone || !strategy.available_for_standalone() {
+        if !self.standalone || !self.udp_allowed(strategy) {
             return Ok(None);
         }
         self.open_udp_pinned(name, port, ips, pin, strategy).await
@@ -605,7 +637,7 @@ impl Engine {
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
         pin.check_owner(&self.policy)?;
-        if self.standalone && !strategy.available_for_standalone() {
+        if !self.udp_allowed(strategy) {
             return Ok(None);
         }
         let policy = pin.digest();
@@ -958,10 +990,7 @@ impl Engine {
         if !self.enabled()
             || !matches!(port, 443 | 8443)
             || ips.is_empty()
-            || (self.standalone
-                && !Strategy::ALL
-                    .into_iter()
-                    .any(Strategy::available_for_standalone))
+            || !Strategy::ALL.into_iter().any(|strategy| self.tcp_allowed(strategy))
         {
             return Ok(None);
         }
@@ -1000,6 +1029,7 @@ impl Engine {
                 }
                 let (strategy, lease) = match self.cache.evidence(&key) {
                     Some((Verdict::Verified(strategy), lease)) => {
+                        if !self.tcp_allowed(strategy) { continue; }
                         crate::traffic::dpi_cache_hit();
                         (strategy, lease)
                     }
@@ -1017,9 +1047,7 @@ impl Engine {
                             .cache
                             .ranked(&key)
                             .into_iter()
-                            .filter(|strategy| {
-                                !self.standalone || strategy.available_for_standalone()
-                            })
+                            .filter(|strategy| self.tcp_allowed(*strategy))
                             .collect::<Vec<_>>();
                         if let Some((
                             Verdict::Avoid {
@@ -1278,9 +1306,9 @@ pub(crate) struct Tunnel {
 
 /// Fallback is legal only before the first write to the selected origin.
 /// The prefix belongs exclusively to the application and is sent once.
-pub(crate) enum RelayOutcome {
+pub(crate) enum RelayOutcome<T = TcpStream> {
     Finished,
-    Fallback { client: TcpStream, prefix: Vec<u8> },
+    Fallback { client: T, prefix: Vec<u8> },
 }
 
 pub(crate) struct FallbackPolicy {
@@ -1323,7 +1351,7 @@ impl FallbackPolicy {
 /// Consume only the bounded initial flight. The name is a probe hint,
 /// never authenticated domain evidence. Preserve partial bytes on timeout.
 pub(crate) async fn read_tcp_hint(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + Unpin),
 ) -> Result<(Vec<u8>, Option<String>), ClientError> {
     let mut prefix = Vec::new();
     let ready = match timeout(FIRST_FLIGHT, tcp::read_hello(client, &mut prefix)).await {
@@ -1365,11 +1393,11 @@ impl Tunnel {
         }
     }
 
-    pub(crate) async fn relay_guarded(
+    pub(crate) async fn relay_guarded<T: AsyncRead + AsyncWrite + Unpin>(
         self,
-        mut client: TcpStream,
+        mut client: T,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         let (prefix, name) = read_tcp_hint(&mut client).await?;
         Box::pin(self.relay_prefix(client, prefix, name.is_some(), flow)).await
     }
@@ -1387,13 +1415,13 @@ impl Tunnel {
             && self.target.local_addr().is_ok_and(|a| a.ip() == source)
     }
 
-    pub(crate) async fn relay_prefix(
+    pub(crate) async fn relay_prefix<T: AsyncRead + AsyncWrite + Unpin>(
         mut self,
-        mut client: TcpStream,
+        mut client: T,
         prefix: Vec<u8>,
         ready: bool,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
         self.engine.check_key_policy(&self.key)?;
         if flow.is_some() && !self.engine.key_live(&self.key) {
