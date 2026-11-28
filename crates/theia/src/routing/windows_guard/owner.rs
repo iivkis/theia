@@ -45,12 +45,16 @@ impl MachineOwner {
         expected: [u8; 32],
         control: &[SocketAddr],
     ) -> io::Result<Self> {
+        super::power::arm()?;
         WindowsRegistrar::check_service_image(image)?;
         physical.verify()?;
         check_pool_conflicts(None)?;
         let mode = crate::windows_mode::ModeLease::machine()?;
         let journal = MachineJournal::acquire()?;
         if journal.read()?.is_some() {
+            return Err(denied());
+        }
+        if !super::power::live() {
             return Err(denied());
         }
         let mut record = journal.begin(expected)?;
@@ -106,7 +110,10 @@ impl MachineOwner {
         if self.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
-        let guard = || matches!(observe(self.record.guard()), Ok(Observation::Exact));
+        let guard = || {
+            super::power::live()
+                && matches!(observe(self.record.guard()), Ok(Observation::Exact))
+        };
         if !guard() {
             return Err(denied());
         }
@@ -130,7 +137,13 @@ impl MachineOwner {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        if !guard() {
+            return Err(denied());
+        }
         let authorized = self.journal.authorize_release(&self.record)?;
+        if !guard() {
+            return Err(denied());
+        }
         release(authorized.guard())?;
         self.journal.finish(&authorized)
     }
