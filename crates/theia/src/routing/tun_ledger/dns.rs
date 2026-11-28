@@ -8,6 +8,59 @@ const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 4096;
 const MAX_UDP: usize = 1232;
 
+
+/// One bounded DNS/TCP request at a time. The owner must acknowledge the
+/// final delivery/drain before accepting the next query on this stream.
+/// Pipelining is deliberately unsupported in this candidate; it is not
+/// interpreted as another target or silently forwarded.
+#[derive(Default)]
+pub struct TcpFramer {
+    bytes: Vec<u8>,
+    awaiting_delivery: bool,
+    closed: bool,
+}
+
+impl TcpFramer {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<Vec<u8>>, super::Error> {
+        if self.closed || self.awaiting_delivery {
+            self.closed = true;
+            return Err(super::Error::Stale);
+        }
+        if chunk.len() > MAX_MESSAGE + 2 - self.bytes.len() {
+            self.closed = true;
+            return Err(super::Error::Invalid);
+        }
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() < 2 {
+            return Ok(None);
+        }
+        let length = usize::from(u16::from_be_bytes([self.bytes[0], self.bytes[1]]));
+        if !(HEADER..=MAX_MESSAGE).contains(&length) || self.bytes.len() > length + 2 {
+            self.closed = true;
+            return Err(super::Error::Invalid);
+        }
+        if self.bytes.len() != length + 2 {
+            return Ok(None);
+        }
+        self.awaiting_delivery = true;
+        Ok(Some(std::mem::take(&mut self.bytes)))
+    }
+
+    pub fn delivered(&mut self) -> Result<(), super::Error> {
+        if self.closed || !self.awaiting_delivery {
+            self.closed = true;
+            return Err(super::Error::Stale);
+        }
+        self.awaiting_delivery = false;
+        Ok(())
+    }
+
+    pub fn retire(&mut self) {
+        self.closed = true;
+        self.bytes.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     // All real answers checked by the current policy, including requested family.
@@ -343,5 +396,35 @@ mod tests {
         .unwrap();
         assert_eq!(out[3] & 15, 2);
         assert_eq!(word(&out, 6), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod tcp_frame_tests {
+    use super::*;
+    #[test]
+    fn split_prefix_and_body_require_one_delivery_before_next_query() {
+        let mut frame = vec![0, 12];
+        frame.extend([0u8; 12]);
+        let mut decoder = TcpFramer::default();
+        for byte in &frame[..frame.len() - 1] {
+            assert_eq!(decoder.push(&[*byte]).unwrap(), None);
+        }
+        assert_eq!(decoder.push(&frame[frame.len() - 1..]).unwrap(), Some(frame.clone()));
+        decoder.delivered().unwrap();
+        assert_eq!(decoder.push(&frame).unwrap(), Some(frame.clone()));
+        assert!(decoder.push(&frame).is_err());
+        assert!(decoder.delivered().is_err());
+        assert!(decoder.push(&frame).is_err());
+
+        let mut decoder = TcpFramer::default();
+        let mut pipeline = frame.clone();
+        pipeline.extend_from_slice(&frame);
+        assert!(decoder.push(&pipeline).is_err());
+        let mut decoder = TcpFramer::default();
+        assert!(decoder.push(&[0x10, 0x01]).is_err());
+        let mut decoder = TcpFramer::default();
+        decoder.retire();
+        assert!(decoder.push(&frame).is_err());
     }
 }

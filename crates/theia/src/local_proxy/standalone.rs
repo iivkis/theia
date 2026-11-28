@@ -670,6 +670,9 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[allow(dead_code)]
 struct PreparedVirtualDns {
     runtime: Arc<Runtime>,
+    registrar: Arc<dyn carrier_socket::Registrar>,
+    key: FlowKey,
+    incarnation: u64,
     bytes: Vec<u8>,
     tcp: bool,
     active: Arc<Active>,
@@ -679,38 +682,92 @@ struct PreparedVirtualDns {
 
 #[cfg(feature = "native-ingress-lab")]
 impl PreparedVirtualDns {
+    fn live(&self) -> bool {
+        self.runtime.native_tun
+            && self.runtime.live()
+            && self.active.live()
+            && self.runtime.snapshot().is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
+            && self.active.document().anti_dpi.consent.direct_egress
+            && self.pins.as_ref().is_none_or(dns::Pins::current)
+    }
+
     #[allow(dead_code)]
-    fn publish(self, store: &mut routing::tun_ledger::store::Store) -> Option<Vec<u8>> {
+    fn publish(self, store: &mut routing::tun_ledger::store::Store) -> Option<NativeDnsReply> {
         use routing::tun_ledger::dns::{self as wire, Verdict};
-        let live = || {
-            self.runtime.native_tun
-                && self.runtime.live()
-                && self.active.live()
-                && self
-                    .runtime
-                    .snapshot()
-                    .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
-                && self.active.document().anti_dpi.consent.direct_egress
-        };
-        let verify = |_: &str, _: routing::tun_ledger::Family| {
-            if self.verdict == Verdict::Verified
-                && !self.pins.as_ref().is_some_and(dns::Pins::current)
-            {
-                Verdict::Unavailable
+        let reply = carrier_socket::with_captured_registrar(&self.registrar, || {
+            let verify = |_: &str, _: routing::tun_ledger::Family| {
+                if self.verdict == Verdict::Verified
+                    && !self.pins.as_ref().is_some_and(dns::Pins::current)
+                {
+                    Verdict::Unavailable
+                } else {
+                    self.verdict
+                }
+            };
+            let live = || self.live();
+            let reply = if self.tcp {
+                wire::answer_tcp(&self.bytes, store, verify, live)
             } else {
-                self.verdict
-            }
-        };
-        // Pins must remain current across the durable ledger publication.
-        let publish_live = || live() && self.pins.as_ref().is_none_or(dns::Pins::current);
-        let reply = if self.tcp {
-            wire::answer_tcp(&self.bytes, store, verify, publish_live)
-        } else {
-            wire::answer(&self.bytes, store, verify, publish_live)
-        };
-        // Revocation after a write does not release a stale answer to the
-        // adapter. An allocated but unadvertised alias is never recycled.
-        reply.filter(|_| publish_live())
+                wire::answer(&self.bytes, store, verify, live)
+            };
+            // Allocation is durable before publication. Revocation after
+            // that write never reclaims a possibly advertised alias.
+            reply.filter(|_| self.live())
+        }).ok().flatten()?;
+        Some(NativeDnsReply { prepared: self, answer: reply })
+    }
+}
+
+/// The virtual DNS answer carries the protected resolver, current policy,
+/// exact native incarnation and publication evidence to the output actor.
+/// No raw Vec is returned from durable allocation without this fence.
+#[cfg(feature = "native-ingress-lab")]
+#[allow(dead_code)]
+struct NativeDnsReply {
+    prepared: PreparedVirtualDns,
+    answer: Vec<u8>,
+}
+#[cfg(feature = "native-ingress-lab")]
+#[allow(dead_code)]
+impl NativeDnsReply {
+    fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
+        if key != self.prepared.key || incarnation != self.prepared.incarnation
+            || incarnation == 0 || !self.prepared.live()
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &self, key: FlowKey, incarnation: u64,
+        stage: impl FnOnce(&[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        carrier_socket::with_captured_registrar(&self.prepared.registrar, || {
+            self.check(key, incarnation)?;
+            stage(&self.answer)
+        }).unwrap_or_else(|_| Err(denied()))
+    }
+
+    /// The actor must retain one reply at a time for a TCP DNS flow, until
+    /// its serialized segments are drained, including any retransmissions.
+    /// UDP carries the entire reply. TCP may carry a slice of this exact
+    /// framed response; sequence/window processing remains in the stack.
+    fn deliver(
+        &self, key: FlowKey, incarnation: u64, frame: &[u8],
+        inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        carrier_socket::with_captured_registrar(&self.prepared.registrar, || {
+            self.check(key, incarnation)?;
+            let meta = native_reply_meta(key, frame)?;
+            let payload = &frame[frame.len() - meta.payload_len..];
+            let matches = match key.transport {
+                Transport::Udp => payload == self.answer.as_slice(),
+                Transport::Tcp => payload.is_empty() || self.answer.windows(payload.len()).any(|p| p == payload),
+            };
+            if !matches { return Err(denied()); }
+            inject(frame)
+        }).unwrap_or_else(|_| Err(denied()))
     }
 }
 
@@ -718,22 +775,35 @@ impl PreparedVirtualDns {
 #[allow(dead_code)]
 async fn prepare_virtual_dns(
     runtime: Arc<Runtime>,
+    key: FlowKey,
+    incarnation: u64,
+    resolver: IpAddr,
     bytes: Vec<u8>,
-    tcp: bool,
 ) -> Result<PreparedVirtualDns, ClientError> {
     use routing::tun_ledger::{
         dns::{self as wire, Verdict},
         Family,
     };
-    if !runtime.native_tun || !carrier_socket::active() || bytes.len() > 4098 {
+    if !runtime.native_tun || !carrier_socket::active() || bytes.len() > 4098
+        || incarnation == 0 || key.interface == 0 || key.source.port() == 0
+        || key.destination.port() != 53 || key.destination.ip() != resolver
+        || key.source.is_ipv4() != key.destination.is_ipv4()
+        || [key.source.ip(), key.destination.ip()].iter().any(|ip| {
+            matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+        })
+    {
         return Err(denied());
     }
+    let tcp = key.transport == Transport::Tcp;
     let active = runtime.snapshot()?;
     if !runtime.live() || !active.live() || !active.document().anti_dpi.consent.direct_egress {
         return Err(denied());
     }
     let mut result = PreparedVirtualDns {
         runtime: runtime.clone(),
+        registrar: carrier_socket::capture_registrar().ok_or_else(denied)?,
+        key,
+        incarnation,
         bytes,
         tcp,
         active,

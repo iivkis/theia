@@ -29,6 +29,9 @@ pub struct Tuple {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FlowId(u64);
+impl FlowId {
+    pub fn incarnation(self) -> u64 { self.0 }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutputTicket(u64);
 /// The owner distinguishes local transport control from actual peer data.
