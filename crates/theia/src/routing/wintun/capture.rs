@@ -97,6 +97,29 @@ impl<T> Drop for Table<T> {
     }
 }
 
+/// Do not interpret a failed alias lookup as proof of absence.
+pub(super) fn check_alias_absent(expected: &str) -> io::Result<()> {
+    let mut interfaces = Table::<MIB_IF_TABLE2>(ptr::null_mut());
+    status(unsafe { GetIfTable2(&mut interfaces.0) })?;
+    if interfaces.0.is_null() {
+        return Err(denied());
+    }
+    let count = unsafe { (*interfaces.0).NumEntries } as usize;
+    if count > MAX_ROWS {
+        return Err(denied());
+    }
+    let base = unsafe { ptr::addr_of!((*interfaces.0).Table).cast::<MIB_IF_ROW2>() };
+    for i in 0..count {
+        let row = unsafe { &*base.add(i) };
+        let len = row.Alias.iter().position(|v| *v == 0).ok_or_else(denied)?;
+        let alias = String::from_utf16(&row.Alias[..len]).map_err(|_| denied())?;
+        if alias.eq_ignore_ascii_case(expected) {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 /// Read-only collision check before creating an adapter or installing a
 /// route. Ignore only the explicitly owned adapter and default routes.
 /// Reject malformed/non-decodable prefixes rather than guessing scope.
