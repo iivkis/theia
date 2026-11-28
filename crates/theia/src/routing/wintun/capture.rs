@@ -206,29 +206,29 @@ impl Identity {
     }
     fn configure_interface(self, family: u16) -> io::Result<()> {
         let mut row = self.ip_interface(family)?;
-        row.UseAutomaticMetric = 0;
+        row.UseAutomaticMetric = false;
         row.Metric = 1;
         row.NlMtu = MTU;
-        row.ForwardingEnabled = 0;
-        row.WeakHostSend = 0;
-        row.WeakHostReceive = 0;
-        row.AdvertisingEnabled = 0;
+        row.ForwardingEnabled = false;
+        row.WeakHostSend = false;
+        row.WeakHostReceive = false;
+        row.AdvertisingEnabled = false;
         row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
-        row.DisableDefaultRoutes = 0;
+        row.DisableDefaultRoutes = false;
         status(unsafe { SetIpInterfaceEntry(&mut row) })?;
         self.verify_interface(family)
     }
     fn verify_interface(self, family: u16) -> io::Result<()> {
         let row = self.ip_interface(family)?;
-        if row.UseAutomaticMetric != 0
+        if row.UseAutomaticMetric
             || row.Metric != 1
             || row.NlMtu != MTU
-            || row.ForwardingEnabled != 0
-            || row.WeakHostSend != 0
-            || row.WeakHostReceive != 0
-            || row.AdvertisingEnabled != 0
+            || row.ForwardingEnabled
+            || row.WeakHostSend
+            || row.WeakHostReceive
+            || row.AdvertisingEnabled
             || row.RouterDiscoveryBehavior != RouterDiscoveryDisabled
-            || row.DisableDefaultRoutes != 0
+            || row.DisableDefaultRoutes
         {
             return Err(denied());
         }
@@ -249,7 +249,7 @@ fn address_row(owner: Identity, ip: IpAddr) -> MIB_UNICASTIPADDRESS_ROW {
     row.OnLinkPrefixLength = if ip.is_ipv4() { 32 } else { 128 };
     row.ValidLifetime = u32::MAX;
     row.PreferredLifetime = u32::MAX;
-    row.SkipAsSource = 0;
+    row.SkipAsSource = false;
     row
 }
 fn same_address(a: &MIB_UNICASTIPADDRESS_ROW, b: &MIB_UNICASTIPADDRESS_ROW) -> bool {
@@ -283,7 +283,7 @@ fn route_row(owner: Identity, ip: IpAddr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
     row.Metric = 0;
     row.Protocol = MIB_IPPROTO_NETMGMT;
     row.Origin = NlroManual;
-    row.Immortal = 1;
+    row.Immortal = true;
     row
 }
 fn same_route(a: &MIB_IPFORWARD_ROW2, b: &MIB_IPFORWARD_ROW2) -> bool {
