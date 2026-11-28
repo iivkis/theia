@@ -7,7 +7,7 @@ use smoltcp::{
 use std::collections::VecDeque;
 
 pub mod flow_stack;
-use flow_stack::{Error as StackError, FlowStack, OutputTicket, Read};
+use flow_stack::{Error as StackError, FlowStack, Ingress, OutputTicket, Read};
 
 const MTU: usize = 1500;
 const QUEUE: usize = 32;
@@ -153,7 +153,8 @@ pub unsafe extern "C" fn theia_lab_input(lab: *mut Lab, data: *const u8, len: us
     let frame = std::slice::from_raw_parts(data, len);
     if !lab.accepts(frame) { return 0; } // unrelated adapter control traffic
     match lab.stack.ingest(frame, true) {
-        Ok(_) => 1,
+        Ok(Ingress::New(id, _)) => if lab.stack.admit(id).is_ok() { 1 } else { -1 },
+        Ok(Ingress::Existing(_)) => 1,
         // A bounded queue can drop a frame; TCP will retransmit. No original
         // or duplicate datagram is emitted on resource pressure.
         Err(StackError::Backpressure | StackError::Capacity | StackError::Closed) => 0,
@@ -169,11 +170,11 @@ pub unsafe extern "C" fn theia_lab_poll(lab: *mut Lab, ms: i64) -> i32 {
 pub unsafe extern "C" fn theia_lab_output(lab: *mut Lab, out: *mut u8, cap: usize) -> i32 {
     let Some(lab) = lab.as_mut() else { return -1; };
     let Ok(result) = lab.stack.peek_output() else { return -1; };
-    let Some((ticket, frame)) = result else { return 0; };
+    let Some((meta, frame)) = result else { return 0; };
     if out.is_null() || cap < frame.len() { return -1; }
     std::ptr::copy_nonoverlapping(frame.as_ptr(), out, frame.len());
     let len = frame.len() as i32;
-    lab.output = Some(ticket);
+    lab.output = Some(meta.ticket);
     len
 }
 
