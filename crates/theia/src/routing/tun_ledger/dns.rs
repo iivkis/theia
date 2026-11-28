@@ -8,7 +8,6 @@ const HEADER: usize = 12;
 const MAX_MESSAGE: usize = 4096;
 const MAX_UDP: usize = 1232;
 
-
 /// One bounded DNS/TCP request at a time. The owner must acknowledge the
 /// final delivery/drain before accepting the next query on this stream.
 /// Pipelining is deliberately unsupported in this candidate; it is not
@@ -410,7 +409,10 @@ mod tcp_frame_tests {
         for byte in &frame[..frame.len() - 1] {
             assert_eq!(decoder.push(&[*byte]).unwrap(), None);
         }
-        assert_eq!(decoder.push(&frame[frame.len() - 1..]).unwrap(), Some(frame.clone()));
+        assert_eq!(
+            decoder.push(&frame[frame.len() - 1..]).unwrap(),
+            Some(frame.clone())
+        );
         decoder.delivered().unwrap();
         assert_eq!(decoder.push(&frame).unwrap(), Some(frame.clone()));
         assert!(decoder.push(&frame).is_err());

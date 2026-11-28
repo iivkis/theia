@@ -2329,9 +2329,11 @@ mod native {
         }
     }
 
-    use crate::routing::windows_carrier::{bind_udp, exclusive, verify_carrier_socket, WinsockLease};
     #[cfg(test)]
     use crate::routing::windows_carrier::{bind_carrier_udp, prepare_carrier_tcp};
+    use crate::routing::windows_carrier::{
+        bind_udp, exclusive, verify_carrier_socket, WinsockLease,
+    };
     fn loopback_udp(address: &str) -> io::Result<UdpSocket> {
         bind_udp(address.parse().map_err(|_| io::ErrorKind::InvalidInput)?)
     }
@@ -3902,8 +3904,8 @@ mod native {
 }
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use native::{
-    begin_scope_relay_lab, begin_udp_relay_lab,
-    run_tcp_relay_lab, RelayLab, ScopeRelayEvent, ScopeReplies, ScopeUdpPacket, UDP_LAB_DATAGRAMS,
+    begin_scope_relay_lab, begin_udp_relay_lab, run_tcp_relay_lab, RelayLab, ScopeRelayEvent,
+    ScopeReplies, ScopeUdpPacket, UDP_LAB_DATAGRAMS,
 };
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub use native::{loopback_acceptance, probe, scope_drop_acceptance};

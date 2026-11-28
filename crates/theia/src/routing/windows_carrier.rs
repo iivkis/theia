@@ -41,7 +41,9 @@ pub(crate) fn exclusive(socket: &impl std::os::windows::io::AsRawSocket) -> io::
     }
     Ok(())
 }
-pub(crate) fn verify_carrier_socket(socket: &impl std::os::windows::io::AsRawSocket) -> io::Result<()> {
+pub(crate) fn verify_carrier_socket(
+    socket: &impl std::os::windows::io::AsRawSocket,
+) -> io::Result<()> {
     use windows_sys::Win32::{
         Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT},
         Networking::WinSock::{
@@ -97,9 +99,7 @@ pub(crate) fn prepare_carrier_tcp(socket: &tokio::net::TcpSocket) -> io::Result<
     exclusive(socket)?;
     verify_carrier_socket(socket)
 }
-pub(crate) fn bind_carrier_udp(
-    address: std::net::SocketAddr,
-) -> io::Result<tokio::net::UdpSocket> {
+pub(crate) fn bind_carrier_udp(address: std::net::SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     // The socket must remain valid beyond this call. Hold one
     // process-lifetime WSAStartup reference (OS releases it at exit).
     static WINSOCK: std::sync::OnceLock<Result<WinsockLease, i32>> = std::sync::OnceLock::new();

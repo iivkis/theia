@@ -427,10 +427,21 @@ mod tests {
         let mut recovered = Lifecycle::recovering(owner);
         assert_eq!(recovered.state(), State::ReleasedRecovery);
         assert_eq!(recovered.connect(), Err(Error::Busy));
-        assert_eq!(recovered.disconnect(false), Err(Error::ConfirmationRequired));
+        assert_eq!(
+            recovered.disconnect(false),
+            Err(Error::ConfirmationRequired)
+        );
         recovered.disconnect(true).unwrap();
         assert_eq!(recovered.state(), State::Idle);
-        assert_eq!(recovered.owner.calls.iter().filter(|&&c| c == "release").count(), 1);
+        assert_eq!(
+            recovered
+                .owner
+                .calls
+                .iter()
+                .filter(|&&c| c == "release")
+                .count(),
+            1
+        );
     }
 
     #[test]

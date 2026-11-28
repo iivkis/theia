@@ -422,7 +422,8 @@ impl NativeTarget {
         key: FlowKey,
         incarnation: u64,
     ) -> Result<Self, ClientError> {
-        if incarnation == 0 || key.interface == 0
+        if incarnation == 0
+            || key.interface == 0
             || key.source.port() == 0
             || key.destination.port() == 0
             || key.source.is_ipv4() != key.destination.is_ipv4()
@@ -438,7 +439,11 @@ impl NativeTarget {
             routing::tun_ledger::Target::Literal(IpAddr::V6(ip)) => Address::V6(ip.octets()),
             routing::tun_ledger::Target::Unassigned => return Err(denied()),
         };
-        Ok(Self { key, incarnation, address })
+        Ok(Self {
+            key,
+            incarnation,
+            address,
+        })
     }
 }
 
@@ -498,7 +503,8 @@ impl NativeTcpPermit {
         {
             return Err(denied());
         }
-        self.flow.check_native(self.key, self.target.active.policy().digest(), self.action)?;
+        self.flow
+            .check_native(self.key, self.target.active.policy().digest(), self.action)?;
         self.flow.check_live(self.action)?;
         if payload {
             self.flow.check_delivery()?;
@@ -572,7 +578,10 @@ fn publish_tcp_permit(
     };
     permit.admit(key, incarnation)?;
     ready.send(permit).map_err(|_| denied())?;
-    Ok(NativeTcpLife { live, drained: false })
+    Ok(NativeTcpLife {
+        live,
+        drained: false,
+    })
 }
 
 // The TUN driver owns the bounded application stream/packet buffers. It
@@ -586,7 +595,11 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: T,
     ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
 ) -> Result<(), ClientError> {
-    let NativeTarget { key, incarnation, address } = target;
+    let NativeTarget {
+        key,
+        incarnation,
+        address,
+    } = target;
     if key.transport != Transport::Tcp || !runtime.native_tun || !carrier_socket::active() {
         return Err(denied());
     }
@@ -617,8 +630,14 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             };
             let flow = Arc::new(flow);
             let mut life = publish_tcp_permit(
-                ready, &runtime, &target, &flow, key, incarnation,
-                PacketAction::Modify, Some(tunnel.fallback_policy()),
+                ready,
+                &runtime,
+                &target,
+                &flow,
+                key,
+                incarnation,
+                PacketAction::Modify,
+                Some(tunnel.fallback_policy()),
             )?;
             let result = tokio::select! {
                 biased;
@@ -644,8 +663,14 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let (origin, _admission) = tcp(&runtime, &target).await?;
             let flow = Arc::new(flow);
             let mut life = publish_tcp_permit(
-                ready, &runtime, &target, &flow, key, incarnation,
-                PacketAction::Pass, None,
+                ready,
+                &runtime,
+                &target,
+                &flow,
+                key,
+                incarnation,
+                PacketAction::Pass,
+                None,
             )?;
             let mut local = GuardedIo::new(stream, &live)
                 .with_flow(&flow, PacketAction::Pass)
@@ -686,7 +711,10 @@ impl PreparedVirtualDns {
         self.runtime.native_tun
             && self.runtime.live()
             && self.active.live()
-            && self.runtime.snapshot().is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
+            && self
+                .runtime
+                .snapshot()
+                .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
             && self.active.document().anti_dpi.consent.direct_egress
             && self.pins.as_ref().is_none_or(dns::Pins::current)
     }
@@ -713,8 +741,13 @@ impl PreparedVirtualDns {
             // Allocation is durable before publication. Revocation after
             // that write never reclaims a possibly advertised alias.
             reply.filter(|_| self.live())
-        }).ok().flatten()?;
-        Some(NativeDnsReply { prepared: self, answer: reply })
+        })
+        .ok()
+        .flatten()?;
+        Some(NativeDnsReply {
+            prepared: self,
+            answer: reply,
+        })
     }
 }
 
@@ -731,8 +764,10 @@ struct NativeDnsReply {
 #[allow(dead_code)]
 impl NativeDnsReply {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
-        if key != self.prepared.key || incarnation != self.prepared.incarnation
-            || incarnation == 0 || !self.prepared.live()
+        if key != self.prepared.key
+            || incarnation != self.prepared.incarnation
+            || incarnation == 0
+            || !self.prepared.live()
         {
             return Err(denied());
         }
@@ -740,13 +775,16 @@ impl NativeDnsReply {
     }
 
     fn stage(
-        &self, key: FlowKey, incarnation: u64,
+        &self,
+        key: FlowKey,
+        incarnation: u64,
         stage: impl FnOnce(&[u8]) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         carrier_socket::with_captured_registrar(&self.prepared.registrar, || {
             self.check(key, incarnation)?;
             stage(&self.answer)
-        }).unwrap_or_else(|_| Err(denied()))
+        })
+        .unwrap_or_else(|_| Err(denied()))
     }
 
     /// The actor must retain one reply at a time for a TCP DNS flow, until
@@ -754,7 +792,10 @@ impl NativeDnsReply {
     /// UDP carries the entire reply. TCP may carry a slice of this exact
     /// framed response; sequence/window processing remains in the stack.
     fn deliver(
-        &self, key: FlowKey, incarnation: u64, frame: &[u8],
+        &self,
+        key: FlowKey,
+        incarnation: u64,
+        frame: &[u8],
         inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         carrier_socket::with_captured_registrar(&self.prepared.registrar, || {
@@ -763,11 +804,16 @@ impl NativeDnsReply {
             let payload = &frame[frame.len() - meta.payload_len..];
             let matches = match key.transport {
                 Transport::Udp => payload == self.answer.as_slice(),
-                Transport::Tcp => payload.is_empty() || self.answer.windows(payload.len()).any(|p| p == payload),
+                Transport::Tcp => {
+                    payload.is_empty() || self.answer.windows(payload.len()).any(|p| p == payload)
+                }
             };
-            if !matches { return Err(denied()); }
+            if !matches {
+                return Err(denied());
+            }
             inject(frame)
-        }).unwrap_or_else(|_| Err(denied()))
+        })
+        .unwrap_or_else(|_| Err(denied()))
     }
 }
 
@@ -784,13 +830,18 @@ async fn prepare_virtual_dns(
         dns::{self as wire, Verdict},
         Family,
     };
-    if !runtime.native_tun || !carrier_socket::active() || bytes.len() > 4098
-        || incarnation == 0 || key.interface == 0 || key.source.port() == 0
-        || key.destination.port() != 53 || key.destination.ip() != resolver
+    if !runtime.native_tun
+        || !carrier_socket::active()
+        || bytes.len() > 4098
+        || incarnation == 0
+        || key.interface == 0
+        || key.source.port() == 0
+        || key.destination.port() != 53
+        || key.destination.ip() != resolver
         || key.source.is_ipv4() != key.destination.is_ipv4()
-        || [key.source.ip(), key.destination.ip()].iter().any(|ip| {
-            matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
-        })
+        || [key.source.ip(), key.destination.ip()]
+            .iter()
+            .any(|ip| matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()))
     {
         return Err(denied());
     }
@@ -1037,10 +1088,16 @@ struct NativeDatagram {
 #[cfg(feature = "native-ingress-lab")]
 impl NativeDatagram {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
-        if key != self.key || incarnation != self.incarnation || incarnation == 0
-            || self.ack.is_closed() || !self.target.live(&self.runtime)
+        if key != self.key
+            || incarnation != self.incarnation
+            || incarnation == 0
+            || self.ack.is_closed()
+            || !self.target.live(&self.runtime)
             || self.flow.check_delivery().is_err()
-            || self.delivery.as_ref().is_some_and(|check| check.check().is_err())
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|check| check.check().is_err())
         {
             return Err(denied());
         }
@@ -1051,30 +1108,38 @@ impl NativeDatagram {
     // the real ring owner has serialized and sent the corresponding frame.
     #[allow(dead_code)]
     fn stage(
-        &self, key: FlowKey, incarnation: u64,
+        &self,
+        key: FlowKey,
+        incarnation: u64,
         stage: impl FnOnce(&[u8]) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         carrier_socket::with_captured_registrar(&self.registrar, || {
             self.check(key, incarnation)?;
             stage(&self.data)
-        }).unwrap_or_else(|_| Err(denied()))
+        })
+        .unwrap_or_else(|_| Err(denied()))
     }
 
     #[allow(dead_code)]
     fn deliver(
-        self, key: FlowKey, incarnation: u64, frame: &[u8],
+        self,
+        key: FlowKey,
+        incarnation: u64,
+        frame: &[u8],
         inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
     ) {
         let result = carrier_socket::with_captured_registrar(&self.registrar, || {
             self.check(key, incarnation)?;
             let meta = native_reply_meta(key, frame)?;
-            if meta.flow.transport != Transport::Udp || meta.payload_len != self.data.len()
+            if meta.flow.transport != Transport::Udp
+                || meta.payload_len != self.data.len()
                 || !frame.ends_with(&self.data)
             {
                 return Err(denied());
             }
             inject(frame)
-        }).unwrap_or_else(|_| Err(denied()));
+        })
+        .unwrap_or_else(|_| Err(denied()));
         let _ = self.ack.send(result);
     }
 }
@@ -1158,7 +1223,11 @@ async fn relay_tun_udp(
     queued: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<NativeDatagram>,
 ) -> Result<(), ClientError> {
-    let NativeTarget { key, incarnation, address } = target;
+    let NativeTarget {
+        key,
+        incarnation,
+        address,
+    } = target;
     if key.transport != Transport::Udp
         || !runtime.native_tun
         || !carrier_socket::active()
