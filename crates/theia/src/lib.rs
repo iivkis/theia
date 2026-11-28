@@ -141,6 +141,9 @@ pub enum Command {
         confirm: Option<[u8; 32]>,
         enroll: bool,
     },
+    AntiDpiTunRecover {
+        confirm: Option<[u8; 32]>,
+    },
     AntiDpiConnect {
         config: String,
         confirm: Option<[u8; 32]>,
@@ -317,6 +320,7 @@ pub enum CliError {
     #[cfg(target_os = "windows")]
     SystemProxy(windows_system_proxy::ProxyError),
     Tui(&'static str),
+    TunRecovery,
 }
 
 impl CliError {
@@ -348,6 +352,7 @@ impl fmt::Display for CliError {
             #[cfg(target_os = "windows")]
             Self::SystemProxy(error) => write!(f, "Windows system proxy: {error}"),
             Self::Tui(message) => write!(f, "TUI failed: {message}"),
+            Self::TunRecovery => write!(f, "TUN recovery refused or uncertain; inspect recovery status; no unconditional reset performed"),
             Self::NotImplemented(feature) => write!(
                 f,
                 "{feature} is not implemented; no network or system proxy was started"
@@ -465,6 +470,10 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         ["client", "--help" | "-h"] => Ok(Command::Help(Some("client"))),
         ["config", "--help" | "-h"] => Ok(Command::Help(Some("config"))),
         ["anti-dpi", "--help" | "-h"] => Ok(Command::Help(Some("anti-dpi"))),
+        ["anti-dpi", "tun-recover"] => Ok(Command::AntiDpiTunRecover { confirm: None }),
+        ["anti-dpi", "tun-recover", "--confirm", digest] => Ok(Command::AntiDpiTunRecover {
+            confirm: Some(parse_restart_digest(digest).ok_or(CliError::InvalidArguments)?),
+        }),
         ["anti-dpi", "status", "--config", path] => Ok(Command::AntiDpiStatus {
             config: config_path(path)?,
         }),
@@ -813,6 +822,7 @@ Usage:\n\
   theia config validate --config <path>\n\
   theia anti-dpi validate --config <path>   # standalone config, offline\n\
   theia anti-dpi preflight --config <path>  # standalone policy/DAT, offline\n\
+  theia anti-dpi tun-recover [--confirm HEX]  # elevated offline recovery\n\
   theia anti-dpi tui [--config PATH]\n\
   theia anti-dpi status --config PATH\n\
   theia anti-dpi live-apply --config PATH --instance HEX --revision N --policy HEX --confirm HEX\n\
@@ -843,7 +853,7 @@ pub fn help(topic: Option<&str>) -> Result<&'static str, CliError> {
         Some("client") => {
             Ok("Usage: theia client run --config <path> [--system-proxy --confirm]\ntheia client status\ntheia client lifecycle\ntheia client disconnect --expected-revision N --sha256 HEX --instance HEX --confirm\ntheia client reload --check --expected-revision N --sha256 HEX\ntheia client reload --apply --expected-revision N --sha256 HEX --confirm\ntheia client windivert --check --directory DIR --dll-sha256 HEX --sys-sha256 HEX [--install-lab --confirm]\ntheia client windivert --loopback-lab --directory DIR --dll-sha256 HEX --sys-sha256 HEX --confirm\ntheia client windivert --scope-drop-lab --directory DIR --dll-sha256 HEX --sys-sha256 HEX --interface-index N --seconds 1..30 --confirm-block (isolated local console only; drops all outbound IP on interface)\ntheia client windivert --redirect-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --targets IP:PORT[,IP:PORT] --seconds 5..120 --confirm-isolated\ntheia client windivert --tcp-relay-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --target IP:PORT --confirm\ntheia client windivert --udp-relay-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --target IP:PORT [--flows 1..8] --confirm\ntheia client windivert --interface-redirect-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --capture-interface N --carrier-interface N --seconds 5..120 --confirm-isolated-two-interface\ntheia client linux --host-redirect-lab --config PATH --port N --confirm-disposable-local-console\ntheia client linux --host-guard-rearm --confirm-disposable-host\ntheia client linux --host-guard-recover --confirm-disposable-local-console\ntheia client proxy --status\ntheia client proxy --recover --confirm\nWindows only: explicitly opt in to user WinINet HTTP(S) proxy after binding local HTTP/SOCKS5 listeners. Saved ingress_mode=system_proxy alone never starts a connection. Snapshot+durable journal, conditional restore on Ctrl+C/normal stop, explicit CAS recovery after crash. Never overwrites foreign proxy changes. CLI flags and TUI import alone never apply OS changes.")
         }
-        Some("anti-dpi") => Ok("Usage: theia anti-dpi validate --config <path> | theia anti-dpi preflight --config <path> | theia anti-dpi catalog [--overlay <path>] | theia anti-dpi diagnose --config PATH [--overlay PATH] --domains HOST[,HOST] [--confirm HEX] [--anonymous]\nCommands: tui [--config PATH]; status --config PATH; live-apply/disconnect require exact --instance HEX --revision N --policy HEX (live-apply also --confirm HEX); enroll/apply/connect --config PATH [--confirm HEX]. Enroll/Apply are offline; Connect requires an applied policy and explicit consent. Windows development Pass/Modify/Drop; experimental standalone Modify requires explicit consent. Validation, catalogue and unconfirmed diagnostic preview are offline. Use all to select the entire enabled catalogue within limits. Confirm the exact preview digest to run bounded Windows diagnostics without altering OS proxy settings. Use diagnose-owned instead of diagnose to use the current owner via IPC; uses the owner's fixed overlay and binds confirmation to its instance/revision. No VPS; experimental standalone strategies do not constitute independent acceptance."),
+        Some("anti-dpi") => Ok("Usage: theia anti-dpi validate --config <path> | theia anti-dpi preflight --config <path> | theia anti-dpi catalog [--overlay <path>] | theia anti-dpi diagnose --config PATH [--overlay PATH] --domains HOST[,HOST] [--confirm HEX] [--anonymous]\nCommands: tui [--config PATH]; tun-recover [--confirm HEX] (elevated offline recovery; explicit scope release); status --config PATH; live-apply/disconnect require exact --instance HEX --revision N --policy HEX (live-apply also --confirm HEX); enroll/apply/connect --config PATH [--confirm HEX]. Enroll/Apply are offline; Connect requires an applied policy and explicit consent. Windows development Pass/Modify/Drop; experimental standalone Modify requires explicit consent. Validation, catalogue and unconfirmed diagnostic preview are offline. Use all to select the entire enabled catalogue within limits. Confirm the exact preview digest to run bounded Windows diagnostics without altering OS proxy settings. Use diagnose-owned instead of diagnose to use the current owner via IPC; uses the owner's fixed overlay and binds confirmation to its instance/revision. No VPS; experimental standalone strategies do not constitute independent acceptance."),
         Some("trust") => Ok(descriptor_cli::HELP),
         Some("reference") => Ok(reference_cli::HELP),
         Some("reality") => Ok(reality_cli::HELP),

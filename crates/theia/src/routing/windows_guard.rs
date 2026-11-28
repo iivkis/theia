@@ -5,6 +5,7 @@
 //! control-plane, live permits and capture before opening admission.
 
 pub mod journal;
+pub mod recovery;
 mod permit;
 pub mod registrar;
 
@@ -234,7 +235,7 @@ impl Security {
 }
 impl Drop for Security {
     fn drop(&mut self) {
-        unsafe { LocalFree(self.0); }
+        if !self.0.is_null() { unsafe { LocalFree(self.0); } }
     }
 }
 

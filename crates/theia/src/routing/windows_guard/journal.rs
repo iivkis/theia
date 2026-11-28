@@ -17,7 +17,7 @@ use windows_sys::{
             PSID, SECURITY_ATTRIBUTES,
         },
         System::{
-            Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegQueryValueExW,
+            Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW, RegQueryValueExW,
                 RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_BINARY,
                 REG_OPTION_NON_VOLATILE},
             Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
@@ -108,6 +108,20 @@ impl Registry {
         let key = Self(handle);
         key.verify()?;
         Ok(key)
+    }
+
+    // Recovery preview never creates a durable key.
+    fn open_existing() -> io::Result<Option<Self>> {
+        let mut handle = ptr::null_mut();
+        let result = unsafe {
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(REGISTRY_KEY).as_ptr(), 0,
+                KEY_ALL_ACCESS | KEY_WOW64_64KEY, &mut handle)
+        };
+        if result == ERROR_FILE_NOT_FOUND { return Ok(None); }
+        check(result)?;
+        let key = Self(handle);
+        key.verify()?;
+        Ok(Some(key))
     }
 
     fn verify(&self) -> io::Result<()> {
@@ -212,7 +226,7 @@ impl Record {
     }
 }
 
-fn encode(record: &Record) -> io::Result<Vec<u8>> {
+pub(super) fn encode(record: &Record) -> io::Result<Vec<u8>> {
     record.validate()?;
     let encoded = toml::to_string(record).map_err(|_| denied())?.into_bytes();
     if encoded.is_empty() || encoded.len() > MAX_RECORD {
@@ -244,6 +258,12 @@ impl MachineJournal {
         let lock = Lock::acquire()?;
         let key = Registry::open()?;
         Ok(Self { key, _lock: lock, _thread: PhantomData })
+    }
+
+    pub(super) fn acquire_existing() -> io::Result<Option<Self>> {
+        let lock = Lock::acquire()?;
+        let Some(key) = Registry::open_existing()? else { return Ok(None); };
+        Ok(Some(Self { key, _lock: lock, _thread: PhantomData }))
     }
 
     pub fn read(&self) -> io::Result<Option<Record>> {

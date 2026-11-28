@@ -75,6 +75,13 @@ async fn run() {
                 }
             }).map_err(CliError::Config)
         }
+        Ok(Command::AntiDpiTunRecover { confirm }) => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            { theia::routing::windows_guard::recovery::review_or_release(confirm)
+                .map_err(|_| CliError::TunRecovery) }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            { let _ = confirm; Err(CliError::NotImplemented("Windows TUN offline recovery")) }
+        }
         Ok(Command::AntiDpiConnect { config, confirm }) => {
             use theia::anti_dpi::authority::Candidate;
             match Candidate::read(Path::new(&config)) {
