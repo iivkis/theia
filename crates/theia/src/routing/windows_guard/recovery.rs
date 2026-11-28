@@ -1,54 +1,87 @@
 //! Elevated offline recovery of an interrupted machine transaction.
 //! No configuration file, internet, driver download or UI dependency.
-//! Do not reconstruct missing identity or remove foreign WFP objects.
+//! Retain the Guard until both the exact interface and PnP device vanish.
 use super::{
     denied,
-    journal::{encode, MachineJournal, Phase, Record},
+    journal::{encode, CaptureIdentity, MachineJournal, Phase, Record},
     observe, release, Observation,
 };
+use crate::routing::wintun::{capture::OwnedCapture, device};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Review {
     Ready { guard: Observation, phase: Phase },
-    CapturePresent,
+    CapturePresent { capture: Option<CaptureIdentity> },
     Conflict,
 }
-fn classify(guard: Observation, capture_present: bool, phase: Phase) -> Review {
-    if guard == Observation::Conflict {
+fn classify(
+    guard: Observation,
+    capture: Option<CaptureIdentity>,
+    device_present: bool,
+    phase: Phase,
+) -> Review {
+    if guard == Observation::Conflict || (capture.is_some() && !device_present) {
         Review::Conflict
-    } else if capture_present {
-        Review::CapturePresent
+    } else if device_present {
+        if guard == Observation::Exact && phase == Phase::Pending {
+            Review::CapturePresent { capture }
+        } else {
+            // Never mutate capture with absent/untrusted protection or
+            // after the durable release marker has been written.
+            Review::Conflict
+        }
     } else {
         Review::Ready { guard, phase }
     }
 }
 
 fn snapshot(record: &Record) -> io::Result<Review> {
-    Ok(classify(
-        observe(record.guard())?,
-        record.observed_capture()?.is_some(),
-        record.phase(),
-    ))
+    let guard = observe(record.guard())?;
+    let capture = record.live_capture()?;
+    let guid = record.adapter_guid();
+    let present = device::present(&guid)?;
+    let review = classify(guard, capture, present, record.phase());
+    if matches!(review, Review::CapturePresent { .. }) {
+        device::verify_owned(&guid)?;
+    }
+    if observe(record.guard())? != guard
+        || record.live_capture()? != capture
+        || device::present(&guid)? != present
+    {
+        return Err(denied());
+    }
+    Ok(review)
 }
 
 fn confirmation(record: &Record, review: Review) -> io::Result<[u8; 32]> {
-    let Review::Ready { guard, phase } = review else {
-        return Err(denied());
-    };
     let mut hash = Sha256::new();
-    hash.update(b"theia/f20/machine-recovery/release/v1\0");
+    hash.update(b"theia/f20/machine-recovery/cleanup-and-release/v1\0");
     hash.update(encode(record)?);
-    hash.update([match guard {
-        Observation::Absent => 0,
-        Observation::Exact => 1,
-        Observation::Conflict => return Err(denied()),
-    }]);
-    hash.update([match phase {
-        Phase::Pending => 0,
-        Phase::ReleaseAuthorized => 1,
-    }]);
+    match review {
+        Review::Ready { guard, phase } => {
+            hash.update([0, match guard {
+                Observation::Absent => 0,
+                Observation::Exact => 1,
+                Observation::Conflict => return Err(denied()),
+            }, match phase {
+                Phase::Pending => 0,
+                Phase::ReleaseAuthorized => 1,
+            }]);
+        }
+        Review::CapturePresent { capture } => {
+            hash.update([1, u8::from(capture.is_some())]);
+            if let Some(identity) = capture {
+                hash.update(identity.luid.to_be_bytes());
+                hash.update(identity.index.to_be_bytes());
+            }
+        }
+        Review::Conflict => return Err(denied()),
+    }
     Ok(hash.finalize().into())
 }
 
@@ -61,10 +94,54 @@ fn hex(bytes: [u8; 32]) -> String {
     output
 }
 
-/// Preview binds exact protected intent and observed state. Explicit release
-/// is possible only with positive capture absence and exact/absent Guard.
-/// A remaining adapter, foreign reference, unreadable BFE or ACL mismatch
-/// is a recovery conflict, not permission to reset system networking.
+fn cleanup_capture(
+    journal: &MachineJournal,
+    record: &Record,
+    capture: Option<CaptureIdentity>,
+) -> io::Result<()> {
+    let guard = || {
+        matches!(journal.read(), Ok(Some(ref current)) if current == record)
+            && matches!(observe(record.guard()), Ok(Observation::Exact))
+    };
+    let guid = record.adapter_guid();
+    if !guard() || record.live_capture()? != capture {
+        return Err(denied());
+    }
+    device::verify_owned(&guid)?;
+    if let Some(identity) = capture {
+        let owned = OwnedCapture::for_recovery(guid, identity.luid, identity.index)?;
+        owned.cleanup(guard)?;
+    }
+    if !guard() {
+        return Err(denied());
+    }
+    // A vanished interface is safe only when the exact PnP device has
+    // also vanished. If it remains, remove that device (not its driver).
+    if device::present(&guid)? {
+        let current = record.live_capture()?;
+        if current.is_some() && current != capture {
+            return Err(denied());
+        }
+        device::remove_owned(&guid, guard)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !guard() {
+            return Err(denied());
+        }
+        if record.capture_absent()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Preview binds exact protected intent and observed state. Explicit
+/// confirmation authorizes cleanup of that journal-owned capture and
+/// release only after positive absence. Unknown objects are never reset.
 pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
     let _mode = crate::windows_mode::ModeLease::machine()?;
     let Some(journal) = MachineJournal::acquire_existing()? else {
@@ -82,20 +159,14 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         };
     };
     let review = snapshot(&record)?;
-    match review {
-        Review::Conflict => return Err(denied()),
-        Review::CapturePresent => {
-            return if confirm.is_none() {
-                Ok("Recovery required: the recorded adapter still exists. Guard retained; adapter cleanup must finish before release.".to_owned())
-            } else {
-                Err(denied())
-            }
-        }
-        Review::Ready { .. } => {}
-    }
     let digest = confirmation(&record, review)?;
     let Some(confirm) = confirm else {
-        return Ok(format!("Recorded adapter absent. Guard: {:?}. Recovery preview only. Explicit release removes only exact owned WFP objects; subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", match review { Review::Ready { guard, .. } => guard, _ => return Err(denied()) }, hex(digest)));
+        let message = match review {
+            Review::Ready { .. } => "Recorded interface and PnP device absent. Explicit release removes only exact owned WFP objects.",
+            Review::CapturePresent { .. } => "Recorded Wintun device present. Explicit recovery cleans only exact owned capture settings and device under the Guard before releasing protection.",
+            Review::Conflict => return Err(denied()),
+        };
+        return Ok(format!("{message} Subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", hex(digest)));
     };
     if confirm != digest
         || journal.read()?.as_ref() != Some(&record)
@@ -103,12 +174,17 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
     {
         return Err(denied());
     }
+    if let Review::CapturePresent { capture } = review {
+        cleanup_capture(&journal, &record, capture)?;
+    }
+    if !record.capture_absent()? || journal.read()?.as_ref() != Some(&record) {
+        return Err(denied());
+    }
     let authorized = match record.phase() {
         Phase::Pending => journal.authorize_release(&record)?,
         Phase::ReleaseAuthorized => record,
     };
-    // Persist release intent before deletion, re-observe capture and WFP.
-    if journal.read()?.as_ref() != Some(&authorized) || authorized.observed_capture()?.is_some() {
+    if journal.read()?.as_ref() != Some(&authorized) || !authorized.capture_absent()? {
         return Err(denied());
     }
     release(authorized.guard())?;
@@ -120,23 +196,39 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn release_requires_absent_capture_and_no_conflict() {
+    fn release_requires_both_views_absent_and_no_conflict() {
+        let identity = Some(CaptureIdentity { luid: 7, index: 8 });
         for phase in [Phase::Pending, Phase::ReleaseAuthorized] {
-            for guard in [Observation::Absent, Observation::Exact] {
-                assert_eq!(
-                    classify(guard, false, phase),
-                    Review::Ready { guard, phase }
-                );
-                assert_eq!(classify(guard, true, phase), Review::CapturePresent);
+            for guard in [Observation::Absent, Observation::Exact, Observation::Conflict] {
+                for capture in [None, identity] {
+                    for pnp in [false, true] {
+                        let expected = if guard == Observation::Conflict || (capture.is_some() && !pnp) {
+                            Review::Conflict
+                        } else if pnp {
+                            if phase == Phase::Pending && guard == Observation::Exact {
+                                Review::CapturePresent { capture }
+                            } else {
+                                Review::Conflict
+                            }
+                        } else {
+                            Review::Ready { guard, phase }
+                        };
+                        assert_eq!(classify(guard, capture, pnp, phase), expected);
+                    }
+                }
             }
-            assert_eq!(
-                classify(Observation::Conflict, false, phase),
-                Review::Conflict
-            );
-            assert_eq!(
-                classify(Observation::Conflict, true, phase),
-                Review::Conflict
-            );
         }
+    }
+
+    #[test]
+    fn phantom_device_is_not_release_ready() {
+        assert_eq!(
+            classify(Observation::Exact, None, true, Phase::Pending),
+            Review::CapturePresent { capture: None }
+        );
+        assert_eq!(
+            classify(Observation::Absent, None, true, Phase::Pending),
+            Review::Conflict
+        );
     }
 }
