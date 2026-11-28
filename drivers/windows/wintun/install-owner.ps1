@@ -1,11 +1,16 @@
-# Explicit elevated offline installation of the standalone F-20 machine owner.
+# Explicit elevated installation of the standalone F-20 machine owner.
 # Requires Windows PowerShell 5.1 x64. No capture, WFP, route or DNS changes.
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
     [Parameter(Mandatory=$true)][string]$TheiaExe,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$TheiaSha256,
-    [Parameter(Mandatory=$true)][string]$WintunArchive,
-    [Parameter(Mandatory=$true)][string]$Config,
+    [string]$WintunArchive,
+    [switch]$DownloadWintun,
+    [string]$Config,
+    [byte[]]$ConfigBytes,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ConfigSha256,
+    [byte[]]$GeoSiteBytes,
+    [byte[]]$GeoIpBytes,
     [string]$GeoSiteDat,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$GeoSiteSha256,
     [string]$GeoIpDat,
@@ -43,32 +48,94 @@ function New-ProtectedAcl([bool]$Directory) {
 }
 function Write-Protected([string]$Path, [byte[]]$Bytes) {
     # Root is new and inaccessible to unprivileged writers. Never overwrite.
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, (New-ProtectedAcl $false))
     try { $stream.Write($Bytes, 0, $Bytes.Length); $stream.Flush($true) }
     finally { $stream.Dispose() }
-    [IO.File]::SetAccessControl($Path, (New-ProtectedAcl $false))
+}
+function Assert-BytesHash([byte[]]$Bytes, [string]$Expected) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($actual -ine $Expected) { throw 'Input SHA256 mismatch.' }
+}
+function Read-Bounded([string]$Path, [int]$Limit) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($stream.Length -le 0 -or $stream.Length -gt $Limit) { throw 'Input exceeds installation limit.' }
+        $bytes = [byte[]]::new([int]$stream.Length)
+        $offset = 0
+        while ($offset -lt $bytes.Length) {
+            $count = $stream.Read($bytes, $offset, $bytes.Length-$offset)
+            if ($count -le 0) { throw 'Input changed during read.' }
+            $offset += $count
+        }
+        if ($stream.ReadByte() -ne -1) { throw 'Input grew during read.' }
+        return ,$bytes
+    } finally { $stream.Dispose() }
+}
+function Fetch-PinnedWintun {
+    # Fixed endpoint, no redirects, credentials, proxy fallback or version discovery.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $request = [Net.HttpWebRequest]::Create('https://www.wintun.net/builds/wintun-0.14.1.zip')
+    $request.AllowAutoRedirect = $false
+    $request.Proxy = $null
+    $request.UseDefaultCredentials = $false
+    $request.Timeout = 20000
+    $request.ReadWriteTimeout = 10000
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $response = $null
+    $stream = $null
+    $memory = [IO.MemoryStream]::new()
+    try {
+        $response = $request.GetResponse()
+        if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt 32MB) { throw 'Unexpected Wintun response.' }
+        $stream = $response.GetResponseStream()
+        $buffer = [byte[]]::new(65536)
+        while ($true) {
+            if ($clock.Elapsed.TotalSeconds -gt 60) { throw 'Wintun download timed out.' }
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            if ($count -eq 0) { break }
+            if ($memory.Length + $count -gt 32MB) { throw 'Wintun download exceeds limit.' }
+            $memory.Write($buffer, 0, $count)
+        }
+        if ($memory.Length -le 0 -or ($response.ContentLength -ge 0 -and $memory.Length -ne $response.ContentLength)) { throw 'Incomplete Wintun download.' }
+        return ,$memory.ToArray()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $response) { $response.Dispose() }
+        $memory.Dispose()
+        $request.Abort()
+    }
 }
 $exe = Resolve-Leaf $TheiaExe
-$archive = Resolve-Leaf $WintunArchive
-$configPath = Resolve-Leaf $Config
+if ($DownloadWintun -eq (![string]::IsNullOrWhiteSpace($WintunArchive))) { throw 'Choose the pinned download or an offline archive, not both.' }
+if ($PSBoundParameters.ContainsKey('ConfigBytes')) {
+    if (![string]::IsNullOrWhiteSpace($Config) -or [string]::IsNullOrWhiteSpace($ConfigSha256)) { throw 'Ambiguous policy input.' }
+    Assert-BytesHash $ConfigBytes $ConfigSha256
+} else {
+    $ConfigBytes = Read-Bounded (Resolve-Leaf $Config) 1MB
+}
+if ($null -eq $ConfigBytes -or $ConfigBytes.Length -le 0 -or $ConfigBytes.Length -gt 1MB) { throw 'Invalid policy size.' }
+$hasGeoBytes = $PSBoundParameters.ContainsKey('GeoSiteBytes') -or $PSBoundParameters.ContainsKey('GeoIpBytes')
 $geoCount = @(@($GeoSiteDat,$GeoSiteSha256,$GeoIpDat,$GeoIpSha256) | Where-Object { ![string]::IsNullOrWhiteSpace($_) }).Count
-if ($geoCount -ne 0 -and $geoCount -ne 4) { throw 'Supply both GeoData files and both SHA256 digests, or none.' }
-if ($geoCount -eq 4) {
-    $GeoSiteDat = Resolve-Leaf $GeoSiteDat
-    $GeoIpDat = Resolve-Leaf $GeoIpDat
-    foreach ($dataFile in @($GeoSiteDat,$GeoIpDat)) {
-        $size = (Get-Item -LiteralPath $dataFile).Length
-        if ($size -le 0 -or $size -gt 32MB) { throw 'Invalid GeoData size.' }
+if ($hasGeoBytes) {
+    if ($null -eq $GeoSiteBytes -or $null -eq $GeoIpBytes -or $geoCount -ne 2 -or
+        ![string]::IsNullOrWhiteSpace($GeoSiteDat) -or ![string]::IsNullOrWhiteSpace($GeoIpDat)) { throw 'Ambiguous GeoData input.' }
+} elseif ($geoCount -eq 4) {
+    $GeoSiteBytes = Read-Bounded (Resolve-Leaf $GeoSiteDat) 32MB
+    $GeoIpBytes = Read-Bounded (Resolve-Leaf $GeoIpDat) 32MB
+    $hasGeoBytes = $true
+} elseif ($geoCount -ne 0) { throw 'Supply both GeoData files and digests, or none.' }
+if ($hasGeoBytes) {
+    foreach ($data in @($GeoSiteBytes.Length,$GeoIpBytes.Length)) {
+        if ($data -le 0 -or $data -gt 32MB) { throw 'Invalid GeoData size.' }
     }
-    Assert-Hash $GeoSiteDat $GeoSiteSha256
-    Assert-Hash $GeoIpDat $GeoIpSha256
+    Assert-BytesHash $GeoSiteBytes $GeoSiteSha256
+    Assert-BytesHash $GeoIpBytes $GeoIpSha256
 }
 $official = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
-Assert-Hash $exe $TheiaSha256
-Assert-Hash $archive $official
-if ((Get-Item -LiteralPath $exe).Length -gt 128MB -or
-    (Get-Item -LiteralPath $archive).Length -gt 32MB -or
-    (Get-Item -LiteralPath $configPath).Length -gt 1MB) { throw 'Input exceeds installation limit.' }
+$exeBytes = Read-Bounded $exe 128MB
+Assert-BytesHash $exeBytes $TheiaSha256
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
 if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) {
     throw 'Existing installation: refuse overwrite or service replacement. Recover/maintain existing owner first.'
@@ -78,27 +145,33 @@ if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journ
     throw 'Pending machine recovery. No installation changes made.'
 }
 if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
+$archiveBytes = if ($DownloadWintun) { Fetch-PinnedWintun } else { Read-Bounded (Resolve-Leaf $WintunArchive) 32MB }
+Assert-BytesHash $archiveBytes $official
+# Recheck after the network wait. An unknown existing root is never reused.
+if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) { throw 'Installation appeared during preparation.' }
+if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
 [void][IO.Directory]::CreateDirectory($root, (New-ProtectedAcl $true))
 try {
     $image = Join-Path $root 'theia.exe'
     $dll = Join-Path $root 'wintun.dll'
     $policy = Join-Path $root 'anti-dpi.toml'
-    Write-Protected $image ([IO.File]::ReadAllBytes($exe))
+    Write-Protected $image $exeBytes
     Assert-Hash $image $TheiaSha256
-    Write-Protected $policy ([IO.File]::ReadAllBytes($configPath))
-    if ($geoCount -eq 4) {
+    Write-Protected $policy $ConfigBytes
+    if ($ConfigSha256) { Assert-Hash $policy $ConfigSha256 }
+    if ($hasGeoBytes) {
         $geoRoot = Join-Path $root 'geodata'
         [void][IO.Directory]::CreateDirectory($geoRoot, (New-ProtectedAcl $true))
         $site = Join-Path $geoRoot ($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat')
         $ip = Join-Path $geoRoot ($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat')
-        Write-Protected $site ([IO.File]::ReadAllBytes($GeoSiteDat))
+        Write-Protected $site $GeoSiteBytes
         Assert-Hash $site $GeoSiteSha256
-        Write-Protected $ip ([IO.File]::ReadAllBytes($GeoIpDat))
+        Write-Protected $ip $GeoIpBytes
         Assert-Hash $ip $GeoIpSha256
     }
     # Work from the copied, rehashed archive in the protected installation.
     $zip = Join-Path $root 'wintun.zip'
-    Write-Protected $zip ([IO.File]::ReadAllBytes($archive))
+    Write-Protected $zip $archiveBytes
     Assert-Hash $zip $official
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $reader = [IO.Compression.ZipFile]::OpenRead($zip)
