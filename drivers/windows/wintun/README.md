@@ -47,3 +47,18 @@ Only the two fixed documentation-prefix endpoints are recognized. Failure
 is terminal; no fallback to another path. Still missing: arbitrary targets,
 multiple TCP flows per target, sustained zero-window, loss/reorder,
 fragmentation/PTB, ring pressure recovery, and independent physical capture.
+
+The stack candidate now exposes a reusable `FlowStack` Rust API in the same
+isolated crate; the Wintun echo harness uses it rather than a fixed single
+TCP socket. It reserves a slot by original transport tuple, uses a monotonic
+flow incarnation, preserves UDP boundaries and TCP half-close, and retains
+a stable output ticket until Wintun allocation+send succeeds. Candidate cap
+128 slots, 32 RX/TX packets per slot, MTU 1500; no silent eviction. Per-flow
+userspace interfaces preserve destination identity even for arbitrary
+unicast targets, but do not modify any OS interface or open carrier sockets.
+The native harness remains fixed to documentation-prefix addresses. The
+Rust tests exercise multiple TCP streams to one destination over IPv4 and
+IPv6 with a peer stack, zero-length UDP and output backpressure. These tests
+are not independent native acceptance; no production dependency was added.
+Fragment/PTB, TCP loss/reorder/zero-window measurement, memory sizing, runtime
+actor integration and physical Windows acceptance remain open.

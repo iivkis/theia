@@ -257,7 +257,8 @@ struct StackDll {
     using Input = int (__cdecl*)(void*, const uint8_t*, size_t);
     using Poll = int (__cdecl*)(void*, int64_t);
     using Output = int (__cdecl*)(void*, uint8_t*, size_t);
-    New create; Free destroy; Input input; Poll poll; Output output;
+    using Commit = int (__cdecl*)(void*);
+    New create; Free destroy; Input input; Poll poll; Output output; Commit commit;
     template<class T> T symbol(const char* name) {
         auto p = reinterpret_cast<T>(GetProcAddress(dll, name));
         require(p != nullptr, "missing stack fixture ABI");
@@ -272,6 +273,7 @@ struct StackDll {
             input = symbol<Input>("theia_lab_input");
             poll = symbol<Poll>("theia_lab_poll");
             output = symbol<Output>("theia_lab_output");
+            commit = symbol<Commit>("theia_lab_output_commit");
         } catch (...) { FreeLibrary(dll); throw; }
     }
     ~StackDll() { FreeLibrary(dll); }
@@ -313,9 +315,16 @@ static void pump(Session& session, StackInstance& stack, ULONGLONG start) {
         require(n >= 0 && static_cast<size_t>(n) <= copy.size(), "stack TX failure");
         if (!n) break;
         BYTE* p = d.allocate(session.handle, static_cast<DWORD>(n));
-        require(p != nullptr, "stack send ring full (fixture fails, never retries unknown send)");
+        if (!p) {
+            // ERROR_BUFFER_OVERFLOW means no buffer was allocated and no
+            // packet was emitted. Keep the same ticket, yield to the next
+            // bounded pump tick. All other failures are terminal.
+            require(GetLastError() == ERROR_BUFFER_OVERFLOW, "stack TX allocation failed");
+            break;
+        }
         std::copy_n(copy.data(), n, p);
         d.send(session.handle, p);
+        require(stack.api.commit(stack.handle) == 1, "stack output ticket commit");
     }
 }
 static void stack_roundtrip(Adapter& adapter, Session& session, StackDll& api, int family,

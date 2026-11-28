@@ -1,19 +1,18 @@
 //! Gate B candidate only. Fixed documentation-prefix endpoints, no carrier,
 //! routes, DNS, policy or product activation. Single-threaded C ABI harness.
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
-    socket::{tcp, udp},
     time::Instant,
-    wire::{HardwareAddress, IpAddress, IpCidr},
 };
 use std::collections::VecDeque;
+
+pub mod flow_stack;
+use flow_stack::{Error as StackError, FlowStack, OutputTicket, Read};
 
 const MTU: usize = 1500;
 const QUEUE: usize = 32;
 const TCP_BYTES: usize = 16 * 1024;
 const UDP_BYTES: usize = 8 * MTU;
-const PORT: u16 = 49002;
 
 #[derive(Default)]
 struct Link {
@@ -81,54 +80,28 @@ impl Device for Link {
 }
 
 pub struct Lab {
-    link: Link,
-    iface: Interface,
-    sockets: SocketSet<'static>,
-    tcp: SocketHandle,
-    udp: SocketHandle,
+    stack: FlowStack,
     family: u32,
-    last_ms: i64,
-    saw_tcp_data: bool,
+    output: Option<OutputTicket>,
 }
 impl Lab {
     fn new(family: u32, seed: u64) -> Option<Self> {
-        let (addr, prefix) = match family {
-            4 => (IpAddress::v4(192, 0, 2, 2), 30),
-            6 => (IpAddress::v6(0x2001, 0xdb8, 0x7468, 0x6569, 0, 0, 0, 2), 126),
+        let (v4, v6) = match family {
+            4 => (Some("192.0.2.1".parse().ok()?), None),
+            6 => (None, Some("2001:db8:7468:6569::1".parse().ok()?)),
             _ => return None,
         };
-        let mut link = Link::default();
-        let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = seed;
-        let mut iface = Interface::new(config, &mut link, Instant::from_millis(0));
-        iface.update_ip_addrs(|ips| ips.push(IpCidr::new(addr, prefix)).unwrap());
-        let mut sockets = SocketSet::new(Vec::new());
-        let mut stream = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
-            tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
-        );
-        stream.listen(PORT).ok()?;
-        let tcp = sockets.add(stream);
-        let mut datagrams = udp::Socket::new(
-            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_BYTES]),
-            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_BYTES]),
-        );
-        datagrams.bind(PORT).ok()?;
-        let udp = sockets.add(datagrams);
-        Some(Self { link, iface, sockets, tcp, udp, family, last_ms: 0, saw_tcp_data: false })
+        Some(Self { stack: FlowStack::new(v4, v6, seed).ok()?, family, output: None })
     }
 
     fn accepts(&self, frame: &[u8]) -> bool {
-        // No real targets or unspecified/other host addresses. This fixture
-        // intentionally accepts only base headers; fragmentation is not proved.
+        // Native echo harness remains restricted to documentation prefixes.
+        // The underlying FlowStack is not restricted to the echo endpoint.
         match self.family {
             4 => frame.len() >= 20 && frame[0] == 0x45
-                && usize::from(u16::from_be_bytes([frame[2], frame[3]])) == frame.len()
-                && (u16::from_be_bytes([frame[6], frame[7]]) & 0x3fff) == 0
                 && frame[12..20] == [192, 0, 2, 1, 192, 0, 2, 2]
                 && matches!(frame[9], 6 | 17),
             6 => frame.len() >= 40 && frame[0] >> 4 == 6
-                && usize::from(u16::from_be_bytes([frame[4], frame[5]])) + 40 == frame.len()
                 && frame[8..24] == [0x20,1,0x0d,0xb8,0x74,0x68,0x65,0x69,0,0,0,0,0,0,0,1]
                 && frame[24..40] == [0x20,1,0x0d,0xb8,0x74,0x68,0x65,0x69,0,0,0,0,0,0,0,2]
                 && matches!(frame[6], 6 | 17),
@@ -137,34 +110,29 @@ impl Lab {
     }
 
     fn poll(&mut self, ms: i64) -> bool {
-        if ms < self.last_ms || self.link.fault { return false; }
-        self.last_ms = ms;
-        let now = Instant::from_millis(ms);
-        let _ = self.iface.poll(now, &mut self.link, &mut self.sockets);
-        let stream = self.sockets.get_mut::<tcp::Socket>(self.tcp);
-        // Read only what the transmit queue can retain. No acked payload is
-        // removed from application storage without a place for its echo.
-        if stream.can_recv() && stream.can_send() {
-            let count = stream.recv_queue().min(stream.send_capacity() - stream.send_queue()).min(MTU);
-            if count > 0 {
-                let mut buf = [0; MTU];
-                let Ok(n) = stream.recv_slice(&mut buf[..count]) else { return false; };
-                if stream.send_slice(&buf[..n]).ok() != Some(n) { return false; }
-                self.saw_tcp_data |= n != 0;
+        if self.stack.poll(ms).is_err() { return false; }
+        for id in self.stack.ids() {
+            let cap = match self.stack.write_capacity(id) {
+                Ok(n) => n.min(MTU),
+                Err(StackError::Closed) => continue,
+                Err(_) => return false,
+            };
+            // Do not consume TCP bytes or UDP datagrams without reserving
+            // capacity for their exact echo.
+            if cap == 0 { continue; }
+            let mut buf = [0; MTU];
+            match self.stack.read(id, &mut buf[..cap]) {
+                Ok(Read::Data(n)) => {
+                    if self.stack.write(id, &buf[..n]).ok() != Some(n) { return false; }
+                }
+                Ok(Read::Eof) => {
+                    if self.stack.finish_tx(id).is_err() { return false; }
+                }
+                Ok(Read::Pending) | Err(StackError::Closed) => {}
+                Err(_) => return false,
             }
         }
-        if self.saw_tcp_data && !stream.may_recv() && stream.may_send() {
-            stream.close(); // FIN after queued echo; peer's half-close is independent.
-        }
-        let dgram = self.sockets.get_mut::<udp::Socket>(self.udp);
-        if dgram.can_recv() && dgram.can_send() {
-            // Fixed fixture: at most MTU per input; one reply per accepted datagram.
-            let mut buf = [0; MTU];
-            let Ok((n, meta)) = dgram.recv_slice(&mut buf) else { return false; };
-            if dgram.send_slice(&buf[..n], meta.endpoint).is_err() { return false; }
-        }
-        let _ = self.iface.poll(now, &mut self.link, &mut self.sockets);
-        !self.link.fault
+        self.stack.poll(ms).is_ok()
     }
 }
 
@@ -184,7 +152,13 @@ pub unsafe extern "C" fn theia_lab_input(lab: *mut Lab, data: *const u8, len: us
     if data.is_null() || len == 0 || len > MTU { return -1; }
     let frame = std::slice::from_raw_parts(data, len);
     if !lab.accepts(frame) { return 0; } // unrelated adapter control traffic
-    if lab.link.push(frame) { 1 } else { -1 }
+    match lab.stack.ingest(frame, true) {
+        Ok(_) => 1,
+        // A bounded queue can drop a frame; TCP will retransmit. No original
+        // or duplicate datagram is emitted on resource pressure.
+        Err(StackError::Backpressure | StackError::Capacity | StackError::Closed) => 0,
+        Err(_) => -1,
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn theia_lab_poll(lab: *mut Lab, ms: i64) -> i32 {
@@ -194,12 +168,22 @@ pub unsafe extern "C" fn theia_lab_poll(lab: *mut Lab, ms: i64) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn theia_lab_output(lab: *mut Lab, out: *mut u8, cap: usize) -> i32 {
     let Some(lab) = lab.as_mut() else { return -1; };
-    let Some(frame) = lab.link.tx.front() else { return 0; };
+    let Ok(result) = lab.stack.peek_output() else { return -1; };
+    let Some((ticket, frame)) = result else { return 0; };
     if out.is_null() || cap < frame.len() { return -1; }
     std::ptr::copy_nonoverlapping(frame.as_ptr(), out, frame.len());
     let len = frame.len() as i32;
-    lab.link.tx.pop_front();
+    lab.output = Some(ticket);
     len
+}
+
+/// Confirm only after the actual Wintun SendPacket call. Allocation
+/// exhaustion leaves the exact pending packet available for the next poll.
+#[no_mangle]
+pub unsafe extern "C" fn theia_lab_output_commit(lab: *mut Lab) -> i32 {
+    let Some(lab) = lab.as_mut() else { return -1; };
+    let Some(ticket) = lab.output.take() else { return -1; };
+    if lab.stack.commit_output(ticket).is_ok() { 1 } else { -1 }
 }
 
 #[cfg(test)]
