@@ -132,6 +132,7 @@ impl MachineOwner {
                     &self.journal,
                     &self.record,
                     self.record.observed_capture()?,
+                    crate::routing::wintun::device::DeviceKind::Installed,
                 )?;
                 break;
             }

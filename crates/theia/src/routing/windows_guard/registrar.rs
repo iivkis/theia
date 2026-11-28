@@ -172,7 +172,11 @@ struct State {
 }
 impl State {
     fn check_continuity(&mut self) -> io::Result<()> {
-        if !super::continuity::live() {
+        self.require_continuity(super::continuity::live())
+    }
+
+    fn require_continuity(&mut self, live: bool) -> io::Result<()> {
+        if !live {
             self.retire()?;
             return Err(denied());
         }
@@ -587,5 +591,23 @@ impl Registrar for WindowsRegistrar {
     }
     fn retire(&self) -> io::Result<()> {
         self.revoke()
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    #[test]
+    fn uncertainty_retires_capture_and_prevents_re_admission() {
+        let mut state = State {
+            engine: None, retired: false, next: 7, live: HashMap::new(),
+            capture: Some(CapturePermits { luid: 42, keys: [[1; 16]; 8] }), link: None,
+        };
+        assert!(state.require_continuity(true).is_ok());
+        assert!(state.require_continuity(false).is_err());
+        assert!(state.retired);
+        assert!(state.capture.is_none());
+        assert!(state.live.is_empty());
+        assert!(state.require_continuity(true).is_err());
     }
 }
