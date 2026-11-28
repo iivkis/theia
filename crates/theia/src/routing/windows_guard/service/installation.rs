@@ -156,8 +156,7 @@ impl ServiceHandle {
         if config.dwServiceType != SERVICE_WIN32_OWN_PROCESS
             || config.dwStartType != SERVICE_DEMAND_START
             || read_wide(&buffer, config.lpBinaryPathName)? != command(image)?
-            || read_wide(&buffer, config.lpServiceStartName)?
-                != std::ffi::OsString::from("LocalSystem")
+            || read_wide(&buffer, config.lpServiceStartName)? != "LocalSystem"
         {
             return Err(denied());
         }
@@ -234,7 +233,7 @@ fn read_wide(buffer: &[usize], raw: *const u16) -> io::Result<std::ffi::OsString
     let start = buffer.as_ptr() as usize;
     let end = start + std::mem::size_of_val(buffer);
     let at = raw as usize;
-    if at < start || at >= end || at % 2 != 0 {
+    if at < start || at >= end || !at.is_multiple_of(2) {
         return Err(denied());
     }
     let units = unsafe { std::slice::from_raw_parts(raw, (end - at) / 2) };

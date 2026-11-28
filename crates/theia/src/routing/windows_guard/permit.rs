@@ -222,7 +222,7 @@ pub(super) fn with_capture_filter<T>(
             FWPM_CONDITION_IP_PROTOCOL,
             FWP_UINT8,
             FWP_CONDITION_VALUE0_0 {
-                uint8: if index % 2 == 0 { 6 } else { 17 },
+                uint8: if index.is_multiple_of(2) { 6 } else { 17 },
             },
         ),
     ];
@@ -392,7 +392,7 @@ mod tests {
                 );
                 assert_eq!(
                     unsafe { conditions[2].conditionValue.Anonymous.uint8 },
-                    if index % 2 == 0 { 6 } else { 17 }
+                    if index.is_multiple_of(2) { 6 } else { 17 }
                 );
                 Ok(())
             })
