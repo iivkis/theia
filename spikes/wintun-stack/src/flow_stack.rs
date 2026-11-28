@@ -470,8 +470,8 @@ mod tests {
         }
         stack.poll(ms).unwrap();
         while let Some((meta, frame)) = stack.peek_output().unwrap() {
-            assert_eq!(stack.tuple(meta.flow), Some(meta.tuple));
             assert!(link.push(frame));
+            assert_eq!(stack.tuple(meta.flow), Some(meta.tuple));
             stack.commit_output(meta.ticket).unwrap();
             assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
         }

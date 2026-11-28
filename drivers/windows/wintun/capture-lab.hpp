@@ -225,6 +225,10 @@ static void capture_settings_fixture(Adapter& adapter, SOCKADDR_INET local4, SOC
         Sleep(100);
     }
     r4.verify(); r6.verify();
+    const auto current = effective_dns(adapter);
+    require(current.size() == 2 && std::any_of(current.begin(), current.end(), [&](const auto& a) { return same_address(a, dns4); })
+        && std::any_of(current.begin(), current.end(), [&](const auto& a) { return same_address(a, dns6); }),
+        "DNS changed before cleanup; no explicit DNS restore");
     // Fresh adapter only: its prior DNS was not configured by a third
     // party. Never restore settings of a physical or pre-existing adapter.
     set_fixture_dns(api, adapter, true, L"");

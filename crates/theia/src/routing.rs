@@ -41,6 +41,12 @@ pub mod tun_ledger;
 pub mod tun_lifecycle;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]
 pub mod windivert;
+#[cfg(all(
+    any(feature = "native-ingress-lab", test),
+    target_os = "windows",
+    target_arch = "x86_64"
+))]
+pub(crate) mod windows_carrier;
 pub use settings::Settings;
 
 use regex::{Regex, RegexBuilder};
