@@ -68,7 +68,7 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
     }
     let digest = confirmation(&record, review)?;
     let Some(confirm) = confirm else {
-        return Ok(format!("Recorded adapter absent. Guard: {:?}. Recovery preview only. Explicit release removes only exact owned WFP objects; subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", observe(record.guard())?, hex(digest)));
+        return Ok(format!("Recorded adapter absent. Guard: {:?}. Recovery preview only. Explicit release removes only exact owned WFP objects; subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", match review { Review::Ready { guard, .. } => guard, _ => return Err(denied()) }, hex(digest)));
     };
     if confirm != digest || journal.read()?.as_ref() != Some(&record) || snapshot(&record)? != review {
         return Err(denied());

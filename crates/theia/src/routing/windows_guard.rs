@@ -31,7 +31,8 @@ use windows_sys::{
 const NAME: &str = "Theia F-20 persistent machine guard v1";
 const BLOCK_WEIGHT: u64 = 0x1000_0000_0000_0000;
 const SUB_WEIGHT: u16 = 0x8a00;
-const COUNT: usize = 16;
+const COUNT: usize = 24;
+const LOOPBACK_WEIGHT: u64 = 0x9000_0000_0000_0000;
 // STANDARD_RIGHTS_REQUIRED plus all eleven FWPM_ACTRL_* rights.
 const FWPM_ALL: u32 = 0x000f_07ff;
 type Key = [u8; 16];
@@ -118,11 +119,14 @@ struct Rule {
     key: GUID,
     flags: u32,
     protocol: u8,
+    loopback: bool,
 }
 
 fn rule(plan: &GuardPlan, index: usize) -> Rule {
     // Separate persistent ALE and boot transport filters. The latter must
     // not remain persistent at transport and shadow live ALE permits.
+    let slot = index % 16;
+    let loopback = index >= 16;
     let layer = [
         FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
@@ -132,14 +136,44 @@ fn rule(plan: &GuardPlan, index: usize) -> Rule {
         FWPM_LAYER_INBOUND_TRANSPORT_V4,
         FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
         FWPM_LAYER_INBOUND_TRANSPORT_V6,
-    ][index / 2];
-    let boot = index >= 8;
+    ][slot / 2];
+    let boot = (8..16).contains(&index);
     Rule {
         layer,
         sublayer: if boot { FWPM_SUBLAYER_UNIVERSAL } else { plan.sublayer_key() },
         key: guid(plan.filters[index]),
         flags: if boot { FWPM_FILTER_FLAG_BOOTTIME } else { FWPM_FILTER_FLAG_PERSISTENT },
-        protocol: if index % 2 == 0 { 6 } else { 17 },
+        protocol: if slot % 2 == 0 { 6 } else { 17 },
+        loopback,
+    }
+}
+
+impl Rule {
+    fn weight(self) -> u64 {
+        if self.loopback { LOOPBACK_WEIGHT } else { BLOCK_WEIGHT }
+    }
+    fn action(self) -> FWP_ACTION_TYPE {
+        if self.loopback { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK }
+    }
+    fn count(self) -> usize {
+        if self.loopback { 2 } else { 1 }
+    }
+    fn conditions(self) -> [FWPM_FILTER_CONDITION0; 2] {
+        [
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL, matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8, Anonymous: FWP_CONDITION_VALUE0_0 { uint8: self.protocol },
+                },
+            },
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_FLAGS, matchType: FWP_MATCH_FLAGS_ALL_SET,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT32,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK },
+                },
+            },
+        ]
     }
 }
 
@@ -342,22 +376,35 @@ fn exact_filter(f: &FWPM_FILTER0, r: Rule, plan: &GuardPlan) -> bool {
     if !same(f.filterKey, r.key) || !same(f.layerKey, r.layer)
         || !same(f.subLayerKey, r.sublayer) || !flags_ok
         || !f.providerKey.is_null() || !exact_marker(f.providerData, plan)
-        || !exact_name(f.displayData) || f.action.r#type != FWP_ACTION_BLOCK
+        || !exact_name(f.displayData) || f.action.r#type != r.action()
         || unsafe { f.Anonymous.rawContext } != 0 || !f.reserved.is_null()
-        || f.weight.r#type != FWP_UINT64 || f.numFilterConditions != 1
+        || f.weight.r#type != FWP_UINT64 || f.numFilterConditions != r.count() as u32
         || f.filterCondition.is_null()
     {
         return false;
     }
     unsafe {
         let weight = f.weight.Anonymous.uint64;
-        if weight.is_null() || *weight != BLOCK_WEIGHT {
+        if weight.is_null() || *weight != r.weight() {
             return false;
         }
-        let c = &*f.filterCondition;
-        same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL) && c.matchType == FWP_MATCH_EQUAL
-            && c.conditionValue.r#type == FWP_UINT8
-            && c.conditionValue.Anonymous.uint8 == r.protocol
+        let conditions = std::slice::from_raw_parts(f.filterCondition, r.count());
+        let mut protocol = false;
+        let mut loopback = false;
+        for c in conditions {
+            if !protocol && same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL)
+                && c.matchType == FWP_MATCH_EQUAL && c.conditionValue.r#type == FWP_UINT8
+                && c.conditionValue.Anonymous.uint8 == r.protocol {
+                protocol = true;
+            } else if r.loopback && !loopback && same(c.fieldKey, FWPM_CONDITION_FLAGS)
+                && c.matchType == FWP_MATCH_FLAGS_ALL_SET && c.conditionValue.r#type == FWP_UINT32
+                && c.conditionValue.Anonymous.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK {
+                loopback = true;
+            } else {
+                return false;
+            }
+        }
+        protocol && loopback == r.loopback
     }
 }
 
@@ -398,19 +445,14 @@ fn add(engine: &Engine, plan: &GuardPlan) -> io::Result<()> {
     check(unsafe { FwpmSubLayerAdd0(engine.0, &sub, security.0) })?;
     for i in 0..COUNT {
         let r = rule(plan, i);
-        let mut condition = FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_PROTOCOL, matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_UINT8, Anonymous: FWP_CONDITION_VALUE0_0 { uint8: r.protocol },
-            },
-        };
-        let mut weight = BLOCK_WEIGHT;
+        let mut conditions = r.conditions();
+        let mut weight = r.weight();
         let f = FWPM_FILTER0 {
             filterKey: r.key, displayData: display, flags: r.flags, providerData: marker(plan),
             layerKey: r.layer, subLayerKey: r.sublayer,
             weight: FWP_VALUE0 { r#type: FWP_UINT64, Anonymous: FWP_VALUE0_0 { uint64: &mut weight } },
-            numFilterConditions: 1, filterCondition: &mut condition,
-            action: FWPM_ACTION0 { r#type: FWP_ACTION_BLOCK, ..Default::default() },
+            numFilterConditions: r.count() as u32, filterCondition: conditions.as_mut_ptr(),
+            action: FWPM_ACTION0 { r#type: r.action(), ..Default::default() },
             ..Default::default()
         };
         check(unsafe { FwpmFilterAdd0(engine.0, &f, security.0, ptr::null_mut()) })?;
@@ -499,11 +541,28 @@ mod tests {
         for i in 0..COUNT {
             let r = rule(&plan, i);
             assert_eq!(r.protocol, if i % 2 == 0 { 6 } else { 17 });
-            assert_eq!(r.flags, if i < 8 { FWPM_FILTER_FLAG_PERSISTENT } else { FWPM_FILTER_FLAG_BOOTTIME });
-            assert!(same(r.sublayer, if i < 8 { plan.sublayer_key() } else { FWPM_SUBLAYER_UNIVERSAL }));
+            assert_eq!(r.flags, if (8..16).contains(&i) { FWPM_FILTER_FLAG_BOOTTIME } else { FWPM_FILTER_FLAG_PERSISTENT });
+            assert!(same(r.sublayer, if (8..16).contains(&i) { FWPM_SUBLAYER_UNIVERSAL } else { plan.sublayer_key() }));
+            assert_eq!(r.loopback, i >= 16);
+            assert_eq!(r.action(), if i >= 16 { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK });
+            assert_eq!(r.count(), if i >= 16 { 2 } else { 1 });
             for j in 0..i {
                 assert!(!same(r.key, rule(&plan, j).key));
             }
+        }
+    }
+
+    #[test]
+    fn loopback_is_soft_and_never_uses_boot_universal_sublayer() {
+        let plan = GuardPlan::fresh().unwrap();
+        for i in 16..COUNT {
+            let rule = rule(&plan, i);
+            assert!(same(rule.sublayer, plan.sublayer_key()));
+            assert!(rule.weight() > BLOCK_WEIGHT);
+            let conditions = rule.conditions();
+            assert!(same(conditions[1].fieldKey, FWPM_CONDITION_FLAGS));
+            assert_eq!(conditions[1].matchType, FWP_MATCH_FLAGS_ALL_SET);
+            assert_eq!(unsafe { conditions[1].conditionValue.Anonymous.uint32 }, FWP_CONDITION_FLAG_IS_LOOPBACK);
         }
     }
 
