@@ -1,5 +1,5 @@
 // Gate C scoped ALE arbitration candidate, not product WFP Guard.
-// Dynamic objects only; exact documentation-prefix target and one test port.
+// Dynamic arbitration and durable scoped baseline; fixed documentation endpoints.
 // Requires a disposable VM, a second controlled host and a local console.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,6 +16,7 @@
 #include <objbase.h>
 #include <array>
 #include <cstring>
+#include <cwchar>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -44,9 +45,9 @@ GUID fresh() {
 }
 struct Engine {
     HANDLE value = nullptr;
-    Engine() {
+    explicit Engine(bool dynamic = true) {
         FWPM_SESSION0 session{};
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        session.flags = dynamic ? FWPM_SESSION_FLAG_DYNAMIC : 0;
         session.txnWaitTimeoutInMSec = 5000;
         check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &value), "open dynamic BFE session");
     }
@@ -56,7 +57,9 @@ struct Engine {
 struct Transaction {
     HANDLE engine;
     bool active = true;
-    explicit Transaction(HANDLE e) : engine(e) { check(FwpmTransactionBegin0(e, 0), "begin transaction"); }
+    explicit Transaction(HANDLE e, bool read_only = false) : engine(e) {
+        check(FwpmTransactionBegin0(e, read_only ? FWPM_TXN_READ_ONLY : 0), "begin transaction");
+    }
     ~Transaction() { if (active) FwpmTransactionAbort0(engine); }
     void commit() { check(FwpmTransactionCommit0(engine), "commit"); active = false; }
     Transaction(const Transaction&) = delete;
@@ -103,10 +106,7 @@ struct Scope {
     FWP_BYTE_ARRAY16 ipv6{};
     UINT64 luid = 0;
     UINT16 port = 49003;
-    explicit Scope(const wchar_t* family, const wchar_t* interface_guid) {
-        const std::wstring f(family);
-        require(f == L"4" || f == L"6", "family must be 4 or 6");
-        v4 = f == L"4";
+    explicit Scope(bool ipv4_family) : v4(ipv4_family) {
         // Fixed, non-public documentation addresses. Never use real Internet
         // targets for first WFP arbitration experiments.
         if (v4) {
@@ -118,6 +118,9 @@ struct Scope {
             require(InetPtonW(AF_INET6, L"2001:db8:7468:6569::10", &addr) == 1, "fixture IPv6");
             std::memcpy(ipv6.byteArray16, &addr, 16);
         }
+    }
+    Scope(const wchar_t* family, const wchar_t* interface_guid) : Scope(std::wstring(family) == L"4") {
+        require(std::wstring(family) == L"4" || std::wstring(family) == L"6", "family must be 4 or 6");
         GUID guid{};
         require(SUCCEEDED(CLSIDFromString(interface_guid, &guid)), "explicit interface GUID");
         NET_LUID l{};
@@ -180,35 +183,63 @@ void rules(Engine& engine, Scope& s, const GUID& sub, Identity* identity) {
         }
     }
 }
+#include "persistent-ale.hpp"
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     try {
-        require(argc == 6 && std::wstring(argv[1]) == L"--isolated-vm",
-            "usage: ale-guard-lab --isolated-vm 4|6 {interface-guid} absolute-worker-exe account-sid");
-        Scope scope(argv[2], argv[3]);
-        Identity identity(argv[4], argv[5]);
-        Engine baseline;
+        if (argc >= 2 && std::wstring(argv[1]) == L"--persistent-self-test") {
+            require(argc == 3 && std::wstring(argv[2]) == L"--isolated-vm", "isolated VM required");
+            persistent_self_test();
+            return 0;
+        }
+        if (argc >= 2 && (std::wstring(argv[1]) == L"--persistent-install"
+            || std::wstring(argv[1]) == L"--persistent-inspect"
+            || std::wstring(argv[1]) == L"--persistent-release")) {
+            return persistent_command(argc, argv);
+        }
+        const bool durable = argc == 17 && std::wstring(argv[1]) == L"--persistent-run"
+            && std::wstring(argv[2]) == L"--isolated-vm";
+        require(durable || (argc == 6 && std::wstring(argv[1]) == L"--isolated-vm"),
+            "usage: isolated VM dynamic or journal-pinned persistent fixture");
+        const int offset = durable ? 3 : 2;
+        Scope scope(argv[offset], argv[offset + 1]);
+        Identity identity(argv[offset + 2], argv[offset + 3]);
+        Engine baseline(!durable);
+        PersistentPlan plan{};
         GUID sub{};
-        {
+        if (durable) {
+            plan = parse_persistent_plan(argv + 7);
+            sub = plan.sub;
+            require(persistent_observe(baseline.value, plan) == PersistentState::Exact,
+                "persistent baseline not exact; retain journal");
+        } else {
             Transaction t(baseline.value);
             sub = sublayer(baseline, 0x8000);
             rules(baseline, scope, sub, nullptr);
             t.commit();
         }
-        std::cout << "BASELINE: exact fixture target TCP/UDP blocked; validate via independent peer\n";
+        std::cout << "BASELINE configured; verify enforcement with independent peer" << std::endl;
         std::unique_ptr<Engine> permit, foreign;
         std::string command;
         while (std::getline(std::cin, command)) {
             if (command == "permit" && !permit) {
                 auto candidate = std::make_unique<Engine>();
                 Transaction t(candidate->value);
+                if (durable) {
+                    require(persistent_inspect(candidate->value, plan) == PersistentState::Exact,
+                        "persistent baseline changed; no permit");
+                    const Scope current(argv[offset], argv[offset + 1]);
+                    require(current.luid == scope.luid, "interface changed; no permit");
+                }
                 rules(*candidate, scope, sub, &identity);
                 t.commit();
                 permit = std::move(candidate);
-                std::cout << "PERMIT installed; validate exact app + SID + interface, not readback\n";
+                std::cout << "PERMIT installed; validate exact app + SID + interface, not readback" << std::endl;
             } else if (command == "revoke" && permit) {
                 permit.reset();
-                std::cout << "PERMIT session closed; baseline remains, validate existing sockets\n";
+                if (durable) require(persistent_observe(baseline.value, plan) == PersistentState::Exact,
+                    "baseline changed during revoke; retain journal");
+                std::cout << "PERMIT session closed; validate baseline and existing sockets" << std::endl;
             } else if (command == "foreign-block" && !foreign) {
                 auto candidate = std::make_unique<Engine>();
                 Transaction t(candidate->value);
@@ -216,20 +247,22 @@ int wmain(int argc, wchar_t** argv) {
                 rules(*candidate, scope, other, nullptr);
                 t.commit();
                 foreign = std::move(candidate);
-                std::cout << "Independent sublayer BLOCK installed; permitted worker must fail\n";
+                std::cout << "Independent sublayer BLOCK installed; permitted worker must fail" << std::endl;
             } else if (command == "foreign-remove" && foreign) {
                 foreign.reset();
-                std::cout << "Independent fixture session closed\n";
+                std::cout << "Independent fixture session closed" << std::endl;
             } else if (command == "quit") {
                 break;
             } else {
-                std::cout << "Commands: permit, revoke, foreign-block, foreign-remove, quit\n";
+                std::cout << "Commands: permit, revoke, foreign-block, foreign-remove, quit" << std::endl;
             }
         }
         foreign.reset();
         permit.reset();
-        // Baseline is dynamic in this candidate; full controller death
-        // intentionally is NOT represented as fail-closed persistence.
+        // In durable mode, even normal exit only revokes the dynamic
+        // permits. Explicit journal-pinned release is a separate command.
+        if (durable) require(persistent_observe(baseline.value, plan) == PersistentState::Exact,
+            "persistent baseline changed; retain journal");
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Gate C candidate FAIL: " << e.what() << "\n";
