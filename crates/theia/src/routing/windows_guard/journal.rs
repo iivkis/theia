@@ -17,7 +17,9 @@ use windows_sys::{
             WAIT_OBJECT_0,
         },
         NetworkManagement::{
-            IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex},
+            IpHelper::{
+                ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex,
+            },
             Ndis::NET_LUID_LH,
         },
         Security::{

@@ -64,14 +64,18 @@ fn confirmation(record: &Record, review: Review) -> io::Result<[u8; 32]> {
     hash.update(encode(record)?);
     match review {
         Review::Ready { guard, phase } => {
-            hash.update([0, match guard {
-                Observation::Absent => 0,
-                Observation::Exact => 1,
-                Observation::Conflict => return Err(denied()),
-            }, match phase {
-                Phase::Pending => 0,
-                Phase::ReleaseAuthorized => 1,
-            }]);
+            hash.update([
+                0,
+                match guard {
+                    Observation::Absent => 0,
+                    Observation::Exact => 1,
+                    Observation::Conflict => return Err(denied()),
+                },
+                match phase {
+                    Phase::Pending => 0,
+                    Phase::ReleaseAuthorized => 1,
+                },
+            ]);
         }
         Review::CapturePresent { capture } => {
             hash.update([1, u8::from(capture.is_some())]);
@@ -172,7 +176,8 @@ struct NativeRecovery<'a> {
 
 impl RecoverySteps for NativeRecovery<'_> {
     fn verify(&mut self, review: Review) -> io::Result<()> {
-        if self.journal.read()?.as_ref() != Some(&self.record) || snapshot(&self.record)? != review {
+        if self.journal.read()?.as_ref() != Some(&self.record) || snapshot(&self.record)? != review
+        {
             return Err(denied());
         }
         Ok(())
@@ -240,7 +245,13 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
     if confirm != digest {
         return Err(denied());
     }
-    execute(&mut NativeRecovery { journal: &journal, record }, review)?;
+    execute(
+        &mut NativeRecovery {
+            journal: &journal,
+            record,
+        },
+        review,
+    )?;
     Ok("Exact TUN recovery completed. Recorded protection released; subsequent OS traffic is not protected by Theia.".to_owned())
 }
 
@@ -251,20 +262,25 @@ mod tests {
     fn release_requires_both_views_absent_and_no_conflict() {
         let identity = Some(CaptureIdentity { luid: 7, index: 8 });
         for phase in [Phase::Pending, Phase::ReleaseAuthorized] {
-            for guard in [Observation::Absent, Observation::Exact, Observation::Conflict] {
+            for guard in [
+                Observation::Absent,
+                Observation::Exact,
+                Observation::Conflict,
+            ] {
                 for capture in [None, identity] {
                     for pnp in [false, true] {
-                        let expected = if guard == Observation::Conflict || (capture.is_some() && !pnp) {
-                            Review::Conflict
-                        } else if pnp {
-                            if phase == Phase::Pending && guard == Observation::Exact {
-                                Review::CapturePresent { capture }
-                            } else {
+                        let expected =
+                            if guard == Observation::Conflict || (capture.is_some() && !pnp) {
                                 Review::Conflict
-                            }
-                        } else {
-                            Review::Ready { guard, phase }
-                        };
+                            } else if pnp {
+                                if phase == Phase::Pending && guard == Observation::Exact {
+                                    Review::CapturePresent { capture }
+                                } else {
+                                    Review::Conflict
+                                }
+                            } else {
+                                Review::Ready { guard, phase }
+                            };
                         assert_eq!(classify(guard, capture, pnp, phase), expected);
                     }
                 }
@@ -302,12 +318,24 @@ mod tests {
     }
 
     impl RecoverySteps for Faults {
-        fn verify(&mut self, _: Review) -> io::Result<()> { self.step("verify") }
-        fn cleanup(&mut self, _: Option<CaptureIdentity>) -> io::Result<()> { self.step("cleanup") }
-        fn confirm_absent(&mut self) -> io::Result<()> { self.step("absence") }
-        fn authorize(&mut self) -> io::Result<()> { self.step("durable_release") }
-        fn release(&mut self) -> io::Result<()> { self.step("release") }
-        fn finish(&mut self) -> io::Result<()> { self.step("finish") }
+        fn verify(&mut self, _: Review) -> io::Result<()> {
+            self.step("verify")
+        }
+        fn cleanup(&mut self, _: Option<CaptureIdentity>) -> io::Result<()> {
+            self.step("cleanup")
+        }
+        fn confirm_absent(&mut self) -> io::Result<()> {
+            self.step("absence")
+        }
+        fn authorize(&mut self) -> io::Result<()> {
+            self.step("durable_release")
+        }
+        fn release(&mut self) -> io::Result<()> {
+            self.step("release")
+        }
+        fn finish(&mut self) -> io::Result<()> {
+            self.step("finish")
+        }
     }
 
     #[test]
@@ -315,9 +343,20 @@ mod tests {
         let review = Review::CapturePresent {
             capture: Some(CaptureIdentity { luid: 7, index: 8 }),
         };
-        let expected = ["verify", "cleanup", "absence", "durable_release", "absence", "release", "finish"];
+        let expected = [
+            "verify",
+            "cleanup",
+            "absence",
+            "durable_release",
+            "absence",
+            "release",
+            "finish",
+        ];
         for i in 0..expected.len() {
-            let mut steps = Faults { fail: Some(i), ..Default::default() };
+            let mut steps = Faults {
+                fail: Some(i),
+                ..Default::default()
+            };
             assert!(execute(&mut steps, review).is_err());
             assert_eq!(steps.calls, expected[..=i]);
             if i < 5 {
@@ -334,8 +373,24 @@ mod tests {
         let mut steps = Faults::default();
         assert!(execute(&mut steps, Review::Conflict).is_err());
         assert!(steps.calls.is_empty());
-        execute(&mut steps, Review::Ready { guard: Observation::Absent, phase: Phase::ReleaseAuthorized }).unwrap();
-        assert_eq!(steps.calls, ["verify", "absence", "durable_release", "absence", "release", "finish"]);
+        execute(
+            &mut steps,
+            Review::Ready {
+                guard: Observation::Absent,
+                phase: Phase::ReleaseAuthorized,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            steps.calls,
+            [
+                "verify",
+                "absence",
+                "durable_release",
+                "absence",
+                "release",
+                "finish"
+            ]
+        );
     }
-
 }

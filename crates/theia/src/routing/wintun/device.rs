@@ -8,7 +8,9 @@ use windows_sys::{
     core::GUID,
     Win32::{
         Devices::DeviceAndDriverInstallation::*,
-        System::Registry::{RegCloseKey, RegQueryValueExW, HKEY, KEY_QUERY_VALUE, REG_MULTI_SZ, REG_SZ},
+        System::Registry::{
+            RegCloseKey, RegQueryValueExW, HKEY, KEY_QUERY_VALUE, REG_MULTI_SZ, REG_SZ,
+        },
     },
 };
 
@@ -35,7 +37,13 @@ fn locate(guid: &GUID) -> io::Result<Option<u32>> {
         return Err(denied());
     }
     let mut node = 0;
-    match unsafe { CM_Locate_DevNodeW(&mut node, instance_id(guid).as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) } {
+    match unsafe {
+        CM_Locate_DevNodeW(
+            &mut node,
+            instance_id(guid).as_ptr(),
+            CM_LOCATE_DEVNODE_PHANTOM,
+        )
+    } {
         CR_SUCCESS if node != 0 => Ok(Some(node)),
         CR_NO_SUCH_DEVNODE => Ok(None),
         _ => Err(denied()),
@@ -64,7 +72,11 @@ impl Drop for Key {
 fn exact_text(data: &[u16], bytes: u32, kind: u32, expected_kind: u32, expected: &str) -> bool {
     let count = bytes as usize / 2;
     let terminators = if expected_kind == REG_MULTI_SZ { 2 } else { 1 };
-    if kind != expected_kind || !bytes.is_multiple_of(2) || count > data.len() || count <= terminators {
+    if kind != expected_kind
+        || !bytes.is_multiple_of(2)
+        || count > data.len()
+        || count <= terminators
+    {
         return false;
     }
     let (value, end) = data[..count].split_at(count - terminators);
@@ -89,7 +101,15 @@ impl Device {
             cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
             ..Default::default()
         };
-        if unsafe { SetupDiOpenDeviceInfoW(set.0, instance_id(guid).as_ptr(), ptr::null_mut(), 0, &mut data) } == 0
+        if unsafe {
+            SetupDiOpenDeviceInfoW(
+                set.0,
+                instance_id(guid).as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut data,
+            )
+        } == 0
             || !same_guid(&data.ClassGuid, &NET_CLASS)
             || data.DevInst != node
         {
@@ -100,16 +120,27 @@ impl Device {
         Ok(device)
     }
 
-    fn property(&self, property: SETUP_DI_REGISTRY_PROPERTY, kind: u32, expected: &str) -> io::Result<()> {
+    fn property(
+        &self,
+        property: SETUP_DI_REGISTRY_PROPERTY,
+        kind: u32,
+        expected: &str,
+    ) -> io::Result<()> {
         let mut data = [0u16; 256];
         let (mut actual_kind, mut length) = (0, 0);
         if unsafe {
             SetupDiGetDeviceRegistryPropertyW(
-                self.set.0, &self.data, property, &mut actual_kind,
-                data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32,
+                self.set.0,
+                &self.data,
+                property,
+                &mut actual_kind,
+                data.as_mut_ptr().cast(),
+                std::mem::size_of_val(&data) as u32,
                 &mut length,
             )
-        } == 0 || !exact_text(&data, length, actual_kind, kind, expected) {
+        } == 0
+            || !exact_text(&data, length, actual_kind, kind, expected)
+        {
             return Err(denied());
         }
         Ok(())
@@ -122,7 +153,14 @@ impl Device {
         self.property(SPDRP_HARDWAREID, REG_MULTI_SZ, "Wintun")?;
         self.property(SPDRP_SERVICE, REG_SZ, "Wintun")?;
         let key = unsafe {
-            SetupDiOpenDevRegKey(self.set.0, &self.data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_QUERY_VALUE)
+            SetupDiOpenDevRegKey(
+                self.set.0,
+                &self.data,
+                DICS_FLAG_GLOBAL,
+                0,
+                DIREG_DRV,
+                KEY_QUERY_VALUE,
+            )
         };
         if key.is_null() || key as isize == -1 {
             return Err(denied());
@@ -133,8 +171,17 @@ impl Device {
         let mut length = std::mem::size_of_val(&data) as u32;
         let mut kind = 0;
         if unsafe {
-            RegQueryValueExW(key.0, name.as_ptr(), ptr::null(), &mut kind, data.as_mut_ptr().cast(), &mut length)
-        } != 0 || !exact_text(&data, length, kind, REG_SZ, &guid_text(guid)) {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                ptr::null(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut length,
+            )
+        } != 0
+            || !exact_text(&data, length, kind, REG_SZ, &guid_text(guid))
+        {
             return Err(denied());
         }
         // DiUninstallDevice can remove children as well. A Wintun L3
@@ -163,7 +210,9 @@ pub(in crate::routing) fn remove_owned(guid: &GUID, guard: impl Fn() -> bool) ->
         return Err(denied());
     }
     let mut reboot = 0;
-    if unsafe { DiUninstallDevice(ptr::null_mut(), device.set.0, &device.data, 0, &mut reboot) } == 0 {
+    if unsafe { DiUninstallDevice(ptr::null_mut(), device.set.0, &device.data, 0, &mut reboot) }
+        == 0
+    {
         return Err(io::Error::last_os_error());
     }
     if reboot != 0 || !guard() {
@@ -177,15 +226,53 @@ mod tests {
     use super::*;
     #[test]
     fn exact_pnp_identity_and_registry_encoding() {
-        let guid = GUID { data1: 0x12345678, data2: 0x9abc, data3: 0x4def, data4: [0x80, 1, 2, 3, 4, 5, 6, 7] };
-        assert_eq!(String::from_utf16(&instance_id(&guid)).unwrap(), "SWD\\Wintun\\{12345678-9abc-4def-8001-020304050607}\0");
+        let guid = GUID {
+            data1: 0x12345678,
+            data2: 0x9abc,
+            data3: 0x4def,
+            data4: [0x80, 1, 2, 3, 4, 5, 6, 7],
+        };
+        assert_eq!(
+            String::from_utf16(&instance_id(&guid)).unwrap(),
+            "SWD\\Wintun\\{12345678-9abc-4def-8001-020304050607}\0"
+        );
         let value: Vec<u16> = "Wintun\0\0".encode_utf16().collect();
         let len = (value.len() * 2) as u32;
-        assert!(exact_text(&value, len, REG_MULTI_SZ, REG_MULTI_SZ, "wintun"));
-        assert!(!exact_text(&value, len - 2, REG_MULTI_SZ, REG_MULTI_SZ, "wintun"));
-        assert!(!exact_text(&value, len - 1, REG_MULTI_SZ, REG_MULTI_SZ, "wintun"));
-        assert!(!exact_text(&value, len + 2, REG_MULTI_SZ, REG_MULTI_SZ, "wintun"));
+        assert!(exact_text(
+            &value,
+            len,
+            REG_MULTI_SZ,
+            REG_MULTI_SZ,
+            "wintun"
+        ));
+        assert!(!exact_text(
+            &value,
+            len - 2,
+            REG_MULTI_SZ,
+            REG_MULTI_SZ,
+            "wintun"
+        ));
+        assert!(!exact_text(
+            &value,
+            len - 1,
+            REG_MULTI_SZ,
+            REG_MULTI_SZ,
+            "wintun"
+        ));
+        assert!(!exact_text(
+            &value,
+            len + 2,
+            REG_MULTI_SZ,
+            REG_MULTI_SZ,
+            "wintun"
+        ));
         assert!(!exact_text(&value, len, REG_SZ, REG_MULTI_SZ, "wintun"));
-        assert!(!exact_text(&value, len, REG_MULTI_SZ, REG_MULTI_SZ, "Foreign"));
+        assert!(!exact_text(
+            &value,
+            len,
+            REG_MULTI_SZ,
+            REG_MULTI_SZ,
+            "Foreign"
+        ));
     }
 }
