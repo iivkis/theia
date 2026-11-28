@@ -96,7 +96,7 @@ fn active_quic_evidence(
         Ok(Some(200..=299))
             if observation.received && observation.transformed && observation.verified_tls =>
         {
-            Ok(Some(udp::ProbeTiming { rtt: None }))
+            Ok(Some(udp::ProbeTiming { rtt: observation.rtt }))
         }
         Err(Failure::Denied) => Err(stale_policy()),
         Err(Failure::Tls | Failure::Protocol) => Err(ClientError::Tls),
@@ -1693,9 +1693,10 @@ mod tests {
             received: true,
             verified_tls: true,
             transformed: true,
+            rtt: Some(Duration::from_millis(40)),
             result: Ok(Some(200)),
         };
-        assert!(active_quic_evidence(verified).unwrap().is_some());
+        assert_eq!(active_quic_evidence(verified).unwrap().unwrap().rtt, verified.rtt);
         for observation in [
             UdpObservation { transformed: false, ..verified },
             UdpObservation { verified_tls: false, ..verified },
@@ -1717,6 +1718,7 @@ mod tests {
         ));
         assert!(active_quic_evidence(UdpObservation {
             received: false, verified_tls: false, transformed: false,
+            rtt: None,
             result: Err(Failure::Timeout),
         }).unwrap().is_none());
     }

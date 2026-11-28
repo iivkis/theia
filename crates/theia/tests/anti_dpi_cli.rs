@@ -79,7 +79,8 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
     assert!(output.contains("tcp_header; runnable targets=1"));
     assert!(output.contains("tcp_middle; runnable targets=1"));
     assert!(output.contains("tcp_balanced; runnable targets=1"));
-    assert!(output.contains("Experimental standalone strategies"));
+    assert!(!output.contains("Experimental standalone strategies"));
+    assert!(!output.contains("acceptance"));
     assert!(output.contains("Confirm exact plan with SHA256="));
     let result = Command::new(env!("CARGO_BIN_EXE_theia"))
         .args(args)

@@ -1026,6 +1026,7 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
                         received: false,
                         verified_tls: false,
                         transformed: false,
+                        rtt: None,
                         result: Err(Failure::Tls),
                     },
                 };
