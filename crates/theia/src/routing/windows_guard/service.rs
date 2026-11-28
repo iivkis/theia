@@ -282,6 +282,39 @@ pub async fn disconnect(confirm: Option<[u8; 32]>) -> io::Result<String> {
     pipe::disconnect(&service, confirm).await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UiState { Unavailable, Disconnected, Preparing, Connected, Stopping, Recovery, Unknown }
+impl UiState {
+    pub(crate) fn busy(self) -> bool {
+        matches!(self, Self::Preparing | Self::Connected | Self::Stopping | Self::Recovery | Self::Unknown)
+    }
+}
+pub(crate) async fn ui_state() -> UiState {
+    let pending = match crate::windows_mode::recovery_pending() {
+        Ok(value) => value, Err(_) => return UiState::Unknown,
+    };
+    let service = match ServiceHandle::open_for_status() {
+        Ok(service) => service,
+        Err(_) => return if pending { UiState::Recovery } else { UiState::Unavailable },
+    };
+    let state = match service.status() { Ok(state) => state, Err(_) => return UiState::Unknown };
+    match state.dwCurrentState {
+        SERVICE_RUNNING => {
+            if pipe::query(&service, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).is_some() {
+                UiState::Connected
+            } else { UiState::Unknown }
+        }
+        SERVICE_START_PENDING => UiState::Preparing,
+        SERVICE_STOP_PENDING => UiState::Stopping,
+        SERVICE_STOPPED if pending => UiState::Recovery,
+        SERVICE_STOPPED => UiState::Disconnected,
+        _ => UiState::Unknown,
+    }
+}
+pub(crate) fn recovery_confirmation(preview: &str) -> Option<[u8;32]> {
+    preview.lines().last()?.strip_prefix("Run: theia anti-dpi tun-recover --confirm ").and_then(digest)
+}
+
 pub async fn status() -> io::Result<String> {
     let service = ServiceHandle::open_for_status()?;
     let state = service.status()?;
