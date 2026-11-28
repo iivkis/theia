@@ -30,7 +30,8 @@ def report(platform, files, sha=SHA):
 class CoverageTests(unittest.TestCase):
     def test_wait_requires_exact_attempt_complete_artifact_matrix(self):
         names = sorted(wait_cov.expected_artifacts(2, 2))
-        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42}}
+        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42},
+                    "size_in_bytes": 100, "digest": "sha256:" + "a" * 64}
                    for n, name in enumerate(names)]
         stale = {**records[0], "name": records[0]["name"].replace("-a2-", "-a1-")}
         self.assertEqual(wait_cov.missing_artifacts(records + [stale], 2, 2, 42), set())
@@ -47,6 +48,73 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(wait_cov.failed_jobs([{**failed, "status": "in_progress", "conclusion": None}], 2), [])
         with self.assertRaises(ValueError):
             wait_cov.failed_jobs([failed, failed], 2)
+
+    def test_incremental_rest_download_retries_only_missing_archive(self):
+        import hashlib
+        import io
+        import zipfile
+        payload = b'{"fixture":true}'
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("coverage.json", payload)
+        archive = buffer.getvalue()
+        names = sorted(wait_cov.expected_artifacts(1, 2))
+        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42},
+                    "size_in_bytes": len(archive),
+                    "digest": "sha256:" + hashlib.sha256(archive).hexdigest()}
+                   for n, name in enumerate(names)]
+        calls = []
+        unavailable = {4}
+
+        def fetch(identity):
+            calls.append(identity[0])
+            if identity[0] in unavailable:
+                raise wait_cov.NotReady()
+            return archive
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            downloaded = {}
+            self.assertEqual(wait_cov.collect_available(records[:3], 1, 2, 42,
+                downloaded, output, fetch), {names[3]})
+            self.assertEqual(wait_cov.collect_available(records, 1, 2, 42,
+                downloaded, output, fetch), {names[3]})
+            self.assertEqual(calls, [1, 2, 3, 4])
+            unavailable.clear()
+            self.assertEqual(wait_cov.collect_available(records, 1, 2, 42,
+                downloaded, output, fetch), set())
+            self.assertEqual(calls, [1, 2, 3, 4, 4])
+            self.assertEqual({p.name for p in output.iterdir()}, set(names))
+            for name in names:
+                self.assertEqual((output / name / "coverage.json").read_bytes(), payload)
+            mutated = [{**records[0], "id": 99}] + records[1:]
+            with self.assertRaises(ValueError):
+                wait_cov.collect_available(mutated, 1, 2, 42, downloaded, output, fetch)
+        identity = (1, len(archive), "sha256:" + hashlib.sha256(archive).hexdigest())
+        with self.assertRaises(ValueError):
+            wait_cov.unpack_report(archive + b"x", identity)
+        with self.assertRaises(ValueError):
+            wait_cov.unpack_report(archive, (1, len(archive), "sha256:" + "0" * 64))
+        for paths in (["../coverage.json"], ["coverage.json", "extra.json"]):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as zipped:
+                for path in paths:
+                    zipped.writestr(path, payload)
+            broken = buffer.getvalue()
+            with self.assertRaises(ValueError):
+                wait_cov.unpack_report(broken, (1, len(broken),
+                    "sha256:" + hashlib.sha256(broken).hexdigest()))
+
+    def test_archive_redirect_never_forwards_workflow_token(self):
+        from urllib.request import Request
+        handler = wait_cov.AnonymousRedirect()
+        request = Request("https://api.github.com/repos/a/b/actions/artifacts/1/zip",
+                          headers={"Authorization": "Bearer secret"})
+        redirected = handler.redirect_request(request, None, 302, "", {},
+                                              "https://blob.example/signed")
+        self.assertIsNone(redirected.get_header("Authorization"))
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 302, "", {}, "http://blob.example/signed")
 
     def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
         import tomllib

@@ -2,14 +2,37 @@
 """Read-only, bounded synchronization for early coverage-gate preparation."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+import zipfile
 
 PLATFORMS = {"Linux": "ubuntu-latest", "Windows": "windows-latest"}
+MAX_ARCHIVE = 16 * 1024 * 1024
+MAX_REPORT = 64 * 1024 * 1024
+
+
+class NotReady(Exception):
+    """Retryable visibility or transport failure; never an evidence mismatch."""
+
+
+class AnonymousRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The REST API supplies an expiring signed blob URL. Never send
+        # the workflow token to that host (or any subsequent redirect).
+        target = urlsplit(newurl)
+        if target.scheme != "https" or not target.hostname or target.username or target.password:
+            raise ValueError("unsafe artifact redirect")
+        return Request(newurl, headers={"Accept": "application/octet-stream"}, method="GET")
 
 
 def expected_artifacts(attempt, shards):
@@ -19,20 +42,95 @@ def expected_artifacts(attempt, shards):
             for platform in PLATFORMS for shard in range(1, shards + 1)}
 
 
-def missing_artifacts(records, attempt, shards, run_id):
+def artifact_manifest(records, attempt, shards, run_id):
     expected = expected_artifacts(attempt, shards)
     prefix = f"coverage-shard-a{attempt}-"
-    seen = set()
+    seen = {}
+    ids = set()
     for artifact in records:
         name = artifact["name"]
         if not name.startswith(prefix):
             continue
         if (name not in expected or name in seen or artifact.get("expired") is not False
                 or artifact.get("workflow_run", {}).get("id") != run_id
-                or type(artifact.get("id")) is not int or artifact["id"] <= 0):
+                or type(artifact.get("id")) is not int or artifact["id"] <= 0
+                or artifact["id"] in ids
+                or type(artifact.get("size_in_bytes")) is not int
+                or not 0 < artifact["size_in_bytes"] <= MAX_ARCHIVE
+                or not isinstance(artifact.get("digest"), str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])):
             raise ValueError("invalid or duplicate current-attempt coverage artifact")
-        seen.add(name)
-    return expected - seen
+        ids.add(artifact["id"])
+        seen[name] = (artifact["id"], artifact["size_in_bytes"], artifact["digest"])
+    return seen
+
+
+def missing_artifacts(records, attempt, shards, run_id):
+    return expected_artifacts(attempt, shards) - artifact_manifest(records, attempt, shards, run_id).keys()
+
+
+def unpack_report(archive, identity):
+    _, size, digest = identity
+    if len(archive) != size or "sha256:" + hashlib.sha256(archive).hexdigest() != digest:
+        raise ValueError("coverage artifact archive size/digest mismatch")
+    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+        entries = zipped.infolist()
+        if len(entries) != 1:
+            raise ValueError("coverage archive must contain exactly one report")
+        entry = entries[0]
+        if (entry.filename != "coverage.json" or entry.is_dir()
+                or stat.S_ISLNK(entry.external_attr >> 16)
+                or not 0 < entry.file_size <= MAX_REPORT):
+            raise ValueError("invalid coverage report archive contents")
+        with zipped.open(entry) as source:
+            data = source.read(MAX_REPORT + 1)
+        if len(data) != entry.file_size or len(data) > MAX_REPORT:
+            raise ValueError("coverage report size mismatch")
+        return data
+
+
+def download_archive(repo, token, identity, deadline):
+    artifact_id, size, _ = identity
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise NotReady()
+    url = f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}/zip"
+    request = Request(url, headers={
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    try:
+        with build_opener(AnonymousRedirect()).open(request, timeout=min(5, remaining)) as response:
+            archive = response.read(size + 1)
+    except HTTPError as error:
+        # REST listing can precede availability of the signed archive too.
+        # Only transient statuses may retry; don't log signed blob URLs.
+        if error.code in (404, 408, 409, 425, 429, 500, 502, 503, 504):
+            raise NotReady() from None
+        raise ValueError(f"coverage archive HTTP {error.code}") from None
+    except (URLError, TimeoutError, ConnectionError):
+        raise NotReady() from None
+    return archive
+
+
+def collect_available(records, attempt, shards, run_id, downloaded, output, fetch):
+    manifest = artifact_manifest(records, attempt, shards, run_id)
+    for name, identity in sorted(manifest.items()):
+        if name in downloaded:
+            if downloaded[name] != identity:
+                raise ValueError("published coverage artifact identity changed")
+            continue
+        try:
+            data = unpack_report(fetch(identity), identity)
+        except NotReady:
+            continue
+        folder = output / name
+        folder.mkdir()
+        (folder / "coverage.json").write_bytes(data)
+        downloaded[name] = identity
+    # Require the final manifest to include all collected exact identities.
+    return expected_artifacts(attempt, shards) - (manifest.keys() & downloaded.keys())
 
 
 def failed_jobs(records, shards):
@@ -77,7 +175,7 @@ def list_artifacts(base, token):
     raise ValueError("artifact manifest exceeds bounded pagination")
 
 
-def wait(shards):
+def wait(shards, output):
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id = int(os.environ["GITHUB_RUN_ID"])
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
@@ -94,12 +192,16 @@ def wait(shards):
     if not 0 <= elapsed < 300:
         raise ValueError("coverage wait outside 300s budget")
     deadline = time.monotonic() + 300 - elapsed
+    output.mkdir()
+    downloaded = {}
     next_jobs = 0.0
     previous_missing = None
     while (remaining := deadline - time.monotonic()) > 0:
-        missing = missing_artifacts(list_artifacts(base, token), attempt, shards, run_id)
+        missing = collect_available(list_artifacts(base, token), attempt, shards, run_id,
+                                    downloaded, output,
+                                    lambda identity: download_archive(repo, token, identity, deadline))
         if not missing:
-            print("All current-attempt coverage artifacts published", flush=True)
+            print("All current-attempt coverage artifacts downloaded and verified", flush=True)
             return
         if missing != previous_missing:
             print(f"Waiting for {len(missing)} coverage artifacts", flush=True)
@@ -123,7 +225,9 @@ def wait(shards):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shards", type=int, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
     try:
-        wait(parser.parse_args().shards)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        wait(args.shards, args.output)
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         sys.exit(f"Coverage wait rejected: {error}")

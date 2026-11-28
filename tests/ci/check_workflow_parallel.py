@@ -218,12 +218,12 @@ require(cov.count("cargo llvm-cov report --lcov --include-build-script") == 1, "
 for name in ("Instrument real dual-mode TUI", "Instrument real disposable Windows WinINet",
              "Instrument real disposable Windows ConPTY", "Instrument independent protocol and browser interoperability"):
     require(cov.index(name) < cov.index("Export LCOV once"), "fixture must precede export")
-contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 6",
-         "pattern: coverage-shard-a${{ github.run_attempt }}-*", "merge-multiple: false",
+contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 6 --output coverage-shards",
          "ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }}",
          "THEIA_COVERAGE_SYNTAX_TESTS", "coverage-summary-a${{ github.run_attempt }}")
-require(cg.index("ci-wait-coverage.py") < cg.index("actions/download-artifact@v4") < cg.index("ci-coverage.py gate"),
-        "prepare early, then require current-attempt complete coverage evidence")
+require(cg.index("ci-wait-coverage.py") < cg.index("ci-coverage.py gate")
+        and "actions/download-artifact" not in cg,
+        "download by exact REST ID without a second eventually consistent listing")
 require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"') == 2, "exact coverage SHA")
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',
