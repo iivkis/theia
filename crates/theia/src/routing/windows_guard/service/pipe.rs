@@ -28,7 +28,7 @@ fn parse_binding(instance: &str, revision: &str, policy: &str) -> Option<Binding
     if revision.starts_with('0') || revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) { return None; }
     Some(Binding { instance: digest(instance)?, revision: revision.parse().ok()?, digest: digest(policy)? })
 }
-fn create(first: bool) -> io::Result<NamedPipeServer> {
+fn create_named(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     let sddl: Vec<u16> = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)".encode_utf16().chain([0]).collect();
     let mut sd = ptr::null_mut();
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) } == 0
@@ -37,7 +37,7 @@ fn create(first: bool) -> io::Result<NamedPipeServer> {
         lpSecurityDescriptor: sd, bInheritHandle: 0 };
     let mut options = ServerOptions::new();
     options.first_pipe_instance(first).max_instances(2).reject_remote_clients(true);
-    let result = unsafe { options.create_with_security_attributes_raw(NAME, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast()) };
+    let result = unsafe { options.create_with_security_attributes_raw(name, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast()) };
     unsafe { LocalFree(sd); }
     result
 }
@@ -60,18 +60,18 @@ async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> io::R
 pub(super) struct Server { current: NamedPipeServer, control: Arc<Control> }
 impl Server {
     pub(super) fn bind(control: Arc<Control>) -> io::Result<Self> {
-        Ok(Self { current: create(true)?, control })
+        Ok(Self { current: create_named(NAME, true)?, control })
     }
     pub(super) async fn serve(mut self) -> io::Result<()> {
         loop {
             self.current.connect().await?;
-            let fresh = create(false)?;
+            let fresh = create_named(NAME, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
             let _ = timeout(TIMEOUT, handle(stream, &self.control)).await;
         }
     }
 }
-async fn handle(mut stream: NamedPipeServer, control: &Control) -> io::Result<()> {
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, control: &Control) -> io::Result<()> {
     let line = read_line(&mut stream).await?;
     let fields = line.split(' ').collect::<Vec<_>>();
     match fields.as_slice() {
@@ -154,6 +154,71 @@ pub(super) async fn disconnect(service: &ServiceHandle, expected: Option<[u8; 32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anti_dpi::session::Command;
+
+    // Real local Windows named pipe with a unique name. No production pipe,
+    // service install, WFP commit, adapter or packet mutation on the runner.
+    async fn exchange(control: &Control, line: &str) -> (io::Result<()>, io::Result<String>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(r"\\.\pipe\theia-f20-ipc-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let server = create_named(&name, true).unwrap();
+        let mut client = ClientOptions::new().open(&name).unwrap();
+        let mut pid = 0;
+        assert_ne!(unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) }, 0);
+        assert_eq!(pid, std::process::id());
+        let server = async {
+            server.connect().await?;
+            handle(server, control).await
+        };
+        let client = async {
+            write_line(&mut client, line).await?;
+            read_line(&mut client).await
+        };
+        timeout(TIMEOUT, async { tokio::join!(server, client) }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_pipe_rejects_stale_release_and_acks_exact_owner() {
+        let (control, mut commands) = Control::channel().unwrap();
+        control.set_phase(Phase::Connected);
+        control.publication(7, [2; 32], true);
+        let binding = control.status().binding;
+        let (server, response) = exchange(&control, "status").await;
+        server.unwrap();
+        assert_eq!(connected_binding(&response.unwrap()), Some(binding));
+        for wrong in [
+            format!("release {} 8 {} {}", hex(binding.instance), hex(binding.digest), hex(confirm(binding))),
+            format!("release {} 7 {} {}", hex(binding.instance), hex(binding.digest), hex([3;32])),
+            format!("release {} 7 {} {} extra", hex(binding.instance), hex(binding.digest), hex(confirm(binding))),
+            "dial 1.1.1.1:443".to_owned(),
+        ] {
+            let (server, client) = exchange(&control, &wrong).await;
+            assert!(server.is_err());
+            assert!(client.is_err());
+            assert!(commands.try_recv().is_err());
+            assert!(control.ready());
+        }
+        let line = format!("release {} 7 {} {}", hex(binding.instance), hex(binding.digest), hex(confirm(binding)));
+        let accept = async {
+            match commands.recv().await.unwrap() {
+                Command::Disconnect { prior, reply, ack } => {
+                    assert_eq!(prior, binding);
+                    control.disconnect();
+                    reply.send(Ok(())).unwrap();
+                    ack.await.unwrap();
+                }
+                _ => panic!("unexpected privileged command"),
+            }
+        };
+        let ((server, reply), ()) = tokio::join!(exchange(&control, &line), accept);
+        server.unwrap();
+        assert_eq!(reply.unwrap(), format!("theia-f20-machine-v1 release-accepted {}", hex(binding.instance)));
+        assert!(!control.ready());
+        let (server, _) = exchange(&control, &line).await;
+        assert!(server.is_err());
+    }
+
     #[test]
     fn release_is_bound_to_exact_instance_revision_and_policy() {
         let b = Binding { instance: [1;32], revision: 1, digest: [2;32] };

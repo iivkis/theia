@@ -1174,7 +1174,7 @@ mod tests {
             (
                 "ingress_mode = \"system_proxy\"",
                 "ingress_mode = \"tun\"",
-                "document",
+                "client.ingress_mode",
             ),
             (
                 "http_listen = \"127.0.0.1:7890\"",

@@ -198,7 +198,8 @@ pub(crate) fn machine_policy_lease(path: &std::path::Path)
         return Ok(None);
     }
     let root = installation::root()?;
-    let Some(parent) = path.parent() else { return Ok(None); };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     if !root.exists() || std::fs::canonicalize(parent)? != std::fs::canonicalize(&root)? {
         return Ok(None);
     }
