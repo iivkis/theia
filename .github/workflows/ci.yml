@@ -700,15 +700,10 @@ jobs:
         env:
           THEIA_COVERAGE_SYNTAX_TESTS: "required"
         run: python -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
-      - name: Wait for all 12 artifacts of this exact attempt
+      - name: Download all 12 exact-attempt artifacts by verified REST ID
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci-wait-coverage.py --shards 6
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: coverage-shard-a${{ github.run_attempt }}-*
-          path: coverage-shards
-          merge-multiple: false
+        run: python scripts/ci-wait-coverage.py --shards 6 --output coverage-shards
       - name: Verify complete source inventory and union native line coverage
         run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }} --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
       - uses: actions/upload-artifact@v4
