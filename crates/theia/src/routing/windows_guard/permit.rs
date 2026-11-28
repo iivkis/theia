@@ -4,10 +4,10 @@ use super::{check, denied, exact_marker, exact_name, exact_security, guid, marke
 use crate::net::address::allowed_destination;
 use std::{io, net::{IpAddr, SocketAddr}, ptr};
 use windows_sys::{core::GUID, Win32::NetworkManagement::WindowsFilteringPlatform::*};
-const PERMIT_WEIGHT: u64 = 0x9000_0000_0000_0000;
+pub(super) const PERMIT_WEIGHT: u64 = 0x9000_0000_0000_0000;
 pub(super) const MAX_BLOB: usize = 65536;
 pub(super) struct Identity { pub app: Vec<u8>, pub user: Vec<u8> }
-fn blob(data: &[u8]) -> FWP_BYTE_BLOB {
+pub(super) fn blob(data: &[u8]) -> FWP_BYTE_BLOB {
     FWP_BYTE_BLOB { size: data.len() as u32, data: data.as_ptr().cast_mut() }
 }
 
@@ -30,11 +30,11 @@ impl Tuple {
         Ok(())
     }
 }
-fn cond(key: GUID, ty: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
+pub(super) fn cond(key: GUID, ty: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 { fieldKey: key, matchType: FWP_MATCH_EQUAL,
         conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value } }
 }
-fn ip_condition(key: GUID, ip: IpAddr, v6: &mut FWP_BYTE_ARRAY16) -> FWPM_FILTER_CONDITION0 {
+pub(super) fn ip_condition(key: GUID, ip: IpAddr, v6: &mut FWP_BYTE_ARRAY16) -> FWPM_FILTER_CONDITION0 {
     match ip {
         IpAddr::V4(ip) => cond(key, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: u32::from(ip) }),
         IpAddr::V6(ip) => {

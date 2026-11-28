@@ -4,6 +4,7 @@
 //! No product activation here: the machine owner must establish the
 //! control-plane, live permits and capture before opening admission.
 
+mod link_control;
 pub mod journal;
 pub mod recovery;
 mod permit;

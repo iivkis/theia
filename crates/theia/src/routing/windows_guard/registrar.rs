@@ -2,6 +2,7 @@
 use super::{check, denied, fresh, guid, inspect, same, Allocated, Engine, GuardPlan, Key, Observation, Security};
 use super::permit::{valid_local, with_filter, with_capture_filter, verify, Identity, Tuple, MAX_BLOB};
 use super::journal::{Phase, Record};
+use super::link_control::LinkControl;
 use crate::{net::address::allowed_destination, routing::{
     wintun::{capture::OwnedCapture, Ring},
     carrier_socket::{Lease, Registrar}, windows_carrier::{verify_carrier_socket, PhysicalInterface},
@@ -44,9 +45,12 @@ impl Identity {
         if unsafe { CheckTokenMembership(ptr::null_mut(), sid.0, &mut member) } == 0 || member == 0 {
             return Err(denied());
         }
-        // FWP_ACTRL_MATCH_FILTER = 1. Match the dedicated enabled service
-        // SID, not every LocalSystem process or every administrator.
-        let sddl: Vec<u16> = format!("D:P(A;;0x1;;;{SERVICE_SID})").encode_utf16().chain([0]).collect();
+        Self::for_app_sid(&current, SERVICE_SID)
+    }
+
+    pub(super) fn for_app_sid(image: &Path, service_sid: &str) -> io::Result<Self> {
+        // FWP_ACTRL_MATCH_FILTER = 1; match the exact service SID.
+        let sddl: Vec<u16> = format!("D:P(A;;0x1;;;{service_sid})").encode_utf16().chain([0]).collect();
         let mut descriptor = Security(ptr::null_mut());
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(), 1, &mut descriptor.0, ptr::null_mut()) } == 0 || descriptor.0.is_null() {
@@ -55,7 +59,7 @@ impl Identity {
         let len = unsafe { GetSecurityDescriptorLength(descriptor.0) } as usize;
         if !(1..=MAX_BLOB).contains(&len) { return Err(denied()); }
         let user = unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), len) }.to_vec();
-        let mut wide: Vec<u16> = current.as_os_str().encode_wide().collect();
+        let mut wide: Vec<u16> = image.as_os_str().encode_wide().collect();
         if wide.contains(&0) { return Err(denied()); }
         wide.push(0);
         let mut app = Allocated::<FWP_BYTE_BLOB>::empty();
@@ -91,6 +95,7 @@ struct CapturePermits { luid: u64, keys: [Key; 8] }
 struct State {
     engine: Option<Dynamic>, retired: bool, next: u64, live: HashMap<u64, Entry>,
     capture: Option<CapturePermits>,
+    link: Option<LinkControl>,
 }
 impl State {
     fn retire(&mut self) -> io::Result<()> {
@@ -99,6 +104,7 @@ impl State {
         self.engine = None;
         self.live.clear();
         self.capture = None;
+        self.link = None;
         Ok(())
     }
 }
@@ -185,9 +191,32 @@ impl WindowsRegistrar {
         Ok(Self { inner: Arc::new(Inner {
             plan, identity, physical, control: control.iter().copied().collect(),
             state: Mutex::new(State { engine: Some(Dynamic(engine)), retired: false,
-                next: 0, live: HashMap::new(), capture: None }),
+                next: 0, live: HashMap::new(), capture: None, link: None }),
         }) })
     }
+    /// Admit only the OS DHCP client on the pinned NIC, to its observed
+    /// DHCP server or fixed local discovery destination. No DNS exception.
+    pub fn authorize_link_control(&self) -> io::Result<()> {
+        self.inner.physical.verify()?;
+        let link = LinkControl::new(self.inner.physical)?;
+        let mut state = self.inner.lock()?;
+        if state.retired || state.link.is_some() { return Err(denied()); }
+        let result = (|| {
+            let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
+            let tx = engine.transaction(false)?;
+            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            link.install(engine, &self.inner.plan)?;
+            tx.commit()?;
+            let tx = engine.transaction(true)?;
+            link.verify(engine, &self.inner.plan)?;
+            tx.commit()?;
+            self.inner.physical.verify()
+        })();
+        if let Err(error) = result { state.retire()?; return Err(error); }
+        state.link = Some(link);
+        Ok(())
+    }
+
     /// Called only after owned route and DNS readback, on the exact ring
     /// and journaled GUID/LUID/index. All user capture permits are
     /// dynamic and disappear with the same session as carrier permits.
@@ -286,6 +315,7 @@ impl WindowsRegistrar {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(true)?;
             if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if let Some(link) = &state.link { link.verify(engine, &self.inner.plan)?; }
             if let Some(capture) = &state.capture {
                 for (i, key) in capture.keys.into_iter().enumerate() {
                     with_capture_filter(&self.inner.plan, capture.luid, key, i,
