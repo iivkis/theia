@@ -59,6 +59,12 @@ fn parse(bytes: &[u8]) -> Option<Query<'_>> {
         if n > 63 || at + n - HEADER > 254 { return None; }
         if !name.is_empty() { name.push('.'); }
         let label = std::str::from_utf8(bytes.get(at..at + n)?).ok()?;
+        // A wire label must not smuggle a dot into the canonical host.
+        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-') || label.ends_with('-')
+        {
+            return None;
+        }
         name.push_str(&label.to_ascii_lowercase());
         at += n;
     }
@@ -236,6 +242,10 @@ mod tests {
     fn malformed_unsupported_and_stale_fail_closed() {
         let dir = Fixture::new();
         let mut store = Store::enroll(&dir.0, [5; 32]).unwrap();
+        let mut dotted = query(1);
+        dotted[12] = 9;
+        dotted[14] = b'.';
+        assert_eq!(answer(&dotted, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 1);
         let mut q = query(1);
         q[12] = 0xc0;
         assert_eq!(answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 1);
