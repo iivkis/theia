@@ -94,7 +94,7 @@ fn hex(bytes: [u8; 32]) -> String {
     output
 }
 
-fn cleanup_capture(
+pub(super) fn cleanup_capture(
     journal: &MachineJournal,
     record: &Record,
     capture: Option<CaptureIdentity>,
