@@ -217,12 +217,14 @@ pub struct LocalProxy {
 }
 
 /// Saved ingress selection, not an instruction to change OS settings.
-/// Future TUN and packet modes are deliberately rejected by the MVP parser.
+/// TUN is supported only by standalone Windows Anti-DPI. SmartTheia
+/// validation explicitly refuses it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngressMode {
     #[default]
     SystemProxy,
+    Tun,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -596,6 +598,8 @@ pub(crate) fn valid_remote(raw: &str) -> bool {
 impl ClientDocument {
     fn validate(&self) -> Check {
         validate_shared(self.schema_version, &self.management, &self.ui)?;
+        ensure(self.client.ingress_mode == IngressMode::SystemProxy,
+            "client.ingress_mode", "TUN is not supported by SmartTheia")?;
         ensure(
             !self.client.profiles.is_empty(),
             "client.profiles",
@@ -891,6 +895,9 @@ fn atomic_write_bytes(
     let name = path
         .file_name()
         .ok_or_else(|| ConfigError::new("config", "destination file name is missing"))?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let machine_policy = crate::routing::windows_guard::service::machine_policy_lease(path)
+        .map_err(|_| ConfigError::new("config", "protected TUN policy busy or unsafe"))?;
     let mut pending = None;
     for _ in 0..16 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -898,7 +905,13 @@ fn atomic_write_bytes(
         temp_name.push(name);
         temp_name.push(format!(".{}.{}.tmp", std::process::id(), sequence));
         let temp = parent.join(temp_name);
-        #[cfg(windows)]
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let opened = if machine_policy.is_some() {
+            crate::client_import::new_machine_file(&temp)
+        } else {
+            crate::client_import::new_private_file(&temp)
+        };
+        #[cfg(all(windows, not(target_arch = "x86_64")))]
         let opened = crate::client_import::new_private_file(&temp);
         #[cfg(not(windows))]
         let opened = {
@@ -1161,7 +1174,7 @@ mod tests {
             (
                 "ingress_mode = \"system_proxy\"",
                 "ingress_mode = \"tun\"",
-                "document",
+                "client.ingress_mode",
             ),
             (
                 "http_listen = \"127.0.0.1:7890\"",

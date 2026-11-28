@@ -40,6 +40,11 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+#[cfg(target_arch = "x86_64")]
+#[path = "standalone/tun_actor.rs"]
+#[allow(dead_code)] // Machine owner supplies the concrete protected OS scope.
+mod tun_actor;
+
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
 }
@@ -96,6 +101,7 @@ impl Runtime {
         if !self.live()
             || !old.matches_path(candidate.path())
             || old.document().anti_dpi.id != candidate.document().anti_dpi.id
+            || old.document().anti_dpi.ingress_mode != candidate.document().anti_dpi.ingress_mode
             || old.document().anti_dpi.proxy != candidate.document().anti_dpi.proxy
         {
             return Err("Wrong owner/configuration or listener changes require Disconnect".into());
@@ -406,14 +412,14 @@ async fn modify_tcp(
 
 // Resolve a native tuple into an owned logical target before starting an
 // asynchronous relay. The ledger actor is not borrowed during network IO.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeTarget {
     key: FlowKey,
     incarnation: u64,
     address: Address,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl NativeTarget {
     #[allow(dead_code)]
     fn resolve(
@@ -449,7 +455,7 @@ impl NativeTarget {
 // Verify the actual L3 frame at the ring boundary, not the tuple claimed
 // by an asynchronous staging callback. No synthetic target is used to
 // authorize physical egress. The identity belongs to this adapter actor.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 fn native_reply_meta(
     key: FlowKey,
     frame: &[u8],
@@ -467,7 +473,7 @@ fn native_reply_meta(
     Ok(meta)
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeTcpPermit {
     registrar: Arc<dyn carrier_socket::Registrar>,
@@ -481,7 +487,7 @@ struct NativeTcpPermit {
     live: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl NativeTcpPermit {
     // The owner retains this permit until the adapter has drained or
@@ -534,12 +540,12 @@ impl NativeTcpPermit {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 struct NativeTcpLife {
     live: Arc<std::sync::atomic::AtomicBool>,
     drained: bool,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl Drop for NativeTcpLife {
     fn drop(&mut self) {
         // Cancellation/error is not permission to drain stale bytes. A
@@ -551,7 +557,7 @@ impl Drop for NativeTcpLife {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 fn publish_tcp_permit(
     ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
@@ -585,8 +591,8 @@ fn publish_tcp_permit(
 
 // The TUN driver owns the bounded application stream/packet buffers. It
 // supplies the accepted native tuple, not a guessed SNI or a proxy hop.
-// This entry point stays unavailable until a native owner is accepted.
-#[cfg(feature = "native-ingress-lab")]
+// The native owner must supply the actual isolated ring and scoped registrar.
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     runtime: Arc<Runtime>,
@@ -687,7 +693,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct PreparedVirtualDns {
     runtime: Arc<Runtime>,
@@ -701,7 +707,7 @@ struct PreparedVirtualDns {
     pins: Option<dns::Pins>,
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl PreparedVirtualDns {
     fn live(&self) -> bool {
         self.runtime.native_tun
@@ -750,13 +756,13 @@ impl PreparedVirtualDns {
 /// The virtual DNS answer carries the protected resolver, current policy,
 /// exact native incarnation and publication evidence to the output actor.
 /// No raw Vec is returned from durable allocation without this fence.
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeDnsReply {
     prepared: PreparedVirtualDns,
     answer: Vec<u8>,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl NativeDnsReply {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
@@ -813,7 +819,7 @@ impl NativeDnsReply {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn prepare_virtual_dns(
     runtime: Arc<Runtime>,
@@ -1055,7 +1061,7 @@ enum UdpDown {
         source: SocketAddr,
         packet: Vec<u8>,
     },
-    #[cfg(feature = "native-ingress-lab")]
+    #[cfg(target_arch = "x86_64")]
     Tun {
         key: FlowKey,
         incarnation: u64,
@@ -1064,7 +1070,7 @@ enum UdpDown {
     },
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 struct NativeDatagram {
     registrar: Arc<dyn carrier_socket::Registrar>,
@@ -1077,7 +1083,7 @@ struct NativeDatagram {
     delivery: Option<Arc<dpi::FallbackPolicy>>,
     ack: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
 }
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 impl NativeDatagram {
     fn check(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
         if key != self.key
@@ -1114,13 +1120,13 @@ impl NativeDatagram {
 
     #[allow(dead_code)]
     fn deliver(
-        self,
+        &self,
         key: FlowKey,
         incarnation: u64,
         frame: &[u8],
         inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
-    ) {
-        let result = carrier_socket::with_captured_registrar(&self.registrar, || {
+    ) -> Result<(), ClientError> {
+        carrier_socket::with_captured_registrar(&self.registrar, || {
             self.check(key, incarnation)?;
             let meta = native_reply_meta(key, frame)?;
             if meta.flow.transport != Transport::Udp
@@ -1131,8 +1137,11 @@ impl NativeDatagram {
             }
             inject(frame)
         })
-        .unwrap_or_else(|_| Err(denied()));
-        let _ = self.ack.send(result);
+        .unwrap_or_else(|_| Err(denied()))
+    }
+
+    fn complete(self) {
+        let _ = self.ack.send(Ok(()));
     }
 }
 
@@ -1170,7 +1179,7 @@ impl UdpDown {
                 }
                 Ok(())
             }
-            #[cfg(feature = "native-ingress-lab")]
+            #[cfg(target_arch = "x86_64")]
             Self::Tun {
                 key,
                 incarnation,
@@ -1207,7 +1216,7 @@ impl UdpDown {
     }
 }
 
-#[cfg(feature = "native-ingress-lab")]
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 async fn relay_tun_udp(
     runtime: Arc<Runtime>,
@@ -1633,7 +1642,9 @@ async fn run_inner(
     mut commands: mpsc::Receiver<Command>,
     review: Option<crate::windows_system_proxy::ApplyReview>,
 ) -> Result<(), ClientError> {
-    if candidate.digest() != expected {
+    if candidate.digest() != expected
+        || candidate.document().anti_dpi.ingress_mode != crate::config::IngressMode::SystemProxy
+    {
         return Err(ClientError::Configuration);
     }
     let reservation = crate::windows_system_proxy::ReservedProxy::acquire()
@@ -1777,7 +1788,72 @@ async fn run_inner(
         .and(job_cleanup.map_err(|_| ClientError::Timeout))
 }
 
-#[cfg(all(test, feature = "native-ingress-lab"))]
+
+// The machine-owner path is intentionally distinct from the ordinary
+// WinINet owner. It shares the relay actor, but never applies proxy settings.
+#[cfg(target_arch = "x86_64")]
+pub(crate) async fn run_owned_tun(
+    active: Arc<Active>, expected: [u8; 32],
+    mut owner: routing::windows_guard::owner::MachineOwner,
+    mut store: routing::tun_ledger::store::Store,
+    control: Arc<Control>,
+    mut commands: mpsc::Receiver<Command>,
+) -> Result<(), ClientError> {
+    let (result, explicit_release) = {
+        let (ring, capture, registrar) = owner.parts().map_err(|_| denied())?;
+        let monitor = registrar.clone();
+        let guard: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || monitor.verify_live().is_ok());
+        let serving = tun_actor::serve_wintun(
+            active, expected, control.clone(), ring, capture, &mut store, registrar, guard,
+        );
+        tokio::pin!(serving);
+        let mut explicit_release = false;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut serving => break result,
+                command = commands.recv(), if !explicit_release => {
+                    match command {
+                        Some(Command::Disconnect { prior, reply, ack }) => {
+                            if !control.matches(prior) {
+                                let _ = reply.send(Err("TUN owner or policy changed".into()));
+                                continue;
+                            }
+                            // The caller must independently obtain scope-release
+                            // confirmation before sending this owner command.
+                            explicit_release = true;
+                            control.disconnect();
+                            let _ = reply.send(Ok(()));
+                            let _ = timeout(Duration::from_secs(1), ack).await;
+                        }
+                        Some(Command::Apply { reply, .. }) => {
+                            let _ = reply.send(Err("Disconnect and review the new TUN policy before Apply".into()));
+                        }
+                        Some(Command::Diagnose(job)) => {
+                            let _ = job.updates.send(DiagnosticUpdate::Done(Err("Owned diagnostics are unavailable during TUN capture".into())));
+                        }
+                        None => {
+                            control.disconnect();
+                            break timeout(Duration::from_secs(3), &mut serving).await
+                                .map_err(|_| ClientError::Timeout)?;
+                        }
+                    }
+                }
+            }
+        };
+        (result, explicit_release)
+    };
+    control.set_phase(Phase::Stopping);
+    let result = result.and_then(|_| {
+        if explicit_release { owner.release().map_err(|_| denied()) }
+        else { Err(denied()) }
+    });
+    control.set_phase(if result.is_ok() { Phase::Stopped } else { Phase::Failed });
+    result
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
 mod native_output_tests {
     use super::*;
 

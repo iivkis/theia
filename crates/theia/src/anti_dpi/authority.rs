@@ -53,6 +53,14 @@ fn floor_path(path: &Path) -> Result<PathBuf, ConfigError> {
     Ok(path.with_file_name(format!(".anti-dpi-floor-{hex}.toml")))
 }
 
+fn policy_floor_path(path: &Path, mode: crate::config::IngressMode) -> Result<PathBuf, ConfigError> {
+    let mut floor = floor_path(path)?;
+    if mode == crate::config::IngressMode::Tun {
+        floor.set_extension("tun.toml");
+    }
+    Ok(floor)
+}
+
 fn load_floor(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => crate::bounded_input::read(path, 4096, true, true)
@@ -179,15 +187,15 @@ impl Candidate {
         let config = &self.document.anti_dpi;
         let mut text = self.preview();
         use std::fmt::Write as _;
-        let _ = writeln!(
-            text,
-            "\nWindows System Proxy development mode: Pass/Modify/Drop; experimental Modify, independent acceptance not claimed."
-        );
-        let _ = writeln!(
-            text,
-            "HTTP: {}; SOCKS5: {}",
-            config.proxy.http_listen, config.proxy.socks5_listen
-        );
+        match config.ingress_mode {
+            crate::config::IngressMode::SystemProxy => {
+                let _ = writeln!(text, "\nWindows System Proxy: Pass/Modify/Drop.");
+                let _ = writeln!(text, "HTTP: {}; SOCKS5: {}", config.proxy.http_listen, config.proxy.socks5_listen);
+            }
+            crate::config::IngressMode::Tun => {
+                let _ = writeln!(text, "\nWindows TUN: machine-wide IPv4/IPv6 TCP/UDP capture. Requires the protected Windows owner service, signed Wintun and explicit host-scope consent. During recovery the network may remain blocked.");
+            }
+        }
         if let Some(resolver) = &config.resolver {
             let _ = writeln!(
                 text,
@@ -197,7 +205,10 @@ impl Candidate {
         } else {
             text.push_str("Resolver not configured; connection will be refused.\n");
         }
-        text.push_str("Local egress discloses your IP. Only WinINet proxy settings are changed; this is not TUN or host-wide protection. Ctrl+C requests conditional restoration. A saved and explicitly applied revision is required.\n");
+        match config.ingress_mode {
+            crate::config::IngressMode::SystemProxy => text.push_str("Local egress discloses your IP. Only WinINet proxy settings are changed; this is not host-wide protection. Ctrl+C requests conditional restoration. A saved and explicitly applied revision is required.\n"),
+            crate::config::IngressMode::Tun => text.push_str("Local egress discloses your IP. TUN changes routes and DNS under persistent WFP protection, not WinINet proxy settings. Explicit Disconnect releases the protected scope; an interrupted service retains Guard. Confirm only the applied TUN policy.\n"),
+        }
         text
     }
 
@@ -245,7 +256,7 @@ impl Candidate {
         }
         let _config_lock = config::editor_lock(&self.path)?;
         self.assert_saved()?;
-        let path = floor_path(&self.path)?;
+        let path = policy_floor_path(&self.path, self.document.anti_dpi.ingress_mode)?;
         let previous = load_floor(&path)?;
         if active_floor.is_some_and(|expected| previous.as_deref() != Some(expected)) {
             return Err(invalid(
@@ -287,7 +298,7 @@ impl Candidate {
 
     pub(crate) fn activate(self) -> Result<Active, ConfigError> {
         self.assert_saved()?;
-        let floor = floor_path(&self.path)?;
+        let floor = policy_floor_path(&self.path, self.document.anti_dpi.ingress_mode)?;
         let bytes = load_floor(&floor)?
             .ok_or_else(|| invalid("anti_dpi.floor", "policy not enrolled/applied"))?;
         if decode(&bytes)? != checkpoint(&self.policy) {

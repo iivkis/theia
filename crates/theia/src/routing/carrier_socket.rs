@@ -66,12 +66,12 @@ pub(crate) async fn scope<T>(
         None => future.await,
     }
 }
-#[cfg(all(windows, feature = "native-ingress-lab"))]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn capture_registrar() -> Option<Arc<dyn Registrar>> {
     CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
-#[cfg(all(windows, feature = "native-ingress-lab"))]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn with_captured_registrar<T>(
     registrar: &Arc<dyn Registrar>,
     f: impl FnOnce() -> T,
@@ -90,14 +90,17 @@ pub(crate) fn active() -> bool {
 /// before bind. A later tuple registration cannot repair shared binding.
 pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
     #[cfg(all(
-        any(feature = "native-ingress-lab", test),
         target_os = "windows",
         target_arch = "x86_64"
     ))]
     if active() {
         return super::windows_carrier::prepare_carrier_tcp(socket);
     }
-    #[cfg(not(any(feature = "native-ingress-lab", test)))]
+    #[cfg(not(any(
+        feature = "native-ingress-lab",
+        test,
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
     if active() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -106,14 +109,17 @@ pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
 }
 pub(crate) async fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     #[cfg(all(
-        any(feature = "native-ingress-lab", test),
         target_os = "windows",
         target_arch = "x86_64"
     ))]
     if active() {
         return super::windows_carrier::bind_carrier_udp(address);
     }
-    #[cfg(not(any(feature = "native-ingress-lab", test)))]
+    #[cfg(not(any(
+        feature = "native-ingress-lab",
+        test,
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
     if active() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -328,7 +334,7 @@ pub(crate) fn windows_route_binding(remote: SocketAddr) -> Option<(SocketAddr, u
 /// Resolve a route constrained to the interface selected by the native
 /// machine owner. The owner must independently verify GUID/LUID and epoch.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)] // Wintun owner integration is gated by independent acceptance.
+#[allow(dead_code)] // Used by the explicit native physical-route owner.
 pub(crate) fn windows_route_binding_on(
     remote: SocketAddr,
     interface: u32,

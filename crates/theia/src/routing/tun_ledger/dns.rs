@@ -1,4 +1,5 @@
-//! Bounded virtual DNS wire candidate; no OS interception or network I/O.
+//! Bounded virtual DNS wire implementation; OS interception and protected
+//! resolution belong to the native actor and platform owner.
 //! The caller owns an authenticated protected resolver, current policy lease,
 //! and carrier isolation. A ledger entry by itself never authorizes an answer.
 use super::{canonical, store::Store, Family};

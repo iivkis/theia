@@ -27,6 +27,9 @@ pub async fn run_standalone(
 ) -> Result<(), ClientError> {
     Box::pin(standalone::run(candidate, expected)).await
 }
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use standalone::run_owned_tun;
+
 #[cfg(windows)]
 pub(crate) async fn run_standalone_controlled(
     candidate: crate::anti_dpi::authority::Candidate,

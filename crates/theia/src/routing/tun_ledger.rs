@@ -13,7 +13,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-/// Feasibility limits only; production values require gate B measurement.
+/// Fixed bounded mapping capacity for each address family.
 pub const LAB_CAPACITY_PER_FAMILY: usize = 4096;
 const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
 
@@ -39,8 +39,8 @@ struct Snapshot {
     v6: Vec<String>,
 }
 
-/// Lab-only candidate pools, deliberately not a decision about production
-/// routes. Never install these without independent collision/scope checks.
+/// Reserved mapping pools; the owner checks for overlapping routes and
+/// addresses before installing capture. Never dial an unassigned alias.
 fn address(family: Family, index: usize) -> IpAddr {
     debug_assert!(index < LAB_CAPACITY_PER_FAMILY);
     match family {

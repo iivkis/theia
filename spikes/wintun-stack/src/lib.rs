@@ -1,83 +1,7 @@
-//! Gate B candidate only. Fixed documentation-prefix endpoints, no carrier,
-//! routes, DNS, policy or product activation. Single-threaded C ABI harness.
-use smoltcp::{
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
-    time::Instant,
-};
-use std::collections::VecDeque;
-
-pub mod flow_stack;
-use flow_stack::{Error as StackError, FlowStack, Ingress, OutputTicket, Read};
-
-const MTU: usize = 1500;
-const QUEUE: usize = 32;
-const TCP_BYTES: usize = 16 * 1024;
-const UDP_BYTES: usize = 8 * MTU;
-
-#[derive(Default)]
-struct Link {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
-    fault: bool,
-}
-impl Link {
-    fn push(&mut self, data: &[u8]) -> bool {
-        if data.is_empty() || data.len() > MTU || self.rx.len() >= QUEUE {
-            return false;
-        }
-        self.rx.push_back(data.to_vec());
-        true
-    }
-}
-struct Rx(Vec<u8>);
-impl RxToken for Rx {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-struct Tx<'a> {
-    queue: &'a mut VecDeque<Vec<u8>>,
-    fault: &'a mut bool,
-}
-impl TxToken for Tx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        // smoltcp is required to honor the announced MTU. Treat a violation
-        // as a fatal fixture error rather than emitting a superpacket.
-        assert!(len <= MTU, "candidate exceeded L3 MTU");
-        let mut frame = vec![0; len];
-        let result = f(&mut frame);
-        if self.queue.len() < QUEUE {
-            self.queue.push_back(frame);
-        } else {
-            *self.fault = true;
-        }
-        result
-    }
-}
-impl Device for Link {
-    type RxToken<'a> = Rx;
-    type TxToken<'a> = Tx<'a>;
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
-        if self.tx.len() >= QUEUE {
-            return None;
-        }
-        let rx = self.rx.pop_front()?;
-        Some((Rx(rx), Tx { queue: &mut self.tx, fault: &mut self.fault }))
-    }
-    fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        (self.tx.len() < QUEUE).then_some(Tx {
-            queue: &mut self.tx,
-            fault: &mut self.fault,
-        })
-    }
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
-        caps.max_burst_size = Some(QUEUE);
-        caps
-    }
-}
+//! Isolated C ABI fixture using the same L3 stack as Theia.
+#[path = "../../../crates/theia/src/routing/tun_stack.rs"]
+mod tun_stack;
+use tun_stack::{flow_stack::{Error as StackError, FlowStack, Ingress, OutputTicket, Read}, MTU};
 
 pub struct Lab {
     stack: FlowStack,
@@ -190,23 +114,6 @@ pub unsafe extern "C" fn theia_lab_output_commit(lab: *mut Lab) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn bounded_queues_and_backpressure() {
-        let mut link = Link::default();
-        for _ in 0..QUEUE { assert!(link.push(&[0; MTU])); }
-        assert!(!link.push(&[1]));
-        assert!(!link.push(&[0; MTU + 1]));
-        assert_eq!(link.rx.len(), QUEUE);
-        for _ in 0..QUEUE {
-            link.transmit(Instant::from_millis(0)).unwrap().consume(1, |b| b[0] = 9);
-        }
-        assert!(link.transmit(Instant::from_millis(0)).is_none());
-        assert!(link.receive(Instant::from_millis(0)).is_none());
-        assert_eq!(link.rx.len(), QUEUE);
-        link.tx.pop_front();
-        assert!(link.receive(Instant::from_millis(0)).is_some());
-        assert_eq!(link.rx.len(), QUEUE - 1);
-    }
     #[test]
     fn fixture_scope_and_clock() {
         let mut lab = Lab::new(4, 1).unwrap();

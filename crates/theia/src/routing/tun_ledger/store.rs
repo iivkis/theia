@@ -1,7 +1,7 @@
-//! Gate D candidate: bounded two-slot snapshot publication under one owner.
-//! The parent directory must be pre-created and protected by a trusted
-//! machine owner. This module does not establish that trust or prove Windows
-//! power-loss durability; it is deliberately not wired into product DNS.
+//! Bounded two-slot snapshot publication under one machine owner.
+//! The parent directory must be pre-created and protected by that owner.
+//! Used by the native DNS actor; directory trust and system crash durability
+//! are the responsibility of the platform owner.
 use super::{Error, Family, Ledger, Target};
 use crate::{bounded_input, config};
 use serde::{Deserialize, Serialize};
