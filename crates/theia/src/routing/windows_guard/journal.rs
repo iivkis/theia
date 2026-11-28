@@ -17,7 +17,7 @@ use windows_sys::{
             WAIT_OBJECT_0,
         },
         NetworkManagement::{
-            IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex},
+            IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex},
             Ndis::NET_LUID_LH,
         },
         Security::{
@@ -194,8 +194,8 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureIdentity {
-    luid: u64,
-    index: u32,
+    pub(super) luid: u64,
+    pub(super) index: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -268,6 +268,17 @@ impl Record {
     /// Resolve the journaled GUID without guessing by friendly name.
     /// A vanished interface is distinct from an access/query error.
     pub fn observed_capture(&self) -> io::Result<Option<CaptureIdentity>> {
+        let identity = self.live_capture()?;
+        if identity.is_some() && self.capture.is_some() && identity != self.capture {
+            return Err(denied());
+        }
+        Ok(identity)
+    }
+
+    /// The GUID is immutable across boot. The observed LUID/index may
+    /// change, so recovery uses the current pair only after independently
+    /// verifying the exact PnP device's durable identity.
+    pub(super) fn live_capture(&self) -> io::Result<Option<CaptureIdentity>> {
         let mut luid = NET_LUID_LH::default();
         let result = unsafe { ConvertInterfaceGuidToLuid(&self.adapter_guid(), &mut luid) };
         if result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND {
@@ -280,13 +291,26 @@ impl Record {
             luid: unsafe { luid.Value },
             index,
         };
+        let mut reverse = GUID::default();
+        check(unsafe { ConvertInterfaceLuidToGuid(&luid, &mut reverse) })?;
+        let expected = self.adapter_guid();
         if identity.luid == 0
             || identity.index == 0
-            || self.capture.is_some_and(|owned| owned != identity)
+            || reverse.data1 != expected.data1
+            || reverse.data2 != expected.data2
+            || reverse.data3 != expected.data3
+            || reverse.data4 != expected.data4
         {
             return Err(denied());
         }
         Ok(Some(identity))
+    }
+
+    /// Both views must establish absence. PnP can outlive IP Helper's
+    /// interface mapping across failed creation, shutdown and reboot.
+    pub(super) fn capture_absent(&self) -> io::Result<bool> {
+        Ok(self.live_capture()?.is_none()
+            && !crate::routing::wintun::device::present(&self.adapter_guid())?)
     }
 }
 
@@ -417,6 +441,7 @@ impl MachineJournal {
         {
             return Err(denied());
         }
+        crate::routing::wintun::device::verify_owned(&expected.adapter_guid())?;
         let mut next = expected.clone();
         next.capture = Some(expected.observed_capture()?.ok_or_else(denied)?);
         self.compare_write(Some(expected), &next)?;
@@ -428,7 +453,7 @@ impl MachineJournal {
     /// Positive adapter absence is independently checked here.
     pub fn authorize_release(&self, expected: &Record) -> io::Result<Record> {
         if expected.phase != Phase::Pending
-            || expected.observed_capture()?.is_some()
+            || !expected.capture_absent()?
             || observe(expected.guard())? == Observation::Conflict
         {
             return Err(denied());
@@ -444,7 +469,7 @@ impl MachineJournal {
     pub fn finish(&self, expected: &Record) -> io::Result<()> {
         if expected.phase != Phase::ReleaseAuthorized
             || self.read()?.as_ref() != Some(expected)
-            || expected.observed_capture()?.is_some()
+            || !expected.capture_absent()?
             || observe(expected.guard())? != Observation::Absent
         {
             return Err(denied());
