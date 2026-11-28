@@ -172,3 +172,82 @@ pub(crate) fn bind_udp(address: std::net::SocketAddr) -> io::Result<UdpSocket> {
     }
     Ok(socket)
 }
+
+/// Physical interface identity is selected before TUN route installation.
+/// The exact GUID/LUID/index must still exist at each source observation and
+/// before registration. No default route lookup can silently select Wintun.
+#[derive(Clone, Copy)]
+pub struct PhysicalInterface {
+    guid: windows_sys::core::GUID,
+    luid: u64,
+    index: u32,
+}
+impl PhysicalInterface {
+    pub fn pin(index: u32) -> io::Result<Self> {
+        use windows_sys::Win32::NetworkManagement::{IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid}, Ndis::NET_LUID_LH};
+        let mut luid = NET_LUID_LH::default();
+        let mut guid = windows_sys::core::GUID::default();
+        if index == 0 || unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != 0
+            || unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } != 0
+            || unsafe { luid.Value } == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let this = Self { guid, luid: unsafe { luid.Value }, index };
+        this.verify()?;
+        Ok(this)
+    }
+    pub fn index(self) -> u32 { self.index }
+    pub fn luid(self) -> u64 { self.luid }
+    pub fn verify(self) -> io::Result<()> {
+        use windows_sys::Win32::NetworkManagement::{IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, GetIfEntry2, MIB_IF_ROW2}, Ndis::{NET_LUID_LH, IfOperStatusUp}};
+        let mut luid = NET_LUID_LH::default();
+        let mut guid = windows_sys::core::GUID::default();
+        let mut row = MIB_IF_ROW2::default();
+        row.InterfaceIndex = self.index;
+        if unsafe { ConvertInterfaceIndexToLuid(self.index, &mut luid) } != 0
+            || unsafe { luid.Value } != self.luid
+            || unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } != 0
+            || guid.data1 != self.guid.data1 || guid.data2 != self.guid.data2
+            || guid.data3 != self.guid.data3 || guid.data4 != self.guid.data4
+            || unsafe { GetIfEntry2(&mut row) } != 0
+            || unsafe { row.InterfaceLuid.Value } != self.luid
+            || row.OperStatus != IfOperStatusUp
+            || !matches!(row.Type, 6 | 71) { // Ethernet or IEEE 802.11 only
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+    pub fn source(self, peer: std::net::SocketAddr) -> io::Result<std::net::SocketAddr> {
+        self.verify()?;
+        let (source, index) = super::carrier_socket::windows_route_binding_on(peer, self.index)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        self.verify()?;
+        if index != self.index || source.ip().is_loopback() { return Err(io::ErrorKind::PermissionDenied.into()); }
+        Ok(source)
+    }
+    /// Called after exclusive local bind, before a WFP tuple permit and
+    /// connect/first send. IPv4 interface index is network order, IPv6 host.
+    pub fn pin_socket(self, socket: &impl std::os::windows::io::AsRawSocket,
+        peer: std::net::SocketAddr, mut local: std::net::SocketAddr) -> io::Result<()> {
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, getsockopt, WSAGetLastError,
+            IPPROTO_IP, IPPROTO_IPV6, IP_UNICAST_IF, IPV6_UNICAST_IF};
+        verify_carrier_socket(socket)?;
+        self.verify()?;
+        local.set_port(0);
+        if local != self.source(peer)? { return Err(io::ErrorKind::PermissionDenied.into()); }
+        let (level, option, value) = if peer.is_ipv4() {
+            (IPPROTO_IP, IP_UNICAST_IF, self.index.to_be())
+        } else { (IPPROTO_IPV6, IPV6_UNICAST_IF, self.index) };
+        let raw = socket.as_raw_socket() as usize;
+        if unsafe { setsockopt(raw, level, option, (&value as *const u32).cast(), 4) } != 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        let mut actual = 0u32;
+        let mut length = 4;
+        if unsafe { getsockopt(raw, level, option, (&mut actual as *mut u32).cast(), &mut length) } != 0
+            || length != 4 || actual != value {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.verify()
+    }
+}

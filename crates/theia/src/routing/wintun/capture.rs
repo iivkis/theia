@@ -1,0 +1,485 @@
+//! Native dual-stack capture settings for a newly owned Wintun adapter.
+//! Requires a durable owner plan and a live, independent WFP Guard.
+//! No changes to another adapter, DNS, firewall or global IPv6 settings.
+use super::{denied, same_guid, Adapter};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ptr,
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    core::GUID,
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE, ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND},
+        NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
+        Networking::WinSock::{
+            SOCKADDR_INET, AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred,
+            IpDadStateTentative, IpPrefixOriginManual, IpSuffixOriginManual,
+            MIB_IPPROTO_NETMGMT, NlroManual, RouterDiscoveryDisabled,
+        },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
+};
+
+pub const SOURCE4: Ipv4Addr = Ipv4Addr::new(198, 18, 127, 1);
+pub const DNS4: Ipv4Addr = Ipv4Addr::new(198, 18, 127, 2);
+pub const SOURCE6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0xffff, 0, 0, 1);
+pub const DNS6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0xffff, 0, 0, 2);
+const POOL4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
+const POOL6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0);
+const MAX_ROWS: usize = 65536;
+const MTU: u32 = super::MTU as u32;
+
+fn status(code: u32) -> io::Result<()> {
+    if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(code as i32)) }
+}
+fn family(ip: IpAddr) -> u16 { if ip.is_ipv4() { AF_INET } else { AF_INET6 } }
+fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
+    let mut address = SOCKADDR_INET::default();
+    let raw = unsafe { std::slice::from_raw_parts_mut((&mut address as *mut SOCKADDR_INET).cast::<u8>(), 28) };
+    raw[..2].copy_from_slice(&family(ip).to_ne_bytes());
+    match ip {
+        IpAddr::V4(ip) => raw[4..8].copy_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => raw[8..24].copy_from_slice(&ip.octets()),
+    }
+    address
+}
+fn decode(address: &SOCKADDR_INET) -> Option<IpAddr> {
+    let raw = unsafe { std::slice::from_raw_parts((address as *const SOCKADDR_INET).cast::<u8>(), 28) };
+    if raw[2..4] != [0; 2] { return None; }
+    match u16::from_ne_bytes(raw[..2].try_into().ok()?) {
+        AF_INET => Some(Ipv4Addr::from(<[u8; 4]>::try_from(&raw[4..8]).ok()?).into()),
+        AF_INET6 if raw[4..8] == [0; 4] && raw[24..28] == [0; 4] =>
+            Some(Ipv6Addr::from(<[u8; 16]>::try_from(&raw[8..24]).ok()?).into()),
+        _ => None,
+    }
+}
+fn overlap(a: IpAddr, alen: u8, b: IpAddr, blen: u8) -> bool {
+    let n = alen.min(blen);
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if alen <= 32 && blen <= 32 =>
+            n == 0 || (u32::from(a) >> (32 - n)) == (u32::from(b) >> (32 - n)),
+        (IpAddr::V6(a), IpAddr::V6(b)) if alen <= 128 && blen <= 128 =>
+            n == 0 || (u128::from(a) >> (128 - n)) == (u128::from(b) >> (128 - n)),
+        _ => false,
+    }
+}
+fn pool_conflict(ip: IpAddr, prefix: u8) -> bool {
+    overlap(ip, prefix, POOL4.into(), 17) || overlap(ip, prefix, POOL6.into(), 64)
+}
+struct Table<T>(*mut T);
+impl<T> Drop for Table<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { FreeMibTable(self.0.cast()); } }
+    }
+}
+
+/// Read-only collision check before creating an adapter or installing a
+/// route. Ignore only the explicitly owned adapter and default routes.
+/// Reject malformed/non-decodable prefixes rather than guessing scope.
+pub fn check_pool_conflicts(owned_luid: Option<u64>) -> io::Result<()> {
+    let mut routes = Table::<MIB_IPFORWARD_TABLE2>(ptr::null_mut());
+    status(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut routes.0) })?;
+    if routes.0.is_null() { return Err(denied()); }
+    let count = unsafe { (*routes.0).NumEntries } as usize;
+    if count > MAX_ROWS { return Err(denied()); }
+    let base = unsafe { ptr::addr_of!((*routes.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
+    for i in 0..count {
+        let row = unsafe { &*base.add(i) };
+        let prefix = row.DestinationPrefix.PrefixLength;
+        if prefix == 0 || Some(unsafe { row.InterfaceLuid.Value }) == owned_luid { continue; }
+        // Scoped link-local routes cannot overlap the ULA or IPv4 pool.
+        let address = match decode(&row.DestinationPrefix.Prefix) {
+            Some(ip) => ip,
+            None if unsafe { row.DestinationPrefix.Prefix.si_family } == AF_INET6 => {
+                let v6 = unsafe { row.DestinationPrefix.Prefix.Ipv6 };
+                let bytes = unsafe { v6.sin6_addr.u.Byte };
+                let ip = Ipv6Addr::from(bytes);
+                if ip.is_unicast_link_local() || ip.is_multicast() { continue; }
+                return Err(denied());
+            }
+            None => return Err(denied()),
+        };
+        if pool_conflict(address, prefix) { return Err(denied()); }
+    }
+    let mut addresses = Table::<MIB_UNICASTIPADDRESS_TABLE>(ptr::null_mut());
+    status(unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut addresses.0) })?;
+    if addresses.0.is_null() { return Err(denied()); }
+    let count = unsafe { (*addresses.0).NumEntries } as usize;
+    if count > MAX_ROWS { return Err(denied()); }
+    let base = unsafe { ptr::addr_of!((*addresses.0).Table).cast::<MIB_UNICASTIPADDRESS_ROW>() };
+    for i in 0..count {
+        let row = unsafe { &*base.add(i) };
+        if Some(unsafe { row.InterfaceLuid.Value }) == owned_luid { continue; }
+        if let Some(ip) = decode(&row.Address) {
+            if pool_conflict(ip, if ip.is_ipv4() {32} else {128}) { return Err(denied()); }
+        } else if unsafe { row.Address.si_family } == AF_INET6 {
+            let v6 = unsafe { row.Address.Ipv6 };
+            let ip = Ipv6Addr::from(unsafe { v6.sin6_addr.u.Byte });
+            if !ip.is_unicast_link_local() && !ip.is_multicast() { return Err(denied()); }
+        } else { return Err(denied()); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Identity {
+    guid: GUID,
+    luid: NET_LUID_LH,
+    index: u32,
+}
+impl Identity {
+    fn verify(self) -> io::Result<()> {
+        let mut guid = GUID::default();
+        let mut luid = NET_LUID_LH::default();
+        let mut index = 0;
+        status(unsafe { ConvertInterfaceLuidToGuid(&self.luid, &mut guid) })?;
+        status(unsafe { ConvertInterfaceGuidToLuid(&self.guid, &mut luid) })?;
+        status(unsafe { ConvertInterfaceLuidToIndex(&self.luid, &mut index) })?;
+        if !same_guid(&guid, &self.guid) || unsafe { luid.Value != self.luid.Value } || index != self.index || index == 0 {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    fn ip_interface(self, family: u16) -> io::Result<MIB_IPINTERFACE_ROW> {
+        self.verify()?;
+        let mut row = MIB_IPINTERFACE_ROW::default();
+        row.Family = family;
+        row.InterfaceLuid = self.luid;
+        status(unsafe { GetIpInterfaceEntry(&mut row) })?;
+        if row.InterfaceIndex != self.index || unsafe { row.InterfaceLuid.Value != self.luid.Value } {
+            return Err(denied());
+        }
+        Ok(row)
+    }
+    fn configure_interface(self, family: u16) -> io::Result<()> {
+        let mut row = self.ip_interface(family)?;
+        row.UseAutomaticMetric = 0;
+        row.Metric = 1;
+        row.NlMtu = MTU;
+        row.ForwardingEnabled = 0;
+        row.WeakHostSend = 0;
+        row.WeakHostReceive = 0;
+        row.AdvertisingEnabled = 0;
+        row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+        row.DisableDefaultRoutes = 0;
+        status(unsafe { SetIpInterfaceEntry(&mut row) })?;
+        self.verify_interface(family)
+    }
+    fn verify_interface(self, family: u16) -> io::Result<()> {
+        let row = self.ip_interface(family)?;
+        if row.UseAutomaticMetric != 0 || row.Metric != 1 || row.NlMtu != MTU
+            || row.ForwardingEnabled != 0 || row.WeakHostSend != 0 || row.WeakHostReceive != 0
+            || row.AdvertisingEnabled != 0 || row.RouterDiscoveryBehavior != RouterDiscoveryDisabled
+            || row.DisableDefaultRoutes != 0 {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+fn address_row(owner: Identity, ip: IpAddr) -> MIB_UNICASTIPADDRESS_ROW {
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    unsafe { InitializeUnicastIpAddressEntry(&mut row); }
+    row.InterfaceLuid = owner.luid;
+    row.InterfaceIndex = owner.index;
+    row.Address = sockaddr(ip);
+    row.PrefixOrigin = IpPrefixOriginManual;
+    row.SuffixOrigin = IpSuffixOriginManual;
+    row.OnLinkPrefixLength = if ip.is_ipv4() {32} else {128};
+    row.ValidLifetime = u32::MAX;
+    row.PreferredLifetime = u32::MAX;
+    row.SkipAsSource = 0;
+    row
+}
+fn same_address(a: &MIB_UNICASTIPADDRESS_ROW, b: &MIB_UNICASTIPADDRESS_ROW) -> bool {
+    (unsafe { a.InterfaceLuid.Value == b.InterfaceLuid.Value })
+        && a.InterfaceIndex == b.InterfaceIndex && decode(&a.Address) == decode(&b.Address)
+        && a.PrefixOrigin == b.PrefixOrigin && a.SuffixOrigin == b.SuffixOrigin
+        && a.ValidLifetime == b.ValidLifetime && a.PreferredLifetime == b.PreferredLifetime
+        && a.OnLinkPrefixLength == b.OnLinkPrefixLength && a.SkipAsSource == b.SkipAsSource
+}
+fn route_row(owner: Identity, ip: IpAddr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut row); }
+    row.InterfaceLuid = owner.luid;
+    row.InterfaceIndex = owner.index;
+    row.DestinationPrefix.Prefix = sockaddr(ip);
+    row.DestinationPrefix.PrefixLength = prefix;
+    row.NextHop = if ip.is_ipv4() { sockaddr(Ipv4Addr::UNSPECIFIED.into()) } else { sockaddr(Ipv6Addr::UNSPECIFIED.into()) };
+    row.SitePrefixLength = prefix;
+    row.ValidLifetime = u32::MAX;
+    row.PreferredLifetime = u32::MAX;
+    row.Metric = 0;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    row.Origin = NlroManual;
+    row.Immortal = 1;
+    row
+}
+fn same_route(a: &MIB_IPFORWARD_ROW2, b: &MIB_IPFORWARD_ROW2) -> bool {
+    (unsafe { a.InterfaceLuid.Value == b.InterfaceLuid.Value })
+        && a.InterfaceIndex == b.InterfaceIndex
+        && a.DestinationPrefix.PrefixLength == b.DestinationPrefix.PrefixLength
+        && decode(&a.DestinationPrefix.Prefix) == decode(&b.DestinationPrefix.Prefix)
+        && decode(&a.NextHop) == decode(&b.NextHop)
+        && a.SitePrefixLength == b.SitePrefixLength && a.ValidLifetime == b.ValidLifetime
+        && a.PreferredLifetime == b.PreferredLifetime && a.Metric == b.Metric && a.Protocol == b.Protocol
+        && a.Loopback == b.Loopback && a.AutoconfigureAddress == b.AutoconfigureAddress
+        && a.Publish == b.Publish && a.Immortal == b.Immortal && a.Origin == b.Origin
+}
+
+type SetDns = unsafe extern "system" fn(GUID, *const DNS_INTERFACE_SETTINGS) -> u32;
+struct DnsApi {
+    module: HMODULE,
+    set: SetDns,
+}
+impl DnsApi {
+    fn load() -> io::Result<Self> {
+        let name: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() { return Err(io::Error::last_os_error()); }
+        let Some(symbol) = (unsafe { GetProcAddress(module, c"SetInterfaceDnsSettings".as_ptr().cast()) }) else {
+            unsafe { FreeLibrary(module); }
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let set = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, SetDns>(symbol) };
+        Ok(Self { module, set })
+    }
+    fn set(&self, owner: Identity, v6: bool, value: &str) -> io::Result<()> {
+        owner.verify()?;
+        let mut value: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        let flags = DNS_SETTING_NAMESERVER | DNS_SETTING_REGISTRATION_ENABLED |
+            if v6 { DNS_SETTING_IPV6 } else { 0 };
+        let settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1,
+            Flags: u64::from(flags), NameServer: value.as_mut_ptr(), RegistrationEnabled: 0,
+            ..Default::default() };
+        status(unsafe { (self.set)(owner.guid, &settings) })
+    }
+}
+impl Drop for DnsApi {
+    fn drop(&mut self) { unsafe { FreeLibrary(self.module); } }
+}
+fn in_buffer<T>(buffer: &[usize], value: *const T) -> bool {
+    let start = buffer.as_ptr() as usize;
+    let end = start + std::mem::size_of_val(buffer);
+    let at = value as usize;
+    !value.is_null() && at >= start && at % std::mem::align_of::<T>() == 0
+        && at.checked_add(std::mem::size_of::<T>()).is_some_and(|last| last <= end)
+}
+fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
+    owner.verify()?;
+    let mut size = 16384u32;
+    for _ in 0..3 {
+        if size == 0 || size > 4 * 1024 * 1024 { return Err(denied()); }
+        let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let result = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+            ptr::null(), first, &mut size) };
+        if result == ERROR_BUFFER_OVERFLOW { continue; }
+        status(result)?;
+        let mut item = first;
+        for _ in 0..1024 {
+            if item.is_null() { break; }
+            if !in_buffer(&buffer, item) { return Err(denied()); }
+            let row = unsafe { &*item };
+            if unsafe { row.Luid.Value == owner.luid.Value } {
+                let mut dns = row.FirstDnsServerAddress;
+                let mut values = Vec::new();
+                while !dns.is_null() {
+                    if values.len() >= 32 || !in_buffer(&buffer, dns) { return Err(denied()); }
+                    let node = unsafe { &*dns };
+                    let address = node.Address.lpSockaddr.cast::<u8>();
+                    let length = usize::try_from(node.Address.iSockaddrLength).map_err(|_| denied())?;
+                    if !matches!(length, 16 | 28) || address.is_null() {
+                        return Err(denied());
+                    }
+                    let start = buffer.as_ptr() as usize;
+                    let end = start + std::mem::size_of_val(buffer.as_slice());
+                    if (address as usize) < start || (address as usize).checked_add(length).is_none_or(|last| last > end) {
+                        return Err(denied());
+                    }
+                    let mut addr = SOCKADDR_INET::default();
+                    unsafe { ptr::copy_nonoverlapping(address, (&mut addr as *mut SOCKADDR_INET).cast::<u8>(), length); }
+                    values.push(decode(&addr).ok_or_else(denied)?);
+                    dns = node.Next;
+                }
+                values.sort_unstable();
+                return Ok(values);
+            }
+            item = row.Next;
+        }
+        return Err(denied());
+    }
+    Err(denied())
+}
+
+/// Deterministic capture plan; record the adapter GUID and plan version in
+/// the protected machine journal before any address, route or DNS mutation.
+/// The owner retains this object even on a partial installation failure.
+pub struct OwnedCapture {
+    owner: Identity,
+    addresses: [MIB_UNICASTIPADDRESS_ROW; 2],
+    routes: [MIB_IPFORWARD_ROW2; 4],
+    dns: DnsApi,
+}
+impl OwnedCapture {
+    pub fn new(adapter: &Adapter) -> io::Result<Self> {
+        let owner = Identity { guid: *adapter.guid(), luid: *adapter.luid(), index: adapter.interface_index()? };
+        owner.verify()?;
+        check_pool_conflicts(Some(unsafe { owner.luid.Value }))?;
+        Ok(Self { owner,
+            addresses: [address_row(owner, SOURCE4.into()), address_row(owner, SOURCE6.into())],
+            routes: [route_row(owner, Ipv4Addr::UNSPECIFIED.into(), 0),
+                route_row(owner, Ipv6Addr::UNSPECIFIED.into(), 0),
+                route_row(owner, POOL4.into(), 17), route_row(owner, POOL6.into(), 64)],
+            dns: DnsApi::load()?,
+        })
+    }
+
+    pub fn install_addresses(&self, guard: impl Fn() -> bool) -> io::Result<()> {
+        if !guard() { return Err(denied()); }
+        self.owner.configure_interface(AF_INET)?;
+        if !guard() { return Err(denied()); }
+        self.owner.configure_interface(AF_INET6)?;
+        for row in &self.addresses {
+            self.owner.verify()?;
+            if !guard() { return Err(denied()); }
+            let mut observed = *row;
+            if unsafe { GetUnicastIpAddressEntry(&mut observed) } != ERROR_NOT_FOUND { return Err(denied()); }
+            status(unsafe { CreateUnicastIpAddressEntry(row) })?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.owner.verify()?;
+                if !guard() { return Err(denied()); }
+                let mut observed = *row;
+                status(unsafe { GetUnicastIpAddressEntry(&mut observed) })?;
+                if !same_address(row, &observed) { return Err(denied()); }
+                if observed.DadState == IpDadStatePreferred { break; }
+                if observed.DadState != IpDadStateTentative || Instant::now() >= deadline {
+                    return Err(denied());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install_routes(&self, guard: impl Fn() -> bool) -> io::Result<()> {
+        self.owner.verify()?;
+        check_pool_conflicts(Some(unsafe { self.owner.luid.Value }))?;
+        for row in &self.routes {
+            self.owner.verify()?;
+            if !guard() { return Err(denied()); }
+            let mut observed = *row;
+            if unsafe { GetIpForwardEntry2(&mut observed) } != ERROR_NOT_FOUND { return Err(denied()); }
+            status(unsafe { CreateIpForwardEntry2(row) })?;
+            status(unsafe { GetIpForwardEntry2(&mut observed) })?;
+            if !same_route(row, &observed) { return Err(denied()); }
+        }
+        Ok(())
+    }
+
+    pub fn install_dns(&self, guard: impl Fn() -> bool) -> io::Result<()> {
+        if !guard() || !effective_dns(self.owner)?.is_empty() { return Err(denied()); }
+        self.dns.set(self.owner, false, &DNS4.to_string())?;
+        if !guard() { return Err(denied()); }
+        self.dns.set(self.owner, true, &DNS6.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !guard() { return Err(denied()); }
+            if effective_dns(self.owner)? == [IpAddr::V4(DNS4), IpAddr::V6(DNS6)] { return Ok(()); }
+            if Instant::now() >= deadline { return Err(denied()); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn verify(&self) -> io::Result<()> {
+        self.owner.verify_interface(AF_INET)?;
+        self.owner.verify_interface(AF_INET6)?;
+        check_pool_conflicts(Some(unsafe { self.owner.luid.Value }))?;
+        for row in &self.addresses {
+            let mut observed = *row;
+            status(unsafe { GetUnicastIpAddressEntry(&mut observed) })?;
+            if !same_address(row, &observed) || observed.DadState != IpDadStatePreferred { return Err(denied()); }
+        }
+        for row in &self.routes {
+            let mut observed = *row;
+            status(unsafe { GetIpForwardEntry2(&mut observed) })?;
+            if !same_route(row, &observed) { return Err(denied()); }
+        }
+        if effective_dns(self.owner)? != [IpAddr::V4(DNS4), IpAddr::V6(DNS6)] { return Err(denied()); }
+        // Read-only route selection. More-specific foreign routes may
+        // still be blocked by Guard, never declare that a metric is isolation.
+        for ip in [DNS4.into(), DNS6.into(), IpAddr::V4(Ipv4Addr::new(1,1,1,1)),
+            IpAddr::V6(Ipv6Addr::new(0x2606,0x4700,0x4700,0,0,0,0,0x1111))] {
+            let mut row = MIB_IPFORWARD_ROW2::default();
+            let mut source = SOCKADDR_INET::default();
+            status(unsafe { GetBestRoute2(ptr::null(), 0, ptr::null(), &sockaddr(ip), 0, &mut row, &mut source) })?;
+            if unsafe { row.InterfaceLuid.Value != self.owner.luid.Value } ||
+                decode(&source) != Some(if ip.is_ipv4() {SOURCE4.into()} else {SOURCE6.into()}) {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact cleanup of only this adapter's known configuration. An OS
+    /// read+delete is not atomic against a competing privileged writer.
+    /// On any conflict the caller retains Guard and the durable intent.
+    /// The owner closes/deletes the adapter only after this succeeds.
+    pub fn cleanup(&self, guard: impl Fn() -> bool) -> io::Result<()> {
+        self.owner.verify()?;
+        if !guard() { return Err(denied()); }
+        let servers = effective_dns(self.owner)?;
+        if servers.iter().any(|ip| *ip != IpAddr::V4(DNS4) && *ip != IpAddr::V6(DNS6)) {
+            return Err(denied());
+        }
+        if servers.contains(&IpAddr::V6(DNS6)) {
+            self.dns.set(self.owner, true, "")?;
+        }
+        if !guard() { return Err(denied()); }
+        if servers.contains(&IpAddr::V4(DNS4)) {
+            self.dns.set(self.owner, false, "")?;
+        }
+        for row in self.routes.iter().rev() {
+            self.owner.verify()?;
+            if !guard() { return Err(denied()); }
+            let mut observed = *row;
+            let result = unsafe { GetIpForwardEntry2(&mut observed) };
+            if result == ERROR_NOT_FOUND { continue; }
+            status(result)?;
+            if !same_route(row, &observed) { return Err(denied()); }
+            status(unsafe { DeleteIpForwardEntry2(row) })?;
+            if unsafe { GetIpForwardEntry2(&mut observed) } != ERROR_NOT_FOUND { return Err(denied()); }
+        }
+        for row in self.addresses.iter().rev() {
+            self.owner.verify()?;
+            if !guard() { return Err(denied()); }
+            let mut observed = *row;
+            let result = unsafe { GetUnicastIpAddressEntry(&mut observed) };
+            if result == ERROR_NOT_FOUND { continue; }
+            status(result)?;
+            if !same_address(row, &observed) { return Err(denied()); }
+            status(unsafe { DeleteUnicastIpAddressEntry(row) })?;
+            if unsafe { GetUnicastIpAddressEntry(&mut observed) } != ERROR_NOT_FOUND { return Err(denied()); }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn address_encoding_and_reserved_prefix_collisions() {
+        for ip in [SOURCE4.into(), DNS4.into(), SOURCE6.into(), DNS6.into()] {
+            assert_eq!(decode(&sockaddr(ip)), Some(ip));
+            assert!(pool_conflict(ip, if ip.is_ipv4() {32} else {128}));
+        }
+        assert!(pool_conflict("198.18.0.0".parse().unwrap(), 15));
+        assert!(pool_conflict("fd54:6865::".parse().unwrap(), 32));
+        assert!(!pool_conflict("192.168.0.0".parse().unwrap(), 16));
+        assert!(!pool_conflict("2001:db8::".parse().unwrap(), 32));
+    }
+}

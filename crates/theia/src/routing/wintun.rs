@@ -2,6 +2,9 @@
 //! Adapter creation belongs to PlatformOwner, after durable intent and Guard.
 //! The caller must attest the official archive/signature and protect its
 //! installation directory before loading the pinned DLL.
+pub mod capture;
+pub use super::windows_carrier::PhysicalInterface;
+
 use super::tun_stack::{PacketRing, MTU};
 use sha2::{Digest, Sha256};
 use std::{
