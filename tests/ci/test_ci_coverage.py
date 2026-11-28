@@ -126,12 +126,20 @@ class CoverageTests(unittest.TestCase):
         self.assertFalse(manifest["package"]["publish"])
         self.assertIn("workspace", manifest)
         sources = cov.inventory(ROOT)
-        for path in ("src/lib.rs", "src/flow_stack.rs"):
-            self.assertTrue((ROOT / spike / path).is_file())
-            self.assertNotIn(f"{spike}/{path}", sources)
-        for path in ("routing/tun_ledger.rs", "routing/tun_ledger/store.rs",
-                     "routing/tun_ledger/dns.rs", "routing/tun_lifecycle.rs",
-                     "routing/carrier_socket.rs", "local_proxy/standalone.rs"):
+        self.assertTrue((ROOT / spike / "src/lib.rs").is_file())
+        self.assertFalse((ROOT / spike / "src/flow_stack.rs").exists())
+        self.assertNotIn(f"{spike}/src/lib.rs", sources)
+        for path in ("routing/tun_stack.rs", "routing/tun_ledger.rs",
+                     "routing/tun_ledger/store.rs", "routing/tun_ledger/dns.rs",
+                     "routing/tun_lifecycle.rs", "routing/carrier_socket.rs",
+                     "routing/wintun.rs", "routing/wintun/capture.rs",
+                     "routing/windows_guard.rs", "routing/windows_guard/journal.rs",
+                     "routing/windows_guard/registrar.rs", "routing/windows_guard/owner.rs",
+                     "routing/windows_guard/service.rs",
+                     "routing/windows_guard/service/installation.rs",
+                     "routing/windows_guard/service/pipe.rs",
+                     "local_proxy/standalone.rs", "local_proxy/standalone/tun_actor.rs"):
+            self.assertTrue((ROOT / "crates/theia/src" / path).is_file())
             self.assertIn(f"crates/theia/src/{path}", sources)
 
     def test_kernel_coverage_verifier_rejects_missing_or_zero_actual_counts(self):
