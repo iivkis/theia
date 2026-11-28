@@ -97,6 +97,29 @@ impl<T> Drop for Table<T> {
     }
 }
 
+/// Do not interpret a failed alias lookup as proof of absence.
+pub(super) fn check_alias_absent(expected: &str) -> io::Result<()> {
+    let mut interfaces = Table::<MIB_IF_TABLE2>(ptr::null_mut());
+    status(unsafe { GetIfTable2(&mut interfaces.0) })?;
+    if interfaces.0.is_null() {
+        return Err(denied());
+    }
+    let count = unsafe { (*interfaces.0).NumEntries } as usize;
+    if count > MAX_ROWS {
+        return Err(denied());
+    }
+    let base = unsafe { ptr::addr_of!((*interfaces.0).Table).cast::<MIB_IF_ROW2>() };
+    for i in 0..count {
+        let row = unsafe { &*base.add(i) };
+        let len = row.Alias.iter().position(|v| *v == 0).ok_or_else(denied)?;
+        let alias = String::from_utf16(&row.Alias[..len]).map_err(|_| denied())?;
+        if alias.eq_ignore_ascii_case(expected) {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 /// Read-only collision check before creating an adapter or installing a
 /// route. Ignore only the explicitly owned adapter and default routes.
 /// Reject malformed/non-decodable prefixes rather than guessing scope.
@@ -456,6 +479,21 @@ impl OwnedCapture {
         };
         owner.verify()?;
         check_pool_conflicts(Some(unsafe { owner.luid.Value }))?;
+        Self::from_identity(owner)
+    }
+
+    /// Reconstruct only the deterministic plan of an already journal-owned
+    /// adapter. Recovery must not depend on unrelated pool conflicts.
+    pub(in crate::routing) fn for_recovery(guid: GUID, luid: u64, index: u32) -> io::Result<Self> {
+        Self::from_identity(Identity {
+            guid,
+            luid: NET_LUID_LH { Value: luid },
+            index,
+        })
+    }
+
+    fn from_identity(owner: Identity) -> io::Result<Self> {
+        owner.verify()?;
         Ok(Self {
             owner,
             addresses: [
@@ -642,6 +680,33 @@ impl OwnedCapture {
         {
             return Err(denied());
         }
+        // Check all known objects before changing any of them. Missing
+        // objects are expected after interrupted prepare/stop.
+        for row in &self.routes {
+            self.owner.verify()?;
+            let mut observed = *row;
+            let result = unsafe { GetIpForwardEntry2(&mut observed) };
+            if result != ERROR_NOT_FOUND {
+                status(result)?;
+                if !same_route(row, &observed) {
+                    return Err(denied());
+                }
+            }
+        }
+        for row in &self.addresses {
+            self.owner.verify()?;
+            let mut observed = *row;
+            let result = unsafe { GetUnicastIpAddressEntry(&mut observed) };
+            if result != ERROR_NOT_FOUND {
+                status(result)?;
+                if !same_address(row, &observed) {
+                    return Err(denied());
+                }
+            }
+        }
+        if !guard() || effective_dns(self.owner)? != servers {
+            return Err(denied());
+        }
         if servers.contains(&IpAddr::V6(DNS6)) {
             self.dns.set(self.owner, true, "")?;
         }
@@ -650,6 +715,21 @@ impl OwnedCapture {
         }
         if servers.contains(&IpAddr::V4(DNS4)) {
             self.dns.set(self.owner, false, "")?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.owner.verify()?;
+            if !guard() {
+                return Err(denied());
+            }
+            let remaining = effective_dns(self.owner)?;
+            if remaining.is_empty() {
+                break;
+            }
+            if remaining.iter().any(|ip| !servers.contains(ip)) || Instant::now() >= deadline {
+                return Err(denied());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
         for row in self.routes.iter().rev() {
             self.owner.verify()?;

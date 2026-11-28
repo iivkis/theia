@@ -113,9 +113,20 @@ impl MachineOwner {
         self.capture.cleanup(guard)?;
         drop(self.ring.take());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while self.record.observed_capture()?.is_some() {
-            if Instant::now() >= deadline || !guard() {
+        while !self.record.capture_absent()? {
+            if !guard() {
                 return Err(denied());
+            }
+            if Instant::now() >= deadline {
+                // A failed WintunCloseAdapter can leave a residual device.
+                // Disconnect is already explicit; finish only exact owned
+                // cleanup with the same journal and retained Guard.
+                super::recovery::cleanup_capture(
+                    &self.journal,
+                    &self.record,
+                    self.record.observed_capture()?,
+                )?;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }

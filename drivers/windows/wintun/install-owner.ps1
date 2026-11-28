@@ -6,6 +6,10 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$TheiaSha256,
     [Parameter(Mandatory=$true)][string]$WintunArchive,
     [Parameter(Mandatory=$true)][string]$Config,
+    [string]$GeoSiteDat,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$GeoSiteSha256,
+    [string]$GeoIpDat,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$GeoIpSha256,
     [Parameter(Mandatory=$true)][switch]$ConfirmInstall
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +51,18 @@ function Write-Protected([string]$Path, [byte[]]$Bytes) {
 $exe = Resolve-Leaf $TheiaExe
 $archive = Resolve-Leaf $WintunArchive
 $configPath = Resolve-Leaf $Config
+$geoCount = @(@($GeoSiteDat,$GeoSiteSha256,$GeoIpDat,$GeoIpSha256) | Where-Object { ![string]::IsNullOrWhiteSpace($_) }).Count
+if ($geoCount -ne 0 -and $geoCount -ne 4) { throw 'Supply both GeoData files and both SHA256 digests, or none.' }
+if ($geoCount -eq 4) {
+    $GeoSiteDat = Resolve-Leaf $GeoSiteDat
+    $GeoIpDat = Resolve-Leaf $GeoIpDat
+    foreach ($dataFile in @($GeoSiteDat,$GeoIpDat)) {
+        $size = (Get-Item -LiteralPath $dataFile).Length
+        if ($size -le 0 -or $size -gt 32MB) { throw 'Invalid GeoData size.' }
+    }
+    Assert-Hash $GeoSiteDat $GeoSiteSha256
+    Assert-Hash $GeoIpDat $GeoIpSha256
+}
 $official = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
 Assert-Hash $exe $TheiaSha256
 Assert-Hash $archive $official
@@ -70,6 +86,16 @@ try {
     Write-Protected $image ([IO.File]::ReadAllBytes($exe))
     Assert-Hash $image $TheiaSha256
     Write-Protected $policy ([IO.File]::ReadAllBytes($configPath))
+    if ($geoCount -eq 4) {
+        $geoRoot = Join-Path $root 'geodata'
+        [void][IO.Directory]::CreateDirectory($geoRoot, (New-ProtectedAcl $true))
+        $site = Join-Path $geoRoot ($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat')
+        $ip = Join-Path $geoRoot ($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat')
+        Write-Protected $site ([IO.File]::ReadAllBytes($GeoSiteDat))
+        Assert-Hash $site $GeoSiteSha256
+        Write-Protected $ip ([IO.File]::ReadAllBytes($GeoIpDat))
+        Assert-Hash $ip $GeoIpSha256
+    }
     # Work from the copied, rehashed archive in the protected installation.
     $zip = Join-Path $root 'wintun.zip'
     Write-Protected $zip ([IO.File]::ReadAllBytes($archive))
@@ -87,6 +113,17 @@ try {
             $input.CopyTo($memory)
             if ($memory.Length -ne $entry.Length) { throw 'Archive length mismatch.' }
             Write-Protected $dll ($memory.ToArray())
+        } finally { $input.Dispose(); $memory.Dispose() }
+        $license = $reader.GetEntry('wintun/LICENSE.txt')
+        if ($null -eq $license -or $license.Length -le 0 -or $license.Length -gt 64KB) {
+            throw 'Unexpected Wintun license entry.'
+        }
+        $input = $license.Open()
+        $memory = [IO.MemoryStream]::new()
+        try {
+            $input.CopyTo($memory)
+            if ($memory.Length -ne $license.Length) { throw 'License length mismatch.' }
+            Write-Protected (Join-Path $root 'LICENSE-Wintun.txt') ($memory.ToArray())
         } finally { $input.Dispose(); $memory.Dispose() }
     } finally { $reader.Dispose() }
     if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') {
