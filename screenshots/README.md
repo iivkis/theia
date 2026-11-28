@@ -1,6 +1,6 @@
 # Theia TUI visual review
 
-Source: e378617b31d4306d08ed2e0a36b80b939a433d9d
+Source: 764458986ad5a43b44188e7778515ebfc4fbe224
 
 Linux · 120×40 · actual production renderer cells. State fixtures and unavailable actions are not runtime success.
 
