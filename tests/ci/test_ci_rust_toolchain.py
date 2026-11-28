@@ -36,10 +36,11 @@ class ToolchainTests(unittest.TestCase):
             self.assertFalse(rust.ready("stable", (RELEASE, COMMIT), []))
 
     def test_ready_toolchain_does_not_trigger_install(self):
-        with patch.object(rust, "ready", return_value=True), \
+        with patch.object(rust, "ready", return_value=True) as ready, \
                 patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
                 patch.object(rust.subprocess, "run") as run:
             rust.prepare((RELEASE, COMMIT), [])
+            ready.assert_called_once_with("stable", (RELEASE, COMMIT), [])
             run.assert_called_once_with(["rustup", "default", "stable"], check=True)
 
     def test_stale_stable_installs_only_exact_minimal_release(self):
@@ -54,7 +55,7 @@ class ToolchainTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_existing_exact_release_avoids_install(self):
-        with patch.object(rust, "ready", side_effect=[False, True, True]), \
+        with patch.object(rust, "ready", side_effect=[False, True]), \
                 patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
                 patch.object(rust.subprocess, "run") as run:
             rust.prepare((RELEASE, COMMIT), ["clippy"])

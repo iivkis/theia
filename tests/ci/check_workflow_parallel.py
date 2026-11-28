@@ -57,7 +57,7 @@ for name in ("rust-tests", "windows-smoke", "coverage-native", "f14-build"):
 require(needs("native-checks") == {"specification", "f14-build"},
         "Windows Clippy requires the actual same-run native BoringSSL producer")
 require(needs("f14-cross-host") == {"specification", "f14-build"}, "cross-host must use early native builds")
-require(needs("coverage-gate") == {"specification", "coverage-native"}, "all native reports must arrive")
+require(needs("coverage-gate") == {"specification"}, "coverage preparation must overlap native jobs")
 for name in deferred:
     require(needs(name, extended) == {"specification"}, "extended jobs must run independently")
 for source, trigger in ((workflow, "pull_request:\n    branches: [main]\n    types: [closed]"),
@@ -90,7 +90,8 @@ contains(gate, "always() && " + dev_merge, 'results.get(name, {}).get("result") 
          'urlopen(request, timeout=10)', 'run.get("id") != int(os.environ["GITHUB_RUN_ID"])',
          'run.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"])',
          'run["created_at"]', 'run["run_started_at"]', "elapsed > 300",
-         'failed.append("wall-clock budget (300s)")')
+         'failed.append("wall-clock budget (300s)")', 'failed.append("incomplete current-attempt execution")',
+         '/attempts/{attempt}/jobs?per_page=100', 'job_data["total_count"] != len(jobs)')
 require(workflow.count("contents: write") == 1 and "contents: write" in spec
         and "contents: write" not in extended and "actions: write" not in workflow + extended,
         "only specification may write source")
@@ -198,7 +199,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [1, 2, 3, 4, 5, 6]"
          "cargo llvm-cov report --lcov --include-build-script",
          "cargo llvm-cov report --json --include-build-script",
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
-         "--shard ${{ matrix.shard }} --shards 6", "name: coverage-shard-${{ runner.os }}-${{ matrix.shard }}",
+         "--shard ${{ matrix.shard }} --shards 6", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
             "native_clients_require_pki_and_exact_alpn": 5,
@@ -217,9 +218,12 @@ require(cov.count("cargo llvm-cov report --lcov --include-build-script") == 1, "
 for name in ("Instrument real dual-mode TUI", "Instrument real disposable Windows WinINet",
              "Instrument real disposable Windows ConPTY", "Instrument independent protocol and browser interoperability"):
     require(cov.index(name) < cov.index("Export LCOV once"), "fixture must precede export")
-contains(cg, "pattern: coverage-shard-*", "merge-multiple: false",
-         "ci-coverage.py gate --reports-dir coverage-shards --shards 6",
-         "THEIA_COVERAGE_SYNTAX_TESTS", "coverage-summary")
+contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 6",
+         "pattern: coverage-shard-a${{ github.run_attempt }}-*", "merge-multiple: false",
+         "ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }}",
+         "THEIA_COVERAGE_SYNTAX_TESTS", "coverage-summary-a${{ github.run_attempt }}")
+require(cg.index("ci-wait-coverage.py") < cg.index("actions/download-artifact@v4") < cg.index("ci-coverage.py gate"),
+        "prepare early, then require current-attempt complete coverage evidence")
 require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"') == 2, "exact coverage SHA")
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',

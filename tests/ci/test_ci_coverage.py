@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("ci_coverage", ROOT / "scripts/ci-coverage.py")
 cov = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov)
+wait_spec = importlib.util.spec_from_file_location("ci_wait_coverage", ROOT / "scripts/ci-wait-coverage.py")
+wait_cov = importlib.util.module_from_spec(wait_spec)
+wait_spec.loader.exec_module(wait_cov)
 
 SHA = "1" * 40
 A = "crates/theia/src/lib.rs"
@@ -25,6 +28,26 @@ def report(platform, files, sha=SHA):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_wait_requires_exact_attempt_complete_artifact_matrix(self):
+        names = sorted(wait_cov.expected_artifacts(2, 2))
+        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42}}
+                   for n, name in enumerate(names)]
+        stale = {**records[0], "name": records[0]["name"].replace("-a2-", "-a1-")}
+        self.assertEqual(wait_cov.missing_artifacts(records + [stale], 2, 2, 42), set())
+        self.assertEqual(wait_cov.missing_artifacts(records[:-1] + [stale], 2, 2, 42), {names[-1]})
+        for bad in (records + [records[0]],
+                    [{**records[0], "expired": True}] + records[1:],
+                    [{**records[0], "workflow_run": {"id": 43}}] + records[1:],
+                    records + [{**records[0], "name": "coverage-shard-a2-Other-1"}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wait_cov.missing_artifacts(bad, 2, 2, 42)
+        failed = {"name": "Coverage instrumented (windows-latest, shard 2/2)",
+                  "status": "completed", "conclusion": "failure"}
+        self.assertEqual(wait_cov.failed_jobs([failed], 2), [failed["name"]])
+        self.assertEqual(wait_cov.failed_jobs([{**failed, "status": "in_progress", "conclusion": None}], 2), [])
+        with self.assertRaises(ValueError):
+            wait_cov.failed_jobs([failed, failed], 2)
+
     def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
         import tomllib
         spike = "spikes/wintun-stack"
@@ -141,10 +164,17 @@ class CoverageTests(unittest.TestCase):
                 folder.mkdir()
                 (folder / "coverage.json").write_text(json.dumps(value), encoding="utf-8")
             self.assertEqual(len(cov.read_shards(root, 2)), 4)
-            wrong = root / "coverage-shard-Linux-1" / "coverage.json"
+            with self.assertRaises(cov.EvidenceError):
+                cov.read_shards(root, 2, attempt=2)
+            for folder in list(root.iterdir()):
+                folder.rename(folder.with_name(folder.name.replace("coverage-shard-", "coverage-shard-a2-")))
+            self.assertEqual(len(cov.read_shards(root, 2, attempt=2)), 4)
+            with self.assertRaises(cov.EvidenceError):
+                cov.read_shards(root, 2, attempt=1)
+            wrong = root / "coverage-shard-a2-Linux-1" / "coverage.json"
             wrong.write_text(json.dumps(reports[1]), encoding="utf-8")
             with self.assertRaises(cov.EvidenceError):
-                cov.read_shards(root, 2)
+                cov.read_shards(root, 2, attempt=2)
 
     def test_lcov_rejects_truncation_wrong_counts_and_duplicate_lines(self):
         with tempfile.TemporaryDirectory() as directory:
