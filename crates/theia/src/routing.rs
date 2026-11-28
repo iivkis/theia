@@ -34,6 +34,8 @@ pub mod packet;
 pub mod packet_modify;
 #[cfg(any(feature = "native-ingress-lab", test))]
 pub mod tun_ledger;
+#[cfg(any(feature = "native-ingress-lab", test))]
+pub mod tun_lifecycle;
 pub(crate) mod policy_lease;
 mod settings;
 pub mod snapshot;
