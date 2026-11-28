@@ -369,8 +369,16 @@ mod setup_tests {
     use super::super::SetupIssue;
     #[test]
     fn missing_or_incomplete_layout_is_not_reported_as_ready() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("TheiaF20");
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("theia-f20-layout-{}-{unique}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let root = dir.0.join("TheiaF20");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
         std::fs::create_dir(&root).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
