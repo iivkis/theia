@@ -267,6 +267,7 @@ pub(super) fn udp_strategy(
     udp_strategy_impl(address, port, candidate, first, stun_enabled, false)
 }
 
+#[cfg(windows)]
 pub(super) fn udp_strategy_standalone(
     address: &Address,
     port: u16,
