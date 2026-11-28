@@ -7,6 +7,7 @@ param(
     [string]$WintunArchive,
     [switch]$DownloadWintun,
     [string]$Config,
+    [string]$ExpectedRoot,
     [byte[]]$ConfigBytes,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ConfigSha256,
     [byte[]]$GeoSiteBytes,
@@ -137,6 +138,7 @@ $official = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
 $exeBytes = Read-Bounded $exe 128MB
 Assert-BytesHash $exeBytes $TheiaSha256
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
+if ($ExpectedRoot -and $root -ine $ExpectedRoot) { throw 'Protected installation path mismatch.' }
 if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) {
     throw 'Existing installation: refuse overwrite or service replacement. Recover/maintain existing owner first.'
 }

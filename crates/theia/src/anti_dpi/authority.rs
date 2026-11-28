@@ -64,6 +64,17 @@ fn policy_floor_path(
     Ok(floor)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn tun_floor_absent(path: &Path) -> Result<bool, ConfigError> {
+    let path = canonical_config_path(path)?;
+    let floor = policy_floor_path(&path, crate::config::IngressMode::Tun)?;
+    match std::fs::symlink_metadata(floor) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(invalid("anti_dpi.floor", "cannot inspect revision floor")),
+    }
+}
+
 fn load_floor(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => crate::bounded_input::read(path, 4096, true, true)

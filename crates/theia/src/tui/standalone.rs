@@ -1031,6 +1031,12 @@ impl Panel {
         } else {
             None
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let first_tun = draft.is_none()
+            && Document::read(&path).is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
+            && tun_service::setup::first_publication(&path);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let first_tun = false;
         Ok(Self {
             #[cfg(all(windows, target_arch = "x86_64"))]
             tun_state: TunState::Unknown,
@@ -1079,7 +1085,7 @@ impl Panel {
             column: 0,
             report_context: None,
             applied_revision: None,
-            newly_saved: false,
+            newly_saved: first_tun,
             #[cfg(windows)]
             os_observation: None,
             #[cfg(windows)]

@@ -74,12 +74,16 @@ impl Plan {
     }
 
     pub(crate) fn launch(self) -> Result<String, String> {
+        self.launch_with(elevate)
+    }
+
+    fn launch_with(self, run: impl FnOnce(&Path, &str) -> Result<u32, String>) -> Result<String, String> {
         let (_policy, bytes) = read_pinned(&self.path, MAX_CONFIG).map_err(|_| changed())?;
         let (_image, exe) = read_pinned(&self.image, MAX_IMAGE).map_err(|_| changed())?;
         if hash(&bytes) != self.policy || hash(&exe) != self.image_hash { return Err(changed()); }
         let token = encode_path(&self.path).map_err(|_| changed())?;
         let args = format!("anti-dpi tun-setup {token} {} {}", hex(self.policy), hex(self.image_hash));
-        match elevate(&self.image, &args)? {
+        match run(&self.image, &args)? {
             0 => Ok("TUN установлен. Защищённая панель открыта в новом окне; примените настройки и подключитесь.".into()),
             EXIT_CHANGED => Err(changed()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
@@ -169,6 +173,7 @@ try {{
     $params = @{{
         TheiaExe = $env:THEIA_SETUP_EXE
         TheiaSha256 = $env:THEIA_SETUP_EXE_SHA
+        ExpectedRoot = $env:THEIA_SETUP_ROOT
         ConfigSha256 = $env:THEIA_SETUP_CONFIG_SHA
         ConfigBytes = [Convert]::FromBase64String([Console]::In.ReadLine())
         DownloadWintun = $true
@@ -218,6 +223,8 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<
         .current_dir(&system).env_clear()
         .env("SystemRoot", windows).env("windir", windows).env("PATH", &system)
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
+        .env("ProgramFiles", root.parent().ok_or_else(denied)?)
+        .env("THEIA_SETUP_ROOT", &root)
         .env("PSModulePath", modules)
         .env("TEMP", windows.join("Temp")).env("TMP", windows.join("Temp"))
         .env("THEIA_SETUP_EXE", image).env("THEIA_SETUP_EXE_SHA", hex(image_hash))
@@ -285,6 +292,12 @@ fn open_panel() -> io::Result<()> {
         .creation_flags(CREATE_NEW_CONSOLE).spawn()?;
     Ok(())
 }
+pub(crate) fn first_publication(path: &Path) -> bool {
+    installation::setup_policy(path).is_ok()
+        && matches!(windows_mode::recovery_pending(), Ok(false))
+        && crate::anti_dpi::authority::tun_floor_absent(path).unwrap_or(false)
+}
+
 pub(crate) fn launch_open() -> Result<String, String> {
     let image = std::env::current_exe().map_err(|_| changed())?;
     let (_pin, bytes) = read_pinned(&image, MAX_IMAGE).map_err(|_| changed())?;
@@ -335,6 +348,32 @@ mod tests {
         assert!(decode_path("..").is_err());
         assert!(encode_path(Path::new("relative.toml")).is_err());
     }
+    #[test]
+    fn changed_confirmation_never_calls_elevation() {
+        let root = std::env::temp_dir().join(format!("theia-f20-setup-pin-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let root = Scratch(root);
+        let path = root.0.join("anti-dpi.toml");
+        let image = root.0.join("theia.exe");
+        std::fs::write(&path, b"reviewed").unwrap();
+        std::fs::write(&image, b"reviewed image").unwrap();
+        let plan = Plan { path: path.clone(), policy: hash(b"reviewed"), image: image.clone(), image_hash: hash(b"reviewed image") };
+        let cancelled = plan.clone().launch_with(|_, args| {
+            assert!(args.starts_with("anti-dpi tun-setup "));
+            Err("UAC cancelled".into())
+        });
+        assert_eq!(cancelled.unwrap_err(), "UAC cancelled");
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(plan.clone().launch_with(|_, _| panic!("changed policy elevated")).is_err());
+        std::fs::write(&path, b"reviewed").unwrap();
+        std::fs::write(&image, b"changed image").unwrap();
+        assert!(plan.launch_with(|_, _| panic!("changed image elevated")).is_err());
+    }
+
     #[test]
     fn installer_command_is_bounded_and_contains_no_user_data() {
         let encoded = encoded_script();
