@@ -17,6 +17,8 @@ $probe=Join-Path $dir 'carrier-probe.exe'
 if ($LASTEXITCODE -ne 0) { throw 'ALE helper build failed.' }
 & $compiler /nologo /std:c++17 /EHsc /W4 "/Fo$(Join-Path $dir 'carrier-probe.obj')" "/Fe$probe" (Join-Path $PSScriptRoot 'carrier-probe.cpp')
 if ($LASTEXITCODE -ne 0) { throw 'Carrier probe build failed.' }
-& $helper --persistent-self-test --isolated-vm
-if ($LASTEXITCODE -ne 0) { throw 'Persistent ALE abort-only transaction failed.' }
+foreach ($variant in @('persistent','boot','machine-boot')) {
+    & $helper --persistent-self-test --isolated-vm $variant
+    if ($LASTEXITCODE -ne 0) { throw "Persistent ALE abort-only transaction failed: $variant" }
+}
 Get-FileHash -LiteralPath $helper,$probe -Algorithm SHA256

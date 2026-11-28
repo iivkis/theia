@@ -55,7 +55,10 @@ constexpr UINT64 persistent_weight = 0x1000000000000000ULL;
 struct PersistentPlan {
     GUID sub{};
     GUID marker{};
-    std::array<GUID, 8> filters{};
+    std::array<GUID, 16> filters{};
+    bool boot = false;
+    bool machine = false; // abort-only, never parsed from an install command
+    size_t count() const { return boot ? 16 : 8; }
 };
 bool same_guid(const GUID& a, const GUID& b) { return InlineIsEqualGUID(a, b) != 0; }
 GUID parse_key(const wchar_t* text) {
@@ -64,12 +67,13 @@ GUID parse_key(const wchar_t* text) {
         && CLSIDFromString(text, &value) == S_OK && !same_guid(value, GUID{}), "invalid journal GUID");
     return value;
 }
-PersistentPlan parse_persistent_plan(wchar_t** fields) {
+PersistentPlan parse_persistent_plan(wchar_t** fields, bool boot) {
     PersistentPlan p{};
+    p.boot = boot;
     p.sub = parse_key(fields[0]);
     p.marker = parse_key(fields[1]);
     require(!same_guid(p.sub, p.marker), "duplicate journal key");
-    for (size_t i = 0; i < p.filters.size(); ++i) {
+    for (size_t i = 0; i < p.count(); ++i) {
         p.filters[i] = parse_key(fields[i + 2]);
         require(!same_guid(p.filters[i], p.sub) && !same_guid(p.filters[i], p.marker), "duplicate filter key");
         for (size_t j = 0; j < i; ++j)
@@ -88,10 +92,28 @@ bool same_marker(const FWP_BYTE_BLOB& blob, const PersistentPlan& p) {
     return blob.size == sizeof(GUID) && blob.data
         && std::memcmp(blob.data, &p.marker, sizeof(GUID)) == 0;
 }
+bool persistent_v4(size_t index) { return index % 8 < 4; }
 const GUID& persistent_layer(size_t index) {
     if (index < 4)
         return index < 2 ? FWPM_LAYER_ALE_AUTH_CONNECT_V4 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
-    return index < 6 ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
+    if (index < 8)
+        return index < 6 ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
+    // Boot protection is independent of the runtime ALE policy. At boot
+    // use transport layers and the built-in universal sublayer; never
+    // leave a persistent transport BLOCK that shadows ALE permits.
+    if (index < 12)
+        return index < 10 ? FWPM_LAYER_OUTBOUND_TRANSPORT_V4 : FWPM_LAYER_INBOUND_TRANSPORT_V4;
+    return index < 14 ? FWPM_LAYER_OUTBOUND_TRANSPORT_V6 : FWPM_LAYER_INBOUND_TRANSPORT_V6;
+}
+const GUID& persistent_filter_sub(const PersistentPlan& p, size_t index) {
+    return index < 8 ? p.sub : FWPM_SUBLAYER_UNIVERSAL;
+}
+UINT32 persistent_flags(size_t index) {
+    return index < 8 ? FWPM_FILTER_FLAG_PERSISTENT : FWPM_FILTER_FLAG_BOOTTIME;
+}
+bool persistent_flags_match(UINT32 flags, size_t index) {
+    const auto expected = persistent_flags(index);
+    return flags == expected || (index >= 8 && flags == (expected | FWPM_FILTER_FLAG_DISABLED));
 }
 UINT8 persistent_protocol(size_t index) {
     return static_cast<UINT8>(index % 2 == 0 ? IPPROTO_TCP : IPPROTO_UDP);
@@ -106,13 +128,13 @@ bool persistent_same_sub(const FWPM_SUBLAYER0& s, const PersistentPlan& p) {
 }
 bool persistent_same_filter(const FWPM_FILTER0& f, const PersistentPlan& p, size_t i) {
     if (!same_guid(f.filterKey, p.filters[i]) || !same_guid(f.layerKey, persistent_layer(i))
-        || !same_guid(f.subLayerKey, p.sub) || f.flags != FWPM_FILTER_FLAG_PERSISTENT
+        || !same_guid(f.subLayerKey, persistent_filter_sub(p, i)) || !persistent_flags_match(f.flags, i)
         || f.providerKey || !same_marker(f.providerData, p) || f.action.type != FWP_ACTION_BLOCK
         || f.rawContext != 0 || f.reserved || !same_name(f.displayData)
         || f.weight.type != FWP_UINT64 || !f.weight.uint64 || *f.weight.uint64 != persistent_weight
-        || f.numFilterConditions != 3 || !f.filterCondition) return false;
-    Scope s(i < 4);
-    bool address = false, port = false, protocol = false;
+        || f.numFilterConditions != (p.machine ? 1u : 3u) || !f.filterCondition) return false;
+    Scope s(persistent_v4(i));
+    bool address = p.machine, port = p.machine, protocol = false;
     // Do not assume BFE preserves the condition ordering.
     for (UINT32 n = 0; n < f.numFilterConditions; ++n) {
         const auto& c = f.filterCondition[n];
@@ -141,7 +163,7 @@ PersistentState persistent_inspect(HANDLE e, const PersistentPlan& p) {
     if (present) { check(status, "read persistent sublayer"); require(s.value != nullptr, "missing sublayer"); }
     bool any = present;
     bool exact = present && persistent_same_sub(*s.value, p) && exact_security(e, p.sub, true);
-    for (size_t i = 0; i < p.filters.size(); ++i) {
+    for (size_t i = 0; i < p.count(); ++i) {
         BfeObject<FWPM_FILTER0> f;
         status = FwpmFilterGetByKey0(e, &p.filters[i], &f.value);
         if (status == static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND)) { exact = false; continue; }
@@ -167,8 +189,8 @@ void persistent_install(HANDLE e, PersistentPlan& p) {
     sub.providerData = persistent_marker(p);
     sub.weight = persistent_sub_weight(p);
     check(FwpmSubLayerAdd0(e, &sub, security.value), "add persistent sublayer");
-    for (size_t i = 0; i < p.filters.size(); ++i) {
-        Scope s(i < 4);
+    for (size_t i = 0; i < p.count(); ++i) {
+        Scope s(persistent_v4(i));
         std::array<FWPM_FILTER_CONDITION0, 3> conditions{};
         conditions[0].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
         conditions[0].matchType = FWP_MATCH_EQUAL;
@@ -191,21 +213,21 @@ void persistent_install(HANDLE e, PersistentPlan& p) {
         FWPM_FILTER0 f{};
         f.filterKey = p.filters[i];
         f.displayData.name = const_cast<wchar_t*>(persistent_name);
-        f.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        f.flags = persistent_flags(i);
         f.providerData = persistent_marker(p);
         f.layerKey = persistent_layer(i);
-        f.subLayerKey = p.sub;
+        f.subLayerKey = persistent_filter_sub(p, i);
         f.weight.type = FWP_UINT64;
         f.weight.uint64 = &weight;
         f.action.type = FWP_ACTION_BLOCK;
-        f.numFilterConditions = static_cast<UINT32>(conditions.size());
-        f.filterCondition = conditions.data();
+        f.numFilterConditions = p.machine ? 1u : static_cast<UINT32>(conditions.size());
+        f.filterCondition = p.machine ? &conditions[2] : conditions.data();
         check(FwpmFilterAdd0(e, &f, security.value, nullptr), "add persistent ALE filter");
     }
 }
 void persistent_remove(HANDLE e, const PersistentPlan& p) {
-    for (const auto& key : p.filters)
-        check(FwpmFilterDeleteByKey0(e, &key), "remove exact persistent filter");
+    for (size_t i = 0; i < p.count(); ++i)
+        check(FwpmFilterDeleteByKey0(e, &p.filters[i]), "remove exact persistent filter");
     // Active permit or a foreign reference makes BFE refuse deletion;
     // abort rolls back the entire set. Never remove unrelated filters.
     check(FwpmSubLayerDeleteByKey0(e, &p.sub), "remove exact persistent sublayer");
@@ -213,10 +235,14 @@ void persistent_remove(HANDLE e, const PersistentPlan& p) {
 int persistent_command(int argc, wchar_t** argv) {
     const std::wstring mode(argv[1]);
     const bool release = mode == L"--persistent-release";
-    require(argc == (release ? 14 : 13) && std::wstring(argv[2]) == L"--isolated-vm",
+    require(argc >= 4 && std::wstring(argv[2]) == L"--isolated-vm",
         "persistent fixture requires explicit isolated VM and journal plan");
-    if (release) require(std::wstring(argv[13]) == L"--confirm-release", "explicit release required");
-    auto p = parse_persistent_plan(argv + 3);
+    const bool boot = std::wstring(argv[3]) == L"boot";
+    require(boot || std::wstring(argv[3]) == L"persistent", "invalid plan kind");
+    const int end = boot ? 22 : 14;
+    require(argc == end + (release ? 1 : 0), "invalid plan size");
+    if (release) require(std::wstring(argv[end]) == L"--confirm-release", "explicit release required");
+    auto p = parse_persistent_plan(argv + 4, boot);
     Engine e(false);
     {
         Transaction tx(e.value, mode == L"--persistent-inspect");
@@ -239,17 +265,23 @@ int persistent_command(int argc, wchar_t** argv) {
         after == PersistentState::Absent ? "absent" : "conflict") << std::endl;
     return after == PersistentState::Conflict ? 2 : 0;
 }
-void persistent_self_test() {
+void persistent_self_test(bool boot, bool machine) {
     PersistentPlan p{};
+    p.boot = boot;
+    p.machine = machine;
     p.sub = fresh(); p.marker = fresh();
-    for (auto& key : p.filters) key = fresh();
+    for (size_t i = 0; i < p.count(); ++i) p.filters[i] = fresh();
     Engine e(false);
     {
         Transaction tx(e.value);
         require(persistent_inspect(e.value, p) == PersistentState::Absent, "test keys already present");
         persistent_install(e.value, p);
         require(persistent_inspect(e.value, p) == PersistentState::Exact, "test install mismatch");
+        // A runtime plan must not silently match a boot or machine plan.
         auto different = p;
+        different.machine = !p.machine;
+        require(persistent_inspect(e.value, different) == PersistentState::Conflict, "scope conflict missed");
+        different = p;
         different.marker.Data1 ^= 1;
         require(persistent_inspect(e.value, different) == PersistentState::Conflict, "marker conflict missed");
         check(FwpmFilterDeleteByKey0(e.value, &p.filters[0]), "test partial plan");
@@ -257,5 +289,6 @@ void persistent_self_test() {
         // Always abort. This test never commits protection.
     }
     require(persistent_observe(e.value, p) == PersistentState::Absent, "abort failed");
-    std::cout << "persistent ALE transaction self-test passed (abort only)" << std::endl;
+    std::cout << "persistent ALE transaction self-test passed (abort only), boot="
+        << boot << " machine=" << machine << std::endl;
 }

@@ -14,12 +14,14 @@ param(
     [string]$AccountSid,
     [switch]$IsolatedVm,
     [switch]$ConfirmRelease,
-    [switch]$RequireDifferentBoot
+    [switch]$RequireDifferentBoot,
+    [switch]$IncludeBootTime
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if (!$IsolatedVm) { throw 'Explicit isolated disposable VM and local console required.' }
 if (($Mode -eq 'Release') -ne [bool]$ConfirmRelease) { throw 'Explicit confirmation required only for Release.' }
+if ($IncludeBootTime -and $Mode -ne 'Prepare') { throw 'Boot configuration must be part of the immutable Prepare intent.' }
 if ($RequireDifferentBoot -and $Mode -ne 'Verify') { throw 'Different boot is a Verify observation only.' }
 if ($Mode -ne 'Run' -and ($Family -or $InterfaceGuid -or $Worker -or $WorkerSha256 -or $AccountSid)) {
     throw 'Worker and interface parameters are valid only for Run.'
@@ -124,9 +126,10 @@ try {
     try {
         if ($Mode -eq 'Prepare') {
             if ($IntentSha256 -or (Test-Path -LiteralPath $intent)) { throw 'Existing intent or hash; explicit review required.' }
-            $filters=@(1..8 | ForEach-Object { [Guid]::NewGuid().ToString('B') })
+            $count=if ($IncludeBootTime) {16} else {8}
+            $filters=@(1..$count | ForEach-Object { [Guid]::NewGuid().ToString('B') })
             $record=[ordered]@{
-                Version=1;Machine=$machine;BootUtc=$boot;HelperSha256=$hash
+                Version=2;Machine=$machine;BootUtc=$boot;HelperSha256=$hash;BootTime=[bool]$IncludeBootTime
                 IPv4='192.0.2.10';IPv6='2001:db8:7468:6569::10';Port=49003
                 Sub=[Guid]::NewGuid().ToString('B');Marker=[Guid]::NewGuid().ToString('B');Filters=$filters
             }
@@ -138,9 +141,12 @@ try {
         $intentLease=[IO.File]::Open($intent,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
         try {
             $r=Read-Pinned $intentLease $IntentSha256
-            if ($r.Version -ne 1 -or $r.Machine -cne $machine -or $r.HelperSha256 -cne $hash -or
+            if ($r.Version -ne 2 -or $r.Machine -cne $machine -or $r.HelperSha256 -cne $hash -or
                 $r.IPv4 -cne '192.0.2.10' -or $r.IPv6 -cne '2001:db8:7468:6569::10' -or $r.Port -ne 49003 -or
-                @($r.Filters).Count -ne 8) { throw 'Intent scope/version mismatch.' }
+                $r.BootTime -isnot [bool]) { throw 'Intent scope/version mismatch.' }
+            $count=if ($r.BootTime) {16} else {8}
+            $variant=if ($r.BootTime) {'boot'} else {'persistent'}
+            if (@($r.Filters).Count -ne $count) { throw 'Incorrect filter count.' }
             if ($RequireDifferentBoot -and $r.BootUtc -eq $boot) { throw 'Reboot has not been observed.' }
             $keys=@($r.Sub,$r.Marker)+@($r.Filters)
             $seen=@()
@@ -169,7 +175,7 @@ try {
                     if ((LeaseHash $workerLease) -cne $WorkerSha256) { throw 'Worker hash mismatch.' }
                     $owner=[Diagnostics.Process]::GetCurrentProcess()
                     try {
-                        $native=@('--persistent-run','--isolated-vm',$Family,$id,$workerFile.FullName,$sid.Value)+$keys+
+                        $native=@('--persistent-run','--isolated-vm',$variant,$Family,$id,$workerFile.FullName,$sid.Value)+$keys+
                             @([string]$owner.Id,[string]$owner.StartTime.ToUniversalTime().ToFileTimeUtc())
                     } finally { $owner.Dispose() }
                     # Interactive local console only. The native watchdog
@@ -179,7 +185,7 @@ try {
                 } finally { $workerLease.Dispose() }
             }
             $operation=switch($Mode) {'Prepare' {'--persistent-install'} 'Release' {'--persistent-release'} default {'--persistent-inspect'}}
-            $native=@($operation,'--isolated-vm')+$keys
+            $native=@($operation,'--isolated-vm',$variant)+$keys
             if ($Mode -eq 'Release') { $native+='--confirm-release' }
             $state=(& $helperFile.FullName @native)
             if ($LASTEXITCODE -ne 0) { throw 'Persistent ALE transaction failed or conflicted; retain journal.' }
@@ -187,7 +193,7 @@ try {
             if ($state -cne $expected) { throw 'Unexpected committed state; retain journal.' }
             $null=Read-Pinned $intentLease $IntentSha256
             [pscustomobject]@{
-                Version=1;IntentSha256=$IntentSha256;State=$state;BootUtc=$boot
+                Version=2;IntentSha256=$IntentSha256;State=$state;BootUtc=$boot;BootTimeConfigured=$r.BootTime
                 DifferentBoot=($r.BootUtc -ne $boot);ConfiguredPersistentAle=($state -eq 'exact')
                 BootTimeProtectionProven=$false;PhysicalAcceptance=$false;ProductReady=$false
             } | ConvertTo-Json

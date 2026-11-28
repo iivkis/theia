@@ -232,8 +232,11 @@ void bind_parent(const wchar_t* pid_text, const wchar_t* creation_text) {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc >= 2 && std::wstring(argv[1]) == L"--persistent-self-test") {
-            require(argc == 3 && std::wstring(argv[2]) == L"--isolated-vm", "isolated VM required");
-            persistent_self_test();
+            require(argc == 4 && std::wstring(argv[2]) == L"--isolated-vm", "isolated VM required");
+            const std::wstring variant(argv[3]);
+            require(variant == L"persistent" || variant == L"boot" || variant == L"machine-boot",
+                "unknown abort-only plan");
+            persistent_self_test(variant != L"persistent", variant == L"machine-boot");
             return 0;
         }
         if (argc >= 2 && (std::wstring(argv[1]) == L"--persistent-install"
@@ -241,19 +244,23 @@ int wmain(int argc, wchar_t** argv) {
             || std::wstring(argv[1]) == L"--persistent-release")) {
             return persistent_command(argc, argv);
         }
-        const bool durable = argc == 19 && std::wstring(argv[1]) == L"--persistent-run"
+        const bool durable = argc >= 4 && std::wstring(argv[1]) == L"--persistent-run"
             && std::wstring(argv[2]) == L"--isolated-vm";
+        const bool boot = durable && std::wstring(argv[3]) == L"boot";
+        const int parent_index = boot ? 26 : 18;
+        if (durable) require((boot || std::wstring(argv[3]) == L"persistent")
+            && argc == parent_index + 2, "invalid persistent run plan");
         require(durable || (argc == 6 && std::wstring(argv[1]) == L"--isolated-vm"),
             "usage: isolated VM dynamic or journal-pinned persistent fixture");
-        const int offset = durable ? 3 : 2;
-        if (durable) bind_parent(argv[17], argv[18]);
+        const int offset = durable ? 4 : 2;
+        if (durable) bind_parent(argv[parent_index], argv[parent_index + 1]);
         Scope scope(argv[offset], argv[offset + 1]);
         Identity identity(argv[offset + 2], argv[offset + 3]);
         Engine baseline(!durable);
         PersistentPlan plan{};
         GUID sub{};
         if (durable) {
-            plan = parse_persistent_plan(argv + 7);
+            plan = parse_persistent_plan(argv + 8, boot);
             sub = plan.sub;
             require(persistent_observe(baseline.value, plan) == PersistentState::Exact,
                 "persistent baseline not exact; retain journal");
