@@ -2,7 +2,7 @@
 //! session, configuration path or process ID. The lock is thread-affine:
 //! a future service owner must keep it on its dedicated native owner thread.
 //! No runtime activation or automatic release on Drop.
-use super::{check, denied, exact_admin_acl, fresh, guid, observe, GuardPlan, Key, Observation, Security};
+use super::{check, denied, exact_admin_acl, exact_machine_acl, fresh, guid, observe, GuardPlan, Key, Observation, Security};
 use ring::rand::SystemRandom;
 use serde::{Deserialize, Serialize};
 use std::{io, marker::PhantomData, ptr, rc::Rc};
@@ -18,7 +18,7 @@ use windows_sys::{
         },
         System::{
             Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW, RegQueryValueExW,
-                RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_BINARY,
+                RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WOW64_64KEY, REG_BINARY,
                 REG_OPTION_NON_VOLATILE},
             Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         },
@@ -26,8 +26,8 @@ use windows_sys::{
 };
 
 const MUTEX_NAME: &str = r"Global\Theia-F20-Machine-Owner-V1";
-const REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
-const VALUE: &str = "RecoveryV1";
+pub(crate) const REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
+pub(crate) const VALUE: &str = "RecoveryV1";
 const MAX_RECORD: usize = 32768;
 const MUTEX_ALL_ACCESS: u32 = 0x001f_0001;
 
@@ -50,7 +50,12 @@ fn check_acl(handle: HANDLE, object: SE_OBJECT_TYPE, access: u32) -> io::Result<
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner, &mut group, &mut acl, ptr::null_mut(), &mut descriptor.0)
     })?;
-    if !exact_admin_acl(descriptor.0, owner, group, acl, access) {
+    let exact = if object == SE_REGISTRY_KEY {
+        exact_machine_acl(descriptor.0, owner, group, acl, access, Some(KEY_READ))
+    } else {
+        exact_admin_acl(descriptor.0, owner, group, acl, access)
+    };
+    if !exact {
         return Err(denied());
     }
     Ok(())
@@ -96,7 +101,10 @@ impl Drop for Lock {
 struct Registry(HKEY);
 impl Registry {
     fn open() -> io::Result<Self> {
-        let sd = Security::new()?;
+        // Record contains only random object IDs, phase and policy digest.
+        // Authenticated users can observe whether a protected owner/recovery
+        // is pending, but cannot create, replace or delete the record.
+        let sd = Security::from_sddl("O:BAG:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;AU)")?;
         let attrs = attributes(&sd);
         let mut handle = ptr::null_mut();
         let mut disposition = 0;

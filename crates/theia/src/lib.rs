@@ -103,6 +103,8 @@ mod udp_metadata;
 mod udp_relay;
 #[cfg(target_os = "windows")]
 pub mod windows_control;
+#[cfg(windows)]
+pub(crate) mod windows_mode;
 #[cfg(target_os = "windows")]
 pub mod windows_system_proxy;
 mod xhttp;

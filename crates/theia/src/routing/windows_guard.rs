@@ -22,7 +22,7 @@ use windows_sys::{
         Security::{
             Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
             GetAce, GetSecurityDescriptorControl, IsValidAcl, IsWellKnownSid,
-            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, WinAuthenticatedUserSid, ACCESS_ALLOWED_ACE, ACL,
             DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
             PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
         },
@@ -255,8 +255,10 @@ impl<T> Drop for Allocated<T> {
 struct Security(PSECURITY_DESCRIPTOR);
 impl Security {
     fn new() -> io::Result<Self> {
-        let sddl: Vec<u16> = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"
-            .encode_utf16().chain([0]).collect();
+        Self::from_sddl("O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)")
+    }
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut sd = ptr::null_mut();
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut()
@@ -299,6 +301,11 @@ fn exact_admin_acl(
     descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
     dacl: *mut ACL, expected_access: u32,
 ) -> bool {
+    exact_machine_acl(descriptor, owner, group, dacl, expected_access, None)
+}
+
+fn exact_machine_acl(descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
+    dacl: *mut ACL, expected_access: u32, public_read: Option<u32>) -> bool {
     if descriptor.is_null() || owner.is_null() || group.is_null() || dacl.is_null() {
         return false;
     }
@@ -307,7 +314,7 @@ fn exact_admin_acl(
     unsafe {
         if IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0
             || IsWellKnownSid(group, WinBuiltinAdministratorsSid) == 0
-            || IsValidAcl(dacl) == 0 || (*dacl).AceCount != 2
+            || IsValidAcl(dacl) == 0 || (*dacl).AceCount != 2 + u16::from(public_read.is_some())
         {
             return false;
         }
@@ -318,19 +325,25 @@ fn exact_admin_acl(
         {
             return false;
         }
-        let (mut system, mut admins) = (false, false);
-        for i in 0..2 {
+        let (mut system, mut admins, mut readers) = (false, false, false);
+        for i in 0..u32::from((*dacl).AceCount) {
             let mut raw = ptr::null_mut();
             if GetAce(dacl, i, &mut raw) == 0 || raw.is_null() {
                 return false;
             }
             let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
-            if ace.Header.AceType != 0 || ace.Header.AceFlags != 0
-                || (ace.Mask != GENERIC_ALL && ace.Mask != expected_access)
-            {
+            if ace.Header.AceType != 0 || ace.Header.AceFlags != 0 {
                 return false;
             }
             let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+            if IsWellKnownSid(sid, WinAuthenticatedUserSid) != 0
+                && public_read == Some(ace.Mask) && !readers {
+                readers = true;
+                continue;
+            }
+            if ace.Mask != GENERIC_ALL && ace.Mask != expected_access {
+                return false;
+            }
             if IsWellKnownSid(sid, WinLocalSystemSid) != 0 && !system {
                 system = true;
             } else if IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 && !admins {
@@ -339,7 +352,7 @@ fn exact_admin_acl(
                 return false;
             }
         }
-        system && admins
+        system && admins && readers == public_read.is_some()
     }
 }
 

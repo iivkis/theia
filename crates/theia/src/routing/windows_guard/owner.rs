@@ -7,6 +7,7 @@ use std::{io, net::SocketAddr, path::Path, sync::Arc, time::{Duration, Instant}}
 
 pub struct MachineOwner {
     journal: MachineJournal,
+    _mode: crate::windows_mode::ModeLease,
     record: Record,
     registrar: Arc<WindowsRegistrar>,
     capture: OwnedCapture,
@@ -28,6 +29,7 @@ impl MachineOwner {
         WindowsRegistrar::check_service_image(image)?;
         physical.verify()?;
         check_pool_conflicts(None)?;
+        let mode = crate::windows_mode::ModeLease::machine()?;
         let journal = MachineJournal::acquire()?;
         if journal.read()?.is_some() { return Err(denied()); }
         let mut record = journal.begin(expected)?;
@@ -49,7 +51,7 @@ impl MachineOwner {
         if journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
             return Err(denied());
         }
-        Ok(Self { journal, record, registrar, capture, ring: Some(ring) })
+        Ok(Self { journal, _mode: mode, record, registrar, capture, ring: Some(ring) })
     }
 
     pub(crate) fn parts(&mut self) -> io::Result<(&mut Ring, &OwnedCapture, Arc<WindowsRegistrar>)> {

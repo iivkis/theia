@@ -950,6 +950,14 @@ impl ReservedProxy {
         let thread = std::thread::Builder::new()
             .name("theia-wininet-owner".into())
             .spawn(move || {
+                let mode = crate::windows_mode::ModeLease::proxy();
+                let _mode = match mode {
+                    Ok(lease) => lease,
+                    Err(_) => {
+                        let _ = reserved_tx.send(Err(ProxyError::Busy));
+                        return;
+                    }
+                };
                 let reservation = (|| {
                     let lock = Mutex::acquire()?;
                     if read_journal()?.is_some() {

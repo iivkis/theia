@@ -48,6 +48,7 @@ fn hex(bytes: [u8; 32]) -> String {
 /// A remaining adapter, foreign reference, unreadable BFE or ACL mismatch
 /// is a recovery conflict, not permission to reset system networking.
 pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
+    let _mode = crate::windows_mode::ModeLease::machine()?;
     let Some(journal) = MachineJournal::acquire_existing()? else {
         return if confirm.is_none() {
             Ok("No recorded TUN owner transaction. WFP was not changed.".to_owned())
