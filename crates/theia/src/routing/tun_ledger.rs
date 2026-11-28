@@ -48,8 +48,7 @@ fn address(family: Family, index: usize) -> IpAddr {
             u32::from(Ipv4Addr::new(198, 18, 0, 0)) + index as u32 + 1,
         )),
         Family::V6 => IpAddr::V6(Ipv6Addr::from(
-            u128::from(Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0))
-                + index as u128 + 1,
+            u128::from(Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0)) + index as u128 + 1,
         )),
     }
 }
@@ -78,9 +77,7 @@ fn index(ip: IpAddr) -> Option<(Family, usize)> {
 /// addresses must never fall through to a real literal-IP dial.
 fn reserved(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            u32::from(ip) >> 17 == u32::from(Ipv4Addr::new(198, 18, 0, 0)) >> 17
-        }
+        IpAddr::V4(ip) => u32::from(ip) >> 17 == u32::from(Ipv4Addr::new(198, 18, 0, 0)) >> 17,
         IpAddr::V6(ip) => {
             if let Some(mapped) = ip.to_ipv4_mapped() {
                 return reserved(IpAddr::V4(mapped));
@@ -160,11 +157,7 @@ impl Ledger {
 
     /// The expected digest and lineage MUST come from a separate trusted
     /// durable floor, not the snapshot file itself. No reset on corruption.
-    pub fn restore(
-        bytes: &[u8],
-        lineage: [u8; 32],
-        expected: [u8; 32],
-    ) -> Result<Self, Error> {
+    pub fn restore(bytes: &[u8], lineage: [u8; 32], expected: [u8; 32]) -> Result<Self, Error> {
         if bytes.len() > MAX_SNAPSHOT {
             return Err(Error::Exhausted);
         }
@@ -188,7 +181,9 @@ impl Ledger {
                     Family::V4 => &self.snapshot.v4,
                     Family::V6 => &self.snapshot.v6,
                 };
-                names.get(i).map_or(Target::Unassigned, |name| Target::Mapped(name))
+                names
+                    .get(i)
+                    .map_or(Target::Unassigned, |name| Target::Mapped(name))
             }
             None if reserved(ip) => Target::Unassigned,
             None => Target::Literal(ip),
@@ -252,10 +247,22 @@ mod tests {
         let (c, ip6) = b.propose(Family::V6, "a.example").unwrap();
         assert_ne!(ip_a, ip_b);
         assert_eq!(empty.target(ip_a), Target::Unassigned);
-        assert_eq!(empty.target("198.18.0.0".parse().unwrap()), Target::Unassigned);
-        assert_eq!(empty.target("198.19.255.254".parse().unwrap()), Target::Unassigned);
-        assert_eq!(empty.target("::ffff:198.18.0.1".parse().unwrap()), Target::Unassigned);
-        assert_eq!(empty.target("fd54:6865:6961::ffff".parse().unwrap()), Target::Unassigned);
+        assert_eq!(
+            empty.target("198.18.0.0".parse().unwrap()),
+            Target::Unassigned
+        );
+        assert_eq!(
+            empty.target("198.19.255.254".parse().unwrap()),
+            Target::Unassigned
+        );
+        assert_eq!(
+            empty.target("::ffff:198.18.0.1".parse().unwrap()),
+            Target::Unassigned
+        );
+        assert_eq!(
+            empty.target("fd54:6865:6961::ffff".parse().unwrap()),
+            Target::Unassigned
+        );
         assert_eq!(c.target(ip_a), Target::Mapped("a.example"));
         assert_eq!(c.target(ip_b), Target::Mapped("b.example"));
         assert_eq!(c.target(ip6), Target::Mapped("a.example"));
@@ -272,9 +279,18 @@ mod tests {
         let (a, _) = empty.propose(Family::V4, "a.example").unwrap();
         let (b, _) = empty.propose(Family::V4, "b.example").unwrap();
         assert!(empty.accepts_successor(empty.digest().unwrap(), &a).is_ok());
-        assert_eq!(a.accepts_successor(empty.digest().unwrap(), &b), Err(Error::Stale));
-        assert_eq!(a.accepts_successor(a.digest().unwrap(), &b), Err(Error::Stale));
-        assert_eq!(a.accepts_successor(a.digest().unwrap(), &empty), Err(Error::Stale));
+        assert_eq!(
+            a.accepts_successor(empty.digest().unwrap(), &b),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            a.accepts_successor(a.digest().unwrap(), &b),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            a.accepts_successor(a.digest().unwrap(), &empty),
+            Err(Error::Stale)
+        );
         assert!(Ledger::restore(&a.encode().unwrap(), [3; 32], a.digest().unwrap()).is_err());
         let mut corrupted = a.encode().unwrap();
         corrupted.push(b' ');
@@ -292,11 +308,18 @@ mod tests {
             lineage: [4; 32],
             v4: names,
             v6: Vec::new(),
-        }).unwrap();
-        assert!(matches!(full.propose(Family::V4, "new.example"), Err(Error::Exhausted)));
+        })
+        .unwrap();
+        assert!(matches!(
+            full.propose(Family::V4, "new.example"),
+            Err(Error::Exhausted)
+        ));
         assert!(full.propose(Family::V4, "n0.example").is_ok());
         assert!(full.propose(Family::V6, "new.example").is_ok());
-        assert!(matches!(full.propose(Family::V6, "UPPER.example"), Err(Error::Invalid)));
+        assert!(matches!(
+            full.propose(Family::V6, "UPPER.example"),
+            Err(Error::Invalid)
+        ));
         let duplicate = Snapshot {
             version: 1,
             lineage: [4; 32],

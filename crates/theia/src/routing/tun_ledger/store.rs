@@ -42,10 +42,12 @@ impl Floor {
         toml::to_string(self).map_err(|_| StoreError::Storage)
     }
     fn parse(bytes: &[u8], lineage: [u8; 32]) -> Result<Self, StoreError> {
-        let value: Self = toml::from_str(
-            std::str::from_utf8(bytes).map_err(|_| StoreError::RecoveryRequired)?,
-        ).map_err(|_| StoreError::RecoveryRequired)?;
-        if value.version != 1 || lineage == [0; 32] || value.lineage != lineage
+        let value: Self =
+            toml::from_str(std::str::from_utf8(bytes).map_err(|_| StoreError::RecoveryRequired)?)
+                .map_err(|_| StoreError::RecoveryRequired)?;
+        if value.version != 1
+            || lineage == [0; 32]
+            || value.lineage != lineage
             || value.encode()?.as_bytes() != bytes
         {
             return Err(StoreError::RecoveryRequired);
@@ -71,8 +73,7 @@ fn write(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), Store
         return Err(StoreError::Ledger(Error::Exhausted));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| StoreError::Storage)?;
-    config::guarded_trust_write(path, text, expected)
-        .map_err(|_| StoreError::RecoveryRequired)
+    config::guarded_trust_write(path, text, expected).map_err(|_| StoreError::RecoveryRequired)
 }
 
 struct Paths {
@@ -89,10 +90,13 @@ impl Paths {
         }
         let lock = config::editor_lock(&root.join("ledger-owner"))
             .map_err(|_| StoreError::RecoveryRequired)?;
-        Ok((Self {
-            floor: root.join("ledger-floor.toml"),
-            slots: [root.join("ledger-0.toml"), root.join("ledger-1.toml")],
-        }, lock))
+        Ok((
+            Self {
+                floor: root.join("ledger-floor.toml"),
+                slots: [root.join("ledger-0.toml"), root.join("ledger-1.toml")],
+            },
+            lock,
+        ))
     }
 
     fn load(&self, lineage: [u8; 32]) -> Result<(Floor, Vec<u8>, Ledger), StoreError> {
@@ -128,10 +132,19 @@ impl Store {
             return Err(StoreError::RecoveryRequired);
         }
         let ledger = Ledger::new(lineage)?;
-        let floor = Floor { version: 1, lineage, sequence: 0, digest: ledger.digest()? };
+        let floor = Floor {
+            version: 1,
+            lineage,
+            sequence: 0,
+            digest: ledger.digest()?,
+        };
         let snapshot = ledger.encode()?;
         write(&paths.slots[0], &snapshot, None)?;
-        Ledger::restore(&read_required(&paths.slots[0], LIMIT)?, lineage, floor.digest)?;
+        Ledger::restore(
+            &read_required(&paths.slots[0], LIMIT)?,
+            lineage,
+            floor.digest,
+        )?;
         write(&paths.floor, floor.encode()?.as_bytes(), None)?;
         Self::load(paths, owner, lineage)
     }
@@ -144,11 +157,20 @@ impl Store {
 
     fn load(paths: Paths, owner: File, lineage: [u8; 32]) -> Result<Self, StoreError> {
         let (floor, floor_bytes, ledger) = paths.load(lineage)?;
-        Ok(Self { paths, _owner: owner, floor, floor_bytes, ledger, failed: false })
+        Ok(Self {
+            paths,
+            _owner: owner,
+            floor,
+            floor_bytes,
+            ledger,
+            failed: false,
+        })
     }
 
     fn check(&mut self) -> Result<(), StoreError> {
-        if self.failed { return Err(StoreError::RecoveryRequired); }
+        if self.failed {
+            return Err(StoreError::RecoveryRequired);
+        }
         match self.paths.load(self.floor.lineage) {
             Ok((floor, raw, _)) if floor == self.floor && raw == self.floor_bytes => Ok(()),
             _ => {
@@ -177,7 +199,10 @@ impl Store {
         let floor = Floor {
             version: 1,
             lineage: self.floor.lineage,
-            sequence: self.floor.sequence.checked_add(1)
+            sequence: self
+                .floor
+                .sequence
+                .checked_add(1)
                 .ok_or(StoreError::Ledger(Error::Exhausted))?,
             digest: next.digest()?,
         };
@@ -202,8 +227,12 @@ impl Store {
         let inactive = &self.paths.slots[floor.slot()];
         let previous = read_optional(inactive, LIMIT)?;
         write(inactive, bytes, previous.as_deref())?;
-        Ledger::restore(&read_required(inactive, LIMIT)?, floor.lineage, floor.digest)
-            .map_err(|_| StoreError::RecoveryRequired)?;
+        Ledger::restore(
+            &read_required(inactive, LIMIT)?,
+            floor.lineage,
+            floor.digest,
+        )
+        .map_err(|_| StoreError::RecoveryRequired)?;
         let raw = floor.encode()?;
         write(&self.paths.floor, raw.as_bytes(), Some(&self.floor_bytes))?;
         let (observed, observed_bytes, _) = self.paths.load(floor.lineage)?;
@@ -223,14 +252,18 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "theia-tun-store-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                "theia-tun-store-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -265,7 +298,10 @@ mod tests {
         let mut restored = Store::open(&dir.0, [3; 32]).unwrap();
         assert_eq!(restored.target(old).unwrap(), Target::Mapped("old.example"));
         assert_eq!(restored.target(staged).unwrap(), Target::Unassigned);
-        assert_eq!(restored.allocate(Family::V4, "next.example").unwrap(), staged);
+        assert_eq!(
+            restored.allocate(Family::V4, "next.example").unwrap(),
+            staged
+        );
     }
 
     #[test]

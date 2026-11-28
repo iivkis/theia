@@ -33,7 +33,8 @@ pub(crate) trait Registrar: Send + Sync {
     fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
         #[cfg(windows)]
         {
-            windows_route_binding(peer).map(|(source, _)| source)
+            windows_route_binding(peer)
+                .map(|(source, _)| source)
                 .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
         }
         #[cfg(not(windows))]
@@ -192,10 +193,12 @@ fn admit_tcp_dial_for(socket: &TcpSocket, peer: SocketAddr, control: bool) -> io
         socket.bind(source)?;
     }
     let lease = if control {
-        CURRENT.try_with(|r| match r {
-            Some(r) => r.control_tcp(socket, peer),
-            None => Err(io::ErrorKind::PermissionDenied.into()),
-        }).unwrap_or_else(|_| Ok(Lease::default()))
+        CURRENT
+            .try_with(|r| match r {
+                Some(r) => r.control_tcp(socket, peer),
+                None => Err(io::ErrorKind::PermissionDenied.into()),
+            })
+            .unwrap_or_else(|_| Ok(Lease::default()))
     } else {
         tcp(socket, peer)
     };
@@ -211,7 +214,11 @@ pub(crate) async fn connect_control_tcp(peer: SocketAddr) -> io::Result<(TcpStre
     connect_tcp_for(peer, false, true).await
 }
 
-async fn connect_tcp_for(peer: SocketAddr, nodelay: bool, control: bool) -> io::Result<(TcpStream, Lease)> {
+async fn connect_tcp_for(
+    peer: SocketAddr,
+    nodelay: bool,
+    control: bool,
+) -> io::Result<(TcpStream, Lease)> {
     let socket = new_tcp(peer)?;
     let lease = if control {
         admit_tcp_dial_for(&socket, peer, true)?
@@ -296,10 +303,12 @@ fn wildcard(peer: SocketAddr) -> SocketAddr {
 /// Route observation selects a source without sending a datagram. On
 /// Windows under native capture use the existing read-only OS query.
 pub(crate) fn selected_source(peer: SocketAddr) -> io::Result<SocketAddr> {
-    CURRENT.try_with(|r| match r {
-        Some(r) => r.source(peer),
-        None => Err(io::ErrorKind::PermissionDenied.into()),
-    }).unwrap_or_else(|_| ordinary_source(peer))
+    CURRENT
+        .try_with(|r| match r {
+            Some(r) => r.source(peer),
+            None => Err(io::ErrorKind::PermissionDenied.into()),
+        })
+        .unwrap_or_else(|_| ordinary_source(peer))
 }
 
 fn ordinary_source(peer: SocketAddr) -> io::Result<SocketAddr> {
@@ -320,13 +329,21 @@ pub(crate) fn windows_route_binding(remote: SocketAddr) -> Option<(SocketAddr, u
 /// machine owner. The owner must independently verify GUID/LUID and epoch.
 #[cfg(target_os = "windows")]
 #[allow(dead_code)] // Wintun owner integration is gated by independent acceptance.
-pub(crate) fn windows_route_binding_on(remote: SocketAddr, interface: u32) -> Option<(SocketAddr, u32)> {
-    if interface == 0 { return None; }
+pub(crate) fn windows_route_binding_on(
+    remote: SocketAddr,
+    interface: u32,
+) -> Option<(SocketAddr, u32)> {
+    if interface == 0 {
+        return None;
+    }
     windows_route_binding_inner(remote, Some(interface))
 }
 
 #[cfg(target_os = "windows")]
-fn windows_route_binding_inner(remote: SocketAddr, selected: Option<u32>) -> Option<(SocketAddr, u32)> {
+fn windows_route_binding_inner(
+    remote: SocketAddr,
+    selected: Option<u32>,
+) -> Option<(SocketAddr, u32)> {
     use std::{
         mem,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -362,11 +379,14 @@ fn windows_route_binding_inner(remote: SocketAddr, selected: Option<u32>) -> Opt
     }
     let mut interface = selected.unwrap_or(0);
     if selected.is_none()
-        && unsafe { GetBestInterfaceEx((&mut dst as *mut SOCKADDR_INET).cast(), &mut interface) } != 0
+        && unsafe { GetBestInterfaceEx((&mut dst as *mut SOCKADDR_INET).cast(), &mut interface) }
+            != 0
     {
         return None;
     }
-    if interface == 0 { return None; }
+    if interface == 0 {
+        return None;
+    }
     let mut route: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
     if unsafe {
         GetBestRoute2(

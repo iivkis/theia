@@ -54,25 +54,39 @@ pub struct Lifecycle<P> {
 }
 impl<P: PlatformOwner> Lifecycle<P> {
     pub fn unavailable(owner: P) -> Self {
-        Self { owner, state: State::Idle, accepted: false }
+        Self {
+            owner,
+            state: State::Idle,
+            accepted: false,
+        }
     }
-    pub fn state(&self) -> State { self.state }
+    pub fn state(&self) -> State {
+        self.state
+    }
 
     pub fn connect(&mut self) -> Result<(), Error> {
-        if self.state != State::Idle { return Err(Error::Busy); }
-        if !self.accepted { return Err(Error::NotAccepted); }
+        if self.state != State::Idle {
+            return Err(Error::Busy);
+        }
+        if !self.accepted {
+            return Err(Error::NotAccepted);
+        }
         self.owner.preflight()?;
         // From the first durable intent operation onward, any failure is
         // uncertain and requires explicit recovery. No automatic downgrade.
         let result: Result<(), Error> = (|| {
             self.owner.record_intent()?;
             self.owner.install_guard()?;
-            if !self.owner.guard_verified() { return Err(Error::Native); }
+            if !self.owner.guard_verified() {
+                return Err(Error::Native);
+            }
             self.owner.create_adapter()?;
             self.owner.install_routes()?;
             self.owner.install_dns()?;
             self.owner.verify_capture()?;
-            if !self.owner.guard_verified() { return Err(Error::Native); }
+            if !self.owner.guard_verified() {
+                return Err(Error::Native);
+            }
             self.owner.open_admission()?;
             Ok(())
         })();
@@ -98,14 +112,20 @@ impl<P: PlatformOwner> Lifecycle<P> {
     }
 
     pub fn network_changed(&mut self) {
-        if self.state != State::Idle { self.fail_closed(); }
+        if self.state != State::Idle {
+            self.fail_closed();
+        }
     }
 
     /// An explicit confirmed scope release is mandatory. A stopped runtime
     /// is not permission to remove kernel protection automatically.
     pub fn disconnect(&mut self, confirmed_release: bool) -> Result<(), Error> {
-        if self.state == State::Idle { return Ok(()); }
-        if !confirmed_release { return Err(Error::ConfirmationRequired); }
+        if self.state == State::Idle {
+            return Ok(());
+        }
+        if !confirmed_release {
+            return Err(Error::ConfirmationRequired);
+        }
         let stopped = self.owner.stop_admission();
         let retired = self.owner.revoke_carriers();
         let closed = self.owner.close_flows();
@@ -138,36 +158,71 @@ mod tests {
     impl Fixture {
         fn step(&mut self, name: &'static str) -> Result<(), Error> {
             self.calls.push(name);
-            if self.fail == Some(name) { Err(Error::Native) } else { Ok(()) }
+            if self.fail == Some(name) {
+                Err(Error::Native)
+            } else {
+                Ok(())
+            }
         }
     }
     impl PlatformOwner for Fixture {
-        fn preflight(&mut self) -> Result<(), Error> { self.step("preflight") }
-        fn record_intent(&mut self) -> Result<(), Error> { self.step("intent") }
+        fn preflight(&mut self) -> Result<(), Error> {
+            self.step("preflight")
+        }
+        fn record_intent(&mut self) -> Result<(), Error> {
+            self.step("intent")
+        }
         fn install_guard(&mut self) -> Result<(), Error> {
             self.step("guard")?;
             self.guard = true;
             Ok(())
         }
-        fn guard_verified(&mut self) -> bool { self.calls.push("verify guard"); self.guard }
-        fn create_adapter(&mut self) -> Result<(), Error> { self.step("adapter") }
-        fn install_routes(&mut self) -> Result<(), Error> { self.step("routes") }
-        fn install_dns(&mut self) -> Result<(), Error> { self.step("dns") }
-        fn verify_capture(&mut self) -> Result<(), Error> { self.step("verify capture") }
-        fn open_admission(&mut self) -> Result<(), Error> { self.step("admit") }
-        fn stop_admission(&mut self) -> Result<(), Error> { self.step("stop") }
-        fn revoke_carriers(&mut self) -> Result<(), Error> { self.step("revoke") }
-        fn close_flows(&mut self) -> Result<(), Error> { self.step("close") }
-        fn cleanup_capture(&mut self) -> Result<(), Error> { self.step("cleanup") }
+        fn guard_verified(&mut self) -> bool {
+            self.calls.push("verify guard");
+            self.guard
+        }
+        fn create_adapter(&mut self) -> Result<(), Error> {
+            self.step("adapter")
+        }
+        fn install_routes(&mut self) -> Result<(), Error> {
+            self.step("routes")
+        }
+        fn install_dns(&mut self) -> Result<(), Error> {
+            self.step("dns")
+        }
+        fn verify_capture(&mut self) -> Result<(), Error> {
+            self.step("verify capture")
+        }
+        fn open_admission(&mut self) -> Result<(), Error> {
+            self.step("admit")
+        }
+        fn stop_admission(&mut self) -> Result<(), Error> {
+            self.step("stop")
+        }
+        fn revoke_carriers(&mut self) -> Result<(), Error> {
+            self.step("revoke")
+        }
+        fn close_flows(&mut self) -> Result<(), Error> {
+            self.step("close")
+        }
+        fn cleanup_capture(&mut self) -> Result<(), Error> {
+            self.step("cleanup")
+        }
         fn release_guard(&mut self) -> Result<(), Error> {
             self.step("release")?;
             self.guard = false;
             Ok(())
         }
-        fn finish_intent(&mut self) -> Result<(), Error> { self.step("finish") }
+        fn finish_intent(&mut self) -> Result<(), Error> {
+            self.step("finish")
+        }
     }
     fn accepted() -> Lifecycle<Fixture> {
-        Lifecycle { owner: Fixture::default(), state: State::Idle, accepted: true }
+        Lifecycle {
+            owner: Fixture::default(),
+            state: State::Idle,
+            accepted: true,
+        }
     }
     #[test]
     fn unavailable_never_touches_platform() {
@@ -179,19 +234,51 @@ mod tests {
     fn admission_last_and_explicit_release_only_after_cleanup() {
         let mut model = accepted();
         model.connect().unwrap();
-        assert_eq!(model.owner.calls, ["preflight", "intent", "guard", "verify guard",
-            "adapter", "routes", "dns", "verify capture", "verify guard", "admit"]);
+        assert_eq!(
+            model.owner.calls,
+            [
+                "preflight",
+                "intent",
+                "guard",
+                "verify guard",
+                "adapter",
+                "routes",
+                "dns",
+                "verify capture",
+                "verify guard",
+                "admit"
+            ]
+        );
         assert_eq!(model.state(), State::Ready);
         assert_eq!(model.disconnect(false), Err(Error::ConfirmationRequired));
         assert!(model.owner.guard);
         model.disconnect(true).unwrap();
-        assert_eq!(&model.owner.calls[10..], ["stop", "revoke", "close", "verify guard",
-            "cleanup", "verify guard", "release", "finish"]);
+        assert_eq!(
+            &model.owner.calls[10..],
+            [
+                "stop",
+                "revoke",
+                "close",
+                "verify guard",
+                "cleanup",
+                "verify guard",
+                "release",
+                "finish"
+            ]
+        );
         assert_eq!(model.state(), State::Idle);
     }
     #[test]
     fn every_activation_failure_revokes_without_releasing_guard() {
-        for phase in ["intent", "guard", "adapter", "routes", "dns", "verify capture", "admit"] {
+        for phase in [
+            "intent",
+            "guard",
+            "adapter",
+            "routes",
+            "dns",
+            "verify capture",
+            "admit",
+        ] {
             let mut model = accepted();
             model.owner.fail = Some(phase);
             assert_eq!(model.connect(), Err(Error::RecoveryRequired));

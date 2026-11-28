@@ -53,22 +53,33 @@ fn parse(bytes: &[u8]) -> Option<Query<'_>> {
     loop {
         let n = usize::from(*bytes.get(at)?);
         at += 1;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         // Compression and extended label types are intentionally unsupported
         // in a single-question client request. Never chase pointers.
-        if n > 63 || at + n - HEADER > 254 { return None; }
-        if !name.is_empty() { name.push('.'); }
+        if n > 63 || at + n - HEADER > 254 {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
         let label = std::str::from_utf8(bytes.get(at..at + n)?).ok()?;
         // A wire label must not smuggle a dot into the canonical host.
-        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || label.starts_with('-') || label.ends_with('-')
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-')
+            || label.ends_with('-')
         {
             return None;
         }
         name.push_str(&label.to_ascii_lowercase());
         at += n;
     }
-    if !canonical(&name) { return None; }
+    if !canonical(&name) {
+        return None;
+    }
     let family = match (word(bytes, at)?, word(bytes, at + 2)?) {
         (1, 1) => Some(Family::V4),
         (28, 1) => Some(Family::V6),
@@ -82,8 +93,10 @@ fn parse(bytes: &[u8]) -> Option<Query<'_>> {
     if edns {
         // Exactly one root-owned OPT. EDNS version zero, no options;
         // unsupported options/versions are rejected, not forwarded.
-        if *bytes.get(at)? != 0 || word(bytes, at + 1)? != 41
-            || *bytes.get(at + 5)? != 0 || *bytes.get(at + 6)? != 0
+        if *bytes.get(at)? != 0
+            || word(bytes, at + 1)? != 41
+            || *bytes.get(at + 5)? != 0
+            || *bytes.get(at + 6)? != 0
             || word(bytes, at + 7)? & !0x8000 != 0
             || word(bytes, at + 9)? != 0
         {
@@ -93,15 +106,26 @@ fn parse(bytes: &[u8]) -> Option<Query<'_>> {
         dnssec = word(bytes, at + 7)? & 0x8000 != 0;
         at += 11;
     }
-    if at != bytes.len() { return None; }
-    Some(Query { name, family, question, edns, udp_limit, dnssec })
+    if at != bytes.len() {
+        return None;
+    }
+    Some(Query {
+        name,
+        family,
+        question,
+        edns,
+        udp_limit,
+        dnssec,
+    })
 }
 
 /// Inspect the exact validated request before asynchronous protected
 /// resolution. The owner must run answer() with these same request bytes.
 pub fn resolution_question(bytes: &[u8]) -> Option<(String, Family)> {
     let query = parse(bytes)?;
-    if query.dnssec { return None; }
+    if query.dnssec {
+        return None;
+    }
     Some((query.name, query.family?))
 }
 
@@ -186,7 +210,9 @@ pub fn answer_tcp(
     live: impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let length = usize::from(word(frame, 0)?);
-    if length > MAX_MESSAGE || length + 2 != frame.len() { return None; }
+    if length > MAX_MESSAGE || length + 2 != frame.len() {
+        return None;
+    }
     let response = answer(&frame[2..], store, verify, live)?;
     let mut out = (response.len() as u16).to_be_bytes().to_vec();
     out.extend_from_slice(&response);
@@ -196,19 +222,28 @@ pub fn answer_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, fs, sync::atomic::{AtomicU64, Ordering}};
+    use std::{
+        cell::Cell,
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "theia-tun-dns-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+                "theia-tun-dns-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
     fn query(kind: u16) -> Vec<u8> {
         let mut bytes = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -222,30 +257,48 @@ mod tests {
         let dir = Fixture::new();
         let mut store = Store::enroll(&dir.0, [4; 32]).unwrap();
         let q = query(1);
-        assert_eq!(resolution_question(&q), Some(("a.example".into(), Family::V4)));
-        assert_eq!(resolution_question(&query(28)), Some(("a.example".into(), Family::V6)));
+        assert_eq!(
+            resolution_question(&q),
+            Some(("a.example".into(), Family::V4))
+        );
+        assert_eq!(
+            resolution_question(&query(28)),
+            Some(("a.example".into(), Family::V6))
+        );
         assert!(resolution_question(&query(65)).is_none());
         let denied = answer(&q, &mut store, |_, _| Verdict::Refused, || true).unwrap();
         assert_eq!(denied[3] & 15, 5);
         assert_eq!(word(&denied, 6), Some(0));
-        let out = answer(&q, &mut store, |name, family| {
-            assert_eq!(name, "a.example");
-            assert_eq!(family, Family::V4);
-            Verdict::Verified
-        }, || true).unwrap();
+        let out = answer(
+            &q,
+            &mut store,
+            |name, family| {
+                assert_eq!(name, "a.example");
+                assert_eq!(family, Family::V4);
+                Verdict::Verified
+            },
+            || true,
+        )
+        .unwrap();
         assert_eq!(word(&out, 6), Some(1));
         assert_eq!(&out[out.len() - 10..out.len() - 6], &[0; 4]);
         assert_eq!(&out[out.len() - 4..], &[198, 18, 0, 1]);
         drop(store);
         let mut store = Store::open(&dir.0, [4; 32]).unwrap();
-        assert_eq!(answer(&q, &mut store, |_, _| Verdict::Verified, || true), Some(out));
+        assert_eq!(
+            answer(&q, &mut store, |_, _| Verdict::Verified, || true),
+            Some(out)
+        );
         let q6 = query(28);
         let mut frame = (q6.len() as u16).to_be_bytes().to_vec();
         frame.extend_from_slice(&q6);
         let out = answer_tcp(&frame, &mut store, |_, _| Verdict::Verified, || true).unwrap();
         assert_eq!(usize::from(word(&out, 0).unwrap()), out.len() - 2);
         assert_eq!(word(&out[2..], 6), Some(1));
-        assert_eq!(&out[out.len() - 16..out.len() - 10], &[0xfd, 0x54, 0x68, 0x65, 0x69, 0x61]);
+        assert_eq!(
+            &out[out.len() - 16..out.len() - 10],
+            &[0xfd, 0x54, 0x68, 0x65, 0x69, 0x61]
+        );
         frame.pop();
         assert!(answer_tcp(&frame, &mut store, |_, _| panic!(), || true).is_none());
     }
@@ -256,20 +309,38 @@ mod tests {
         let mut dotted = query(1);
         dotted[12] = 9;
         dotted[14] = b'.';
-        assert_eq!(answer(&dotted, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 1);
+        assert_eq!(
+            answer(&dotted, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15,
+            1
+        );
         let mut q = query(1);
         q[12] = 0xc0;
-        assert_eq!(answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 1);
-        assert_eq!(answer(&query(65), &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 4);
+        assert_eq!(
+            answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15,
+            1
+        );
+        assert_eq!(
+            answer(&query(65), &mut store, |_, _| panic!(), || true).unwrap()[3] & 15,
+            4
+        );
         let mut q = query(1);
         q[11] = 1;
         q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]);
-        assert_eq!(answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 4);
+        assert_eq!(
+            answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15,
+            4
+        );
         let count = Cell::new(0);
-        let out = answer(&query(1), &mut store, |_, _| Verdict::Verified, || {
-            count.set(count.get() + 1);
-            count.get() < 3
-        }).unwrap();
+        let out = answer(
+            &query(1),
+            &mut store,
+            |_, _| Verdict::Verified,
+            || {
+                count.set(count.get() + 1);
+                count.get() < 3
+            },
+        )
+        .unwrap();
         assert_eq!(out[3] & 15, 2);
         assert_eq!(word(&out, 6), Some(0));
     }

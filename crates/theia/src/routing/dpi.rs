@@ -42,7 +42,11 @@ use std::{
 };
 pub(crate) use strategy::Strategy;
 use strategy::{Key, Lease, Verdict};
-use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 
 // Owner-directed experimental standalone development build. Availability
 // is not independent F-20 acceptance. Stable/product acceptance still
@@ -389,7 +393,10 @@ impl Engine {
         }
     }
     #[cfg(windows)]
-    pub(crate) fn new_standalone_tun(policy: Arc<PolicyState>, evidence: &StandaloneEvidence) -> Self {
+    pub(crate) fn new_standalone_tun(
+        policy: Arc<PolicyState>,
+        evidence: &StandaloneEvidence,
+    ) -> Self {
         Self {
             standalone_tun: true,
             ..Self::new_standalone(policy, evidence)
@@ -990,7 +997,9 @@ impl Engine {
         if !self.enabled()
             || !matches!(port, 443 | 8443)
             || ips.is_empty()
-            || !Strategy::ALL.into_iter().any(|strategy| self.tcp_allowed(strategy))
+            || !Strategy::ALL
+                .into_iter()
+                .any(|strategy| self.tcp_allowed(strategy))
         {
             return Ok(None);
         }
@@ -1029,7 +1038,9 @@ impl Engine {
                 }
                 let (strategy, lease) = match self.cache.evidence(&key) {
                     Some((Verdict::Verified(strategy), lease)) => {
-                        if !self.tcp_allowed(strategy) { continue; }
+                        if !self.tcp_allowed(strategy) {
+                            continue;
+                        }
                         crate::traffic::dpi_cache_hit();
                         (strategy, lease)
                     }
