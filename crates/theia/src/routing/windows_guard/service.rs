@@ -190,12 +190,41 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
     })
 }
 
+/// Only the exact installed machine policy may be edited with a machine ACL.
+/// Keep both native mode exclusion and the verified parent handle through CAS.
+pub(crate) fn machine_policy_lease(path: &std::path::Path)
+    -> io::Result<Option<(crate::windows_mode::ModeLease, std::fs::File)>> {
+    if path.file_name().and_then(|s| s.to_str()).is_none_or(|s| !s.eq_ignore_ascii_case("anti-dpi.toml")) {
+        return Ok(None);
+    }
+    let root = installation::root()?;
+    let Some(parent) = path.parent() else { return Ok(None); };
+    if !root.exists() || std::fs::canonicalize(parent)? != std::fs::canonicalize(&root)? {
+        return Ok(None);
+    }
+    let lease = crate::windows_mode::ModeLease::machine()?;
+    if crate::windows_mode::recovery_pending()? { return Err(denied()); }
+    let directory = installation::protected(&root, true)?;
+    // Refuse an unexpected existing leaf before the CAS writer.
+    if path.exists() { let _ = installation::protected(path, false)?; }
+    Ok(Some((lease, directory)))
+}
+
+fn installed_candidate(candidate: &Candidate) -> io::Result<()> {
+    let path = installation::root()?.join("anti-dpi.toml");
+    if std::fs::canonicalize(candidate.path())? != std::fs::canonicalize(&path)? {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
     if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
         return Err(denied());
     }
     // Caller-side exact saved/applied policy is checked before invoking SCM.
     // The service independently reads the fixed protected installation.
+    installed_candidate(&candidate)?;
     // Only LocalSystem verifies the protected applied floor.
     let service = ServiceHandle::open_for_start()?;
     let state = service.status()?;
@@ -225,6 +254,7 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
         return Err(denied());
     }
+    installed_candidate(&candidate)?;
     let service = ServiceHandle::open_for_start()?;
     if service.status()?.dwCurrentState != SERVICE_STOPPED { return Err(denied()); }
     service.start(if enroll { "enroll" } else { "apply" }, expected)?;

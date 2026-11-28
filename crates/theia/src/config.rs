@@ -895,6 +895,9 @@ fn atomic_write_bytes(
     let name = path
         .file_name()
         .ok_or_else(|| ConfigError::new("config", "destination file name is missing"))?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let machine_policy = crate::routing::windows_guard::service::machine_policy_lease(path)
+        .map_err(|_| ConfigError::new("config", "protected TUN policy busy or unsafe"))?;
     let mut pending = None;
     for _ in 0..16 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -902,7 +905,13 @@ fn atomic_write_bytes(
         temp_name.push(name);
         temp_name.push(format!(".{}.{}.tmp", std::process::id(), sequence));
         let temp = parent.join(temp_name);
-        #[cfg(windows)]
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let opened = if machine_policy.is_some() {
+            crate::client_import::new_machine_file(&temp)
+        } else {
+            crate::client_import::new_private_file(&temp)
+        };
+        #[cfg(all(windows, not(target_arch = "x86_64")))]
         let opened = crate::client_import::new_private_file(&temp);
         #[cfg(not(windows))]
         let opened = {

@@ -26,7 +26,7 @@ const DIR: &str = "TheiaF20";
 const SECURITY_INFO: u32 = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-fn root() -> io::Result<PathBuf> { Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR)) }
+pub(super) fn root() -> io::Result<PathBuf> { Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR)) }
 fn command(image: &Path) -> io::Result<std::ffi::OsString> {
     let path = image.as_os_str();
     if path.encode_wide().any(|c| c == 0 || c == u16::from(b'"')) { return Err(denied()); }
@@ -35,7 +35,7 @@ fn command(image: &Path) -> io::Result<std::ffi::OsString> {
     result.push("\" anti-dpi tun-owner-service");
     Ok(result)
 }
-fn protected(path: &Path, directory: bool) -> io::Result<File> {
+pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
     if !path.is_absolute() { return Err(denied()); }
     for part in path.ancestors() {
         if part.as_os_str().is_empty() { break; }

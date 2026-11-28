@@ -53,6 +53,14 @@ fn floor_path(path: &Path) -> Result<PathBuf, ConfigError> {
     Ok(path.with_file_name(format!(".anti-dpi-floor-{hex}.toml")))
 }
 
+fn policy_floor_path(path: &Path, mode: crate::config::IngressMode) -> Result<PathBuf, ConfigError> {
+    let mut floor = floor_path(path)?;
+    if mode == crate::config::IngressMode::Tun {
+        floor.set_extension("tun.toml");
+    }
+    Ok(floor)
+}
+
 fn load_floor(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => crate::bounded_input::read(path, 4096, true, true)
@@ -248,7 +256,7 @@ impl Candidate {
         }
         let _config_lock = config::editor_lock(&self.path)?;
         self.assert_saved()?;
-        let path = floor_path(&self.path)?;
+        let path = policy_floor_path(&self.path, self.document.anti_dpi.ingress_mode)?;
         let previous = load_floor(&path)?;
         if active_floor.is_some_and(|expected| previous.as_deref() != Some(expected)) {
             return Err(invalid(
@@ -290,7 +298,7 @@ impl Candidate {
 
     pub(crate) fn activate(self) -> Result<Active, ConfigError> {
         self.assert_saved()?;
-        let floor = floor_path(&self.path)?;
+        let floor = policy_floor_path(&self.path, self.document.anti_dpi.ingress_mode)?;
         let bytes = load_floor(&floor)?
             .ok_or_else(|| invalid("anti_dpi.floor", "policy not enrolled/applied"))?;
         if decode(&bytes)? != checkpoint(&self.policy) {

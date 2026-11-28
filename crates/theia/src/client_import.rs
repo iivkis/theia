@@ -373,6 +373,10 @@ mod private_windows {
     pub(super) fn file(path: &Path) -> io::Result<File> {
         file_with_descriptor(path, security_descriptor()?)
     }
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn machine_file(path: &Path) -> io::Result<File> {
+        file_with_descriptor(path, descriptor_from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?)
+    }
     #[cfg(test)]
     pub(super) fn broad_file(path: &Path) -> io::Result<File> {
         let sid = crate::windows_control::current_user_sid()
@@ -416,6 +420,11 @@ pub(crate) fn test_broad_file(path: &Path) -> io::Result<File> {
 pub(crate) fn new_private_directory(path: &Path) -> io::Result<()> {
     private_windows::directory(path)
 }
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn new_machine_file(path: &Path) -> io::Result<File> {
+    private_windows::machine_file(path)
+}
+
 #[cfg(windows)]
 pub(crate) fn new_private_file(path: &Path) -> io::Result<File> {
     private_windows::file(path)
