@@ -44,6 +44,43 @@ fn wide(s: &str) -> Vec<u16> {
 pub(super) fn root() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR))
 }
+
+/// Read-only setup inventory. This is not a permission grant or readiness
+/// check: the protected service still independently pins every component.
+fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
+    use super::SetupIssue;
+    fn entry(path: &Path, directory: bool, missing: SetupIssue) -> Result<(), SetupIssue> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => missing,
+            io::ErrorKind::PermissionDenied => SetupIssue::Administrator,
+            _ => SetupIssue::InvalidInstallation,
+        })?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(SetupIssue::InvalidInstallation);
+        }
+        Ok(())
+    }
+    entry(root, true, SetupIssue::MissingInstallation)?;
+    for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+        entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
+    }
+    entry(&root.join("ledger"), true, SetupIssue::IncompleteInstallation)
+}
+
+pub(super) fn setup_policy(path: &Path) -> io::Result<()> {
+    use super::SetupIssue;
+    let root = root()?;
+    layout_at(&root).map_err(SetupIssue::error)?;
+    let expected = std::fs::canonicalize(root.join("anti-dpi.toml"))
+        .map_err(|error| SetupIssue::from_layout_error(error).error())?;
+    let actual = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound { SetupIssue::WrongPolicy.error() }
+        else { SetupIssue::from_layout_error(error).error() }
+    })?;
+    if actual != expected { return Err(SetupIssue::WrongPolicy.error()); }
+    Ok(())
+}
 fn command(image: &Path) -> io::Result<std::ffi::OsString> {
     let path = image.as_os_str();
     if path.encode_wide().any(|c| c == 0 || c == u16::from(b'"')) {
@@ -323,5 +360,28 @@ impl Installed {
             }
         }
         Candidate::read(&path).map_err(|_| denied())
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use super::super::SetupIssue;
+    #[test]
+    fn missing_or_incomplete_layout_is_not_reported_as_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("TheiaF20");
+        assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        for file in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+            std::fs::write(root.join(file), b"fixture").unwrap();
+        }
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        std::fs::create_dir(root.join("ledger")).unwrap();
+        assert!(layout_at(&root).is_ok());
+        std::fs::remove_file(root.join("wintun.dll")).unwrap();
+        std::fs::create_dir(root.join("wintun.dll")).unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
     }
 }
