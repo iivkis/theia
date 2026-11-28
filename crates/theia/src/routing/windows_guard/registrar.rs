@@ -171,8 +171,8 @@ struct State {
     link: Option<LinkControl>,
 }
 impl State {
-    fn check_power(&mut self) -> io::Result<()> {
-        if !super::power::live() {
+    fn check_continuity(&mut self) -> io::Result<()> {
+        if !super::continuity::live() {
             self.retire()?;
             return Err(denied());
         }
@@ -295,7 +295,7 @@ impl WindowsRegistrar {
         control: &[SocketAddr],
     ) -> io::Result<Self> {
         plan.validate()?;
-        if !super::power::live() {
+        if !super::continuity::live() {
             return Err(denied());
         }
         physical.verify()?;
@@ -316,7 +316,7 @@ impl WindowsRegistrar {
             }
             tx.commit()?;
         }
-        if !super::power::live() {
+        if !super::continuity::live() {
             return Err(denied());
         }
         Ok(Self {
@@ -342,7 +342,7 @@ impl WindowsRegistrar {
         self.inner.physical.verify()?;
         let link = LinkControl::new(self.inner.physical)?;
         let mut state = self.inner.lock()?;
-        state.check_power()?;
+        state.check_continuity()?;
         if state.link.is_some() {
             return Err(denied());
         }
@@ -364,7 +364,7 @@ impl WindowsRegistrar {
             return Err(error);
         }
         state.link = Some(link);
-        state.check_power()
+        state.check_continuity()
     }
 
     /// Called only after owned route and DNS readback, on the exact ring
@@ -392,7 +392,7 @@ impl WindowsRegistrar {
             return Err(denied());
         }
         let mut state = self.inner.lock()?;
-        state.check_power()?;
+        state.check_continuity()?;
         if state.capture.is_some() {
             return Err(denied());
         }
@@ -435,7 +435,7 @@ impl WindowsRegistrar {
             return Err(error);
         }
         state.capture = Some(CapturePermits { luid, keys });
-        state.check_power()
+        state.check_continuity()
     }
 
     fn register(
@@ -455,7 +455,7 @@ impl WindowsRegistrar {
         self.inner.physical.pin_socket(socket, peer, local)?;
         let retained = retain_socket(socket)?;
         let mut state = self.inner.lock()?;
-        state.check_power()?;
+        state.check_continuity()?;
         if state.live.len() >= MAX_PERMITS
             || state
                 .live
@@ -525,7 +525,7 @@ impl WindowsRegistrar {
             state.retire()?;
             return Err(error);
         }
-        state.check_power()?;
+        state.check_continuity()?;
         Ok(Lease::retain(Permit {
             inner: self.inner.clone(),
             id,
@@ -533,7 +533,7 @@ impl WindowsRegistrar {
     }
     pub fn verify_live(&self) -> io::Result<()> {
         let mut state = self.inner.lock()?;
-        state.check_power()?;
+        state.check_continuity()?;
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(true)?;
@@ -557,7 +557,7 @@ impl WindowsRegistrar {
             state.retire()?;
             return Err(error);
         }
-        state.check_power()
+        state.check_continuity()
     }
     pub fn revoke(&self) -> io::Result<()> {
         self.inner.lock()?.retire()
@@ -582,7 +582,7 @@ impl Registrar for WindowsRegistrar {
         self.tcp(socket, peer)
     }
     fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-        self.inner.lock()?.check_power()?;
+        self.inner.lock()?.check_continuity()?;
         self.inner.physical.source(peer)
     }
     fn retire(&self) -> io::Result<()> {

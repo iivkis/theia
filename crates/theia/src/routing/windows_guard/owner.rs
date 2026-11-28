@@ -45,7 +45,7 @@ impl MachineOwner {
         expected: [u8; 32],
         control: &[SocketAddr],
     ) -> io::Result<Self> {
-        super::power::arm()?;
+        super::continuity::arm()?;
         WindowsRegistrar::check_service_image(image)?;
         physical.verify()?;
         check_pool_conflicts(None)?;
@@ -54,7 +54,7 @@ impl MachineOwner {
         if journal.read()?.is_some() {
             return Err(denied());
         }
-        if !super::power::live() {
+        if !super::continuity::live() {
             return Err(denied());
         }
         let mut record = journal.begin(expected)?;
@@ -111,7 +111,7 @@ impl MachineOwner {
             return Err(denied());
         }
         let guard = || {
-            super::power::live()
+            super::continuity::live()
                 && matches!(observe(self.record.guard()), Ok(Observation::Exact))
         };
         if !guard() {
