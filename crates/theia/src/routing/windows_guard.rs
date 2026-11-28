@@ -162,7 +162,7 @@ fn rule(plan: &GuardPlan, index: usize) -> Rule {
         } else {
             FWPM_FILTER_FLAG_PERSISTENT
         },
-        protocol: if slot % 2 == 0 { 6 } else { 17 },
+        protocol: if slot.is_multiple_of(2) { 6 } else { 17 },
         loopback,
     }
 }
