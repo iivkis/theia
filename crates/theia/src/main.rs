@@ -5,6 +5,18 @@ use theia::{
 };
 
 fn main() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if std::env::args_os()
+        .skip(1)
+        .eq(["anti-dpi", "tun-owner-service"]
+            .into_iter()
+            .map(std::ffi::OsString::from))
+    {
+        if theia::routing::windows_guard::service::dispatch().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
     // Debug and instrumented async carrier call chains need bounded stack
@@ -52,7 +64,17 @@ async fn run() {
     let result: Result<String, CliError> = match args.and_then(|args| parse(&args)) {
         Ok(Command::AntiDpiStatus { config }) => {
             #[cfg(windows)]
-            { theia::anti_dpi::ipc::status(Path::new(&config)).await.map_err(CliError::Management) }
+            {
+                #[cfg(target_arch = "x86_64")]
+                if theia::anti_dpi::Document::read(Path::new(&config))
+                    .is_ok_and(|doc| doc.anti_dpi.ingress_mode == theia::config::IngressMode::Tun) {
+                    theia::routing::windows_guard::service::status().await.map_err(|_| CliError::TunRecovery)
+                } else {
+                    theia::anti_dpi::ipc::status(Path::new(&config)).await.map_err(CliError::Management)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                { theia::anti_dpi::ipc::status(Path::new(&config)).await.map_err(CliError::Management) }
+            }
             #[cfg(not(windows))]
             { let _ = config; Err(CliError::NotImplemented("standalone Windows IPC")) }
         }
@@ -67,13 +89,36 @@ async fn run() {
             .map_err(|error| CliError::Tui(error.message())),
         Ok(Command::AntiDpiApply { config, confirm, enroll }) => {
             use theia::anti_dpi::authority::Candidate;
-            Candidate::read(Path::new(&config)).and_then(|candidate| match confirm {
-                None => Ok(candidate.preview()),
-                Some(digest) => {
-                    if enroll { candidate.enroll(digest)?; } else { candidate.apply(digest)?; }
-                    Ok("standalone policy floor published; no network or OS proxy changes".to_owned())
+            match Candidate::read(Path::new(&config)) {
+                Err(error) => Err(CliError::Config(error)),
+                Ok(candidate) => match confirm {
+                    None => Ok(candidate.preview()),
+                    Some(digest) if candidate.document().anti_dpi.ingress_mode == theia::config::IngressMode::Tun => {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        { theia::routing::windows_guard::service::publish(candidate, digest, enroll).await.map_err(|_| CliError::TunRecovery) }
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        { let _ = (candidate, digest, enroll); Err(CliError::NotImplemented("Windows TUN policy publication")) }
+                    }
+                    Some(digest) => {
+                        let applied = if enroll { candidate.enroll(digest) } else { candidate.apply(digest) };
+                        applied.map(|_| "standalone policy floor published; no network or OS proxy changes".to_owned()).map_err(CliError::Config)
+                    }
                 }
-            }).map_err(CliError::Config)
+            }
+        }
+        Ok(Command::AntiDpiTunService) => Err(CliError::NotImplemented("SCM-only owner entry")),
+        Ok(Command::AntiDpiTunDisconnect { confirm }) => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            { theia::routing::windows_guard::service::disconnect(confirm).await.map_err(|_| CliError::TunRecovery) }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            { let _ = confirm; Err(CliError::NotImplemented("Windows TUN disconnect")) }
+        }
+        Ok(Command::AntiDpiTunRecover { confirm }) => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            { theia::routing::windows_guard::recovery::review_or_release(confirm)
+                .map_err(|_| CliError::TunRecovery) }
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            { let _ = confirm; Err(CliError::NotImplemented("Windows TUN offline recovery")) }
         }
         Ok(Command::AntiDpiConnect { config, confirm }) => {
             use theia::anti_dpi::authority::Candidate;
@@ -81,6 +126,12 @@ async fn run() {
                 Err(error) => Err(CliError::Config(error)),
                 Ok(candidate) => match confirm {
                     None => Ok(candidate.connect_preview()),
+                    Some(digest) if candidate.document().anti_dpi.ingress_mode == theia::config::IngressMode::Tun => {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        { theia::routing::windows_guard::service::connect(candidate, digest).await.map_err(|_| CliError::TunRecovery) }
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        { let _ = (candidate, digest); Err(CliError::NotImplemented("Windows TUN")) }
+                    }
                     Some(digest) => {
                         #[cfg(windows)]
                         {
@@ -621,6 +672,7 @@ async fn run() {
                 #[cfg(windows)]
                 CliError::SystemProxy(_) => "system_proxy",
                 CliError::Tui(_) => "tui",
+                CliError::TunRecovery => "tun_recovery",
             };
             theia::diag!(
                 Error,

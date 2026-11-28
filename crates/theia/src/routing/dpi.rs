@@ -42,12 +42,11 @@ use std::{
 };
 pub(crate) use strategy::Strategy;
 use strategy::{Key, Lease, Verdict};
-use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
-
-// Owner-directed experimental standalone development build. Availability
-// is not independent F-20 acceptance. Stable/product acceptance still
-// requires separate recorded evidence and disabling experimental enablement.
-pub(crate) const STANDALONE_EXPERIMENTAL: bool = true;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 
 const ATTEMPT: Duration = Duration::from_secs(2);
 const PROBE_WAVE: usize = 2;
@@ -63,6 +62,7 @@ pub(crate) struct Engine {
     policy: Arc<PolicyState>,
     cache: Arc<strategy::Cache>,
     scheduler: Arc<ProbeScheduler>,
+    #[cfg(windows)]
     standalone: bool,
 }
 
@@ -83,6 +83,29 @@ impl StandaloneEvidence {
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
         }
+    }
+}
+
+// Reachability and a local send are never sufficient. Once a response is
+// seen, an ambiguous network error cannot authorize a different egress.
+fn active_quic_evidence(
+    observation: diagnostic::UdpObservation,
+) -> Result<Option<udp::ProbeTiming>, ClientError> {
+    use diagnostic::Failure;
+    match observation.result {
+        Ok(Some(200..=299))
+            if observation.received && observation.transformed && observation.verified_tls =>
+        {
+            Ok(Some(udp::ProbeTiming {
+                rtt: observation.rtt,
+            }))
+        }
+        Err(Failure::Denied) => Err(stale_policy()),
+        Err(Failure::Tls | Failure::Protocol) => Err(ClientError::Tls),
+        Err(Failure::Timeout | Failure::Network | Failure::Unavailable) if observation.received => {
+            Err(ClientError::Tls)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -120,41 +143,8 @@ impl UdpStrategy {
         }
     }
 
-    /// Product activation is a reviewed source-level gate, not a user
-    /// configuration switch or a successful reachability probe. Populate
-    /// only after independent, exact-revision F-15 acceptance.
-    pub(crate) fn accepted_for_standalone(self) -> bool {
-        // Independent F-20 evidence is mandatory, especially an actually
-        // transformed QUIC probe (ordinary reachability is insufficient).
-        const ACCEPTED: &[UdpStrategy] = &[];
-        !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
-    }
-
-    pub(crate) fn available_for_standalone(self) -> bool {
-        !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain))
-            && (self.accepted_for_standalone() || STANDALONE_EXPERIMENTAL)
-    }
-
-    pub(crate) fn accepted_for_proxy(self) -> bool {
-        const ACCEPTED: &[UdpStrategy] = &[];
-        !matches!(self, Self::StunBinding(udp::BindingStrategy::Plain)) && ACCEPTED.contains(&self)
-    }
-
-    pub(crate) fn capability_summary() -> String {
-        use crate::quic_core::wire::Version;
-        let status = |strategy: Self| {
-            if strategy.accepted_for_proxy() {
-                "принят"
-            } else {
-                "ожидает приёмки"
-            }
-        };
-        format!(
-            "QUIC v1: {}; QUIC v2: {}; STUN: {}",
-            status(Self::Quic(Version::V1)),
-            status(Self::Quic(Version::V2)),
-            status(Self::StunBinding(udp::BindingStrategy::Fingerprint))
-        )
+    pub(crate) fn capability_summary() -> &'static str {
+        "QUIC v1, QUIC v2, STUN FINGERPRINT"
     }
 
     fn probe(self) -> UdpProbe {
@@ -367,6 +357,7 @@ impl Engine {
             policy,
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
+            #[cfg(windows)]
             standalone: false,
         }
     }
@@ -380,6 +371,15 @@ impl Engine {
             scheduler: evidence.scheduler.clone(),
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn new_standalone_tun(
+        policy: Arc<PolicyState>,
+        evidence: &StandaloneEvidence,
+    ) -> Self {
+        // The caller supplies the TUN-specific evidence namespace.
+        Self::new_standalone(policy, evidence)
+    }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.policy.set_enabled(enabled);
     }
@@ -523,10 +523,7 @@ impl Engine {
         .flatten()
     }
 
-    /// Product selection must not confuse ordinary QUIC reachability
-    /// with a verified active de-coalescing probe. The current native
-    /// dialer disables tickets/0-RTT and uses MTU 1200, so it cannot produce
-    /// the required independently originated coalesced first flight.
+    // The test entrypoint uses the same active-probe path as production.
     #[cfg(test)]
     pub(crate) async fn open_proxy_udp_checked(
         self: &Arc<Self>,
@@ -550,25 +547,12 @@ impl Engine {
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
         pin.check_owner(&self.policy)?;
-        if matches!(strategy, UdpStrategy::Quic(_)) {
-            // Fail closed to an authorized pre-send XHTTP fallback, without
-            // probing the target or reusing lab-only reachability evidence.
-            if ips.len() > 64
-                || !ips
-                    .iter()
-                    .all(|ip| crate::server::allowed_destination(*ip, false))
-            {
-                return Err(stale_policy());
-            }
-            pin.check()?;
-            return Ok(None);
-        }
         self.open_udp_pinned(name, port, ips, pin, strategy).await
     }
 
     /// Ok(None) is a safe pre-user-write fallback. Err is a protective
-    /// refusal. Probe evidence authenticates QUIC reachability only; the
-    /// product route must separately require accepted active transformation.
+    /// refusal. QUIC positive evidence requires active transformation,
+    /// verified TLS and an independent application exchange.
     pub(crate) async fn open_udp_checked(
         self: &Arc<Self>,
         name: &str,
@@ -590,7 +574,7 @@ impl Engine {
         pin: &PolicyLease,
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
-        if !self.standalone || !strategy.available_for_standalone() {
+        if !self.standalone {
             return Ok(None);
         }
         self.open_udp_pinned(name, port, ips, pin, strategy).await
@@ -605,9 +589,6 @@ impl Engine {
         strategy: UdpStrategy,
     ) -> Result<Option<VerifiedUdp>, ClientError> {
         pin.check_owner(&self.policy)?;
-        if self.standalone && !strategy.available_for_standalone() {
-            return Ok(None);
-        }
         let policy = pin.digest();
         let stun = match strategy {
             UdpStrategy::Quic(_) if port == 443 => false,
@@ -681,42 +662,18 @@ impl Engine {
                                 if !probe::fits(deadline, budget, ATTEMPT) {
                                     return Ok(None);
                                 }
-                                if self.standalone {
-                                    let observed = diagnostic::quic_https(
-                                        name,
-                                        address,
-                                        key.network,
-                                        version,
-                                        true,
-                                        config,
-                                        &live,
-                                        (tokio::time::Instant::now() + budget).min(deadline),
-                                    ).await;
-                                    match observed.result {
-                                        Ok(Some(200..=299)) if observed.transformed && observed.verified_tls => {
-                                            Some(udp::ProbeTiming { rtt: None })
-                                        }
-                                        Err(diagnostic::Failure::Denied) => return Err(stale_policy()),
-                                        Err(diagnostic::Failure::Tls | diagnostic::Failure::Protocol) => {
-                                            return Err(ClientError::Tls)
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    let revoked = async {
-                                        loop {
-                                            if !live() {
-                                                return Err(stale_policy());
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(50)).await;
-                                        }
-                                    };
-                                    tokio::select! {
-                                        biased;
-                                        result = revoked => result?,
-                                        result = udp::probe_quic_checked(name, address, Some(key.network), config, version, budget) => result?,
-                                    }
-                                }
+                                let observed = diagnostic::quic_https(
+                                    name,
+                                    address,
+                                    key.network,
+                                    version,
+                                    true,
+                                    config,
+                                    &live,
+                                    (tokio::time::Instant::now() + budget).min(deadline),
+                                )
+                                .await;
+                                active_quic_evidence(observed)?
                             }
                             UdpStrategy::StunBinding(binding) => {
                                 let Some((socket, _admission)) =
@@ -949,14 +906,7 @@ impl Engine {
     ) -> Result<Option<Tunnel>, ClientError> {
         pin.check_owner(&self.policy)?;
         let policy = pin.digest();
-        if !self.enabled()
-            || !matches!(port, 443 | 8443)
-            || ips.is_empty()
-            || (self.standalone
-                && !Strategy::ALL
-                    .into_iter()
-                    .any(Strategy::available_for_standalone))
-        {
+        if !self.enabled() || !matches!(port, 443 | 8443) || ips.is_empty() {
             return Ok(None);
         }
         if ips.len() > 64
@@ -1007,14 +957,7 @@ impl Engine {
                         };
                         let mut verified = None;
                         let mut attempted = 0;
-                        let mut order = self
-                            .cache
-                            .ranked(&key)
-                            .into_iter()
-                            .filter(|strategy| {
-                                !self.standalone || strategy.available_for_standalone()
-                            })
-                            .collect::<Vec<_>>();
+                        let mut order = self.cache.ranked(&key);
                         if let Some((
                             Verdict::Avoid {
                                 strategy: failed, ..
@@ -1272,9 +1215,9 @@ pub(crate) struct Tunnel {
 
 /// Fallback is legal only before the first write to the selected origin.
 /// The prefix belongs exclusively to the application and is sent once.
-pub(crate) enum RelayOutcome {
+pub(crate) enum RelayOutcome<T = TcpStream> {
     Finished,
-    Fallback { client: TcpStream, prefix: Vec<u8> },
+    Fallback { client: T, prefix: Vec<u8> },
 }
 
 pub(crate) struct FallbackPolicy {
@@ -1317,7 +1260,7 @@ impl FallbackPolicy {
 /// Consume only the bounded initial flight. The name is a probe hint,
 /// never authenticated domain evidence. Preserve partial bytes on timeout.
 pub(crate) async fn read_tcp_hint(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + Unpin),
 ) -> Result<(Vec<u8>, Option<String>), ClientError> {
     let mut prefix = Vec::new();
     let ready = match timeout(FIRST_FLIGHT, tcp::read_hello(client, &mut prefix)).await {
@@ -1359,11 +1302,11 @@ impl Tunnel {
         }
     }
 
-    pub(crate) async fn relay_guarded(
+    pub(crate) async fn relay_guarded<T: AsyncRead + AsyncWrite + Unpin>(
         self,
-        mut client: TcpStream,
+        mut client: T,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         let (prefix, name) = read_tcp_hint(&mut client).await?;
         Box::pin(self.relay_prefix(client, prefix, name.is_some(), flow)).await
     }
@@ -1381,13 +1324,13 @@ impl Tunnel {
             && self.target.local_addr().is_ok_and(|a| a.ip() == source)
     }
 
-    pub(crate) async fn relay_prefix(
+    pub(crate) async fn relay_prefix<T: AsyncRead + AsyncWrite + Unpin>(
         mut self,
-        mut client: TcpStream,
+        mut client: T,
         prefix: Vec<u8>,
         ready: bool,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
         self.engine.check_key_policy(&self.key)?;
         if flow.is_some() && !self.engine.key_live(&self.key) {
@@ -1743,8 +1686,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn product_quic_requires_transformed_authenticated_application_exchange() {
+        use super::diagnostic::{Failure, UdpObservation};
+        let verified = UdpObservation {
+            received: true,
+            verified_tls: true,
+            transformed: true,
+            rtt: Some(Duration::from_millis(40)),
+            result: Ok(Some(200)),
+        };
+        assert_eq!(
+            active_quic_evidence(verified).unwrap().unwrap().rtt,
+            verified.rtt
+        );
+        for observation in [
+            UdpObservation {
+                transformed: false,
+                ..verified
+            },
+            UdpObservation {
+                verified_tls: false,
+                ..verified
+            },
+            UdpObservation {
+                received: false,
+                ..verified
+            },
+            UdpObservation {
+                result: Ok(Some(302)),
+                ..verified
+            },
+            UdpObservation {
+                result: Ok(None),
+                ..verified
+            },
+        ] {
+            assert!(active_quic_evidence(observation).unwrap().is_none());
+        }
+        for failure in [
+            Failure::Tls,
+            Failure::Protocol,
+            Failure::Timeout,
+            Failure::Network,
+        ] {
+            assert!(matches!(
+                active_quic_evidence(UdpObservation {
+                    result: Err(failure),
+                    ..verified
+                }),
+                Err(ClientError::Tls)
+            ));
+        }
+        assert!(matches!(
+            active_quic_evidence(UdpObservation {
+                result: Err(Failure::Denied),
+                ..verified
+            }),
+            Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+        ));
+        assert!(active_quic_evidence(UdpObservation {
+            received: false,
+            verified_tls: false,
+            transformed: false,
+            rtt: None,
+            result: Err(Failure::Timeout),
+        })
+        .unwrap()
+        .is_none());
+    }
+
     #[tokio::test]
-    async fn product_quic_requires_active_probe_not_reachability_cache() {
+    async fn product_udp_preserves_consent_and_protective_refusal_without_network_io() {
         let engine = Arc::new(Engine::default());
         let policy = [1; 32];
         engine.authorize_policy(Some(super::super::client_state::LocalPolicy::fixture(
@@ -1756,17 +1769,28 @@ mod tests {
             crate::quic_core::wire::Version::V1,
             crate::quic_core::wire::Version::V2,
         ] {
-            // The product path must exit before any local target network I/O
-            // while native active first-flight generation is unavailable.
+            // An unsupported port is rejected before target network I/O.
+            // No build-level acceptance registry controls this path.
             assert!(matches!(
                 engine
                     .open_proxy_udp_checked(
                         "example.org",
-                        443,
+                        80,
                         &[public],
                         policy,
                         UdpStrategy::Quic(version)
                     )
+                    .await,
+                Ok(None)
+            ));
+        }
+        for strategy in [
+            UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
+            UdpStrategy::StunBinding(udp::BindingStrategy::Plain),
+        ] {
+            assert!(matches!(
+                engine
+                    .open_proxy_udp_checked("example.org", 3478, &[public], policy, strategy)
                     .await,
                 Ok(None)
             ));
@@ -1931,7 +1955,6 @@ mod tests {
                 .await,
             Ok(None)
         ));
-        assert!(!UdpStrategy::StunBinding(udp::BindingStrategy::Plain).accepted_for_proxy());
         for (name, ips) in [
             ("invalid/name", vec![public]),
             ("example.org", vec![]),
@@ -2279,7 +2302,13 @@ mod tests {
         assert_eq!(baseline.result, Ok(200), "{baseline:?}");
         assert!(baseline.verified_tls && !baseline.transformed);
         let blocked = probe(None).await;
-        assert!(matches!(blocked.result, Err(diagnostic::Failure::Network | diagnostic::Failure::Timeout)), "{blocked:?}");
+        assert!(
+            matches!(
+                blocked.result,
+                Err(diagnostic::Failure::Network | diagnostic::Failure::Timeout)
+            ),
+            "{blocked:?}"
+        );
         assert!(!blocked.verified_tls && !blocked.transformed);
         for strategy in Strategy::ALL {
             let result = probe(Some(strategy)).await;

@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("ci_coverage", ROOT / "scripts/ci-coverage.py")
 cov = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov)
+wait_spec = importlib.util.spec_from_file_location("ci_wait_coverage", ROOT / "scripts/ci-wait-coverage.py")
+wait_cov = importlib.util.module_from_spec(wait_spec)
+wait_spec.loader.exec_module(wait_cov)
 
 SHA = "1" * 40
 A = "crates/theia/src/lib.rs"
@@ -25,6 +28,120 @@ def report(platform, files, sha=SHA):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_wait_requires_exact_attempt_complete_artifact_matrix(self):
+        names = sorted(wait_cov.expected_artifacts(2, 2))
+        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42},
+                    "size_in_bytes": 100, "digest": "sha256:" + "a" * 64}
+                   for n, name in enumerate(names)]
+        stale = {**records[0], "name": records[0]["name"].replace("-a2-", "-a1-")}
+        self.assertEqual(wait_cov.missing_artifacts(records + [stale], 2, 2, 42), set())
+        self.assertEqual(wait_cov.missing_artifacts(records[:-1] + [stale], 2, 2, 42), {names[-1]})
+        for bad in (records + [records[0]],
+                    [{**records[0], "expired": True}] + records[1:],
+                    [{**records[0], "workflow_run": {"id": 43}}] + records[1:],
+                    records + [{**records[0], "name": "coverage-shard-a2-Other-1"}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wait_cov.missing_artifacts(bad, 2, 2, 42)
+        failed = {"name": "Coverage instrumented (windows-latest, shard 2/2)",
+                  "status": "completed", "conclusion": "failure"}
+        self.assertEqual(wait_cov.failed_jobs([failed], 2), [failed["name"]])
+        self.assertEqual(wait_cov.failed_jobs([{**failed, "status": "in_progress", "conclusion": None}], 2), [])
+        with self.assertRaises(ValueError):
+            wait_cov.failed_jobs([failed, failed], 2)
+
+    def test_incremental_rest_download_retries_only_missing_archive(self):
+        import hashlib
+        import io
+        import zipfile
+        payload = b'{"fixture":true}'
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("coverage.json", payload)
+        archive = buffer.getvalue()
+        names = sorted(wait_cov.expected_artifacts(1, 2))
+        records = [{"name": name, "id": n + 1, "expired": False, "workflow_run": {"id": 42},
+                    "size_in_bytes": len(archive),
+                    "digest": "sha256:" + hashlib.sha256(archive).hexdigest()}
+                   for n, name in enumerate(names)]
+        calls = []
+        unavailable = {4}
+
+        def fetch(identity):
+            calls.append(identity[0])
+            if identity[0] in unavailable:
+                raise wait_cov.NotReady()
+            return archive
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            downloaded = {}
+            self.assertEqual(wait_cov.collect_available(records[:3], 1, 2, 42,
+                downloaded, output, fetch), {names[3]})
+            self.assertEqual(wait_cov.collect_available(records, 1, 2, 42,
+                downloaded, output, fetch), {names[3]})
+            self.assertEqual(calls, [1, 2, 3, 4])
+            unavailable.clear()
+            self.assertEqual(wait_cov.collect_available(records, 1, 2, 42,
+                downloaded, output, fetch), set())
+            self.assertEqual(calls, [1, 2, 3, 4, 4])
+            self.assertEqual({p.name for p in output.iterdir()}, set(names))
+            for name in names:
+                self.assertEqual((output / name / "coverage.json").read_bytes(), payload)
+            mutated = [{**records[0], "id": 99}] + records[1:]
+            with self.assertRaises(ValueError):
+                wait_cov.collect_available(mutated, 1, 2, 42, downloaded, output, fetch)
+        identity = (1, len(archive), "sha256:" + hashlib.sha256(archive).hexdigest())
+        with self.assertRaises(ValueError):
+            wait_cov.unpack_report(archive + b"x", identity)
+        with self.assertRaises(ValueError):
+            wait_cov.unpack_report(archive, (1, len(archive), "sha256:" + "0" * 64))
+        for paths in (["../coverage.json"], ["coverage.json", "extra.json"]):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as zipped:
+                for path in paths:
+                    zipped.writestr(path, payload)
+            broken = buffer.getvalue()
+            with self.assertRaises(ValueError):
+                wait_cov.unpack_report(broken, (1, len(broken),
+                    "sha256:" + hashlib.sha256(broken).hexdigest()))
+
+    def test_archive_redirect_never_forwards_workflow_token(self):
+        from urllib.request import Request
+        handler = wait_cov.AnonymousRedirect()
+        request = Request("https://api.github.com/repos/a/b/actions/artifacts/1/zip",
+                          headers={"Authorization": "Bearer secret"})
+        redirected = handler.redirect_request(request, None, 302, "", {},
+                                              "https://blob.example/signed")
+        self.assertIsNone(redirected.get_header("Authorization"))
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 302, "", {}, "http://blob.example/signed")
+
+    def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
+        import tomllib
+        spike = "spikes/wintun-stack"
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        self.assertIn(spike, workspace["exclude"])
+        self.assertNotIn(spike, workspace["members"])
+        manifest = tomllib.loads((ROOT / spike / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertFalse(manifest["package"]["publish"])
+        self.assertIn("workspace", manifest)
+        sources = cov.inventory(ROOT)
+        self.assertTrue((ROOT / spike / "src/lib.rs").is_file())
+        self.assertFalse((ROOT / spike / "src/flow_stack.rs").exists())
+        self.assertNotIn(f"{spike}/src/lib.rs", sources)
+        for path in ("routing/tun_stack.rs", "routing/tun_ledger.rs",
+                     "routing/tun_ledger/store.rs", "routing/tun_ledger/dns.rs",
+                     "routing/tun_lifecycle.rs", "routing/carrier_socket.rs",
+                     "routing/wintun.rs", "routing/wintun/capture.rs",
+                     "routing/windows_guard.rs", "routing/windows_guard/journal.rs",
+                     "routing/windows_guard/registrar.rs", "routing/windows_guard/owner.rs",
+                     "routing/windows_guard/service.rs",
+                     "routing/windows_guard/service/installation.rs",
+                     "routing/windows_guard/service/pipe.rs",
+                     "local_proxy/standalone.rs", "local_proxy/standalone/tun_actor.rs"):
+            self.assertTrue((ROOT / "crates/theia/src" / path).is_file())
+            self.assertIn(f"crates/theia/src/{path}", sources)
+
     def test_kernel_coverage_verifier_rejects_missing_or_zero_actual_counts(self):
         kernel_spec = importlib.util.spec_from_file_location(
             "f15_kernel_tests", ROOT / "scripts/f15-kernel-tests.py")
@@ -123,10 +240,17 @@ class CoverageTests(unittest.TestCase):
                 folder.mkdir()
                 (folder / "coverage.json").write_text(json.dumps(value), encoding="utf-8")
             self.assertEqual(len(cov.read_shards(root, 2)), 4)
-            wrong = root / "coverage-shard-Linux-1" / "coverage.json"
+            with self.assertRaises(cov.EvidenceError):
+                cov.read_shards(root, 2, attempt=2)
+            for folder in list(root.iterdir()):
+                folder.rename(folder.with_name(folder.name.replace("coverage-shard-", "coverage-shard-a2-")))
+            self.assertEqual(len(cov.read_shards(root, 2, attempt=2)), 4)
+            with self.assertRaises(cov.EvidenceError):
+                cov.read_shards(root, 2, attempt=1)
+            wrong = root / "coverage-shard-a2-Linux-1" / "coverage.json"
             wrong.write_text(json.dumps(reports[1]), encoding="utf-8")
             with self.assertRaises(cov.EvidenceError):
-                cov.read_shards(root, 2)
+                cov.read_shards(root, 2, attempt=2)
 
     def test_lcov_rejects_truncation_wrong_counts_and_duplicate_lines(self):
         with tempfile.TemporaryDirectory() as directory:

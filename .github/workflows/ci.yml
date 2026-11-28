@@ -207,7 +207,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
-          name: f14-linux-server
+          name: f14-linux-server-a${{ github.run_attempt }}
           path: target/debug/theia
           if-no-files-found: error
           retention-days: 1
@@ -250,7 +250,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: f14-windows-compiled
+          name: f14-windows-compiled-a${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/f14_cross_host.exe
             ${{ runner.temp }}/theia.exe
@@ -265,7 +265,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: f14-windows-boringssl
+          name: f14-windows-boringssl-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-boringssl
           if-no-files-found: error
           retention-days: 1
@@ -453,7 +453,7 @@ jobs:
           save-if: false
       - uses: actions/download-artifact@v4
         with:
-          name: f14-windows-boringssl
+          name: f14-windows-boringssl-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-boringssl
       - name: Verify same-run native BoringSSL bundle
         shell: pwsh
@@ -486,11 +486,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: f14-linux-server
+          name: f14-linux-server-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-linux
       - uses: actions/download-artifact@v4
         with:
-          name: f14-windows-compiled
+          name: f14-windows-compiled-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-windows
       # Pin the audited v7.2.0 tag commit, not a mutable branch.
       - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4
@@ -660,7 +660,7 @@ jobs:
         run: python scripts/ci-coverage.py collect --lcov coverage.lcov --llvm-json coverage-segments.json --platform "${{ runner.os }}" --shard ${{ matrix.shard }} --shards 6 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage.json
       - uses: actions/upload-artifact@v4
         with:
-          name: coverage-shard-${{ runner.os }}-${{ matrix.shard }}
+          name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
           path: coverage.json
           if-no-files-found: error
           retention-days: 7
@@ -668,7 +668,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-raw-failure-${{ runner.os }}-${{ matrix.shard }}
+          name: coverage-raw-failure-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
           path: |
             coverage.lcov
             coverage-segments.json
@@ -677,10 +677,15 @@ jobs:
 
   coverage-gate:
     name: Production line coverage >= 50%
-    needs: [specification, coverage-native]
+    # Prepare the parser and source checkout while native shards execute.
+    # The final gate still depends on every native job, not just artifacts.
+    needs: specification
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -695,17 +700,16 @@ jobs:
         env:
           THEIA_COVERAGE_SYNTAX_TESTS: "required"
         run: python -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: coverage-shard-*
-          path: coverage-shards
-          merge-multiple: false
+      - name: Download all 12 exact-attempt artifacts by verified REST ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-wait-coverage.py --shards 6 --output coverage-shards
       - name: Verify complete source inventory and union native line coverage
-        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 6 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
+        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }} --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: coverage-summary
+          name: coverage-summary-a${{ github.run_attempt }}
           path: coverage-summary.json
           if-no-files-found: warn
           retention-days: 7
@@ -757,6 +761,31 @@ jobs:
           if (run.get("id") != int(os.environ["GITHUB_RUN_ID"])
               or run.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"])):
               raise SystemExit("CI timing provenance mismatch")
+          # A gate-only retry must not reset the clock for old successful jobs.
+          # Require every concrete mandatory matrix job in this attempt.
+          jobs_request = Request(
+              f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+              headers=dict(request.header_items()),
+          )
+          with urlopen(jobs_request, timeout=10) as response:
+              job_data = json.load(response)
+          required_jobs = {
+              "specification", "F-14 Linux VM server to native Windows client",
+              "Native prerequisite (windows-clippy)", "Production line coverage >= 50%",
+              *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
+              *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
+              *(f"F-14 native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),
+              *(f"Coverage instrumented ({os_name}, shard {n}/6)"
+                for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 7)),
+          }
+          jobs = job_data["jobs"]
+          observed = [job for job in jobs if job["name"] != "ci-gate"]
+          if (job_data["total_count"] != len(jobs)
+                  or len(observed) != len(required_jobs)
+                  or {job["name"] for job in observed} != required_jobs
+                  or any(job["status"] != "completed" or job["conclusion"] != "success"
+                         for job in observed)):
+              failed.append("incomplete current-attempt execution")
           start = run["created_at"] if run["run_attempt"] == 1 else run["run_started_at"]
           elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
           timing = f"MVP CI elapsed before final gate: {elapsed:.1f}s (budget 300s)"

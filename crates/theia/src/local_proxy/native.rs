@@ -523,7 +523,7 @@ impl NativeIngress {
     /// replace the raw NFQUEUE-only adapter. No target allowlist: every
     /// nonlocal TCP/UDP destination is redirected or denied by policy.
     /// Requires an explicitly isolated namespace and pre-owned policy
-    /// routes; never used by product Connect before physical acceptance.
+    /// routes; a lab entrypoint, not the complete product owner.
     #[cfg(target_os = "linux")]
     pub async fn run_linux_redirect_lab(
         path: &Path,
@@ -1138,7 +1138,7 @@ impl NativeIngress {
         .map_err(|_| ClientError::Io)
     }
 
-    /// Explicit authorized echo acceptance, never a product Connect.
+    /// Explicit authorized echo test, separate from product Connect.
     /// All exact owned UDP tuples use one bounded live dispatcher. Each
     /// worker captures and injects while its authenticated XHTTP flow
     /// is open. No arbitrary application or caller-supplied injection key.

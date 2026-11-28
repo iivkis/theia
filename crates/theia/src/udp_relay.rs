@@ -850,7 +850,7 @@ mod tests {
 
     /// Independent peers use real loopback UDP and application traffic.
     /// The test supplies local fixture evidence only; it cannot change the
-    /// production acceptance gate or authorize a public target.
+    /// live policy, scope and consent checks or authorize a public target.
     #[cfg(any(
         target_os = "linux",
         all(target_os = "windows", target_arch = "x86_64")

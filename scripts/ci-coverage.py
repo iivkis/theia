@@ -458,9 +458,12 @@ def combine(reports: list[dict], expected: dict[str, str], sha: str,
             "passed": covered * 100 >= MIN_PERCENT * total, "files": files}
 
 
-def read_shards(directory: Path, shards: int) -> list[dict]:
+def read_shards(directory: Path, shards: int, attempt: int | None = None) -> list[dict]:
     """Require the complete artifact matrix and bind each report to its artifact name."""
-    names = {f"coverage-shard-{platform}-{shard}": (platform, shard)
+    if attempt is not None and (type(attempt) is not int or attempt < 1):
+        raise EvidenceError("Invalid run attempt")
+    prefix = f"coverage-shard-a{attempt}-" if attempt is not None else "coverage-shard-"
+    names = {f"{prefix}{platform}-{shard}": (platform, shard)
              for platform in PLATFORMS for shard in range(1, shards + 1)}
     if not directory.is_dir() or directory.is_symlink():
         raise EvidenceError("Missing coverage shard artifact directory")
@@ -500,6 +503,7 @@ def main() -> int:
     gate.add_argument("--windows", type=Path)
     gate.add_argument("--reports-dir", type=Path)
     gate.add_argument("--shards", type=int, default=1)
+    gate.add_argument("--attempt", type=int)
     for command in (collect, gate):
         command.add_argument("--sha", required=True)
         command.add_argument("--output", type=Path, required=True)
@@ -520,9 +524,9 @@ def main() -> int:
     if args.reports_dir is not None:
         if args.linux is not None or args.windows is not None or not 2 <= args.shards <= 32:
             raise EvidenceError("Sharded gate requires only an explicit directory and shard count")
-        reports = read_shards(args.reports_dir, args.shards)
+        reports = read_shards(args.reports_dir, args.shards, args.attempt)
     else:
-        if args.shards != 1 or args.linux is None or args.windows is None:
+        if args.attempt is not None or args.shards != 1 or args.linux is None or args.windows is None:
             raise EvidenceError("Unsharded evidence requires both native reports")
         reports = [read_report(args.linux), read_report(args.windows)]
     sources = {name: (ROOT / name).read_bytes() for name in expected}

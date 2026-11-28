@@ -76,8 +76,11 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
     assert!(output.contains("Diagnostic preview (no network requests)"));
     assert!(output.contains("discord.com"));
     assert!(output.contains("dns.example.com"));
-    assert!(output.contains("tcp_header: None; runnable targets=1"));
-    assert!(output.contains("Experimental standalone strategies"));
+    assert!(output.contains("tcp_header; runnable targets=1"));
+    assert!(output.contains("tcp_middle; runnable targets=1"));
+    assert!(output.contains("tcp_balanced; runnable targets=1"));
+    assert!(!output.contains("Experimental standalone strategies"));
+    assert!(!output.contains("acceptance"));
     assert!(output.contains("Confirm exact plan with SHA256="));
     let result = Command::new(env!("CARGO_BIN_EXE_theia"))
         .args(args)
@@ -123,6 +126,70 @@ fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
     assert!(connect.status.success());
     let text = String::from_utf8(connect.stdout).unwrap();
     assert!(text.contains("Pass/Modify/Drop"));
-    assert!(text.contains("experimental Modify"));
+    assert!(text.contains("not host-wide protection"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tun_mode_has_distinct_digest_and_offline_connect_review() {
+    let dir = std::env::temp_dir().join(format!("theia-f20-tun-preview-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("anti-dpi.toml");
+    let source = include_str!("../../../examples/anti-dpi.toml");
+    let invoke = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_theia"))
+            .args(["anti-dpi", command, "--config"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&path, source).unwrap();
+    let proxy = invoke("connect");
+    assert!(proxy.status.success());
+    let proxy = String::from_utf8(proxy.stdout).unwrap();
+    std::fs::write(&path, source.replace("system_proxy", "tun")).unwrap();
+    assert!(invoke("validate").status.success());
+    assert!(invoke("preflight").status.success());
+    let tun = invoke("connect");
+    assert!(tun.status.success());
+    let tun = String::from_utf8(tun.stdout).unwrap();
+    let pin = |text: &str| {
+        text.split("Confirm policy SHA256=")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_ne!(pin(&proxy), pin(&tun));
+    assert!(tun.contains("machine-wide IPv4/IPv6 TCP/UDP capture"));
+    assert!(tun.contains("interrupted service retains Guard"));
+    // A foreign configuration path and zero confirmation must never
+    // initiate SCM/Guard, even on a Windows machine with an installed owner.
+    let bad = Command::new(env!("CARGO_BIN_EXE_theia"))
+        .args(["anti-dpi", "connect", "--config"])
+        .arg(&path)
+        .args(["--confirm", &"00".repeat(32)])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn machine_management_rejects_extra_arguments_before_native_operations() {
+    for args in [
+        vec!["anti-dpi", "tun-owner-service", "--config", "foreign.toml"],
+        vec!["anti-dpi", "tun-recover", "--confirm", "invalid"],
+        vec!["anti-dpi", "tun-disconnect", "--confirm", "invalid"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
 }

@@ -406,7 +406,13 @@ mod tests {
         );
         assert!(Document::parse(include_str!("../../../examples/client.toml")).is_err());
         let source = include_str!("../../../examples/anti-dpi.toml");
-        assert!(Document::parse(&source.replace("system_proxy", "tun")).is_err());
+        assert_eq!(
+            Document::parse(&source.replace("system_proxy", "tun"))
+                .unwrap()
+                .anti_dpi
+                .ingress_mode,
+            IngressMode::Tun
+        );
         assert!(Document::parse(&source.replace("system_proxy", "packet")).is_err());
         let mut invalid_document = document.clone();
         invalid_document.anti_dpi.consent.direct_dpi_stun = true;

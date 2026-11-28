@@ -264,39 +264,13 @@ pub(super) fn udp_strategy(
     first: &[u8],
     stun_enabled: bool,
 ) -> Option<crate::routing::dpi::UdpStrategy> {
-    udp_strategy_impl(address, port, candidate, first, stun_enabled, false)
-}
-
-pub(super) fn udp_strategy_standalone(
-    address: &Address,
-    port: u16,
-    candidate: &crate::routing::dpi::udp::Candidate,
-    first: &[u8],
-    stun_enabled: bool,
-) -> Option<crate::routing::dpi::UdpStrategy> {
-    udp_strategy_impl(address, port, candidate, first, stun_enabled, true)
-}
-
-fn udp_strategy_impl(
-    address: &Address,
-    port: u16,
-    candidate: &crate::routing::dpi::udp::Candidate,
-    first: &[u8],
-    stun_enabled: bool,
-    standalone: bool,
-) -> Option<crate::routing::dpi::UdpStrategy> {
     use crate::quic_core::wire::Version;
     use crate::routing::dpi::{
         udp::{BindingStrategy, Candidate},
         UdpStrategy,
     };
-    let transformable = |sni: &str| {
-        if standalone {
-            crate::routing::packet_modify::quic_initial_transform(first, sni).is_some()
-        } else {
-            crate::routing::packet_modify::quic_initial_datagrams(first, sni).is_some()
-        }
-    };
+    let transformable =
+        |sni: &str| crate::routing::packet_modify::quic_initial_transform(first, sni).is_some();
     // The classified name must match the explicit target, and the actual
     // first datagram must be transformable. A probe alone is not consent.
     match (address, candidate) {
@@ -363,9 +337,6 @@ async fn open_local_modify(
             else {
                 return Ok(None);
             };
-            if !strategy.accepted_for_proxy() {
-                return Ok(None);
-            }
             Some(strategy)
         }
     };

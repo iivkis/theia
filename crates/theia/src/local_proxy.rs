@@ -27,6 +27,9 @@ pub async fn run_standalone(
 ) -> Result<(), ClientError> {
     Box::pin(standalone::run(candidate, expected)).await
 }
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use standalone::run_owned_tun;
+
 #[cfg(windows)]
 pub(crate) async fn run_standalone_controlled(
     candidate: crate::anti_dpi::authority::Candidate,
@@ -920,11 +923,11 @@ impl ProxyClient {
             }
         };
         format!(
-            "{report}\nСистемный перехват: не активирован (backend не готов)\n{}\n{}\nЛокальный Anti-DPI: {}\nUDP Modify: {}; непринятые стратегии используют VPS\n{}",
+            "{report}\nСистемный перехват: не активирован (backend не готов)\n{}\n{}\nЛокальный Anti-DPI: {}\nUDP Modify: {}; VPS — резерв при допустимом отказе до отправки\n{}",
             crate::routing::flow::summary(self.routing_cache().flows.counts()),
             self.routing_cache().report(),
             if self.routing_cache().dpi.enabled() {
-                "разрешён (экспериментальный TCP/TLS)"
+                "разрешён"
             } else {
                 "выключен; резерв VPS"
             },

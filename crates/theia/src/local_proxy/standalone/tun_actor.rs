@@ -1,0 +1,846 @@
+//! The single native L3 actor. Only this actor touches the packet ring,
+//! smoltcp sockets or durable virtual DNS store. Worker futures use the
+//! ordinary shared relay and scoped carrier registrar, never SOCKS hops.
+use super::*;
+use crate::routing::{
+    tun_ledger::{dns::TcpFramer, store::Store},
+    tun_stack::{
+        flow_stack::{Error as StackError, FlowId, FlowStack, Ingress, OutputMeta, Read, Tuple},
+        PacketRing, MTU,
+    },
+};
+use std::{
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    sync::oneshot,
+    task::JoinHandle,
+};
+
+const PIPE: usize = 16 * 1024;
+const TICK: Duration = Duration::from_millis(5);
+const WORK: usize = 32;
+const IDLE: Duration = Duration::from_secs(60);
+const DNS_IDLE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+pub(super) struct Capture {
+    pub interface: u32,
+    pub source4: IpAddr,
+    pub source6: IpAddr,
+    pub dns4: IpAddr,
+    pub dns6: IpAddr,
+}
+impl Capture {
+    fn valid(self) -> bool {
+        self.interface != 0
+            && self.source4.is_ipv4()
+            && self.dns4.is_ipv4()
+            && self.source6.is_ipv6()
+            && self.dns6.is_ipv6()
+            && self.source4 != self.dns4
+            && self.source6 != self.dns6
+            && [self.source4, self.source6, self.dns4, self.dns6]
+                .iter()
+                .all(|ip| {
+                    !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_loopback()
+                        && !matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+                })
+    }
+    fn key(self, tuple: Tuple) -> FlowKey {
+        use crate::routing::tun_stack::flow_stack::Transport as L3;
+        FlowKey {
+            source: tuple.source,
+            destination: tuple.destination,
+            transport: match tuple.transport {
+                L3::Tcp => Transport::Tcp,
+                L3::Udp => Transport::Udp,
+            },
+            interface: self.interface,
+        }
+    }
+    fn resolver(self, key: FlowKey) -> Option<IpAddr> {
+        let ip = key.destination.ip();
+        (key.destination.port() == 53 && (ip == self.dns4 || ip == self.dns6)).then_some(ip)
+    }
+}
+
+type Worker<T> = JoinHandle<Result<T, ClientError>>;
+fn stack_error(_: StackError) -> ClientError {
+    ClientError::Protocol
+}
+
+async fn completed<T>(task: &mut Option<Worker<T>>) -> Result<Option<T>, ClientError> {
+    if !task.as_ref().is_some_and(JoinHandle::is_finished) {
+        return Ok(None);
+    }
+    let task = task.take().ok_or_else(denied)?;
+    task.await.map_err(|_| ClientError::Io)?.map(Some)
+}
+async fn cancel<T>(task: &mut Option<Worker<T>>) -> Result<(), ClientError> {
+    if let Some(task) = task.take() {
+        task.abort();
+        let _ = timeout(Duration::from_secs(2), task)
+            .await
+            .map_err(|_| ClientError::Timeout)?;
+    }
+    Ok(())
+}
+fn abort<T>(task: &Option<Worker<T>>) {
+    if let Some(task) = task {
+        task.abort();
+    }
+}
+
+struct TcpJob {
+    task: Option<Worker<()>>,
+    ready: oneshot::Receiver<NativeTcpPermit>,
+    permit: Option<NativeTcpPermit>,
+    pipe: DuplexStream,
+    up: Vec<u8>,
+    down: Vec<u8>,
+    upload_eof: bool,
+    download_eof: bool,
+    finished: Option<Instant>,
+}
+impl Drop for TcpJob {
+    fn drop(&mut self) {
+        if let Some(permit) = &self.permit {
+            permit.retire();
+        }
+        abort(&self.task);
+    }
+}
+impl TcpJob {
+    fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
+        if self.permit.is_none() {
+            match self.ready.try_recv() {
+                Ok(permit) => {
+                    permit.admit(key, id.incarnation())?;
+                    stack.admit(id).map_err(stack_error)?;
+                    self.permit = Some(permit);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(oneshot::error::TryRecvError::Closed) => return Err(denied()),
+            }
+        }
+        let permit = self.permit.as_ref().ok_or_else(denied)?;
+        permit.admit(key, id.incarnation())?;
+        // Each direction has one bounded staging chunk and a bounded duplex
+        // buffer. Poll once per actor tick; never wait on a worker while
+        // holding the native ring or smoltcp socket.
+        let mut cx = Context::from_waker(Waker::noop());
+        if self.up.is_empty() && !self.upload_eof {
+            let mut buf = [0; MTU];
+            match stack.read(id, &mut buf) {
+                Ok(Read::Data(n)) => self.up.extend_from_slice(&buf[..n]),
+                Ok(Read::Eof) => self.upload_eof = true,
+                Ok(Read::Pending) | Err(StackError::Backpressure) => {}
+                Err(error) => return Err(stack_error(error)),
+            }
+        }
+        if !self.up.is_empty() {
+            match Pin::new(&mut self.pipe).poll_write(&mut cx, &self.up) {
+                Poll::Ready(Ok(n)) if n != 0 && n <= self.up.len() => {
+                    self.up.drain(..n);
+                }
+                Poll::Pending => {}
+                _ => return Err(ClientError::Io),
+            }
+        }
+        if self.upload_eof && self.up.is_empty() {
+            if let Poll::Ready(Err(_)) = Pin::new(&mut self.pipe).poll_shutdown(&mut cx) {
+                return Err(ClientError::Io);
+            }
+        }
+        if self.down.is_empty() && !self.download_eof {
+            let mut buf = [0; MTU];
+            let mut read = ReadBuf::new(&mut buf);
+            match Pin::new(&mut self.pipe).poll_read(&mut cx, &mut read) {
+                Poll::Ready(Ok(())) if read.filled().is_empty() => self.download_eof = true,
+                Poll::Ready(Ok(())) => self.down.extend_from_slice(read.filled()),
+                Poll::Pending => {}
+                Poll::Ready(Err(_)) => return Err(ClientError::Io),
+            }
+        }
+        if !self.down.is_empty() {
+            match stack.write(id, &self.down) {
+                Ok(n) if n != 0 && n <= self.down.len() => {
+                    self.down.drain(..n);
+                }
+                Ok(_) | Err(StackError::Backpressure) => {}
+                Err(error) => return Err(stack_error(error)),
+            }
+        }
+        if self.download_eof && self.down.is_empty() {
+            match stack.finish_tx(id) {
+                Ok(()) | Err(StackError::Backpressure) => {}
+                Err(error) => return Err(stack_error(error)),
+            }
+        }
+        Ok(())
+    }
+}
+
+struct UdpJob {
+    task: Option<Worker<()>>,
+    upload: mpsc::Sender<Vec<u8>>,
+    download: mpsc::Receiver<NativeDatagram>,
+    pending: Option<NativeDatagram>,
+    staged: bool,
+}
+impl Drop for UdpJob {
+    fn drop(&mut self) {
+        abort(&self.task);
+    }
+}
+impl UdpJob {
+    fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
+        // The relay needs the first datagram for classification; no output
+        // is admitted until it has an actual committed flow receipt.
+        match self.upload.try_reserve() {
+            Ok(slot) => {
+                let mut buf = [0; MTU];
+                match stack.read(id, &mut buf) {
+                    Ok(Read::Data(n)) => slot.send(buf[..n].to_vec()),
+                    Ok(Read::Pending) | Err(StackError::Backpressure) => {}
+                    Ok(Read::Eof) => return Err(denied()),
+                    Err(error) => return Err(stack_error(error)),
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(denied()),
+        }
+        if self.pending.is_none() {
+            match self.download.try_recv() {
+                Ok(reply) => {
+                    self.pending = Some(reply);
+                    self.staged = false;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => return Err(denied()),
+            }
+        }
+        if let Some(reply) = &self.pending {
+            carrier_socket::with_captured_registrar(&reply.registrar, || {
+                reply.check(key, id.incarnation())
+            })
+            .map_err(|_| denied())??;
+            if !self.staged && stack.write_capacity(id).map_err(stack_error)? >= MTU {
+                reply.stage(key, id.incarnation(), |bytes| {
+                    if stack.write(id, bytes).map_err(stack_error)? != bytes.len() {
+                        return Err(denied());
+                    }
+                    Ok(())
+                })?;
+                self.staged = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DnsJob {
+    resolver: IpAddr,
+    framer: TcpFramer,
+    task: Option<Worker<PreparedVirtualDns>>,
+    reply: Option<NativeDnsReply>,
+    written: usize,
+    finished: bool,
+}
+impl Drop for DnsJob {
+    fn drop(&mut self) {
+        abort(&self.task);
+    }
+}
+impl DnsJob {
+    #[allow(clippy::too_many_arguments)]
+    async fn step(
+        &mut self,
+        runtime: &Arc<Runtime>,
+        registrar: &Arc<dyn carrier_socket::Registrar>,
+        stack: &mut FlowStack,
+        store: &mut Store,
+        id: FlowId,
+        key: FlowKey,
+    ) -> Result<(), ClientError> {
+        if let Some(prepared) = completed(&mut self.task).await? {
+            self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
+            self.written = 0;
+        }
+        if let Some(reply) = &self.reply {
+            carrier_socket::with_captured_registrar(&reply.prepared.registrar, || {
+                reply.check(key, id.incarnation())
+            })
+            .map_err(|_| denied())??;
+            if self.written < reply.answer.len() {
+                let capacity = stack.write_capacity(id).map_err(stack_error)?;
+                if capacity != 0 && (key.transport == Transport::Tcp || capacity >= MTU) {
+                    let mut count = 0;
+                    reply.stage(key, id.incarnation(), |bytes| {
+                        let bytes = &bytes[self.written..];
+                        count = stack.write(id, bytes).map_err(stack_error)?;
+                        if count > bytes.len()
+                            || (key.transport == Transport::Udp && count != bytes.len())
+                        {
+                            return Err(denied());
+                        }
+                        Ok(())
+                    })?;
+                    self.written += count;
+                }
+            }
+            if key.transport == Transport::Tcp
+                && self.written == reply.answer.len()
+                && !self.finished
+            {
+                // One DNS query per TCP connection. Close the local half
+                // only after the entire authenticated response is staged;
+                // retain the exact reply for ACK/retransmission until reap.
+                stack.finish_tx(id).map_err(stack_error)?;
+                self.finished = true;
+            }
+            return Ok(());
+        }
+        if self.task.is_some() || self.finished {
+            return Ok(());
+        }
+        let mut buf = [0; MTU];
+        let query = match stack.read(id, &mut buf) {
+            Ok(Read::Data(n)) if key.transport == Transport::Udp => Some(buf[..n].to_vec()),
+            Ok(Read::Data(n)) => self.framer.push(&buf[..n]).map_err(|_| denied())?,
+            Ok(Read::Pending) | Err(StackError::Backpressure) => None,
+            Ok(Read::Eof) => return Err(denied()),
+            Err(error) => return Err(stack_error(error)),
+        };
+        if let Some(query) = query {
+            self.task = Some(tokio::spawn(carrier_socket::scope(
+                Some(registrar.clone()),
+                prepare_virtual_dns(runtime.clone(), key, id.incarnation(), self.resolver, query),
+            )));
+        }
+        Ok(())
+    }
+}
+
+enum Kind {
+    Tcp(Box<TcpJob>),
+    Udp(UdpJob),
+    Dns(DnsJob),
+}
+struct Job {
+    key: FlowKey,
+    active: Arc<Active>,
+    last: Instant,
+    kind: Kind,
+}
+impl Job {
+    fn live(&self, runtime: &Runtime) -> bool {
+        runtime.live()
+            && self.active.live()
+            && runtime
+                .snapshot()
+                .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
+    }
+    fn deliver(
+        &self,
+        id: FlowId,
+        frame: &[u8],
+        inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        match &self.kind {
+            Kind::Tcp(job) => job.permit.as_ref().ok_or_else(denied)?.deliver(
+                self.key,
+                id.incarnation(),
+                frame,
+                inject,
+            ),
+            Kind::Udp(job) => job
+                .pending
+                .as_ref()
+                .filter(|_| job.staged)
+                .ok_or_else(denied)?
+                .deliver(self.key, id.incarnation(), frame, inject),
+            Kind::Dns(job) => {
+                if let Some(reply) = &job.reply {
+                    reply.deliver(self.key, id.incarnation(), frame, inject)
+                } else {
+                    // Local DNS TCP handshake/ACK only. No physical send
+                    // and no app payload before protected resolution.
+                    let meta = native_reply_meta(self.key, frame)?;
+                    if self.key.transport != Transport::Tcp || meta.payload_len != 0 {
+                        return Err(denied());
+                    }
+                    inject(frame)
+                }
+            }
+        }
+    }
+    fn sent(&mut self) {
+        self.last = Instant::now();
+        match &mut self.kind {
+            Kind::Udp(job) => {
+                if let Some(reply) = job.pending.take() {
+                    reply.complete();
+                }
+                job.staged = false;
+            }
+            Kind::Dns(job) if self.key.transport == Transport::Udp => {
+                job.reply = None;
+                job.written = 0;
+            }
+            _ => {}
+        }
+    }
+    async fn stop(&mut self) -> Result<(), ClientError> {
+        match &mut self.kind {
+            Kind::Tcp(job) => {
+                if let Some(permit) = &job.permit {
+                    permit.retire();
+                }
+                cancel(&mut job.task).await
+            }
+            Kind::Udp(job) => cancel(&mut job.task).await,
+            Kind::Dns(job) => cancel(&mut job.task).await,
+        }
+    }
+}
+
+struct Actor<'a, R> {
+    runtime: Arc<Runtime>,
+    registrar: Arc<dyn carrier_socket::Registrar>,
+    capture: Capture,
+    stack: FlowStack,
+    ring: &'a mut R,
+    store: &'a mut Store,
+    capture_live: &'a dyn Fn() -> bool,
+    capture_checked: Instant,
+    jobs: HashMap<FlowId, Job>,
+    started: Instant,
+    retired: bool,
+}
+// Cancellation of the entire actor must revoke admission before its jobs
+// are dropped. Persistent Guard ownership remains with the platform owner.
+impl<R> Drop for Actor<'_, R> {
+    fn drop(&mut self) {
+        self.runtime.revoke();
+        if !self.retired {
+            let _ = self.registrar.retire();
+        }
+    }
+}
+impl<R: PacketRing> Actor<'_, R> {
+    fn new_job(&mut self, id: FlowId, tuple: Tuple) -> Result<(), ClientError> {
+        if !self.runtime.live() {
+            return Err(denied());
+        }
+        let key = self.capture.key(tuple);
+        let active = self.runtime.snapshot()?;
+        if !active.live() || !active.document().anti_dpi.consent.direct_egress {
+            return Err(denied());
+        }
+        let kind = if key.destination.port() == 53 {
+            let resolver = self.capture.resolver(key).ok_or_else(denied)?;
+            self.stack.admit(id).map_err(stack_error)?;
+            Kind::Dns(DnsJob {
+                resolver,
+                framer: TcpFramer::default(),
+                task: None,
+                reply: None,
+                written: 0,
+                finished: false,
+            })
+        } else {
+            // No DNS address may be resolved/dialed as an ordinary literal.
+            if [self.capture.dns4, self.capture.dns6].contains(&key.destination.ip()) {
+                return Err(denied());
+            }
+            let target = NativeTarget::resolve(self.store, key, id.incarnation())?;
+            match key.transport {
+                Transport::Tcp => {
+                    let (pipe, relay) = tokio::io::duplex(PIPE);
+                    let (ready_tx, ready) = oneshot::channel();
+                    let task = tokio::spawn(carrier_socket::scope(
+                        Some(self.registrar.clone()),
+                        relay_tun_tcp(self.runtime.clone(), target, relay, ready_tx),
+                    ));
+                    Kind::Tcp(Box::new(TcpJob {
+                        task: Some(task),
+                        ready,
+                        permit: None,
+                        pipe,
+                        up: Vec::new(),
+                        down: Vec::new(),
+                        upload_eof: false,
+                        download_eof: false,
+                        finished: None,
+                    }))
+                }
+                Transport::Udp => {
+                    let (upload, queued) = mpsc::channel(8);
+                    let (output, download) = mpsc::channel(1);
+                    self.stack.admit(id).map_err(stack_error)?;
+                    let task = tokio::spawn(carrier_socket::scope(
+                        Some(self.registrar.clone()),
+                        relay_tun_udp(self.runtime.clone(), target, queued, output),
+                    ));
+                    Kind::Udp(UdpJob {
+                        task: Some(task),
+                        upload,
+                        download,
+                        pending: None,
+                        staged: false,
+                    })
+                }
+            }
+        };
+        self.jobs.insert(
+            id,
+            Job {
+                key,
+                active,
+                last: Instant::now(),
+                kind,
+            },
+        );
+        Ok(())
+    }
+
+    async fn retire(&mut self, id: FlowId) -> Result<(), ClientError> {
+        // Revoke queued ring tickets BEFORE cancellation or tuple reuse.
+        self.stack.revoke(id).map_err(stack_error)?;
+        if let Some(mut job) = self.jobs.remove(&id) {
+            job.stop().await?;
+        }
+        self.stack.reap(id).map_err(stack_error)
+    }
+
+    async fn tick(&mut self) -> Result<(), ClientError> {
+        // A silent/idle ring must not mask policy loss or a DNS/route
+        // change. WFP is checked separately by Runtime before egress.
+        if !self.runtime.live() || !self.runtime.snapshot()?.live() {
+            return Err(denied());
+        }
+        if self.capture_checked.elapsed() >= Duration::from_millis(250) {
+            if !(self.capture_live)() {
+                return Err(denied());
+            }
+            self.capture_checked = Instant::now();
+        }
+        let mut frame = [0; MTU];
+        for _ in 0..WORK {
+            if !self.runtime.live() {
+                return Err(denied());
+            }
+            let Some(n) = self.ring.receive(&mut frame).map_err(|_| ClientError::Io)? else {
+                break;
+            };
+            if n == 0 || n > MTU {
+                continue;
+            }
+            match self.stack.ingest(&frame[..n], true) {
+                Ok(Ingress::New(id, tuple)) => {
+                    if self.new_job(id, tuple).is_err() {
+                        self.retire(id).await?;
+                    }
+                }
+                Ok(Ingress::Existing(id)) => {
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.last = Instant::now();
+                    }
+                }
+                Err(StackError::Stack | StackError::Stale) => return Err(ClientError::Protocol),
+                Err(_) => {} // bounded overload, unsupported protocol or invalid frame
+            }
+        }
+        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
+        self.stack.poll(ms).map_err(stack_error)?;
+        for id in self.stack.ids() {
+            let Some(job) = self.jobs.get_mut(&id) else {
+                self.retire(id).await?;
+                continue;
+            };
+            let limit = if matches!(&job.kind, Kind::Dns(_)) {
+                DNS_IDLE
+            } else {
+                IDLE
+            };
+            let result = if !job.live(&self.runtime) || job.last.elapsed() >= limit {
+                Err(denied())
+            } else {
+                match &mut job.kind {
+                    Kind::Tcp(tcp) => {
+                        let result = completed(&mut tcp.task).await;
+                        match result {
+                            Ok(Some(())) => {
+                                tcp.finished = Some(Instant::now());
+                                tcp.step(&mut self.stack, id, job.key)
+                            }
+                            Ok(None)
+                                if tcp
+                                    .finished
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) =>
+                            {
+                                Err(denied())
+                            }
+                            Ok(None) => tcp.step(&mut self.stack, id, job.key),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Kind::Udp(udp) => match completed(&mut udp.task).await {
+                        Ok(None) => udp.step(&mut self.stack, id, job.key),
+                        _ => Err(denied()),
+                    },
+                    Kind::Dns(dns) => {
+                        dns.step(
+                            &self.runtime,
+                            &self.registrar,
+                            &mut self.stack,
+                            self.store,
+                            id,
+                            job.key,
+                        )
+                        .await
+                    }
+                }
+            };
+            if result.is_err() {
+                self.retire(id).await?;
+            }
+        }
+        self.stack.poll(ms).map_err(stack_error)?;
+        for _ in 0..WORK {
+            let Some((meta, packet)) = self.stack.peek_output().map_err(stack_error)? else {
+                break;
+            };
+            // Copy at most one MTU so the actor can safely revoke/commit
+            // the stack ticket after consulting the worker and native ring.
+            let packet = packet.to_vec();
+            if !self.runtime.live() {
+                return Err(denied());
+            }
+            let OutputMeta { flow, ticket, .. } = meta;
+            let Some(job) = self.jobs.get(&flow) else {
+                return Err(denied());
+            };
+            if !job.live(&self.runtime) {
+                self.retire(flow).await?;
+                continue;
+            }
+            let mut sent = false;
+            let mut ring_failed = false;
+            let result = job.deliver(flow, &packet, |bytes| match self.ring.try_send(bytes) {
+                Ok(value) => {
+                    sent = value;
+                    Ok(())
+                }
+                Err(_) => {
+                    ring_failed = true;
+                    Err(ClientError::Io)
+                }
+            });
+            if ring_failed {
+                return Err(ClientError::Io);
+            }
+            if result.is_err() {
+                self.retire(flow).await?;
+                continue;
+            }
+            if !sent {
+                break;
+            } // exact ticket and UDP receipt retained
+            self.stack.commit_output(ticket).map_err(stack_error)?;
+            self.jobs.get_mut(&flow).ok_or_else(denied)?.sent();
+        }
+        // Normal TCP completion: only free after all stack output/ACKs
+        // have drained. Revocation paths explicitly clear pending output.
+        for id in self.stack.ids() {
+            let done = self.jobs.get(&id).is_some_and(|job| match &job.kind {
+                Kind::Tcp(tcp) => tcp.finished.is_some() && tcp.download_eof && tcp.down.is_empty(),
+                Kind::Dns(dns) => dns.finished,
+                _ => false,
+            });
+            if done && self.stack.reap(id).is_ok() {
+                self.jobs.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(mut self) -> Result<(), ClientError> {
+        let mut clock = tokio::time::interval(TICK);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            clock.tick().await;
+            if self.runtime.control.stop.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            if let Err(error) = self.tick().await {
+                break Err(error);
+            }
+        };
+        self.runtime.revoke();
+        let revoked = self.registrar.retire().map_err(|_| denied());
+        self.retired = revoked.is_ok();
+        let mut cleanup = Ok(());
+        // Stop every worker first, then join; a single unresponsive
+        // worker must not leave the others sending on an old scope.
+        for job in self.jobs.values() {
+            match &job.kind {
+                Kind::Tcp(tcp) => {
+                    if let Some(permit) = &tcp.permit {
+                        permit.retire();
+                    }
+                    abort(&tcp.task);
+                }
+                Kind::Udp(udp) => abort(&udp.task),
+                Kind::Dns(dns) => abort(&dns.task),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for id in self.stack.ids() {
+            match tokio::time::timeout_at(deadline, self.retire(id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => cleanup = Err(error),
+                Err(_) => {
+                    cleanup = Err(ClientError::Timeout);
+                    break;
+                }
+            }
+        }
+        result.and(revoked).and(cleanup)
+    }
+}
+
+/// Concrete Wintun entry point: derive source addresses and interface from
+/// the same verified capture plan, never from an IPC-supplied tuple.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_wintun(
+    active: Arc<Active>,
+    expected: [u8; 32],
+    control: Arc<Control>,
+    ring: &mut crate::routing::wintun::Ring,
+    owned_capture: &crate::routing::wintun::capture::OwnedCapture,
+    store: &mut Store,
+    registrar: Arc<dyn carrier_socket::Registrar>,
+    guard: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(), ClientError> {
+    use crate::routing::wintun::capture::{DNS4, DNS6, SOURCE4, SOURCE6};
+    if !guard() {
+        return Err(denied());
+    }
+    owned_capture.verify_ring(ring).map_err(|_| denied())?;
+    let capture = Capture {
+        interface: ring.interface_index().map_err(|_| denied())?,
+        source4: SOURCE4.into(),
+        source6: SOURCE6.into(),
+        dns4: DNS4.into(),
+        dns6: DNS6.into(),
+    };
+    let capture_live = || owned_capture.verify().is_ok();
+    serve_owned(
+        active,
+        expected,
+        control,
+        ring,
+        store,
+        capture,
+        registrar,
+        guard,
+        &capture_live,
+    )
+    .await
+}
+
+/// Called by the protected machine owner only after installing and reading
+/// back the actual Guard/capture and creating the exact Wintun session.
+/// Returning never removes routes or Guard: recovery/explicit scope release
+/// belong to PlatformOwner, including after a task error or cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_owned<R: PacketRing>(
+    active: Arc<Active>,
+    expected: [u8; 32],
+    control: Arc<Control>,
+    ring: &mut R,
+    store: &mut Store,
+    capture: Capture,
+    registrar: Arc<dyn carrier_socket::Registrar>,
+    guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    capture_live: &dyn Fn() -> bool,
+) -> Result<(), ClientError> {
+    if !capture_live()
+        || active.policy().digest() != expected
+        || !active.live()
+        || !capture.valid()
+        || !guard()
+        || control.stop.load(Ordering::Acquire)
+    {
+        return Err(denied());
+    }
+    if !active.document().anti_dpi.consent.direct_egress
+        || active.document().anti_dpi.resolver.is_none()
+    {
+        return Err(ClientError::Configuration);
+    }
+    let roots = crate::net::tls::native_roots();
+    if roots.is_empty() {
+        return Err(ClientError::Tls);
+    }
+    let epoch = network_scope::generation().ok_or_else(denied)?;
+    use ring::rand::SecureRandom as _;
+    let mut random = [0; 8];
+    ring::rand::SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| denied())?;
+    let stack = FlowStack::new(
+        Some(capture.source4),
+        Some(capture.source6),
+        u64::from_ne_bytes(random),
+    )
+    .map_err(stack_error)?;
+    let runtime = Arc::new(Runtime {
+        active: RwLock::new(active),
+        epoch,
+        roots,
+        resolver_slots: crate::net::probe::PriorityBudget::new(),
+        flows: FlowTable::standalone(),
+        tun_evidence: dpi::StandaloneEvidence::new(),
+        native_tun: true,
+        native_guard: Some(guard.clone()),
+        control: control.clone(),
+    });
+    if !guard()
+        || !capture_live()
+        || network_scope::generation() != Some(epoch)
+        || !runtime.snapshot()?.live()
+    {
+        return Err(denied());
+    }
+    control.set_phase(Phase::Connected);
+    runtime.publication_status();
+    let result = Actor {
+        runtime: runtime.clone(),
+        registrar,
+        capture,
+        stack,
+        ring,
+        store,
+        capture_live,
+        capture_checked: Instant::now(),
+        jobs: HashMap::new(),
+        started: Instant::now(),
+        retired: false,
+    }
+    .run()
+    .await;
+    control.set_phase(if result.is_ok() {
+        Phase::Stopping
+    } else {
+        Phase::Failed
+    });
+    result
+}

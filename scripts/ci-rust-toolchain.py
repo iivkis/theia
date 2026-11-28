@@ -64,8 +64,8 @@ def prepare(expected, components):
             for component in components:
                 args += ["--component", component]
             subprocess.run(args, check=True)
-    if not ready(chosen, expected, components):
-        raise ValueError("exact specification Rust compiler/components unavailable")
+            if not ready(chosen, expected, components):
+                raise ValueError("exact specification Rust compiler/components unavailable")
     subprocess.run(["rustup", "default", chosen], check=True)
     if compiler(command("rustc", "-vV"))[:2] != expected:
         raise ValueError("active Rust compiler differs from specification")

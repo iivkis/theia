@@ -415,24 +415,35 @@ impl StatusPanel {
             done,
             report,
         });
-        let _worker = std::thread::spawn(move || {
-            use crate::{client::ClientError, local_proxy::PreparedLocalProxy};
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| ClientError::Io)
-                .and_then(|runtime| {
-                    runtime.block_on(async move {
+        // Match the production carrier runtime's bounded stack reserve.
+        // Current-thread Tokio polls the carrier on this OS thread, not a
+        // worker configured through Runtime::thread_stack_size.
+        let worker = std::thread::Builder::new()
+            .name("theia-tui-local-proxy".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                use crate::{client::ClientError, local_proxy::PreparedLocalProxy};
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| ClientError::Io)
+                    .and_then(|runtime| {
+                        runtime.block_on(Box::pin(async move {
                         let mut rx = rx;
                         let prepared = tokio::select! {
                             result=PreparedLocalProxy::start_selected(&path,digest,&id)=>result?,
                             _=&mut rx=>return Ok(()),
                         };
                         prepared.serve_selected_observed(rx, monitor).await
-                    })
-                });
-            let _ = tx.send(result);
-        });
+                    }))
+                    });
+                let _ = tx.send(result);
+            });
+        if worker.is_err() {
+            self.client_run = None;
+            self.client_confirm = None;
+            self.report = "Не удалось запустить локальный прокси: системный ресурс недоступен. Локальные порты не открыты.".into();
+        }
     }
     pub(crate) fn local_running(&self) -> bool {
         self.client_run.is_some()

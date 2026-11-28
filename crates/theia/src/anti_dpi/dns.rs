@@ -381,9 +381,18 @@ async fn exchange(
         if !scoped() {
             return Err(DnsError::PolicyDenied);
         }
-        let socket = carrier_socket::connect_plain_tcp(peer)
-            .await
-            .map_err(|_| DnsError::Transport)?;
+        // Retain the distinct resolver admission until the whole HTTP/2
+        // connection has stopped. A native user-target permit is insufficient.
+        let (socket, _admission) =
+            carrier_socket::connect_control_tcp(peer)
+                .await
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        DnsError::PolicyDenied
+                    } else {
+                        DnsError::Transport
+                    }
+                })?;
         if !socket
             .local_addr()
             .is_ok_and(|local| scope.matches_local(local))
