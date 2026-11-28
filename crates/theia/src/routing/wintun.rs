@@ -24,8 +24,7 @@ use windows_sys::{
         Foundation::{FreeLibrary, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE},
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid,
-                ConvertInterfaceLuidToIndex,
+                ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex,
             },
             Ndis::NET_LUID_LH,
         },
@@ -181,17 +180,11 @@ impl Driver {
             return Err(denied());
         }
         let name = adapter_name(&guid);
+        // Wintun can rename a foreign connection if the requested alias
+        // exists. Require positive absence in the complete interface table.
+        capture::check_alias_absent(&name)?;
         let name = wide(std::ffi::OsStr::new(&name))?;
         let kind = wide(std::ffi::OsStr::new("Theia"))?;
-        // Wintun can rename a foreign connection when its requested alias
-        // already exists. Refuse even a conflicting alias before creation.
-        let mut alias: NET_LUID_LH = unsafe { std::mem::zeroed() };
-        let status = unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut alias) };
-        if status != windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND
-            && status != windows_sys::Win32::Foundation::ERROR_NOT_FOUND
-        {
-            return Err(denied());
-        }
         let mut existing: NET_LUID_LH = unsafe { std::mem::zeroed() };
         // Any status other than known absence is a protective refusal.
         let status = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut existing) };
