@@ -20,7 +20,8 @@ use crate::{
     routing::{
         self, carrier_socket,
         dpi::{self, Engine, Strategy, UdpStrategy},
-        flow::{FlowTable, Protocol},
+        flow::{FlowLease, FlowTable, Protocol},
+        packet::{FlowKey, Transport},
         policy_lease::{PolicyLease, PolicyState},
         PacketAction,
     },
@@ -109,12 +110,34 @@ impl Runtime {
         Ok(())
     }
 
+    fn begin_flow(
+        &self,
+        pin: PolicyLease,
+        protocol: Protocol,
+        address: Address,
+        port: u16,
+        action: PacketAction,
+        native: Option<FlowKey>,
+    ) -> Result<FlowLease, ClientError> {
+        if let Some(key) = native {
+            if key.destination.port() != port
+                || !matches!((protocol, key.transport),
+                    (Protocol::Tcp, Transport::Tcp) | (Protocol::Udp, Transport::Udp))
+            {
+                return Err(denied());
+            }
+            return self.flows.begin_native_target_pinned(pin, key, address, action);
+        }
+        self.flows.begin_pinned(pin, protocol, address, port, action)
+    }
+
     async fn target(
         &self,
         active: &Arc<Active>,
         address: &Address,
         port: u16,
         allow_modify: bool,
+        family_v4: Option<bool>,
     ) -> Result<Target, ClientError> {
         if !self.live()
             || !active.live()
@@ -168,7 +191,9 @@ impl Runtime {
             Address::V4(_) | Address::V6(_) => None,
         };
         let ip = match (address, &pins) {
-            (_, Some(pins)) => *pins.addresses().first().ok_or_else(denied)?,
+            (_, Some(pins)) => *pins.addresses().iter()
+                .find(|ip| family_v4.is_none_or(|v4| ip.is_ipv4() == v4))
+                .ok_or_else(denied)?,
             (Address::V4(bytes), None) => IpAddr::from(*bytes),
             (Address::V6(bytes), None) => IpAddr::from(*bytes),
             _ => return Err(denied()),
@@ -211,13 +236,13 @@ impl Target {
     }
 }
 
-async fn tcp(runtime: &Runtime, target: &Target) -> Result<TcpStream, ClientError> {
+async fn tcp(runtime: &Runtime, target: &Target) -> Result<(TcpStream, carrier_socket::Lease), ClientError> {
     {
         let live = || target.live(runtime);
-        let origin = tokio::select! {
+        let (origin, admission) = tokio::select! {
             biased;
             _ = revoked(&live) => return Err(denied()),
-            result = timeout(Duration::from_secs(6), carrier_socket::connect_plain_tcp(target.peer)) =>
+            result = timeout(Duration::from_secs(6), carrier_socket::connect_tcp(target.peer, false)) =>
                 result.map_err(|_| ClientError::Timeout)?
                     .map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied {
                         denied()
@@ -230,8 +255,21 @@ async fn tcp(runtime: &Runtime, target: &Target) -> Result<TcpStream, ClientErro
         {
             return Err(denied());
         }
-        Ok(origin)
+        Ok((origin, admission))
     }
+}
+
+fn pass_pin(runtime: &Arc<Runtime>, target: &Arc<Target>) -> Result<PolicyLease, ClientError> {
+    let digest = target.active.policy().digest();
+    let runtime = runtime.clone();
+    let target = target.clone();
+    let authority = PolicyState::standalone(
+        digest,
+        Arc::new(move || target.live(&runtime) && target.active.document().anti_dpi.consent.direct_egress),
+        false,
+    );
+    authority.set_enabled(false);
+    authority.pin(digest)
 }
 
 fn modify_engine(
@@ -260,6 +298,38 @@ fn modify_engine(
     ))
 }
 
+async fn open_modify_tcp(
+    runtime: &Arc<Runtime>,
+    target: &Arc<Target>,
+    address: &Address,
+    port: u16,
+    native: Option<FlowKey>,
+) -> Result<(dpi::Tunnel, FlowLease), ClientError> {
+    let Address::Dns(name) = address else {
+        return Err(denied());
+    };
+    let (engine, pin) = modify_engine(runtime, target)?;
+    let flow = runtime.begin_flow(
+        pin.clone(),
+        Protocol::Tcp,
+        address.clone(),
+        port,
+        PacketAction::Modify,
+        native,
+    )?;
+    let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(|_| denied())?;
+    let tunnel = engine
+        .open_checked_pinned(name, port, &[target.peer.ip()], &pin)
+        .await?
+        .ok_or_else(denied)?;
+    flow.check_pending()?;
+    Ok((tunnel, flow))
+
+}
+
 async fn modify_tcp(
     runtime: Arc<Runtime>,
     target: Arc<Target>,
@@ -269,29 +339,7 @@ async fn modify_tcp(
     port: u16,
 ) -> Result<(), ClientError> {
     let live = || target.live(&runtime);
-    let opened = async {
-        let Address::Dns(name) = &address else {
-            return Err(denied());
-        };
-        let (engine, pin) = modify_engine(&runtime, &target)?;
-        let flow = runtime.flows.begin_pinned(
-            pin.clone(),
-            Protocol::Tcp,
-            address.clone(),
-            port,
-            PacketAction::Modify,
-        )?;
-        let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(|_| denied())?;
-        let tunnel = engine
-            .open_checked_pinned(name, port, &[target.peer.ip()], &pin)
-            .await?
-            .ok_or_else(denied)?;
-        flow.check_pending()?;
-        Ok::<_, ClientError>((tunnel, flow))
-    };
+    let opened = open_modify_tcp(&runtime, &target, &address, port, None);
     let (tunnel, flow) = match tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),
@@ -315,6 +363,70 @@ async fn modify_tcp(
             dpi::RelayOutcome::Finished => Ok(()),
             dpi::RelayOutcome::Fallback { .. } => Err(denied()),
         },
+    }
+}
+
+
+// The TUN driver owns the bounded application stream/packet buffers. It
+// supplies the accepted native tuple, not a guessed SNI or a proxy hop.
+// This entry point stays unavailable until a native owner is accepted.
+#[cfg(feature = "native-ingress-lab")]
+#[allow(dead_code)]
+async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    runtime: Arc<Runtime>,
+    key: FlowKey,
+    store: &mut routing::tun_ledger::store::Store,
+    stream: T,
+) -> Result<(), ClientError> {
+    if key.transport != Transport::Tcp || !carrier_socket::active() || key.interface == 0 {
+        return Err(denied());
+    }
+    let active = runtime.snapshot()?;
+    let address = match store.target(key.destination.ip()).map_err(|_| denied())? {
+        routing::tun_ledger::Target::Mapped(name) => Address::Dns(name.to_owned()),
+        routing::tun_ledger::Target::Literal(IpAddr::V4(ip)) => Address::V4(ip.octets()),
+        routing::tun_ledger::Target::Literal(IpAddr::V6(ip)) => Address::V6(ip.octets()),
+        routing::tun_ledger::Target::Unassigned => return Err(denied()),
+    };
+    let port = key.destination.port();
+    let allow_modify = matches!(port, 443 | 8443)
+        && Strategy::ALL.into_iter().any(Strategy::accepted_for_standalone);
+    let target = Arc::new(runtime.target(&active, &address, port, allow_modify, Some(key.destination.is_ipv4())).await?);
+    let live = || target.live(&runtime);
+    match target.decision {
+        Decision::Modify => {
+            // The product acceptance registry is still empty. This path
+            // never substitutes experimental availability for acceptance.
+            let (tunnel, flow) = tokio::select! {
+                biased;
+                _ = revoked(&live) => return Err(denied()),
+                result = open_modify_tcp(&runtime, &target, &address, port, Some(key)) => result?,
+            };
+            tokio::select! {
+                biased;
+                _ = revoked(&live) => Err(denied()),
+                result = tunnel.relay_guarded(stream, Some(&flow)) => match result? {
+                    dpi::RelayOutcome::Finished => Ok(()),
+                    dpi::RelayOutcome::Fallback { .. } => Err(denied()),
+                },
+            }
+        }
+        Decision::Pass => {
+            let pin = pass_pin(&runtime, &target)?;
+            let flow = runtime.begin_flow(pin, Protocol::Tcp, address, port, PacketAction::Pass, Some(key))?;
+            let (origin, _admission) = tcp(&runtime, &target).await?;
+            let mut local = GuardedIo::new(stream, &live)
+                .with_flow(&flow, PacketAction::Pass).counted(&runtime.control.downloaded);
+            let mut origin = GuardedIo::new(origin, &live)
+                .with_flow(&flow, PacketAction::Pass).counted(&runtime.control.uploaded);
+            tokio::select! {
+                biased;
+                _ = revoked(&live) => Err(denied()),
+                result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(&mut local, &mut origin)) =>
+                    result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|_| ClientError::Io),
+            }
+        }
+        _ => Err(denied()),
     }
 }
 
@@ -348,7 +460,7 @@ async fn handle(
         && Strategy::ALL
             .into_iter()
             .any(Strategy::available_for_standalone);
-    let target = match runtime.target(&active, &address, port, allow_modify).await {
+    let target = match runtime.target(&active, &address, port, allow_modify, None).await {
         Ok(target) => target,
         Err(error) => {
             ingress::failure(&mut socket, is_http, &error).await;
@@ -366,7 +478,16 @@ async fn handle(
         )
         .await;
     }
-    let origin = match tcp(&runtime, &target).await {
+    let target = Arc::new(target);
+    let flow = match pass_pin(&runtime, &target).and_then(|pin|
+        runtime.begin_flow(pin, Protocol::Tcp, address, port, PacketAction::Pass, None)) {
+        Ok(flow) => flow,
+        Err(error) => {
+            ingress::failure(&mut socket, is_http, &error).await;
+            return Err(error);
+        }
+    };
+    let (origin, _admission) = match tcp(&runtime, &target).await {
         Ok(origin) => origin,
         Err(error) => {
             ingress::failure(&mut socket, is_http, &error).await;
@@ -379,7 +500,9 @@ async fn handle(
     }
     // Both directions are guarded. In particular a server-first protocol
     // cannot deliver payload following a policy or DNS-pin revocation.
-    let mut origin = GuardedIo::new(origin, &live).counted(&runtime.control.uploaded);
+    let mut origin = GuardedIo::new(origin, &live)
+        .with_flow(&flow, PacketAction::Pass)
+        .counted(&runtime.control.uploaded);
     let operation = async {
         if let Some(request) = plain {
             // Share the existing single-request absolute-form HTTP adapter.
@@ -387,7 +510,7 @@ async fn handle(
                 socket,
                 request: request.into(),
             };
-            let mut local = GuardedIo::new(local, &live).counted(&runtime.control.downloaded);
+            let mut local = GuardedIo::new(local, &live).with_flow(&flow, PacketAction::Pass).counted(&runtime.control.downloaded);
             tokio::io::copy_bidirectional(&mut local, &mut origin)
                 .await
                 .map_err(|_| ClientError::Io)?;
@@ -400,7 +523,7 @@ async fn handle(
                 _ = revoked(&live) => return Err(denied()),
                 result = ingress::success(&mut socket, is_http) => result?,
             }
-            let mut local = GuardedIo::new(socket, &live).counted(&runtime.control.downloaded);
+            let mut local = GuardedIo::new(socket, &live).with_flow(&flow, PacketAction::Pass).counted(&runtime.control.downloaded);
             tokio::io::copy_bidirectional(&mut local, &mut origin)
                 .await
                 .map_err(|_| ClientError::Io)?;
@@ -425,6 +548,7 @@ async fn send_udp(
     bytes: &[u8],
     destination: Option<SocketAddr>,
     live: &(dyn Fn() -> bool + Sync),
+    pass: Option<&FlowLease>,
 ) -> Result<(), ClientError> {
     if bytes.len() > crate::protocol::MAX_DATAGRAM {
         return Err(ClientError::Protocol);
@@ -434,6 +558,9 @@ async fn send_udp(
             socket.writable().await.map_err(|_| ClientError::Io)?;
             if !live() {
                 return Err(denied());
+            }
+            if let Some(flow) = pass {
+                flow.commit(PacketAction::Pass)?;
             }
             let result = if let Some(destination) = destination {
                 socket.try_send_to(bytes, destination)
@@ -479,7 +606,7 @@ async fn udp_flow(
     )
     .filter(|s| s.available_for_standalone());
     let target = runtime
-        .target(&active, &address, port, strategy.is_some())
+        .target(&active, &address, port, strategy.is_some(), None)
         .await?;
     if target.decision == Decision::Modify {
         return modify_udp(
@@ -495,12 +622,19 @@ async fn udp_flow(
         )
         .await;
     }
-    let live = || target.live(&runtime);
-    let origin = tokio::select! {
+    let target = Arc::new(target);
+    let pin = pass_pin(&runtime, &target)?;
+    let flow = runtime.begin_flow(pin, Protocol::Udp, address.clone(), port, PacketAction::Pass, None)?;
+    let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
+    let (origin, _admission) = tokio::select! {
         biased;
         _ = revoked(&live) => return Err(denied()),
-        result = timeout(Duration::from_secs(6), udp_relay::connect(target.peer)) =>
-            result.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Io)?,
+        result = timeout(Duration::from_secs(6),
+            carrier_socket::dial_udp(target.scope.bind_address(), target.peer, true, |local| target.scope.matches_local(local))) =>
+            result.map_err(|_| ClientError::Timeout)?.map_err(|error| {
+                let error = error.into_io();
+                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
+            })?,
     };
     if !live()
         || !origin
@@ -512,7 +646,7 @@ async fn udp_flow(
     let activity = udp_relay::Activity::new();
     let mut buffer = vec![0; 65536];
     let mut packet = Vec::new();
-    send_udp(&origin, &first, None, &live).await?;
+    send_udp(&origin, &first, None, &live, Some(&flow)).await?;
     runtime
         .control
         .uploaded
@@ -526,7 +660,7 @@ async fn udp_flow(
             outgoing = queued.recv() => {
                 let Some(data) = outgoing else { return Ok(()) };
                 if !live() { return Err(denied()); }
-                send_udp(&origin, &data, None, &live).await?;
+                send_udp(&origin, &data, None, &live, Some(&flow)).await?;
                 runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
                 activity.touch();
             }
@@ -536,7 +670,7 @@ async fn udp_flow(
                 if !udp_relay::encode_socks_into(&mut packet, &address, port, &buffer[..count]) {
                     continue;
                 }
-                send_udp(&socket, &packet, Some(source), &live).await?;
+                send_udp(&socket, &packet, Some(source), &live, Some(&flow)).await?;
                 runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
                 activity.touch();
             }
@@ -561,12 +695,13 @@ async fn modify_udp(
     };
     let live = || target.live(&runtime);
     let (engine, pin) = modify_engine(&runtime, &target)?;
-    let flow = runtime.flows.begin_pinned(
+    let flow = runtime.begin_flow(
         pin.clone(),
         Protocol::Udp,
         address.clone(),
         port,
         PacketAction::Modify,
+        None,
     )?;
     let verified = tokio::select! {
         biased;
@@ -592,7 +727,7 @@ async fn modify_udp(
                     live()
                         && delivery.check().is_ok()
                         && flow.check_live(PacketAction::Modify).is_ok()
-                })
+                }, None)
                 .await?;
             }
         }

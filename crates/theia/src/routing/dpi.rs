@@ -42,7 +42,7 @@ use std::{
 };
 pub(crate) use strategy::Strategy;
 use strategy::{Key, Lease, Verdict};
-use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, net::TcpStream, time::timeout};
 
 // Owner-directed experimental standalone development build. Availability
 // is not independent F-20 acceptance. Stable/product acceptance still
@@ -1278,9 +1278,9 @@ pub(crate) struct Tunnel {
 
 /// Fallback is legal only before the first write to the selected origin.
 /// The prefix belongs exclusively to the application and is sent once.
-pub(crate) enum RelayOutcome {
+pub(crate) enum RelayOutcome<T = TcpStream> {
     Finished,
-    Fallback { client: TcpStream, prefix: Vec<u8> },
+    Fallback { client: T, prefix: Vec<u8> },
 }
 
 pub(crate) struct FallbackPolicy {
@@ -1323,7 +1323,7 @@ impl FallbackPolicy {
 /// Consume only the bounded initial flight. The name is a probe hint,
 /// never authenticated domain evidence. Preserve partial bytes on timeout.
 pub(crate) async fn read_tcp_hint(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + Unpin),
 ) -> Result<(Vec<u8>, Option<String>), ClientError> {
     let mut prefix = Vec::new();
     let ready = match timeout(FIRST_FLIGHT, tcp::read_hello(client, &mut prefix)).await {
@@ -1365,11 +1365,11 @@ impl Tunnel {
         }
     }
 
-    pub(crate) async fn relay_guarded(
+    pub(crate) async fn relay_guarded<T: AsyncRead + AsyncWrite + Unpin>(
         self,
-        mut client: TcpStream,
+        mut client: T,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         let (prefix, name) = read_tcp_hint(&mut client).await?;
         Box::pin(self.relay_prefix(client, prefix, name.is_some(), flow)).await
     }
@@ -1387,13 +1387,13 @@ impl Tunnel {
             && self.target.local_addr().is_ok_and(|a| a.ip() == source)
     }
 
-    pub(crate) async fn relay_prefix(
+    pub(crate) async fn relay_prefix<T: AsyncRead + AsyncWrite + Unpin>(
         mut self,
-        mut client: TcpStream,
+        mut client: T,
         prefix: Vec<u8>,
         ready: bool,
         flow: Option<&super::flow::FlowLease>,
-    ) -> Result<RelayOutcome, ClientError> {
+    ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
         self.engine.check_key_policy(&self.key)?;
         if flow.is_some() && !self.engine.key_live(&self.key) {

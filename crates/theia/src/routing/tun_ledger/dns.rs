@@ -97,6 +97,14 @@ fn parse(bytes: &[u8]) -> Option<Query<'_>> {
     Some(Query { name, family, question, edns, udp_limit, dnssec })
 }
 
+/// Inspect the exact validated request before asynchronous protected
+/// resolution. The owner must run answer() with these same request bytes.
+pub fn resolution_question(bytes: &[u8]) -> Option<(String, Family)> {
+    let query = parse(bytes)?;
+    if query.dnssec { return None; }
+    Some((query.name, query.family?))
+}
+
 fn header(bytes: &[u8], rcode: Rcode, question: bool, answer: bool, edns: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER);
     out.extend_from_slice(&word(bytes, 0).unwrap_or(0).to_be_bytes());
@@ -214,6 +222,9 @@ mod tests {
         let dir = Fixture::new();
         let mut store = Store::enroll(&dir.0, [4; 32]).unwrap();
         let q = query(1);
+        assert_eq!(resolution_question(&q), Some(("a.example".into(), Family::V4)));
+        assert_eq!(resolution_question(&query(28)), Some(("a.example".into(), Family::V6)));
+        assert!(resolution_question(&query(65)).is_none());
         let denied = answer(&q, &mut store, |_, _| Verdict::Refused, || true).unwrap();
         assert_eq!(denied[3] & 15, 5);
         assert_eq!(word(&denied, 6), Some(0));

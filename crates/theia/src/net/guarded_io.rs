@@ -11,6 +11,7 @@ pub(crate) struct GuardedIo<'a, T> {
     inner: T,
     live: &'a (dyn Fn() -> bool + Sync),
     written: Option<&'a std::sync::atomic::AtomicU64>,
+    first_send: Option<crate::routing::flow::FirstSend<'a>>,
 }
 
 impl<'a, T> GuardedIo<'a, T> {
@@ -19,12 +20,23 @@ impl<'a, T> GuardedIo<'a, T> {
             inner,
             live,
             written: None,
+            first_send: None,
         }
     }
 
     #[cfg(windows)]
     pub(crate) fn counted(mut self, counter: &'a std::sync::atomic::AtomicU64) -> Self {
         self.written = Some(counter);
+        self
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn with_flow(
+        mut self,
+        flow: &'a crate::routing::flow::FlowLease,
+        action: crate::routing::PacketAction,
+    ) -> Self {
+        self.first_send = Some(crate::routing::flow::FirstSend::new(Some(flow), action));
         self
     }
 
@@ -64,6 +76,16 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GuardedIo<'_, T> {
         let this = self.get_mut();
         if let Err(error) = this.check() {
             return Poll::Ready(Err(error));
+        }
+        // Reserve the action before the first attempted payload in either
+        // direction, including server-first protocols. No retry/fallback
+        // can change the action after a partial or uncertain write.
+        if !buf.is_empty() {
+            if let Some(first_send) = &mut this.first_send {
+                if first_send.attempt().is_err() {
+                    return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
+                }
+            }
         }
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &result {
