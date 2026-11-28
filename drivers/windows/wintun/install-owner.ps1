@@ -16,6 +16,8 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$GeoSiteSha256,
     [string]$GeoIpDat,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$GeoIpSha256,
+    [switch]$RepairOnly,
+    [switch]$DeferFinalize,
     [Parameter(Mandatory=$true)][switch]$ConfirmInstall
 )
 $ErrorActionPreference = 'Stop'
@@ -176,6 +178,7 @@ $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Pro
 if ($ExpectedRoot -and $root -ine $ExpectedRoot) { throw 'Protected installation path mismatch.' }
 $phase = 30
 $repair = Test-Path -LiteralPath $root
+if ($repair -ne [bool]$RepairOnly) { throw 'Installation state differs from the confirmed operation.' }
 $markerName = 'setup-pending'
 $markerBytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
 if ($repair) {
@@ -331,8 +334,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Service ACL setup failed.' }
     $phase = 29
     Assert-RepairService $binary
-    Remove-Item -LiteralPath (Join-Path $root $markerName) -Force
-    Write-Host 'Installed without capture. Enroll the protected policy separately before Connect.'
+    # The embedded helper retains the marker until native SCM, ACL and
+    # package readback succeeds. Offline setup also leaves it on any error.
+    if (!$DeferFinalize) { Remove-Item -LiteralPath (Join-Path $root $markerName) -Force }
+    Write-Host 'Prepared without capture. Enroll the protected policy separately before Connect.'
 } finally {
     # Before publication, remove only our known files from the fresh,
     # ACL-protected staging directory. Never recurse or follow a reparse point.

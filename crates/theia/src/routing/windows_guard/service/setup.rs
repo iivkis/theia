@@ -61,15 +61,24 @@ pub(crate) struct Plan {
     policy: [u8; 32],
     image: PathBuf,
     image_hash: [u8; 32],
+    repair: bool,
 }
 impl Plan {
     pub(crate) fn prepare(path: &Path) -> io::Result<Self> {
+        Self::prepare_operation(path, false)
+    }
+    pub(crate) fn prepare_repair(path: &Path) -> io::Result<Self> {
+        Self::prepare_operation(path, true)
+    }
+    pub(crate) fn is_repair(&self) -> bool { self.repair }
+
+    fn prepare_operation(path: &Path, repair: bool) -> io::Result<Self> {
         let path = crate::anti_dpi::authority::canonical_config_path(path).map_err(|_| denied())?;
         let (_, bytes) = read_pinned(&path, MAX_CONFIG)?;
         parse_policy(&bytes)?.prepare().map_err(|_| denied())?;
         let image = std::env::current_exe()?;
         let (_, exe) = read_pinned(&image, MAX_IMAGE)?;
-        Ok(Self { path, policy: hash(&bytes), image, image_hash: hash(&exe) })
+        Ok(Self { path, policy: hash(&bytes), image, image_hash: hash(&exe), repair })
     }
 
     pub(crate) fn launch(self) -> Result<String, String> {
@@ -81,7 +90,8 @@ impl Plan {
         let (_image, exe) = read_pinned(&self.image, MAX_IMAGE).map_err(|_| changed())?;
         if hash(&bytes) != self.policy || hash(&exe) != self.image_hash { return Err(changed()); }
         let token = encode_path(&self.path).map_err(|_| changed())?;
-        let args = format!("anti-dpi tun-setup {token} {} {}", hex(self.policy), hex(self.image_hash));
+        let verb = if self.repair { "tun-setup-repair" } else { "tun-setup" };
+        let args = format!("anti-dpi {verb} {token} {} {}", hex(self.policy), hex(self.image_hash));
         match run(&self.image, &args)? {
             0 => Ok("TUN установлен. Служба остановлена; подключение и применение настроек выполняются отдельно.".into()),
             EXIT_CHANGED => Err(changed()),
@@ -177,12 +187,12 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     Ok(exit)
 }
 
-fn setup_allowed() -> io::Result<()> {
+fn setup_allowed(repair: bool) -> io::Result<()> {
     if windows_mode::recovery_pending()? { return Err(denied()); }
     let root = installation::root()?;
     match std::fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Ok(_) => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !repair => {}
+        Ok(_) if repair => {
             let _directory = installation::protected(&root, true)?;
             let mut marker = installation::protected(&root.join("setup-pending"), false)?;
             let mut bytes = Vec::new();
@@ -216,6 +226,8 @@ try {{
         ConfigSha256 = $env:THEIA_SETUP_CONFIG_SHA
         ConfigBytes = [Convert]::FromBase64String([Console]::In.ReadLine())
         DownloadWintun = $true
+        RepairOnly = ($env:THEIA_SETUP_REPAIR -eq '1')
+        DeferFinalize = $true
         ConfirmInstall = $true
         Confirm = $false
     }}
@@ -243,7 +255,7 @@ try {{
     STANDARD.encode(loader.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>())
 }
 
-fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<()> {
+fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
@@ -266,6 +278,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("ProgramFiles", root.parent().ok_or_else(denied)?)
         .env("THEIA_SETUP_ROOT", &root)
+        .env("THEIA_SETUP_REPAIR", if repair { "1" } else { "0" })
         .env("PSModulePath", modules)
         .env("TEMP", windows.join("Temp")).env("TMP", windows.join("Temp"))
         .env("THEIA_SETUP_EXE", image).env("THEIA_SETUP_EXE_SHA", hex(image_hash))
@@ -293,12 +306,31 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     verify_installed(Some(image_hash))?;
+    if windows_mode::recovery_pending()? ||
+        ServiceHandle::open_for_status()?.status()?.dwCurrentState != SERVICE_STOPPED {
+        return Err(denied());
+    }
+    // Remove only the pinned setup marker, never the machine recovery
+    // journal. The caller still holds the exclusive machine mode lease.
+    let marker = root.join("setup-pending");
+    {
+        let mut file = installation::protected(&marker, false)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(65).read_to_end(&mut bytes)?;
+        if bytes != b"theia-f20-setup-v1" { return Err(denied()); }
+    }
+    std::fs::remove_file(marker)?;
+    installation::layout_at(&root).map_err(|_| denied())?;
     Ok(())
 }
 
 fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBuf)> {
     let root = installation::root()?;
-    installation::layout_at(&root).map_err(|_| denied())?;
+    if image_hash.is_some() {
+        installation::layout_for_setup(&root).map_err(|_| denied())?;
+    } else {
+        installation::layout_at(&root).map_err(|_| denied())?;
+    }
     let _directory = installation::protected(&root, true)?;
     let image = root.join("theia.exe");
     let mut file = installation::protected(&image, false)?;
@@ -361,7 +393,8 @@ pub fn dispatch(args: &[String]) -> u32 {
     match args {
         [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) =>
             if open_panel().is_ok() { 0 } else { EXIT_OPEN },
-        [verb, path, expected, exe] if verb == "tun-setup" && digest(exe) == Some(actual) => {
+        [verb, path, expected, exe] if (verb == "tun-setup" || verb == "tun-setup-repair") && digest(exe) == Some(actual) => {
+            let repair = verb == "tun-setup-repair";
             let Ok(path) = decode_path(path) else { return EXIT_CHANGED; };
             let Ok((_policy_pin, policy)) = read_pinned(&path, MAX_CONFIG) else { return EXIT_CHANGED; };
             if digest(expected) != Some(hash(&policy)) { return EXIT_CHANGED; }
@@ -369,8 +402,8 @@ pub fn dispatch(args: &[String]) -> u32 {
             // Exclusive lease prevents cooperating Proxy/TUN activation
             // until setup is fully published. Do not clear existing intent.
             let Ok(_lease) = windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
-            if setup_allowed().is_err() { return EXIT_CONFLICT; }
-            if let Err(error) = install(&image, actual, doc) {
+            if setup_allowed(repair).is_err() { return EXIT_CONFLICT; }
+            if let Err(error) = install(&image, actual, doc, repair) {
                 return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_INSTALL, |failure| failure.0);
             }
             if !matches!(windows_mode::recovery_pending(), Ok(false)) { return EXIT_CONFLICT; }
@@ -408,12 +441,19 @@ mod tests {
         let image = root.0.join("theia.exe");
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"reviewed image").unwrap();
-        let plan = Plan { path: path.clone(), policy: hash(b"reviewed"), image: image.clone(), image_hash: hash(b"reviewed image") };
+        let plan = Plan { path: path.clone(), policy: hash(b"reviewed"), image: image.clone(), image_hash: hash(b"reviewed image"), repair: false };
         let cancelled = plan.clone().launch_with(|_, args| {
             assert!(args.starts_with("anti-dpi tun-setup "));
             Err("UAC cancelled".into())
         });
         assert_eq!(cancelled.unwrap_err(), "UAC cancelled");
+        let mut repair = plan.clone();
+        repair.repair = true;
+        let result = repair.launch_with(|_, args| {
+            assert!(args.starts_with("anti-dpi tun-setup-repair "));
+            Ok(28)
+        });
+        assert!(result.unwrap_err().contains("ACL"));
         std::fs::write(&path, b"changed").unwrap();
         assert!(plan.clone().launch_with(|_, _| panic!("changed policy elevated")).is_err());
         std::fs::write(&path, b"reviewed").unwrap();

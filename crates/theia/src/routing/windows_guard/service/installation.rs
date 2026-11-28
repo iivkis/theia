@@ -48,6 +48,12 @@ pub(super) fn root() -> io::Result<PathBuf> {
 /// Read-only setup inventory. This is not a permission grant or readiness
 /// check: the protected service still independently pins every component.
 pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
+    layout(root, false)
+}
+pub(super) fn layout_for_setup(root: &Path) -> Result<(), super::SetupIssue> {
+    layout(root, true)
+}
+fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     use super::SetupIssue;
     fn entry(path: &Path, directory: bool, missing: SetupIssue) -> Result<(), SetupIssue> {
         let meta = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
@@ -62,10 +68,15 @@ pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
         Ok(())
     }
     entry(root, true, SetupIssue::MissingInstallation)?;
-    match std::fs::symlink_metadata(root.join("setup-pending")) {
-        Ok(_) => return Err(SetupIssue::IncompleteInstallation),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(SetupIssue::from_layout_error(error)),
+    let marker = root.join("setup-pending");
+    if pending {
+        entry(&marker, false, SetupIssue::IncompleteInstallation)?;
+    } else {
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SetupIssue::from_layout_error(error)),
+        }
     }
     for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
@@ -315,6 +326,7 @@ pub(super) struct Installed {
 impl Installed {
     pub(super) fn verify_current() -> io::Result<Self> {
         let root = root()?;
+        layout_at(&root).map_err(super::SetupIssue::error)?;
         let directory = protected(&root, true)?;
         let image = root.join("theia.exe");
         let image_file = protected(&image, false)?;
@@ -398,7 +410,9 @@ mod setup_tests {
         assert!(layout_at(&root).is_ok());
         std::fs::write(root.join("setup-pending"), b"theia-f20-setup-v1").unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        assert!(layout_for_setup(&root).is_ok());
         std::fs::remove_file(root.join("setup-pending")).unwrap();
+        assert_eq!(layout_for_setup(&root), Err(SetupIssue::IncompleteInstallation));
         std::fs::remove_file(root.join("wintun.dll")).unwrap();
         std::fs::create_dir(root.join("wintun.dll")).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
