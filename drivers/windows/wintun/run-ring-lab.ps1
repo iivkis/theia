@@ -38,7 +38,8 @@ try {
     $flags = @()
     $stackDll = $null
     if ($Stack) {
-        $manifest = Join-Path $PSScriptRoot 'stack-lab\Cargo.toml'
+        $stackRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\spikes\wintun-stack')).Path
+        $manifest = Join-Path $stackRoot 'Cargo.toml'
         $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
         # The candidate is separate from the product lockfile. Resolve only
         # from a pre-populated offline Cargo cache; preserve the generated lock
@@ -49,7 +50,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Stack fixture build failed' }
         $stackDll = Join-Path $root 'target\x86_64-pc-windows-msvc\release\theia_wintun_stack_lab.dll'
         Write-Host ('Stack DLL SHA256: ' + (Get-FileHash -LiteralPath $stackDll -Algorithm SHA256).Hash)
-        Write-Host ('Stack lock SHA256: ' + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'stack-lab\Cargo.lock') -Algorithm SHA256).Hash)
+        Write-Host ('Stack lock SHA256: ' + (Get-FileHash -LiteralPath (Join-Path $stackRoot 'Cargo.lock') -Algorithm SHA256).Hash)
         $flags += '/DTHEIA_STACK_LAB'
     }
     & $compiler @flags /nologo /std:c++17 /EHsc /W4 /DUNICODE /D_UNICODE "/I$include" "/Fo$obj" "/Fe$exe" $source /link Ws2_32.lib Iphlpapi.lib Ole32.lib

@@ -25,6 +25,24 @@ def report(platform, files, sha=SHA):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
+        import tomllib
+        spike = "spikes/wintun-stack"
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        self.assertIn(spike, workspace["exclude"])
+        self.assertNotIn(spike, workspace["members"])
+        manifest = tomllib.loads((ROOT / spike / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertFalse(manifest["package"]["publish"])
+        self.assertIn("workspace", manifest)
+        sources = cov.inventory(ROOT)
+        for path in ("src/lib.rs", "src/flow_stack.rs"):
+            self.assertTrue((ROOT / spike / path).is_file())
+            self.assertNotIn(f"{spike}/{path}", sources)
+        for path in ("routing/tun_ledger.rs", "routing/tun_ledger/store.rs",
+                     "routing/tun_ledger/dns.rs", "routing/tun_lifecycle.rs",
+                     "routing/carrier_socket.rs", "local_proxy/standalone.rs"):
+            self.assertIn(f"crates/theia/src/{path}", sources)
+
     def test_kernel_coverage_verifier_rejects_missing_or_zero_actual_counts(self):
         kernel_spec = importlib.util.spec_from_file_location(
             "f15_kernel_tests", ROOT / "scripts/f15-kernel-tests.py")

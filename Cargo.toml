@@ -2,8 +2,8 @@
 resolver = "2"
 members = ["crates/theia"]
 default-members = ["crates/theia"]
-# The transport feasibility spike retains its own dependencies and lockfile.
-exclude = ["spikes/m0_1", "spikes/m3_4", "vendor/rustls"]
+# Isolated feasibility spikes retain their own dependencies and lockfiles.
+exclude = ["spikes/m0_1", "spikes/m3_4", "spikes/wintun-stack", "vendor/rustls"]
 
 [patch.crates-io]
 rustls = { path = "vendor/rustls" }
