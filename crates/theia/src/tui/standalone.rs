@@ -1907,8 +1907,11 @@ impl Panel {
                             actions.retain(|a| !matches!(a.key, 'p' | 'a' | 'e'));
                             if issue == SetupIssue::MissingInstallation {
                                 actions.insert(0, item('i', "Установить TUN"));
-                            } else if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
-                                actions.insert(0, item('i', "Открыть панель TUN"));
+                            } else {
+                                actions.insert(0, item('r', "Восстановить установку TUN"));
+                                if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
+                                    actions.insert(0, item('i', "Открыть панель TUN"));
+                                }
                             }
                         }
                     }
@@ -2643,6 +2646,16 @@ impl Panel {
                 self.add_sites();
             }
             KeyCode::Char('m') if self.page == ROUTING => self.edit_sites(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            KeyCode::Char('r') if self.page == CONNECTION && self.selected_tun()
+                && matches!(self.tun_state, TunState::Unavailable(issue) if issue != SetupIssue::MissingInstallation) => {
+                match tun_service::setup::Plan::prepare(&self.path) {
+                    Ok(plan) => self.review = Some(Review::TunSetup(plan)),
+                    Err(_) => self.notice = "Сохраните точную исходную конфигурацию TUN и повторите восстановление.".into(),
+                }
+                self.review_scroll = 0;
+                self.confirm_selected = false;
+            }
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
                 match self.tun_state {
@@ -3667,7 +3680,7 @@ impl Panel {
                 Review::DiscardRouting => ("Отменить черновик?", "Несохранённые изменения маршрутизации будут потеряны. Рабочая политика не меняется.".into(), "Отменить изменения"),
                 Review::Export(_, path) => ("Обезличенный экспорт", format!("Сохранить агрегированный отчёт в:\n{}\n\nБез доменов, IP, секретов и идентификаторов. Существующий файл не перезаписывается.", path.display()), "Экспортировать"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunSetup(_) => ("Установить TUN", "Theia скачает официальный Wintun 0.14.1 с wintun.net, проверит SHA-256 и подпись, установит защищённую службу и скопирует сохранённую конфигурацию. Windows запросит права администратора. Служба останется остановленной; подключение и применение настроек выполняются отдельно.".into(), "Установить"),
+                Review::TunSetup(_) => ("Установка TUN", "Theia скачает официальный Wintun 0.14.1, проверит SHA-256 и подпись. Незавершённая собственная установка восстанавливается только при совпадении компонентов и исходной конфигурации. Windows запросит права администратора. Служба останется остановленной.".into(), "Продолжить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetupOpen => ("Открыть панель TUN", "Windows запросит права администратора. Будет открыт установленный профиль; сеть не изменится.".into(), "Открыть"),
                 #[cfg(all(windows, target_arch = "x86_64"))]

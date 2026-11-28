@@ -62,6 +62,11 @@ pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
         Ok(())
     }
     entry(root, true, SetupIssue::MissingInstallation)?;
+    match std::fs::symlink_metadata(root.join("setup-pending")) {
+        Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(SetupIssue::from_layout_error(error)),
+    }
     for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
     }
@@ -391,6 +396,9 @@ mod setup_tests {
         assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
         std::fs::create_dir(root.join("ledger")).unwrap();
         assert!(layout_at(&root).is_ok());
+        std::fs::write(root.join("setup-pending"), b"theia-f20-setup-v1").unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        std::fs::remove_file(root.join("setup-pending")).unwrap();
         std::fs::remove_file(root.join("wintun.dll")).unwrap();
         std::fs::create_dir(root.join("wintun.dll")).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));

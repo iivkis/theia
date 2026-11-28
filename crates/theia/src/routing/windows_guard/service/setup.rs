@@ -22,7 +22,6 @@ use windows_sys::Win32::{
 const SCRIPT: &str = include_str!("../../../../../../drivers/windows/wintun/install-owner.ps1");
 const MAX_CONFIG: u64 = 1024 * 1024;
 const MAX_IMAGE: u64 = 128 * 1024 * 1024;
-const WAIT_MS: u32 = 240_000;
 const EXIT_CHANGED: u32 = 10;
 const EXIT_CONFLICT: u32 = 11;
 const EXIT_INSTALL: u32 = 12;
@@ -84,15 +83,41 @@ impl Plan {
         let token = encode_path(&self.path).map_err(|_| changed())?;
         let args = format!("anti-dpi tun-setup {token} {} {}", hex(self.policy), hex(self.image_hash));
         match run(&self.image, &args)? {
-            0 => Ok("TUN установлен. Защищённая панель открыта в новом окне; примените настройки и подключитесь.".into()),
+            0 => Ok("TUN установлен. Служба остановлена; подключение и применение настроек выполняются отдельно.".into()),
             EXIT_CHANGED => Err(changed()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
-            EXIT_INSTALL => Err("Установка не завершена. Проверьте доступ к wintun.net и состояние компонентов; Guard не снимался.".into()),
+            EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
+            code @ 20..=30 => Err(install_failure_text(code).into()),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
 }
+fn install_failure_text(code: u32) -> &'static str {
+    match code {
+        20 => "Не удалось проверить исходные файлы или права установки. Проверьте сохранённую конфигурацию.",
+        21 => "Не удалось скачать Wintun. Проверьте доступ к wintun.net и повторите установку.",
+        22 => "Контрольная сумма архива Wintun не совпала. Установка отклонена; не используйте неподтверждённый архив.",
+        23 => "Не удалось подготовить защищённые файлы. Проверьте свободное место и состояние установки.",
+        24 => "Подпись Wintun не подтверждена. Проверьте доверие Windows; не отключайте проверку подписи.",
+        25 => "Установленная конфигурация не прошла проверку. Восстановите точный исходный профиль перед повтором.",
+        26 => "Не удалось создать или идентифицировать службу TheiaF20Owner. Повторите восстановление с исходной конфигурацией.",
+        27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
+        28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
+        29 => "Не удалось подтвердить завершение установки. Проверьте состояние и повторите восстановление.",
+        30 => "Обнаружена чужая, изменённая или уже завершённая установка либо журнал. Компоненты не заменены.",
+        _ => "Результат установки не подтверждён.",
+    }
+}
+#[derive(Debug)]
+struct InstallFailure(u32);
+impl std::fmt::Display for InstallFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(install_failure_text(self.0))
+    }
+}
+impl std::error::Error for InstallFailure {}
+
 fn changed() -> String { "Файл конфигурации или программа изменились. Повторите подтверждение установки.".into() }
 
 fn encode_path(path: &Path) -> io::Result<String> {
@@ -141,7 +166,10 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     let handle = info.hProcess;
     if handle.is_null() { return Err("Запуск установки не подтверждён.".into()); }
     let process = Process(handle);
-    if unsafe { WaitForSingleObject(process.0, WAIT_MS) } != WAIT_OBJECT_0 {
+    // The TUI already runs this on its management worker. Keep the operation
+    // pending until the elevated helper exits, rather than permitting a
+    // second operation while the first still owns the setup lease.
+    if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
         return Err("Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into());
     }
     let mut exit = 0;
@@ -149,10 +177,21 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     Ok(exit)
 }
 
-fn absent() -> io::Result<()> {
+fn setup_allowed() -> io::Result<()> {
     if windows_mode::recovery_pending()? { return Err(denied()); }
-    match std::fs::symlink_metadata(installation::root()?) {
+    let root = installation::root()?;
+    match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            let _directory = installation::protected(&root, true)?;
+            let mut marker = installation::protected(&root.join("setup-pending"), false)?;
+            let mut bytes = Vec::new();
+            (&mut marker).take(65).read_to_end(&mut bytes)?;
+            if bytes != b"theia-f20-setup-v1" { return Err(denied()); }
+            // The installer independently compares every component and
+            // verifies any existing service before touching its metadata.
+            return Ok(());
+        }
         _ => return Err(denied()),
     }
     match ServiceHandle::open_for_status() {
@@ -189,7 +228,9 @@ try {{
     & ([ScriptBlock]::Create($source)) @params
     exit 0
 }} catch {{
-    exit 1
+    $code = $_.Exception.Data['TheiaSetupExit']
+    if ($code -is [int] -and $code -ge 20 -and $code -le 30) {{ exit $code }}
+    exit 20
 }}
 "#);
     // Compress only the embedded source wrapper, never user input. This
@@ -247,7 +288,10 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document) -> io::Result<
     })();
     let status = child.wait()?;
     written?;
-    if !status.success() { return Err(denied()); }
+    if !status.success() {
+        let code = status.code().and_then(|code| u32::try_from(code).ok()).filter(|code| (20..=30).contains(code));
+        return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
+    }
     verify_installed(Some(image_hash))?;
     Ok(())
 }
@@ -325,12 +369,15 @@ pub fn dispatch(args: &[String]) -> u32 {
             // Exclusive lease prevents cooperating Proxy/TUN activation
             // until setup is fully published. Do not clear existing intent.
             let Ok(_lease) = windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
-            if absent().is_err() { return EXIT_CONFLICT; }
-            if install(&image, actual, doc).is_err() { return EXIT_INSTALL; }
+            if setup_allowed().is_err() { return EXIT_CONFLICT; }
+            if let Err(error) = install(&image, actual, doc) {
+                return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_INSTALL, |failure| failure.0);
+            }
             if !matches!(windows_mode::recovery_pending(), Ok(false)) { return EXIT_CONFLICT; }
             if !matches!(ServiceHandle::open_for_status().and_then(|s| s.status()), Ok(s) if s.dwCurrentState == SERVICE_STOPPED) { return EXIT_INSTALL; }
-            drop(_lease);
-            if open_panel().is_ok() { 0 } else { EXIT_OPEN }
+            // No implicit second elevated TUI. Keep setup separate from
+            // publication, connection and the legacy explicit open action.
+            0
         }
         _ => EXIT_CHANGED,
     }
@@ -372,6 +419,16 @@ mod tests {
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"changed image").unwrap();
         assert!(plan.launch_with(|_, _| panic!("changed image elevated")).is_err());
+    }
+
+    #[test]
+    fn installer_failure_codes_are_distinct() {
+        let messages: std::collections::BTreeSet<_> = (20..=30).map(install_failure_text).collect();
+        assert_eq!(messages.len(), 11);
+        assert!(install_failure_text(21).contains("wintun.net"));
+        assert!(install_failure_text(22).contains("Контрольная сумма"));
+        assert!(install_failure_text(24).contains("Подпись"));
+        assert!(install_failure_text(28).contains("ACL"));
     }
 
     #[test]

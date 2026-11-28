@@ -19,6 +19,9 @@ param(
     [Parameter(Mandatory=$true)][switch]$ConfirmInstall
 )
 $ErrorActionPreference = 'Stop'
+# Stable process result codes: never expose arbitrary exception text to the UI.
+$phase = 20
+try {
 if (!$ConfirmInstall) { throw 'Explicit installation confirmation required.' }
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess -or
     $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Windows PowerShell 5.1 x64 required.' }
@@ -46,6 +49,38 @@ function New-ProtectedAcl([bool]$Directory) {
     $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     $acl
+}
+function Assert-ProtectedEntry([string]$Path, [bool]$Directory) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ([bool]$item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected installation object.'
+    }
+    $parent = if ($Directory) { $item } else { $item.Directory }
+    while ($null -ne $parent) {
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse ancestry rejected.' }
+        $parent = $parent.Parent
+    }
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
+    $expected = (New-ProtectedAcl $Directory).GetSecurityDescriptorSddlForm($sections)
+    $actual = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections)
+    if ($actual -cne $expected) { throw 'Installation ACL differs from the protected setup ACL.' }
+}
+function Assert-ExactNames([string]$Path, [string[]]$Names) {
+    $actual = @(Get-ChildItem -LiteralPath $Path -Force | ForEach-Object { $_.Name })
+    if ($actual.Count -ne $Names.Count) { throw 'Unexpected installation entries.' }
+    foreach ($name in $Names) {
+        if ($actual -cnotcontains $name) { throw 'Unexpected installation entry.' }
+    }
+}
+function Assert-RepairService([string]$Binary) {
+    $services = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='TheiaF20Owner'")
+    if ($services.Count -ne 1) { throw 'Cannot identify the partially created service.' }
+    $service = $services[0]
+    if ($service.PathName -cne $Binary -or $service.StartName -ne 'LocalSystem' -or
+        $service.StartMode -ne 'Manual' -or $service.ServiceType -ne 'Own Process' -or
+        $service.State -ne 'Stopped' -or $service.ProcessId -ne 0) {
+        throw 'Existing service is not the expected stopped owner.'
+    }
 }
 function Write-Protected([string]$Path, [byte[]]$Bytes) {
     # Root is new and inaccessible to unprivileged writers. Never overwrite.
@@ -139,19 +174,32 @@ $exeBytes = Read-Bounded $exe 128MB
 Assert-BytesHash $exeBytes $TheiaSha256
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
 if ($ExpectedRoot -and $root -ine $ExpectedRoot) { throw 'Protected installation path mismatch.' }
-if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) {
-    throw 'Existing installation: refuse overwrite or service replacement. Recover/maintain existing owner first.'
+$phase = 30
+$repair = Test-Path -LiteralPath $root
+$markerName = 'setup-pending'
+$markerBytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
+if ($repair) {
+    Assert-ProtectedEntry $root $true
+    $marker = Join-Path $root $markerName
+    Assert-ProtectedEntry $marker $false
+    if ([Text.Encoding]::ASCII.GetString((Read-Bounded $marker 64)) -cne 'theia-f20-setup-v1') { throw 'Unknown setup marker.' }
+} elseif (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
+    throw 'Existing service without a protected setup transaction.'
 }
 $journal = 'HKLM:\SOFTWARE\TheiaF20MachineGuardV1'
 if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) {
     throw 'Pending machine recovery. No installation changes made.'
 }
 if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
+$phase = 21
 $archiveBytes = if ($DownloadWintun) { Fetch-PinnedWintun } else { Read-Bounded (Resolve-Leaf $WintunArchive) 32MB }
+$phase = 22
 Assert-BytesHash $archiveBytes $official
 # Recheck after the network wait. An unknown existing root is never reused.
-if ((Test-Path -LiteralPath $root) -or (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue)) { throw 'Installation appeared during preparation.' }
+$phase = 30
+if ($repair -ne (Test-Path -LiteralPath $root) -or (!$repair -and (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue))) { throw 'Installation changed during preparation.' }
 if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
+$phase = 23
 $stage = $root + '.setup-' + [Guid]::NewGuid().ToString('N')
 if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
 [void][IO.Directory]::CreateDirectory($stage, (New-ProtectedAcl $true))
@@ -204,9 +252,11 @@ try {
             Write-Protected (Join-Path $stage 'LICENSE-Wintun.txt') ($memory.ToArray())
         } finally { $input.Dispose(); $memory.Dispose() }
     } finally { $reader.Dispose() }
+    $phase = 24
     if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') {
         throw 'Wintun Authenticode validation failed.'
     }
+    $phase = 23
     Remove-Item -LiteralPath $zip -Force
     [void][IO.Directory]::CreateDirectory((Join-Path $stage 'ledger'), (New-ProtectedAcl $true))
     $random = [byte[]]::new(32)
@@ -218,24 +268,72 @@ try {
     Write-Protected (Join-Path $stage 'install.toml') ([Text.Encoding]::UTF8.GetBytes($manifest))
     # Publish only a complete, verified package; never overwrite a root.
     # The config's protected GeoData path already names the final root.
-    [IO.Directory]::Move($stage, $root)
-    $published = $true
+    Write-Protected (Join-Path $stage $markerName) $markerBytes
+    if ($repair) {
+        $phase = 30
+        # Compare against a freshly verified pinned package. Never replace
+        # the original lineage, policy, ledger or any installation file.
+        Assert-ProtectedEntry $root $true
+        $files = @('theia.exe','anti-dpi.toml','wintun.dll','LICENSE-Wintun.txt',$markerName)
+        $names = $files + @('install.toml','ledger')
+        if ($hasGeoBytes) { $names += 'geodata' }
+        Assert-ExactNames $root $names
+        foreach ($name in $files) {
+            $existing = Join-Path $root $name
+            Assert-ProtectedEntry $existing $false
+            Assert-Hash $existing (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash
+        }
+        $manifestPath = Join-Path $root 'install.toml'
+        Assert-ProtectedEntry $manifestPath $false
+        $oldManifest = [Text.Encoding]::UTF8.GetString((Read-Bounded $manifestPath 4096))
+        if ($oldManifest -cnotmatch ('\Aversion = 1\r?\ndll_sha256 = "'+$dllHash+'"\r?\nlineage = "[0-9a-f]{64}"\r?\n\z')) {
+            throw 'Installation manifest does not match the pinned driver.'
+        }
+        $ledgerPath = Join-Path $root 'ledger'
+        Assert-ProtectedEntry $ledgerPath $true
+        Assert-ExactNames $ledgerPath @()
+        if ($hasGeoBytes) {
+            $geoNames = @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))
+            $existingGeo = Join-Path $root 'geodata'
+            Assert-ProtectedEntry $existingGeo $true
+            Assert-ExactNames $existingGeo $geoNames
+            foreach ($name in $geoNames) {
+                $existing = Join-Path $existingGeo $name
+                Assert-ProtectedEntry $existing $false
+                Assert-Hash $existing (Get-FileHash -LiteralPath (Join-Path $geoRoot $name) -Algorithm SHA256).Hash
+            }
+        }
+    } else {
+        [IO.Directory]::Move($stage, $root)
+        $published = $true
+    }
+    $phase = 25
     $image = Join-Path $root 'theia.exe'
     $policy = Join-Path $root 'anti-dpi.toml'
     # Validate only after copying and verifying the exact executable/config.
     & $image anti-dpi validate --config $policy
     if ($LASTEXITCODE -ne 0) { throw 'Invalid standalone configuration.' }
     $binary = '"'+$image+'" anti-dpi tun-owner-service'
-    New-Service -Name TheiaF20Owner -BinaryPathName $binary -DisplayName 'Theia Anti-DPI TUN Owner' -StartupType Manual | Out-Null
+    $phase = 26
+    if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
+    if (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
+        if (!$repair) { throw 'Service appeared during setup.' }
+        Assert-RepairService $binary
+    } else {
+        New-Service -Name TheiaF20Owner -BinaryPathName $binary -DisplayName 'Theia Anti-DPI TUN Owner' -StartupType Manual | Out-Null
+    }
     $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+    $phase = 27
     & $sc sidtype TheiaF20Owner unrestricted
     if ($LASTEXITCODE -ne 0) { throw 'Service SID setup failed.' }
+    $phase = 28
     & $sc sdset TheiaF20Owner 'O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)'
     if ($LASTEXITCODE -ne 0) { throw 'Service ACL setup failed.' }
-    if ((Get-Service -Name TheiaF20Owner).Status -ne 'Stopped') { throw 'Unexpected service state.' }
-    Write-Host "Installed without capture. Open elevated TUI using: $image anti-dpi tui --config $policy"
-    Write-Host 'Select TUN, explicitly enroll the protected policy, then review Connect.'
-} catch {
+    $phase = 29
+    Assert-RepairService $binary
+    Remove-Item -LiteralPath (Join-Path $root $markerName) -Force
+    Write-Host 'Installed without capture. Enroll the protected policy separately before Connect.'
+} finally {
     # Before publication, remove only our known files from the fresh,
     # ACL-protected staging directory. Never recurse or follow a reparse point.
     # After publication, SCM state may be uncertain: retain exact installation.
@@ -243,7 +341,7 @@ try {
         try {
             $stageItem = Get-Item -LiteralPath $stage -Force
             if ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected stage reparse point.' }
-            foreach ($name in @('theia.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml')) {
+            foreach ($name in @('theia.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml',$markerName)) {
                 $leaf = Join-Path $stage $name
                 if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
             }
@@ -266,5 +364,8 @@ try {
             [IO.Directory]::Delete($stage,$false)
         } catch { }
     }
-    throw 'Installation incomplete; no Connect was requested. Existing service or unknown files were not reset.'
+}
+} catch {
+    $_.Exception.Data['TheiaSetupExit'] = $phase
+    throw
 }
