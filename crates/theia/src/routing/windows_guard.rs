@@ -5,6 +5,8 @@
 //! control-plane, live permits and capture before opening admission.
 
 pub mod journal;
+mod permit;
+pub mod registrar;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -143,7 +145,10 @@ fn rule(plan: &GuardPlan, index: usize) -> Rule {
 struct Engine(HANDLE);
 impl Engine {
     fn open() -> io::Result<Self> {
-        let session = FWPM_SESSION0 { txnWaitTimeoutInMSec: 3000, ..Default::default() };
+        Self::open_with_flags(0)
+    }
+    fn open_with_flags(flags: u32) -> io::Result<Self> {
+        let session = FWPM_SESSION0 { flags, txnWaitTimeoutInMSec: 3000, ..Default::default() };
         let mut handle = ptr::null_mut();
         check(unsafe {
             FwpmEngineOpen0(ptr::null(), RPC_C_AUTHN_WINNT, ptr::null(), &session, &mut handle)
@@ -154,6 +159,14 @@ impl Engine {
         Ok(Self(handle))
     }
 
+    fn close(&mut self) -> io::Result<()> {
+        if !self.0.is_null() {
+            check(unsafe { FwpmEngineClose0(self.0) })?;
+            self.0 = ptr::null_mut();
+        }
+        Ok(())
+    }
+
     fn transaction(&self, readonly: bool) -> io::Result<Transaction<'_>> {
         check(unsafe { FwpmTransactionBegin0(self.0, if readonly { FWPM_TXN_READ_ONLY } else { 0 }) })?;
         Ok(Transaction { engine: self, active: true })
@@ -161,7 +174,7 @@ impl Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        unsafe { FwpmEngineClose0(self.0); }
+        let _ = self.close();
     }
 }
 
