@@ -223,6 +223,7 @@ impl Drop for DnsJob {
     fn drop(&mut self) { abort(&self.task); }
 }
 impl DnsJob {
+    #[allow(clippy::too_many_arguments)]
     async fn step(&mut self, runtime: &Arc<Runtime>, registrar: &Arc<dyn carrier_socket::Registrar>,
         stack: &mut FlowStack, store: &mut Store, id: FlowId, key: FlowKey,
     ) -> Result<(), ClientError> {
@@ -350,6 +351,15 @@ struct Actor<'a, R> {
     store: &'a mut Store,
     jobs: HashMap<FlowId, Job>,
     started: Instant,
+    retired: bool,
+}
+// Cancellation of the entire actor must revoke admission before its jobs
+// are dropped. Persistent Guard ownership remains with the platform owner.
+impl<R> Drop for Actor<'_, R> {
+    fn drop(&mut self) {
+        self.runtime.revoke();
+        if !self.retired { let _ = self.registrar.retire(); }
+    }
 }
 impl<R: PacketRing> Actor<'_, R> {
     fn new_job(&mut self, id: FlowId, tuple: Tuple) -> Result<(), ClientError> {
@@ -493,6 +503,7 @@ impl<R: PacketRing> Actor<'_, R> {
         };
         self.runtime.revoke();
         let revoked = self.registrar.retire().map_err(|_| denied());
+        self.retired = revoked.is_ok();
         let mut cleanup = Ok(());
         // Stop every worker first, then join; a single unresponsive
         // worker must not leave the others sending on an old scope.
@@ -513,6 +524,24 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         result.and(revoked).and(cleanup)
     }
+}
+
+/// Concrete Wintun entry point: derive source addresses and interface from
+/// the same verified capture plan, never from an IPC-supplied tuple.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_wintun(
+    candidate: Candidate, expected: [u8; 32], control: Arc<Control>,
+    ring: &mut crate::routing::wintun::Ring,
+    owned_capture: &crate::routing::wintun::capture::OwnedCapture,
+    store: &mut Store, registrar: Arc<dyn carrier_socket::Registrar>,
+    guard: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(), ClientError> {
+    use crate::routing::wintun::capture::{SOURCE4, SOURCE6, DNS4, DNS6};
+    if !guard() { return Err(denied()); }
+    owned_capture.verify_ring(ring).map_err(|_| denied())?;
+    let capture = Capture { interface: ring.interface_index().map_err(|_| denied())?,
+        source4: SOURCE4.into(), source6: SOURCE6.into(), dns4: DNS4.into(), dns6: DNS6.into() };
+    serve_owned(candidate, expected, control, ring, store, capture, registrar, guard).await
 }
 
 /// Called by the protected machine owner only after installing and reading
@@ -551,7 +580,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
     control.set_phase(Phase::Connected);
     runtime.publication_status();
     let result = Actor { runtime: runtime.clone(), registrar, capture, stack, ring, store,
-        jobs: HashMap::new(), started: Instant::now() }.run().await;
+        jobs: HashMap::new(), started: Instant::now(), retired: false }.run().await;
     control.set_phase(if result.is_ok() { Phase::Stopping } else { Phase::Failed });
     result
 }

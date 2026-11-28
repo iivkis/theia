@@ -202,8 +202,7 @@ impl PhysicalInterface {
         use windows_sys::Win32::NetworkManagement::{IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, GetIfEntry2, MIB_IF_ROW2}, Ndis::{NET_LUID_LH, IfOperStatusUp}};
         let mut luid = NET_LUID_LH::default();
         let mut guid = windows_sys::core::GUID::default();
-        let mut row = MIB_IF_ROW2::default();
-        row.InterfaceIndex = self.index;
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: self.index, ..Default::default() };
         if unsafe { ConvertInterfaceIndexToLuid(self.index, &mut luid) } != 0
             || unsafe { luid.Value } != self.luid
             || unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } != 0
@@ -212,6 +211,8 @@ impl PhysicalInterface {
             || unsafe { GetIfEntry2(&mut row) } != 0
             || unsafe { row.InterfaceLuid.Value } != self.luid
             || row.OperStatus != IfOperStatusUp
+            || row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+            || row.TunnelType != 0
             || !matches!(row.Type, 6 | 71) { // Ethernet or IEEE 802.11 only
             return Err(io::ErrorKind::PermissionDenied.into());
         }

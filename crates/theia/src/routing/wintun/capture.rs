@@ -1,7 +1,7 @@
 //! Native dual-stack capture settings for a newly owned Wintun adapter.
 //! Requires a durable owner plan and a live, independent WFP Guard.
 //! No changes to another adapter, DNS, firewall or global IPv6 settings.
-use super::{denied, same_guid, Adapter};
+use super::{denied, same_guid, Adapter, Ring};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -144,9 +144,7 @@ impl Identity {
     }
     fn ip_interface(self, family: u16) -> io::Result<MIB_IPINTERFACE_ROW> {
         self.verify()?;
-        let mut row = MIB_IPINTERFACE_ROW::default();
-        row.Family = family;
-        row.InterfaceLuid = self.luid;
+        let mut row = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: self.luid, ..Default::default() };
         status(unsafe { GetIpInterfaceEntry(&mut row) })?;
         if row.InterfaceIndex != self.index || unsafe { row.InterfaceLuid.Value != self.luid.Value } {
             return Err(denied());
@@ -264,7 +262,7 @@ fn in_buffer<T>(buffer: &[usize], value: *const T) -> bool {
     let start = buffer.as_ptr() as usize;
     let end = start + std::mem::size_of_val(buffer);
     let at = value as usize;
-    !value.is_null() && at >= start && at % std::mem::align_of::<T>() == 0
+    !value.is_null() && at >= start && at.is_multiple_of(std::mem::align_of::<T>())
         && at.checked_add(std::mem::size_of::<T>()).is_some_and(|last| last <= end)
 }
 fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
@@ -392,6 +390,16 @@ impl OwnedCapture {
             if Instant::now() >= deadline { return Err(denied()); }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Verify that the ring belongs to this exact captured interface.
+    pub fn verify_ring(&self, ring: &Ring) -> io::Result<()> {
+        if !same_guid(&self.owner.guid, ring.guid())
+            || unsafe { self.owner.luid.Value != ring.luid().Value }
+            || ring.interface_index()? != self.owner.index {
+            return Err(denied());
+        }
+        self.verify()
     }
 
     pub fn verify(&self) -> io::Result<()> {
