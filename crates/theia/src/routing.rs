@@ -45,6 +45,8 @@ pub mod windivert;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) mod windows_carrier;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub mod windows_guard;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub mod wintun;
 pub use settings::Settings;
 
