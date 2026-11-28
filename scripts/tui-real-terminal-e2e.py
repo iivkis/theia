@@ -640,7 +640,14 @@ def drive_dual_product(binary, server, client, cert, admission, fingerprint,
         tty.wait("Запустить локальный прокси для выбранного сервера?")
         tty.send("y")
         tty.wait("Локальный прокси работает. Это не подтверждает связь с сервером.")
-        test_tunnels(http_port, socks_port, echo_port)
+        try:
+            test_tunnels(http_port, socks_port, echo_port)
+        except (AssertionError, OSError) as error:
+            # Keep diagnostics bounded and do not print confidential PTY input.
+            with tty.lock:
+                overflow = "stack overflow" in tty.raw.lower() or "overflowed its stack" in tty.raw.lower()
+            error.add_note(f"REALITY local proxy: terminal_alive={tty.alive()}, stack_overflow_marker={overflow}")
+            raise
         tty.wait("последнее подтверждённое соединение: H")
         tty.send("x")
         tty.wait("Остановить локальный прокси?")
@@ -650,7 +657,13 @@ def drive_dual_product(binary, server, client, cert, admission, fingerprint,
         tty = None
     finally:
         if tty is not None and tty.alive():
-            tty.close(expect_success=False)
+            original = sys.exception()
+            try:
+                tty.close(expect_success=False)
+            except OSError as cleanup_error:
+                if original is None:
+                    raise
+                original.add_note(f"Terminal cleanup failed: {type(cleanup_error).__name__}")
         if headless.poll() is None:
             headless.kill()
             headless.wait(timeout=3)
