@@ -171,6 +171,21 @@ struct State {
     link: Option<LinkControl>,
 }
 impl State {
+    fn check_continuity(&mut self) -> io::Result<()> {
+        self.require_continuity(super::continuity::live())
+    }
+
+    fn require_continuity(&mut self, live: bool) -> io::Result<()> {
+        if !live {
+            self.retire()?;
+            return Err(denied());
+        }
+        if self.retired {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     fn retire(&mut self) -> io::Result<()> {
         self.retired = true;
         if let Some(engine) = self.engine.as_mut() {
@@ -284,6 +299,9 @@ impl WindowsRegistrar {
         control: &[SocketAddr],
     ) -> io::Result<Self> {
         plan.validate()?;
+        if !super::continuity::live() {
+            return Err(denied());
+        }
         physical.verify()?;
         if control.is_empty()
             || control.len() > 8
@@ -301,6 +319,9 @@ impl WindowsRegistrar {
                 return Err(denied());
             }
             tx.commit()?;
+        }
+        if !super::continuity::live() {
+            return Err(denied());
         }
         Ok(Self {
             inner: Arc::new(Inner {
@@ -325,7 +346,8 @@ impl WindowsRegistrar {
         self.inner.physical.verify()?;
         let link = LinkControl::new(self.inner.physical)?;
         let mut state = self.inner.lock()?;
-        if state.retired || state.link.is_some() {
+        state.check_continuity()?;
+        if state.link.is_some() {
             return Err(denied());
         }
         let result = (|| {
@@ -346,7 +368,7 @@ impl WindowsRegistrar {
             return Err(error);
         }
         state.link = Some(link);
-        Ok(())
+        state.check_continuity()
     }
 
     /// Called only after owned route and DNS readback, on the exact ring
@@ -374,7 +396,8 @@ impl WindowsRegistrar {
             return Err(denied());
         }
         let mut state = self.inner.lock()?;
-        if state.retired || state.capture.is_some() {
+        state.check_continuity()?;
+        if state.capture.is_some() {
             return Err(denied());
         }
         let rng = SystemRandom::new();
@@ -416,7 +439,7 @@ impl WindowsRegistrar {
             return Err(error);
         }
         state.capture = Some(CapturePermits { luid, keys });
-        Ok(())
+        state.check_continuity()
     }
 
     fn register(
@@ -436,8 +459,8 @@ impl WindowsRegistrar {
         self.inner.physical.pin_socket(socket, peer, local)?;
         let retained = retain_socket(socket)?;
         let mut state = self.inner.lock()?;
-        if state.retired
-            || state.live.len() >= MAX_PERMITS
+        state.check_continuity()?;
+        if state.live.len() >= MAX_PERMITS
             || state
                 .live
                 .values()
@@ -506,6 +529,7 @@ impl WindowsRegistrar {
             state.retire()?;
             return Err(error);
         }
+        state.check_continuity()?;
         Ok(Lease::retain(Permit {
             inner: self.inner.clone(),
             id,
@@ -513,9 +537,7 @@ impl WindowsRegistrar {
     }
     pub fn verify_live(&self) -> io::Result<()> {
         let mut state = self.inner.lock()?;
-        if state.retired {
-            return Err(denied());
-        }
+        state.check_continuity()?;
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(true)?;
@@ -539,7 +561,7 @@ impl WindowsRegistrar {
             state.retire()?;
             return Err(error);
         }
-        Ok(())
+        state.check_continuity()
     }
     pub fn revoke(&self) -> io::Result<()> {
         self.inner.lock()?.retire()
@@ -564,12 +586,28 @@ impl Registrar for WindowsRegistrar {
         self.tcp(socket, peer)
     }
     fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-        if self.inner.lock()?.retired {
-            return Err(denied());
-        }
+        self.inner.lock()?.check_continuity()?;
         self.inner.physical.source(peer)
     }
     fn retire(&self) -> io::Result<()> {
         self.revoke()
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    #[test]
+    fn uncertainty_retires_capture_and_prevents_re_admission() {
+        let mut state = State {
+            engine: None, retired: false, next: 7, live: HashMap::new(),
+            capture: Some(CapturePermits { luid: 42, keys: [[1; 16]; 8] }), link: None,
+        };
+        assert!(state.require_continuity(true).is_ok());
+        assert!(state.require_continuity(false).is_err());
+        assert!(state.retired);
+        assert!(state.capture.is_none());
+        assert!(state.live.is_empty());
+        assert!(state.require_continuity(true).is_err());
     }
 }
