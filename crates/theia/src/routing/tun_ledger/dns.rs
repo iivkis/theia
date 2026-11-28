@@ -1,0 +1,255 @@
+//! Bounded virtual DNS wire candidate; no OS interception or network I/O.
+//! The caller owns an authenticated protected resolver, current policy lease,
+//! and carrier isolation. A ledger entry by itself never authorizes an answer.
+use super::{canonical, store::Store, Family};
+use std::net::IpAddr;
+
+const HEADER: usize = 12;
+const MAX_MESSAGE: usize = 4096;
+const MAX_UDP: usize = 1232;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    // All real answers checked by the current policy, including requested family.
+    Verified,
+    Refused,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum Rcode {
+    Ok = 0,
+    Formerr = 1,
+    Servfail = 2,
+    Notimp = 4,
+    Refused = 5,
+}
+
+struct Query<'a> {
+    name: String,
+    family: Option<Family>,
+    question: &'a [u8],
+    edns: bool,
+    udp_limit: usize,
+    dnssec: bool,
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn parse(bytes: &[u8]) -> Option<Query<'_>> {
+    if !(HEADER..=MAX_MESSAGE).contains(&bytes.len())
+        || word(bytes, 2)? & !0x0110 != 0
+        || word(bytes, 4)? != 1
+        || word(bytes, 6)? != 0
+        || word(bytes, 8)? != 0
+        || word(bytes, 10)? > 1
+    {
+        return None;
+    }
+    let mut at = HEADER;
+    let mut name = String::new();
+    loop {
+        let n = usize::from(*bytes.get(at)?);
+        at += 1;
+        if n == 0 { break; }
+        // Compression and extended label types are intentionally unsupported
+        // in a single-question client request. Never chase pointers.
+        if n > 63 || at + n - HEADER > 254 { return None; }
+        if !name.is_empty() { name.push('.'); }
+        let label = std::str::from_utf8(bytes.get(at..at + n)?).ok()?;
+        name.push_str(&label.to_ascii_lowercase());
+        at += n;
+    }
+    if !canonical(&name) { return None; }
+    let family = match (word(bytes, at)?, word(bytes, at + 2)?) {
+        (1, 1) => Some(Family::V4),
+        (28, 1) => Some(Family::V6),
+        _ => None,
+    };
+    at += 4;
+    let question = bytes.get(HEADER..at)?;
+    let edns = word(bytes, 10)? == 1;
+    let mut udp_limit = 512;
+    let mut dnssec = false;
+    if edns {
+        // Exactly one root-owned OPT. EDNS version zero, no options;
+        // unsupported options/versions are rejected, not forwarded.
+        if *bytes.get(at)? != 0 || word(bytes, at + 1)? != 41
+            || *bytes.get(at + 5)? != 0 || *bytes.get(at + 6)? != 0
+            || word(bytes, at + 7)? & !0x8000 != 0
+            || word(bytes, at + 9)? != 0
+        {
+            return None;
+        }
+        udp_limit = usize::from(word(bytes, at + 3)?).clamp(512, MAX_UDP);
+        dnssec = word(bytes, at + 7)? & 0x8000 != 0;
+        at += 11;
+    }
+    if at != bytes.len() { return None; }
+    Some(Query { name, family, question, edns, udp_limit, dnssec })
+}
+
+fn header(bytes: &[u8], rcode: Rcode, question: bool, answer: bool, edns: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER);
+    out.extend_from_slice(&word(bytes, 0).unwrap_or(0).to_be_bytes());
+    // QR, RA, echoed RD. Never advertise AD or echo CD/DO.
+    let flags = 0x8080u16 | (word(bytes, 2).unwrap_or(0) & 0x0100) | rcode as u16;
+    out.extend_from_slice(&flags.to_be_bytes());
+    for count in [u16::from(question), u16::from(answer), 0, u16::from(edns)] {
+        out.extend_from_slice(&count.to_be_bytes());
+    }
+    out
+}
+
+fn reply(bytes: &[u8], q: &Query<'_>, rcode: Rcode, address: Option<IpAddr>) -> Vec<u8> {
+    let mut out = header(bytes, rcode, true, address.is_some(), q.edns);
+    out.extend_from_slice(q.question);
+    if let Some(ip) = address {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        let (kind, data) = match ip {
+            IpAddr::V4(ip) => (1u16, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (28u16, ip.octets().to_vec()),
+        };
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes()); // conservative TTL; revalidate each flow
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(&data);
+    }
+    if q.edns {
+        out.extend_from_slice(&[0, 0, 41]);
+        out.extend_from_slice(&(q.udp_limit as u16).to_be_bytes());
+        out.extend_from_slice(&[0; 6]);
+    }
+    debug_assert!(out.len() <= q.udp_limit);
+    out
+}
+
+/// One bounded UDP datagram. The verifier is trusted owner code, not an
+/// application-supplied assertion. Recheck the lease around durable publication;
+/// a failed publication or stale lease never emits a synthetic address.
+pub fn answer(
+    bytes: &[u8],
+    store: &mut Store,
+    verify: impl FnOnce(&str, Family) -> Verdict,
+    live: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if bytes.len() < HEADER || bytes.len() > MAX_MESSAGE || word(bytes, 2)? & 0x8000 != 0 {
+        return None;
+    }
+    let Some(q) = parse(bytes) else {
+        return Some(header(bytes, Rcode::Formerr, false, false, false));
+    };
+    let Some(family) = q.family else {
+        return Some(reply(bytes, &q, Rcode::Notimp, None));
+    };
+    if q.dnssec {
+        return Some(reply(bytes, &q, Rcode::Notimp, None));
+    }
+    if !live() {
+        return Some(reply(bytes, &q, Rcode::Servfail, None));
+    }
+    let (rcode, ip) = match verify(&q.name, family) {
+        Verdict::Refused => (Rcode::Refused, None),
+        Verdict::Unavailable => (Rcode::Servfail, None),
+        Verdict::Verified if live() => match store.allocate(family, &q.name) {
+            Ok(ip) if live() => (Rcode::Ok, Some(ip)),
+            _ => (Rcode::Servfail, None),
+        },
+        Verdict::Verified => (Rcode::Servfail, None),
+    };
+    Some(reply(bytes, &q, rcode, ip))
+}
+
+/// One exact TCP DNS frame. Streaming accumulation, cancellation, timeout
+/// and per-session queue limits belong to the eventual transport adapter.
+pub fn answer_tcp(
+    frame: &[u8],
+    store: &mut Store,
+    verify: impl FnOnce(&str, Family) -> Verdict,
+    live: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let length = usize::from(word(frame, 0)?);
+    if length > MAX_MESSAGE || length + 2 != frame.len() { return None; }
+    let response = answer(&frame[2..], store, verify, live)?;
+    let mut out = (response.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&response);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "theia-tun-dns-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    fn query(kind: u16) -> Vec<u8> {
+        let mut bytes = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(b"\x01A\x07example\x00");
+        bytes.extend_from_slice(&kind.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes
+    }
+    #[test]
+    fn verified_only_and_stable_across_restart() {
+        let dir = Fixture::new();
+        let mut store = Store::enroll(&dir.0, [4; 32]).unwrap();
+        let q = query(1);
+        let denied = answer(&q, &mut store, |_, _| Verdict::Refused, || true).unwrap();
+        assert_eq!(denied[3] & 15, 5);
+        assert_eq!(word(&denied, 6), Some(0));
+        let out = answer(&q, &mut store, |name, family| {
+            assert_eq!(name, "a.example");
+            assert_eq!(family, Family::V4);
+            Verdict::Verified
+        }, || true).unwrap();
+        assert_eq!(word(&out, 6), Some(1));
+        assert_eq!(&out[out.len() - 10..out.len() - 6], &[0; 4]);
+        assert_eq!(&out[out.len() - 4..], &[198, 18, 0, 1]);
+        drop(store);
+        let mut store = Store::open(&dir.0, [4; 32]).unwrap();
+        assert_eq!(answer(&q, &mut store, |_, _| Verdict::Verified, || true), Some(out));
+        let q6 = query(28);
+        let mut frame = (q6.len() as u16).to_be_bytes().to_vec();
+        frame.extend_from_slice(&q6);
+        let out = answer_tcp(&frame, &mut store, |_, _| Verdict::Verified, || true).unwrap();
+        assert_eq!(usize::from(word(&out, 0).unwrap()), out.len() - 2);
+        assert_eq!(word(&out[2..], 6), Some(1));
+        assert_eq!(&out[out.len() - 16..out.len() - 10], &[0xfd, 0x54, 0x68, 0x65, 0x69, 0x61]);
+        frame.pop();
+        assert!(answer_tcp(&frame, &mut store, |_, _| panic!(), || true).is_none());
+    }
+    #[test]
+    fn malformed_unsupported_and_stale_fail_closed() {
+        let dir = Fixture::new();
+        let mut store = Store::enroll(&dir.0, [5; 32]).unwrap();
+        let mut q = query(1);
+        q[12] = 0xc0;
+        assert_eq!(answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 1);
+        assert_eq!(answer(&query(65), &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 4);
+        let mut q = query(1);
+        q[11] = 1;
+        q.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0]);
+        assert_eq!(answer(&q, &mut store, |_, _| panic!(), || true).unwrap()[3] & 15, 4);
+        let count = Cell::new(0);
+        let out = answer(&query(1), &mut store, |_, _| Verdict::Verified, || {
+            count.set(count.get() + 1);
+            count.get() < 3
+        }).unwrap();
+        assert_eq!(out[3] & 15, 2);
+        assert_eq!(word(&out, 6), Some(0));
+    }
+}

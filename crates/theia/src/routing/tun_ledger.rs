@@ -4,6 +4,7 @@
 //! must durably commit the exact append-only successor before DNS publication.
 use super::domain_name;
 
+pub mod dns;
 pub mod store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
