@@ -121,7 +121,7 @@ fn servers(physical: PhysicalInterface) -> io::Result<[Option<IpAddr>; 2]> {
                 &data,
                 row.cast(),
                 std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>(),
-            ) || (row as usize) % std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>() != 0
+            ) || !(row as usize).is_multiple_of(std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>())
             {
                 return Err(denied());
             }
