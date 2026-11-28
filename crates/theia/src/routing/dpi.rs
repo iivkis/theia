@@ -62,6 +62,7 @@ pub(crate) struct Engine {
     policy: Arc<PolicyState>,
     cache: Arc<strategy::Cache>,
     scheduler: Arc<ProbeScheduler>,
+    #[cfg(windows)]
     standalone: bool,
 }
 
@@ -82,6 +83,26 @@ impl StandaloneEvidence {
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
         }
+    }
+}
+
+// Reachability and a local send are never sufficient. Once a response is
+// seen, an ambiguous network error cannot authorize a different egress.
+fn active_quic_evidence(
+    observation: diagnostic::UdpObservation,
+) -> Result<Option<udp::ProbeTiming>, ClientError> {
+    use diagnostic::Failure;
+    match observation.result {
+        Ok(Some(200..=299))
+            if observation.received && observation.transformed && observation.verified_tls =>
+        {
+            Ok(Some(udp::ProbeTiming { rtt: None }))
+        }
+        Err(Failure::Denied) => Err(stale_policy()),
+        Err(Failure::Tls | Failure::Protocol) => Err(ClientError::Tls),
+        Err(Failure::Timeout | Failure::Network | Failure::Unavailable)
+            if observation.received => Err(ClientError::Tls),
+        _ => Ok(None),
     }
 }
 
@@ -333,6 +354,7 @@ impl Engine {
             policy,
             cache: Arc::new(strategy::Cache::default()),
             scheduler: Arc::new(ProbeScheduler::new(4)),
+            #[cfg(windows)]
             standalone: false,
         }
     }
@@ -648,21 +670,7 @@ impl Engine {
                                     (tokio::time::Instant::now() + budget).min(deadline),
                                 )
                                 .await;
-                                match observed.result {
-                                    Ok(Some(200..=299))
-                                        if observed.transformed && observed.verified_tls =>
-                                    {
-                                        Some(udp::ProbeTiming { rtt: None })
-                                    }
-                                    Err(diagnostic::Failure::Denied) => {
-                                        return Err(stale_policy())
-                                    }
-                                    Err(
-                                        diagnostic::Failure::Tls
-                                        | diagnostic::Failure::Protocol,
-                                    ) => return Err(ClientError::Tls),
-                                    _ => None,
-                                }
+                                active_quic_evidence(observed)?
                             }
                             UdpStrategy::StunBinding(binding) => {
                                 let Some((socket, _admission)) =
@@ -1676,6 +1684,41 @@ mod tests {
             engine.cached_udp(&key, UdpProbe::Quic(Version::V1)),
             Some(true)
         );
+    }
+
+    #[test]
+    fn product_quic_requires_transformed_authenticated_application_exchange() {
+        use diagnostic::{Failure, UdpObservation};
+        let verified = UdpObservation {
+            received: true,
+            verified_tls: true,
+            transformed: true,
+            result: Ok(Some(200)),
+        };
+        assert!(active_quic_evidence(verified).unwrap().is_some());
+        for observation in [
+            UdpObservation { transformed: false, ..verified },
+            UdpObservation { verified_tls: false, ..verified },
+            UdpObservation { received: false, ..verified },
+            UdpObservation { result: Ok(Some(302)), ..verified },
+            UdpObservation { result: Ok(None), ..verified },
+        ] {
+            assert!(active_quic_evidence(observation).unwrap().is_none());
+        }
+        for failure in [Failure::Tls, Failure::Protocol, Failure::Timeout, Failure::Network] {
+            assert!(matches!(
+                active_quic_evidence(UdpObservation { result: Err(failure), ..verified }),
+                Err(ClientError::Tls)
+            ));
+        }
+        assert!(matches!(
+            active_quic_evidence(UdpObservation { result: Err(Failure::Denied), ..verified }),
+            Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+        ));
+        assert!(active_quic_evidence(UdpObservation {
+            received: false, verified_tls: false, transformed: false,
+            result: Err(Failure::Timeout),
+        }).unwrap().is_none());
     }
 
     #[tokio::test]

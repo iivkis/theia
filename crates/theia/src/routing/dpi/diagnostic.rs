@@ -333,14 +333,17 @@ pub(crate) async fn quic_https(
             return Err(Failure::Denied);
         }
         let (remote, _admission) = udp_socket(peer, scope).await?;
-        let client = UdpSocket::bind("127.0.0.1:0").await.map_err(udp_io)?;
-        let relay = UdpSocket::bind("127.0.0.1:0").await.map_err(udp_io)?;
-        let relay_address = relay.local_addr().map_err(udp_io)?;
-        client.connect(relay_address).await.map_err(udp_io)?;
+        // Failure of the private probe transport is local setup, not
+        // evidence that the remote endpoint is unavailable.
+        let setup = |_| Failure::Denied;
+        let client = UdpSocket::bind("127.0.0.1:0").await.map_err(setup)?;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.map_err(setup)?;
+        let relay_address = relay.local_addr().map_err(setup)?;
+        client.connect(relay_address).await.map_err(setup)?;
         relay
-            .connect(client.local_addr().map_err(udp_io)?)
+            .connect(client.local_addr().map_err(setup)?)
             .await
-            .map_err(udp_io)?;
+            .map_err(setup)?;
         let app = async {
             let mut config = (*config).clone();
             verified_tls::configure_client(&mut config, b"h3");
