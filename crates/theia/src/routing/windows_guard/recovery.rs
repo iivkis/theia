@@ -139,6 +139,75 @@ pub(super) fn cleanup_capture(
     }
 }
 
+// Shared production sequencing; the fault-injection backend below cannot
+// grant native capabilities. Every operation must be verified by its owner.
+trait RecoverySteps {
+    fn verify(&mut self, review: Review) -> io::Result<()>;
+    fn cleanup(&mut self, capture: Option<CaptureIdentity>) -> io::Result<()>;
+    fn confirm_absent(&mut self) -> io::Result<()>;
+    fn authorize(&mut self) -> io::Result<()>;
+    fn release(&mut self) -> io::Result<()>;
+    fn finish(&mut self) -> io::Result<()>;
+}
+
+fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
+    if review == Review::Conflict {
+        return Err(denied());
+    }
+    steps.verify(review)?;
+    if let Review::CapturePresent { capture } = review {
+        steps.cleanup(capture)?;
+    }
+    steps.confirm_absent()?;
+    steps.authorize()?;
+    steps.confirm_absent()?;
+    steps.release()?;
+    steps.finish()
+}
+
+struct NativeRecovery<'a> {
+    journal: &'a MachineJournal,
+    record: Record,
+}
+
+impl RecoverySteps for NativeRecovery<'_> {
+    fn verify(&mut self, review: Review) -> io::Result<()> {
+        if self.journal.read()?.as_ref() != Some(&self.record) || snapshot(&self.record)? != review {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self, capture: Option<CaptureIdentity>) -> io::Result<()> {
+        cleanup_capture(self.journal, &self.record, capture)
+    }
+
+    fn confirm_absent(&mut self) -> io::Result<()> {
+        if !self.record.capture_absent()? || self.journal.read()?.as_ref() != Some(&self.record) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn authorize(&mut self) -> io::Result<()> {
+        if self.record.phase() == Phase::Pending {
+            self.record = self.journal.authorize_release(&self.record)?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        if self.record.phase() != Phase::ReleaseAuthorized {
+            return Err(denied());
+        }
+        release(self.record.guard())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.journal.finish(&self.record)
+    }
+}
+
 /// Preview binds exact protected intent and observed state. Explicit
 /// confirmation authorizes cleanup of that journal-owned capture and
 /// release only after positive absence. Unknown objects are never reset.
@@ -168,27 +237,10 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         };
         return Ok(format!("{message} Subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", hex(digest)));
     };
-    if confirm != digest
-        || journal.read()?.as_ref() != Some(&record)
-        || snapshot(&record)? != review
-    {
+    if confirm != digest {
         return Err(denied());
     }
-    if let Review::CapturePresent { capture } = review {
-        cleanup_capture(&journal, &record, capture)?;
-    }
-    if !record.capture_absent()? || journal.read()?.as_ref() != Some(&record) {
-        return Err(denied());
-    }
-    let authorized = match record.phase() {
-        Phase::Pending => journal.authorize_release(&record)?,
-        Phase::ReleaseAuthorized => record,
-    };
-    if journal.read()?.as_ref() != Some(&authorized) || !authorized.capture_absent()? {
-        return Err(denied());
-    }
-    release(authorized.guard())?;
-    journal.finish(&authorized)?;
+    execute(&mut NativeRecovery { journal: &journal, record }, review)?;
     Ok("Exact TUN recovery completed. Recorded protection released; subsequent OS traffic is not protected by Theia.".to_owned())
 }
 
@@ -231,4 +283,59 @@ mod tests {
             Review::Conflict
         );
     }
+    #[derive(Default)]
+    struct Faults {
+        calls: Vec<&'static str>,
+        fail: Option<usize>,
+    }
+
+    impl Faults {
+        fn step(&mut self, name: &'static str) -> io::Result<()> {
+            let at = self.calls.len();
+            self.calls.push(name);
+            if self.fail == Some(at) {
+                Err(denied())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RecoverySteps for Faults {
+        fn verify(&mut self, _: Review) -> io::Result<()> { self.step("verify") }
+        fn cleanup(&mut self, _: Option<CaptureIdentity>) -> io::Result<()> { self.step("cleanup") }
+        fn confirm_absent(&mut self) -> io::Result<()> { self.step("absence") }
+        fn authorize(&mut self) -> io::Result<()> { self.step("durable_release") }
+        fn release(&mut self) -> io::Result<()> { self.step("release") }
+        fn finish(&mut self) -> io::Result<()> { self.step("finish") }
+    }
+
+    #[test]
+    fn production_recovery_sequence_stops_at_every_uncertain_step() {
+        let review = Review::CapturePresent {
+            capture: Some(CaptureIdentity { luid: 7, index: 8 }),
+        };
+        let expected = ["verify", "cleanup", "absence", "durable_release", "absence", "release", "finish"];
+        for i in 0..expected.len() {
+            let mut steps = Faults { fail: Some(i), ..Default::default() };
+            assert!(execute(&mut steps, review).is_err());
+            assert_eq!(steps.calls, expected[..=i]);
+            if i < 5 {
+                assert!(!steps.calls.contains(&"release"));
+            }
+        }
+        let mut steps = Faults::default();
+        execute(&mut steps, review).unwrap();
+        assert_eq!(steps.calls, expected);
+    }
+
+    #[test]
+    fn production_recovery_conflict_never_mutates_and_absent_skips_cleanup() {
+        let mut steps = Faults::default();
+        assert!(execute(&mut steps, Review::Conflict).is_err());
+        assert!(steps.calls.is_empty());
+        execute(&mut steps, Review::Ready { guard: Observation::Absent, phase: Phase::ReleaseAuthorized }).unwrap();
+        assert_eq!(steps.calls, ["verify", "absence", "durable_release", "absence", "release", "finish"]);
+    }
+
 }
