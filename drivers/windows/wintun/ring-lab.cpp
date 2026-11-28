@@ -332,6 +332,16 @@ static void stack_roundtrip(Adapter& adapter, Session& session, StackDll& api, i
     DWORD pinned = v4 ? htonl(ifindex) : ifindex;
     if (v4) remote.Ipv4.sin_port = htons(49002);
     else remote.Ipv6.sin6_port = htons(49002);
+    // The Wintun adapter is ours; never change MTU on any other interface.
+    MIB_IPINTERFACE_ROW iface{};
+    InitializeIpInterfaceEntry(&iface);
+    iface.Family = static_cast<ADDRESS_FAMILY>(family);
+    iface.InterfaceLuid = adapter.luid;
+    require(GetIpInterfaceEntry(&iface) == NO_ERROR, "read owned interface MTU");
+    iface.NlMtu = 1500;
+    require(SetIpInterfaceEntry(&iface) == NO_ERROR, "set owned fixture MTU");
+    require(GetIpInterfaceEntry(&iface) == NO_ERROR && iface.NlMtu == 1500,
+        "owned fixture MTU readback");
     StackInstance stack(api, v4 ? 4 : 6);
     Socket tcp(family, SOCK_STREAM), udp(family);
     for (SOCKET s : {tcp.s, udp.s}) {

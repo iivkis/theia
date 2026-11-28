@@ -43,11 +43,11 @@ try {
         # The candidate is separate from the product lockfile. Resolve only
         # from a pre-populated offline Cargo cache; preserve the generated lock
         # and build identity for review before any production dependency choice.
-        & $cargo test --offline --manifest-path $manifest --target-dir (Join-Path $root 'target')
+        & $cargo test --offline --manifest-path $manifest --target x86_64-pc-windows-msvc --target-dir (Join-Path $root 'target')
         if ($LASTEXITCODE -ne 0) { throw 'Stack fixture tests failed' }
-        & $cargo build --offline --release --locked --manifest-path $manifest --target-dir (Join-Path $root 'target')
+        & $cargo build --offline --release --locked --manifest-path $manifest --target x86_64-pc-windows-msvc --target-dir (Join-Path $root 'target')
         if ($LASTEXITCODE -ne 0) { throw 'Stack fixture build failed' }
-        $stackDll = Join-Path $root 'target\release\theia_wintun_stack_lab.dll'
+        $stackDll = Join-Path $root 'target\x86_64-pc-windows-msvc\release\theia_wintun_stack_lab.dll'
         Write-Host ('Stack DLL SHA256: ' + (Get-FileHash -LiteralPath $stackDll -Algorithm SHA256).Hash)
         Write-Host ('Stack lock SHA256: ' + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'stack-lab\Cargo.lock') -Algorithm SHA256).Hash)
         $flags += '/DTHEIA_STACK_LAB'

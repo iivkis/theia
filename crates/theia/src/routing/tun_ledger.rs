@@ -3,6 +3,8 @@
 //! production persistence/ownership implementation. A trusted machine owner
 //! must durably commit the exact append-only successor before DNS publication.
 use super::domain_name;
+
+pub mod store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -79,6 +81,9 @@ fn reserved(ip: IpAddr) -> bool {
             u32::from(ip) >> 17 == u32::from(Ipv4Addr::new(198, 18, 0, 0)) >> 17
         }
         IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return reserved(IpAddr::V4(mapped));
+            }
             u128::from(ip) >> 64
                 == u128::from(Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0)) >> 64
         }
@@ -248,6 +253,7 @@ mod tests {
         assert_eq!(empty.target(ip_a), Target::Unassigned);
         assert_eq!(empty.target("198.18.0.0".parse().unwrap()), Target::Unassigned);
         assert_eq!(empty.target("198.19.255.254".parse().unwrap()), Target::Unassigned);
+        assert_eq!(empty.target("::ffff:198.18.0.1".parse().unwrap()), Target::Unassigned);
         assert_eq!(empty.target("fd54:6865:6961::ffff".parse().unwrap()), Target::Unassigned);
         assert_eq!(c.target(ip_a), Target::Mapped("a.example"));
         assert_eq!(c.target(ip_b), Target::Mapped("b.example"));
