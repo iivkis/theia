@@ -3067,50 +3067,48 @@ impl Panel {
                 }
             }
             CONNECTION => {
-                if let Some(doc) = document {
-                    text = self.readiness_text(doc);
-                } else {
-                    text = "Настройки не прочитаны. Сначала создайте или исправьте конфигурацию."
-                        .into();
-                }
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                if self.selected_tun() {
-                    if let TunState::Unavailable(issue) = self.tun_state {
-                        text = setup_text(issue).into();
-                        if issue == SetupIssue::MissingInstallation {
-                            let _ = writeln!(text, "\n\nTheia скачает и проверит Wintun. Windows запросит права администратора. Сеть не будет переключена до отдельного подключения.");
-                        } else if issue == SetupIssue::WrongPolicy {
-                            let _ = writeln!(text, "\n\nПанель откроется в отдельном окне с защищённым профилем.");
-                        }
-                        frame.render_widget(Paragraph::new(text).style(Style::default().fg(TEXT)).wrap(Wrap { trim: false }), area);
-                        return;
+                let setup_message = {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    {
+                        if self.selected_tun() {
+                            if let TunState::Unavailable(issue) = self.tun_state {
+                                let mut message = setup_text(issue).to_owned();
+                                if issue == SetupIssue::MissingInstallation {
+                                    let _ = writeln!(message, "\n\nTheia скачает и проверит Wintun. Windows запросит права администратора. Сеть не будет переключена до отдельного подключения.");
+                                } else if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
+                                    let _ = writeln!(message, "\n\nПанель откроется в отдельном окне с защищённым профилем.");
+                                }
+                                Some(message)
+                            } else { None }
+                        } else { None }
                     }
-                }
-                if self.selected_tun() {
-                    let _ = writeln!(text, "\n\nTUN: системный TCP/UDP IPv4/IPv6. При аварии требуется восстановление; без подтверждения Guard не снимается.");
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    { None::<String> }
+                };
+                if let Some(message) = setup_message {
+                    // Render through the common panel and action layout.
+                    // A missing installation must not hide its setup button.
+                    text = message;
                 } else {
-                    let _ = writeln!(text, "\n\nСистемный прокси работает только с приложениями, которые его используют. Это не VPN.");
+                    if let Some(doc) = document {
+                        text = self.readiness_text(doc);
+                    } else {
+                        text = "Настройки не прочитаны. Сначала создайте или исправьте конфигурацию.".into();
+                    }
+                    if self.selected_tun() {
+                        let _ = writeln!(text, "\n\nTUN: системный TCP/UDP IPv4/IPv6. При аварии требуется восстановление; без подтверждения Guard не снимается.");
+                    } else {
+                        let _ = writeln!(text, "\n\nСистемный прокси работает только с приложениями, которые его используют. Это не VPN.");
+                    }
+                    #[cfg(windows)]
+                    if let Some(session) = &self.session {
+                        let status = session.control.status();
+                        let _ = writeln!(text, "Активная ревизия: {} · Приём: {}", status.revision, if status.admitting { "разрешён" } else { "закрыт" });
+                    } else if !self.selected_tun() {
+                        let _ = writeln!(text, "При чужом владельце отключите его штатно.");
+                    }
+                    let _ = writeln!(text, "\nПодключение и восстановление требуют отдельного подтверждения.");
                 }
-                #[cfg(windows)]
-                if let Some(session) = &self.session {
-                    let status = session.control.status();
-                    let _ = writeln!(
-                        text,
-                        "Активная ревизия: {} · Приём: {}",
-                        status.revision,
-                        if status.admitting {
-                            "разрешён"
-                        } else {
-                            "закрыт"
-                        }
-                    );
-                } else if !self.selected_tun() {
-                    let _ = writeln!(text, "При чужом владельце отключите его штатно.");
-                }
-                let _ = writeln!(
-                    text,
-                    "\nПодключение и восстановление требуют отдельного подтверждения."
-                );
             }
             STATISTICS => {
                 let _ = writeln!(
@@ -4415,6 +4413,11 @@ mod tests {
         panel.tun_state = TunState::Unavailable(SetupIssue::MissingInstallation);
         assert!(panel.actions().iter().any(|a| a.key == 'i' && a.label == "Установить TUN"));
         assert!(!panel.actions().iter().any(|a| matches!(a.key, 'p' | 'a' | 'e')));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer.content().chunks(120).map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("Установить TUN"));
         panel.tun_state = TunState::Unavailable(SetupIssue::WrongPolicy);
         panel.key(KeyCode::Char('i')).unwrap();
         assert!(matches!(panel.review, Some(Review::TunSetupOpen)));
