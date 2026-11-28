@@ -3,6 +3,7 @@
 //! No arbitrary path, route, socket, executable or filter IPC.
 mod installation;
 mod pipe;
+pub mod setup;
 use super::{denied, owner::MachineOwner};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},

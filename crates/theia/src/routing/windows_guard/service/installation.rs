@@ -47,7 +47,7 @@ pub(super) fn root() -> io::Result<PathBuf> {
 
 /// Read-only setup inventory. This is not a permission grant or readiness
 /// check: the protected service still independently pins every component.
-fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
+pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
     use super::SetupIssue;
     fn entry(path: &Path, directory: bool, missing: SetupIssue) -> Result<(), SetupIssue> {
         let meta = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {

@@ -831,7 +831,9 @@ enum Review {
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunConnect(Candidate),
     #[cfg(all(windows, target_arch = "x86_64"))]
-    TunSetupExport(PathBuf),
+    TunSetup(tun_service::setup::Plan),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    TunSetupOpen,
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunDisconnect([u8; 32]),
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -924,10 +926,10 @@ fn tun_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn setup_text(issue: SetupIssue) -> &'static str {
     match issue {
-        SetupIssue::MissingInstallation => "TUN не установлен. Сохраните установщик и выполните установку с Wintun.",
+        SetupIssue::MissingInstallation => "TUN не установлен. Выберите «Установить TUN».",
         SetupIssue::IncompleteInstallation => "Установка TUN неполная. Требуется восстановить компоненты, не удаляя журнал.",
-        SetupIssue::WrongPolicy => "Откройте установленный anti-dpi.toml в Program Files\\TheiaF20.",
-        SetupIssue::Administrator => "Откройте панель TUN от имени администратора.",
+        SetupIssue::WrongPolicy => "Откройте защищённую панель TUN.",
+        SetupIssue::Administrator => "Откройте защищённую панель TUN с подтверждением UAC.",
         SetupIssue::MissingService => "Служба TheiaF20Owner отсутствует. Требуется восстановить установку.",
         SetupIssue::InvalidInstallation => "Защищённая установка TUN не подтверждена. Проверьте конфигурацию службы.",
     }
@@ -1898,7 +1900,9 @@ impl Panel {
                         if let TunState::Unavailable(issue) = self.tun_state {
                             actions.retain(|a| !matches!(a.key, 'p' | 'a' | 'e'));
                             if issue == SetupIssue::MissingInstallation {
-                                actions.insert(0, item('i', "Сохранить установщик TUN"));
+                                actions.insert(0, item('i', "Установить TUN"));
+                            } else if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
+                                actions.insert(0, item('i', "Открыть панель TUN"));
                             }
                         }
                     }
@@ -2375,17 +2379,12 @@ impl Panel {
                                     "Диагностика выполняется. Esc отменяет задание.".into();
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
-                            Review::TunSetupExport(path) => {
-                                use std::io::Write as _;
-                                let result = std::fs::OpenOptions::new().create_new(true).write(true).open(&path)
-                                    .and_then(|mut file| {
-                                        file.write_all(include_bytes!("../../../../drivers/windows/wintun/install-owner.ps1"))?;
-                                        file.sync_all()
-                                    });
-                                self.notice = match result {
-                                    Ok(()) => format!("Установщик сохранён: {}. Установка ещё не запущена.", path.display()),
-                                    Err(error) => format!("Не удалось сохранить установщик: {error}. Существующий файл не заменён."),
-                                };
+                            Review::TunSetup(plan) => {
+                                self.start_tun(move || TunResult::Action(plan.launch(), None));
+                            }
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            Review::TunSetupOpen => {
+                                self.start_tun(|| TunResult::Action(tun_service::setup::launch_open(), None));
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunConnect(candidate) => {
@@ -2640,13 +2639,16 @@ impl Panel {
             KeyCode::Char('m') if self.page == ROUTING => self.edit_sites(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
-                if self.tun_state == TunState::Unavailable(SetupIssue::MissingInstallation) {
-                    self.review = Some(Review::TunSetupExport(self.path.with_file_name("install-owner.ps1")));
-                    self.review_scroll = 0;
-                    self.confirm_selected = false;
-                } else {
-                    self.notice = "Повторно проверьте состояние установки TUN.".into();
+                match self.tun_state {
+                    TunState::Unavailable(SetupIssue::MissingInstallation) => match tun_service::setup::Plan::prepare(&self.path) {
+                        Ok(plan) => self.review = Some(Review::TunSetup(plan)),
+                        Err(_) => self.notice = "Сохраните корректную конфигурацию TUN и повторите установку.".into(),
+                    },
+                    TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => self.review = Some(Review::TunSetupOpen),
+                    _ => self.notice = "Повторно проверьте состояние установки TUN.".into(),
                 }
+                self.review_scroll = 0;
+                self.confirm_selected = false;
             }
             KeyCode::Char('g') if self.page == CONNECTION => {
                 if self.owner_active() {
@@ -3070,9 +3072,9 @@ impl Panel {
                     if let TunState::Unavailable(issue) = self.tun_state {
                         text = setup_text(issue).into();
                         if issue == SetupIssue::MissingInstallation {
-                            let _ = writeln!(text, "\n\nСохраните install-owner.ps1. Для установки нужны официальный Wintun 0.14.1 (wintun.net), SHA256 бинарника из релиза и сохранённая конфигурация. Запустите установщик в Windows PowerShell от администратора. После установки откройте защищённый профиль.");
+                            let _ = writeln!(text, "\n\nTheia скачает и проверит Wintun. Windows запросит права администратора. Сеть не будет переключена до отдельного подключения.");
                         } else if issue == SetupIssue::WrongPolicy {
-                            let _ = writeln!(text, "\n\nЗапустите установленный theia.exe с параметрами anti-dpi tui --config и путём к установленному anti-dpi.toml.");
+                            let _ = writeln!(text, "\n\nПанель откроется в отдельном окне с защищённым профилем.");
                         }
                         frame.render_widget(Paragraph::new(text).style(Style::default().fg(TEXT)).wrap(Wrap { trim: false }), area);
                         return;
@@ -3661,7 +3663,9 @@ impl Panel {
                 Review::DiscardRouting => ("Отменить черновик?", "Несохранённые изменения маршрутизации будут потеряны. Рабочая политика не меняется.".into(), "Отменить изменения"),
                 Review::Export(_, path) => ("Обезличенный экспорт", format!("Сохранить агрегированный отчёт в:\n{}\n\nБез доменов, IP, секретов и идентификаторов. Существующий файл не перезаписывается.", path.display()), "Экспортировать"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunSetupExport(path) => ("Подготовка установки TUN", format!("Сохранить штатный offline-установщик в:\n{}\n\nФайл не заменяется. Установка не запускается. Официальный архив Wintun 0.14.1 берите с wintun.net; SHA256 бинарника — из SHA256SUMS текущего релиза. Запустите Windows PowerShell от администратора. Параметры установщика: -TheiaExe, -TheiaSha256, -WintunArchive, -Config, -ConfirmInstall. После установки откройте защищённый профиль Program Files\\TheiaF20\\anti-dpi.toml.", path.display()), "Сохранить"),
+                Review::TunSetup(_) => ("Установить TUN", "Theia скачает официальный Wintun 0.14.1 с wintun.net, проверит SHA-256 и подпись, установит защищённую службу и скопирует сохранённую конфигурацию. Windows запросит права администратора. Служба останется остановленной; подключение и применение настроек выполняются отдельно.".into(), "Установить"),
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                Review::TunSetupOpen => ("Открыть панель TUN", "Windows запросит права администратора. Будет открыт установленный профиль; сеть не изменится.".into(), "Открыть"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunConnect(candidate) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 этого компьютера проходит через TUN. Нужна защищённая служба Windows. При сбое Guard может блокировать сеть до восстановления.\n\n{}", policy_text(candidate.document())), "Подключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
