@@ -300,12 +300,12 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         Ok(())
     })();
     let status = child.wait()?;
-    written?;
     if !status.success() {
         let code = status.code().and_then(|code| u32::try_from(code).ok()).filter(|code| (20..=30).contains(code));
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
-    verify_installed(Some(image_hash))?;
+    written?;
+    verify_installed(Some(image_hash)).map_err(|_| io::Error::other(InstallFailure(29)))?;
     if windows_mode::recovery_pending()? ||
         ServiceHandle::open_for_status()?.status()?.dwCurrentState != SERVICE_STOPPED {
         return Err(denied());
@@ -469,6 +469,61 @@ mod tests {
         assert!(install_failure_text(22).contains("Контрольная сумма"));
         assert!(install_failure_text(24).contains("Подпись"));
         assert!(install_failure_text(28).contains("ACL"));
+    }
+
+    #[test]
+    fn native_powershell_parses_installer_and_rejects_foreign_entries() {
+        // Execute only extracted pure verification logic and an explicitly
+        // declined install. No Program Files, SCM, registry or network access.
+        let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
+        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let probe = r#"
+$ErrorActionPreference = 'Stop'
+$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+$declined = $false
+try {
+    & ([ScriptBlock]::Create($source)) -TheiaExe 'unused' -TheiaSha256 ('0'*64) -ConfirmInstall:$false
+} catch {
+    $declined = $_.Exception.Data['TheiaSetupExit'] -eq 20
+}
+if (!$declined) { throw 'Declined setup did not return the typed input failure.' }
+$function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ExactNames'}, $true)
+if ($null -eq $function) { throw 'Missing inventory verifier.' }
+. ([ScriptBlock]::Create($function.Extent.Text))
+$dir = Join-Path ([IO.Path]::GetTempPath()) ('theia-repair-test-'+[Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($dir)
+try {
+    Assert-ExactNames $dir @()
+    [IO.File]::WriteAllText((Join-Path $dir 'owned'), 'fixture')
+    Assert-ExactNames $dir @('owned')
+    foreach ($names in @(@{values=@()}, @{values=@('foreign')}, @{values=@('owned','missing')})) {
+        $rejected = $false
+        try { Assert-ExactNames $dir $names.values } catch { $rejected = $true }
+        if (!$rejected) { throw 'Foreign or missing inventory was accepted.' }
+    }
+} finally {
+    [IO.File]::Delete((Join-Path $dir 'owned'))
+    [IO.Directory]::Delete($dir, $false)
+}
+"#;
+        let mut child = Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe])
+            .current_dir(&system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes())).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
