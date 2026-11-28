@@ -456,6 +456,21 @@ impl OwnedCapture {
         };
         owner.verify()?;
         check_pool_conflicts(Some(unsafe { owner.luid.Value }))?;
+        Self::from_identity(owner)
+    }
+
+    /// Reconstruct only the deterministic plan of an already journal-owned
+    /// adapter. Recovery must not depend on unrelated pool conflicts.
+    pub(in crate::routing) fn for_recovery(guid: GUID, luid: u64, index: u32) -> io::Result<Self> {
+        Self::from_identity(Identity {
+            guid,
+            luid: NET_LUID_LH { Value: luid },
+            index,
+        })
+    }
+
+    fn from_identity(owner: Identity) -> io::Result<Self> {
+        owner.verify()?;
         Ok(Self {
             owner,
             addresses: [
