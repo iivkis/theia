@@ -49,7 +49,7 @@ struct Engine {
         FWPM_SESSION0 session{};
         session.flags = dynamic ? FWPM_SESSION_FLAG_DYNAMIC : 0;
         session.txnWaitTimeoutInMSec = 5000;
-        check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &value), "open dynamic BFE session");
+        check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &value), "open BFE session");
     }
     ~Engine() { if (value) FwpmEngineClose0(value); }
     Engine(const Engine&) = delete;
@@ -184,6 +184,50 @@ void rules(Engine& engine, Scope& s, const GUID& sub, Identity* identity) {
     }
 }
 #include "persistent-ale.hpp"
+// The helper is an independent process. If its journal-owning wrapper
+// disappears, force this process to exit and let BFE retire dynamic
+// permits. Persistent BLOCK objects are never removed by this path.
+ULONGLONG parse_parent_number(const wchar_t* text) {
+    ULONGLONG value = 0;
+    require(*text != 0, "missing owner identity");
+    for (const wchar_t* p = text; *p; ++p) {
+        require(*p >= L'0' && *p <= L'9', "invalid owner identity");
+        const auto digit = static_cast<ULONGLONG>(*p - L'0');
+        require(value <= (~ULONGLONG{0} - digit) / 10, "owner identity overflow");
+        value = value * 10 + digit;
+    }
+    return value;
+}
+DWORD WINAPI watch_parent(void* context) {
+    HANDLE parent = static_cast<HANDLE>(context);
+    (void)WaitForSingleObject(parent, INFINITE);
+    CloseHandle(parent);
+    // No graceful cleanup dependency: BFE dynamic session rundown is
+    // the mechanism under test. Never release the persistent baseline.
+    TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
+    return 0;
+}
+void bind_parent(const wchar_t* pid_text, const wchar_t* creation_text) {
+    const auto pid = parse_parent_number(pid_text);
+    require(pid > 0 && pid <= MAXDWORD && pid != GetCurrentProcessId(), "invalid owner PID");
+    HANDLE parent = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, static_cast<DWORD>(pid));
+    require(parent != nullptr, "owner not live");
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(parent, &creation, &exit, &kernel, &user)
+        || ((static_cast<ULONGLONG>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime)
+            != parse_parent_number(creation_text)
+        || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) {
+        CloseHandle(parent);
+        throw std::runtime_error("owner creation identity changed");
+    }
+    HANDLE watcher = CreateThread(nullptr, 0, watch_parent, parent, 0, nullptr);
+    if (!watcher) {
+        CloseHandle(parent);
+        throw std::runtime_error("owner watcher unavailable");
+    }
+    CloseHandle(watcher);
+}
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     try {
@@ -197,11 +241,12 @@ int wmain(int argc, wchar_t** argv) {
             || std::wstring(argv[1]) == L"--persistent-release")) {
             return persistent_command(argc, argv);
         }
-        const bool durable = argc == 17 && std::wstring(argv[1]) == L"--persistent-run"
+        const bool durable = argc == 19 && std::wstring(argv[1]) == L"--persistent-run"
             && std::wstring(argv[2]) == L"--isolated-vm";
         require(durable || (argc == 6 && std::wstring(argv[1]) == L"--isolated-vm"),
             "usage: isolated VM dynamic or journal-pinned persistent fixture");
         const int offset = durable ? 3 : 2;
+        if (durable) bind_parent(argv[17], argv[18]);
         Scope scope(argv[offset], argv[offset + 1]);
         Identity identity(argv[offset + 2], argv[offset + 3]);
         Engine baseline(!durable);
