@@ -68,7 +68,7 @@ async fn completed<T>(task: &mut Option<Worker<T>>) -> Result<Option<T>, ClientE
 async fn cancel<T>(task: &mut Option<Worker<T>>) -> Result<(), ClientError> {
     if let Some(task) = task.take() {
         task.abort();
-        timeout(Duration::from_secs(2), task).await.map_err(|_| ClientError::Timeout)?;
+        let _ = timeout(Duration::from_secs(2), task).await.map_err(|_| ClientError::Timeout)?;
     }
     Ok(())
 }
@@ -195,7 +195,8 @@ impl UdpJob {
             }
         }
         if let Some(reply) = &self.pending {
-            reply.check(key, id.incarnation())?;
+            carrier_socket::with_captured_registrar(&reply.registrar, || reply.check(key, id.incarnation()))
+                .map_err(|_| denied())??;
             if !self.staged && stack.write_capacity(id).map_err(stack_error)? >= MTU {
                 reply.stage(key, id.incarnation(), |bytes| {
                     if stack.write(id, bytes).map_err(stack_error)? != bytes.len() {
@@ -230,7 +231,8 @@ impl DnsJob {
             self.written = 0;
         }
         if let Some(reply) = &self.reply {
-            reply.check(key, id.incarnation())?;
+            carrier_socket::with_captured_registrar(&reply.prepared.registrar, || reply.check(key, id.incarnation()))
+                .map_err(|_| denied())??;
             if self.written < reply.answer.len() {
                 let capacity = stack.write_capacity(id).map_err(stack_error)?;
                 if capacity != 0 && (key.transport == Transport::Tcp || capacity >= MTU) {
@@ -420,7 +422,7 @@ impl<R: PacketRing> Actor<'_, R> {
         self.stack.poll(ms).map_err(stack_error)?;
         for id in self.stack.ids() {
             let Some(job) = self.jobs.get_mut(&id) else { self.retire(id).await?; continue; };
-            let limit = if matches!(job.kind, Kind::Dns(_)) { DNS_IDLE } else { IDLE };
+            let limit = if matches!(&job.kind, Kind::Dns(_)) { DNS_IDLE } else { IDLE };
             let result = if !job.live(&self.runtime) || job.last.elapsed() >= limit {
                 Err(denied())
             } else {
@@ -492,8 +494,22 @@ impl<R: PacketRing> Actor<'_, R> {
         self.runtime.revoke();
         let revoked = self.registrar.retire().map_err(|_| denied());
         let mut cleanup = Ok(());
+        // Stop every worker first, then join; a single unresponsive
+        // worker must not leave the others sending on an old scope.
+        for job in self.jobs.values() {
+            match &job.kind {
+                Kind::Tcp(tcp) => { if let Some(permit) = &tcp.permit { permit.retire(); } abort(&tcp.task); }
+                Kind::Udp(udp) => abort(&udp.task),
+                Kind::Dns(dns) => abort(&dns.task),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
         for id in self.stack.ids() {
-            if let Err(error) = self.retire(id).await { cleanup = Err(error); }
+            match tokio::time::timeout_at(deadline, self.retire(id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => cleanup = Err(error),
+                Err(_) => { cleanup = Err(ClientError::Timeout); break; }
+            }
         }
         result.and(revoked).and(cleanup)
     }
@@ -529,7 +545,9 @@ pub(super) async fn serve_owned<R: PacketRing>(
         resolver_slots: crate::net::probe::PriorityBudget::new(), flows: FlowTable::standalone(),
         tun_evidence: dpi::StandaloneEvidence::new(), native_tun: true,
         native_guard: Some(guard.clone()), control: control.clone() });
-    if !guard() || network_scope::generation() != Some(epoch) { return Err(denied()); }
+    if !guard() || network_scope::generation() != Some(epoch) || !runtime.snapshot()?.live() {
+        return Err(denied());
+    }
     control.set_phase(Phase::Connected);
     runtime.publication_status();
     let result = Actor { runtime: runtime.clone(), registrar, capture, stack, ring, store,

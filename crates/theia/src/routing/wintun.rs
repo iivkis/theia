@@ -105,13 +105,13 @@ impl Driver {
         }
         let pinned = pin(path, digest)?;
         let name = wide(path.as_os_str())?;
-        let library = Library(unsafe {
+        let module = unsafe {
             LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-        });
-        if library.0.is_null() {
-            std::mem::forget(library); // no module to free
+        };
+        if module.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let library = Library(module);
         macro_rules! symbol {
             ($name:literal,$ty:ty) => {{
                 let p = unsafe { GetProcAddress(library.0, concat!($name, "\0").as_ptr()) }
@@ -137,6 +137,7 @@ impl Driver {
     /// creating any OS object. Refuse an existing adapter rather than
     /// silently attaching to it. Never call WintunDeleteDriver.
     pub fn create_adapter(self, guid: GUID) -> io::Result<Adapter> {
+        if same_guid(&guid, &GUID::default()) { return Err(denied()); }
         let name = format!("Theia-{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             guid.data1, guid.data2, guid.data3,
             guid.data4[0], guid.data4[1], guid.data4[2], guid.data4[3],
