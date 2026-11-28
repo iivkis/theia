@@ -73,7 +73,11 @@ fn packet(frame: &[u8]) -> Result<(Tuple, bool), Error> {
         }
         _ => return Err(Error::Unsupported),
     };
-    if !src.is_unicast() || !dst.is_unicast() || src == dst {
+    if !src.is_unicast() || !dst.is_unicast() || src == dst
+        || [IpAddr::from(src), IpAddr::from(dst)].iter().any(|ip| {
+            matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+        })
+    {
         return Err(Error::Invalid);
     }
     let (source, destination, transport, initial) = match proto {
@@ -422,7 +426,7 @@ mod tests {
             let handles: Vec<_> = (0..2).map(|n| {
                 let mut tcp = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
                     tcp::SocketBuffer::new(vec![0; TCP_BYTES]));
-                tcp.connect(iface.context(), SocketAddr::new(dst, 443), 41000 + n).unwrap();
+                tcp.connect(iface.context(), SocketAddr::new(dst, 443), 41000u16 + n).unwrap();
                 sockets.add(tcp)
             }).collect();
             let mut sent = [false; 2];

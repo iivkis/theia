@@ -65,6 +65,23 @@ pub(crate) async fn scope<T>(
         None => future.await,
     }
 }
+#[cfg(all(windows, feature = "native-ingress-lab"))]
+pub(crate) fn capture_registrar() -> Option<Arc<dyn Registrar>> {
+    CURRENT.try_with(Clone::clone).ok().flatten()
+}
+
+#[cfg(all(windows, feature = "native-ingress-lab"))]
+pub(crate) fn with_captured_registrar<T>(
+    registrar: &Arc<dyn Registrar>,
+    f: impl FnOnce() -> T,
+) -> io::Result<T> {
+    match CURRENT.try_with(|current| current.as_ref().is_some_and(|r| Arc::ptr_eq(r, registrar))) {
+        Ok(true) => Ok(f()),
+        Ok(false) => Err(io::ErrorKind::PermissionDenied.into()),
+        Err(_) => Ok(CURRENT.sync_scope(Some(registrar.clone()), f)),
+    }
+}
+
 pub(crate) fn active() -> bool {
     CURRENT.try_with(|_| ()).is_ok()
 }

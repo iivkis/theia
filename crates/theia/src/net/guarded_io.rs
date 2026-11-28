@@ -30,7 +30,7 @@ impl<'a, T> GuardedIo<'a, T> {
         self
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn with_flow(
         mut self,
         flow: &'a crate::routing::flow::FlowLease,
