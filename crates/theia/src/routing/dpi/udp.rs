@@ -440,6 +440,7 @@ pub(super) async fn probe_quic(
 /// Only a conclusively unavailable network endpoint permits fallback.
 /// The QUIC dial API does not separate every handshake/identity error;
 /// ambiguous errors are terminal, not permission to reroute.
+#[cfg(test)]
 pub(super) async fn probe_quic_checked(
     name: &str,
     address: std::net::SocketAddr,

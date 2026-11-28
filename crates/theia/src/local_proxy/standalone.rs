@@ -1,6 +1,5 @@
 //! Standalone local egress, sharing the SmartTheia negotiation and WinINet
-//! owner. This development slice supports Pass and Drop; unaccepted Modify
-//! fails closed. It must not be reported as a complete F-20 release.
+//! owner. Modify uses the shared engine; runtime failures are fail-closed.
 use super::{
     ingress::{self, HttpOnce, Request},
     LOCAL_LIMIT, REPLY_TIMEOUT,
@@ -19,7 +18,7 @@ use crate::{
     protocol::{Address, ErrorCode},
     routing::{
         self, carrier_socket,
-        dpi::{self, Engine, Strategy, UdpStrategy},
+        dpi::{self, Engine, UdpStrategy},
         flow::{FlowLease, FlowTable, Protocol},
         packet::{FlowKey, Transport},
         policy_lease::{PolicyLease, PolicyState},
@@ -51,7 +50,7 @@ struct Runtime {
     roots: rustls::RootCertStore,
     resolver_slots: crate::net::probe::PriorityBudget,
     flows: Arc<FlowTable>,
-    // TUN evidence is never read from the experimental proxy cache.
+    // TUN evidence is never read from the System Proxy cache.
     tun_evidence: dpi::StandaloneEvidence,
     native_tun: bool,
     native_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -190,7 +189,7 @@ impl Runtime {
         let pins = match address {
             Address::Dns(name) => {
                 let name = routing::domain_name(name).map_err(|_| ClientError::Protocol)?;
-                // Reject conclusive Drop or unaccepted Modify before DNS.
+                // Reject conclusive Drop or inapplicable Modify before DNS.
                 match policy.classify_domain(&name) {
                     Decision::Drop => return Err(denied()),
                     Decision::Modify if !allow_modify => return Err(denied()),
@@ -605,8 +604,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let active = runtime.snapshot()?;
     let port = key.destination.port();
-    let allow_modify =
-        matches!(port, 443 | 8443) && Strategy::ALL.into_iter().any(Strategy::accepted_for_tun);
+    let allow_modify = matches!(port, 443 | 8443);
     let target = Arc::new(
         runtime
             .target(
@@ -621,8 +619,6 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let live = || target.live(&runtime);
     match target.decision {
         Decision::Modify => {
-            // The product acceptance registry is still empty. This path
-            // never substitutes experimental availability for acceptance.
             let (tunnel, flow) = tokio::select! {
                 biased;
                 _ = revoked(&live) => return Err(denied()),
@@ -923,11 +919,7 @@ async fn handle(
             return association(runtime.clone(), active.clone(), socket, address, port).await
         }
     };
-    let allow_modify = plain.is_none()
-        && matches!(port, 443 | 8443)
-        && Strategy::ALL
-            .into_iter()
-            .any(Strategy::available_for_standalone);
+    let allow_modify = plain.is_none() && matches!(port, 443 | 8443);
     let target = match runtime
         .target(&active, &address, port, allow_modify, None)
         .await
@@ -1299,20 +1291,13 @@ async fn relay_udp(
         first = queued.recv() => match first { Some(first) => first, None => return Ok(()) },
     };
     let mut observer = dpi::udp::Observer::default();
-    let strategy = super::egress::udp_strategy_standalone(
+    let strategy = super::egress::udp_strategy(
         &address,
         port,
         &observer.outgoing(&first),
         &first,
         active.document().anti_dpi.consent.direct_dpi_stun,
-    )
-    .filter(|s| {
-        if native.is_some() {
-            s.accepted_for_tun()
-        } else {
-            s.available_for_standalone()
-        }
-    });
+    );
     let target = runtime
         .target(
             &active,

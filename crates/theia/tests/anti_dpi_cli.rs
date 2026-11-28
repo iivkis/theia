@@ -76,8 +76,11 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
     assert!(output.contains("Diagnostic preview (no network requests)"));
     assert!(output.contains("discord.com"));
     assert!(output.contains("dns.example.com"));
-    assert!(output.contains("tcp_header: None; runnable targets=1"));
-    assert!(output.contains("Experimental standalone strategies"));
+    assert!(output.contains("tcp_header; runnable targets=1"));
+    assert!(output.contains("tcp_middle; runnable targets=1"));
+    assert!(output.contains("tcp_balanced; runnable targets=1"));
+    assert!(!output.contains("Experimental standalone strategies"));
+    assert!(!output.contains("acceptance"));
     assert!(output.contains("Confirm exact plan with SHA256="));
     let result = Command::new(env!("CARGO_BIN_EXE_theia"))
         .args(args)

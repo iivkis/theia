@@ -12,8 +12,9 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -232,6 +233,7 @@ pub(crate) struct UdpObservation {
     pub(crate) received: bool,
     pub(crate) verified_tls: bool,
     pub(crate) transformed: bool,
+    pub(crate) rtt: Option<Duration>,
     pub(crate) result: Result<Option<u16>, Failure>,
 }
 
@@ -304,6 +306,7 @@ pub(crate) async fn stun(
         received: result.is_ok(),
         verified_tls: false,
         transformed: transformed.load(Ordering::Acquire),
+        rtt: None,
         result,
     }
 }
@@ -327,20 +330,24 @@ pub(crate) async fn quic_https(
     let received = AtomicBool::new(false);
     let verified = AtomicBool::new(false);
     let transformed = AtomicBool::new(false);
+    let rtt = Mutex::new(None);
     let scoped = || live() && network_scope::observe(peer) == Some(scope);
     let operation = async {
         if !scoped() {
             return Err(Failure::Denied);
         }
         let (remote, _admission) = udp_socket(peer, scope).await?;
-        let client = UdpSocket::bind("127.0.0.1:0").await.map_err(udp_io)?;
-        let relay = UdpSocket::bind("127.0.0.1:0").await.map_err(udp_io)?;
-        let relay_address = relay.local_addr().map_err(udp_io)?;
-        client.connect(relay_address).await.map_err(udp_io)?;
+        // Failure of the private probe transport is local setup, not
+        // evidence that the remote endpoint is unavailable.
+        let setup = |_| Failure::Denied;
+        let client = UdpSocket::bind("127.0.0.1:0").await.map_err(setup)?;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.map_err(setup)?;
+        let relay_address = relay.local_addr().map_err(setup)?;
+        client.connect(relay_address).await.map_err(setup)?;
         relay
-            .connect(client.local_addr().map_err(udp_io)?)
+            .connect(client.local_addr().map_err(setup)?)
             .await
-            .map_err(udp_io)?;
+            .map_err(setup)?;
         let app = async {
             let mut config = (*config).clone();
             verified_tls::configure_client(&mut config, b"h3");
@@ -368,6 +375,9 @@ pub(crate) async fn quic_https(
                 return Err(Failure::Denied);
             }
             verified.store(true, Ordering::Release);
+            // Preserve the native recovery RTT sample; probe elapsed time
+            // also includes the application exchange and is not wire RTT.
+            *rtt.lock().map_err(|_| Failure::Denied)? = session.measured_rtt();
             let (transport, _key) = NativeConnection::start(session).map_err(|_| Failure::Tls)?;
             let _guard = transport.driver_guard();
             let mut builder = h3::client::builder();
@@ -481,6 +491,7 @@ pub(crate) async fn quic_https(
         received: received.load(Ordering::Acquire),
         verified_tls: verified.load(Ordering::Acquire),
         transformed: transformed.load(Ordering::Acquire),
+        rtt: rtt.into_inner().unwrap_or_default(),
         result,
     }
 }

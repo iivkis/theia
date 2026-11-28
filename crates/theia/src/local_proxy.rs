@@ -920,11 +920,11 @@ impl ProxyClient {
             }
         };
         format!(
-            "{report}\nСистемный перехват: не активирован (backend не готов)\n{}\n{}\nЛокальный Anti-DPI: {}\nUDP Modify: {}; непринятые стратегии используют VPS\n{}",
+            "{report}\nСистемный перехват: не активирован (backend не готов)\n{}\n{}\nЛокальный Anti-DPI: {}\nUDP Modify: {}; VPS — резерв при допустимом отказе до отправки\n{}",
             crate::routing::flow::summary(self.routing_cache().flows.counts()),
             self.routing_cache().report(),
             if self.routing_cache().dpi.enabled() {
-                "разрешён (экспериментальный TCP/TLS)"
+                "разрешён"
             } else {
                 "выключен; резерв VPS"
             },
