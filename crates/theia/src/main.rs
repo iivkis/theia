@@ -6,8 +6,15 @@ use theia::{
 
 fn main() {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if std::env::args_os().skip(1).eq(["anti-dpi", "tun-owner-service"].into_iter().map(std::ffi::OsString::from)) {
-        if theia::routing::windows_guard::service::dispatch().is_err() { std::process::exit(2); }
+    if std::env::args_os()
+        .skip(1)
+        .eq(["anti-dpi", "tun-owner-service"]
+            .into_iter()
+            .map(std::ffi::OsString::from))
+    {
+        if theia::routing::windows_guard::service::dispatch().is_err() {
+            std::process::exit(2);
+        }
         return;
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();

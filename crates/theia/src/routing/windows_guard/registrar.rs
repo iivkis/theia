@@ -1,24 +1,48 @@
 //! Dynamic WFP carrier registrar for the protected machine service.
-use super::{check, denied, fresh, guid, inspect, same, Allocated, Engine, GuardPlan, Key, Observation, Security};
-use super::permit::{valid_local, with_filter, with_capture_filter, verify, Identity, Tuple, MAX_BLOB};
 use super::journal::{Phase, Record};
 use super::link_control::LinkControl;
-use crate::{net::address::allowed_destination, routing::{
-    wintun::{capture::OwnedCapture, Ring},
-    carrier_socket::{Lease, Registrar}, windows_carrier::{verify_carrier_socket, PhysicalInterface},
-}};
+use super::permit::{
+    valid_local, verify, with_capture_filter, with_filter, Identity, Tuple, MAX_BLOB,
+};
+use super::{
+    check, denied, fresh, guid, inspect, same, Allocated, Engine, GuardPlan, Key, Observation,
+    Security,
+};
+use crate::{
+    net::address::allowed_destination,
+    routing::{
+        carrier_socket::{Lease, Registrar},
+        windows_carrier::{verify_carrier_socket, PhysicalInterface},
+        wintun::{capture::OwnedCapture, Ring},
+    },
+};
 use ring::rand::SystemRandom;
-use std::{collections::{HashMap, HashSet}, io, net::SocketAddr,
-    os::windows::{ffi::OsStrExt, io::{AsRawSocket, FromRawSocket, OwnedSocket}},
-    path::Path, ptr, sync::{Arc, Mutex, MutexGuard}};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::SocketAddr,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawSocket, FromRawSocket, OwnedSocket},
+    },
+    path::Path,
+    ptr,
+    sync::{Arc, Mutex, MutexGuard},
+};
 use tokio::net::{TcpSocket, UdpSocket};
 use windows_sys::Win32::{
     Foundation::FWP_E_FILTER_NOT_FOUND,
     NetworkManagement::WindowsFilteringPlatform::*,
-    Networking::WinSock::{WSADuplicateSocketW, WSASocketW, WSAGetLastError, WSAPROTOCOL_INFOW,
-        FROM_PROTOCOL_INFO, INVALID_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED},
-    Security::{Authorization::{ConvertStringSidToSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
-        CheckTokenMembership, GetSecurityDescriptorLength},
+    Networking::WinSock::{
+        WSADuplicateSocketW, WSAGetLastError, WSASocketW, FROM_PROTOCOL_INFO, INVALID_SOCKET,
+        WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+    },
+    Security::{
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        },
+        CheckTokenMembership, GetSecurityDescriptorLength,
+    },
     System::Threading::GetCurrentProcessId,
 };
 
@@ -29,7 +53,8 @@ const MAX_PERMITS: usize = 256;
 impl Identity {
     fn current(verified_image: &Path) -> io::Result<Self> {
         if crate::windows_control::current_user_sid().map_err(|_| denied())? != "S-1-5-18"
-            || !verified_image.is_absolute() {
+            || !verified_image.is_absolute()
+        {
             return Err(denied());
         }
         let current = std::env::current_exe()?;
@@ -42,7 +67,8 @@ impl Identity {
             return Err(denied());
         }
         let mut member = 0;
-        if unsafe { CheckTokenMembership(ptr::null_mut(), sid.0, &mut member) } == 0 || member == 0 {
+        if unsafe { CheckTokenMembership(ptr::null_mut(), sid.0, &mut member) } == 0 || member == 0
+        {
             return Err(denied());
         }
         Self::for_app_sid(&current, SERVICE_SID)
@@ -50,23 +76,43 @@ impl Identity {
 
     pub(super) fn for_app_sid(image: &Path, service_sid: &str) -> io::Result<Self> {
         // FWP_ACTRL_MATCH_FILTER = 1; match the exact service SID.
-        let sddl: Vec<u16> = format!("D:P(A;;0x1;;;{service_sid})").encode_utf16().chain([0]).collect();
+        let sddl: Vec<u16> = format!("D:P(A;;0x1;;;{service_sid})")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let mut descriptor = Security(ptr::null_mut());
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(), 1, &mut descriptor.0, ptr::null_mut()) } == 0 || descriptor.0.is_null() {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor.0,
+                ptr::null_mut(),
+            )
+        } == 0
+            || descriptor.0.is_null()
+        {
             return Err(denied());
         }
         let len = unsafe { GetSecurityDescriptorLength(descriptor.0) } as usize;
-        if !(1..=MAX_BLOB).contains(&len) { return Err(denied()); }
+        if !(1..=MAX_BLOB).contains(&len) {
+            return Err(denied());
+        }
         let user = unsafe { std::slice::from_raw_parts(descriptor.0.cast::<u8>(), len) }.to_vec();
         let mut wide: Vec<u16> = image.as_os_str().encode_wide().collect();
-        if wide.contains(&0) { return Err(denied()); }
+        if wide.contains(&0) {
+            return Err(denied());
+        }
         wide.push(0);
         let mut app = Allocated::<FWP_BYTE_BLOB>::empty();
         check(unsafe { FwpmGetAppIdFromFileName0(wide.as_ptr(), &mut app.0) })?;
         let raw = app.as_ref()?;
-        if raw.data.is_null() || !(1..=MAX_BLOB).contains(&(raw.size as usize)) { return Err(denied()); }
-        Ok(Self { app: unsafe { std::slice::from_raw_parts(raw.data, raw.size as usize) }.to_vec(), user })
+        if raw.data.is_null() || !(1..=MAX_BLOB).contains(&(raw.size as usize)) {
+            return Err(denied());
+        }
+        Ok(Self {
+            app: unsafe { std::slice::from_raw_parts(raw.data, raw.size as usize) }.to_vec(),
+            user,
+        })
     }
 }
 
@@ -75,32 +121,61 @@ impl Identity {
 fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
     verify_carrier_socket(socket)?;
     let mut info = WSAPROTOCOL_INFOW::default();
-    if unsafe { WSADuplicateSocketW(socket.as_raw_socket() as usize, GetCurrentProcessId(), &mut info) } != 0 {
+    if unsafe {
+        WSADuplicateSocketW(
+            socket.as_raw_socket() as usize,
+            GetCurrentProcessId(),
+            &mut info,
+        )
+    } != 0
+    {
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
-    let raw = unsafe { WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
-        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
-    if raw == INVALID_SOCKET { return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })); }
+    let raw = unsafe {
+        WSASocketW(
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            &info,
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
+    if raw == INVALID_SOCKET {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
     let duplicate = unsafe { OwnedSocket::from_raw_socket(raw as _) };
     verify_carrier_socket(&duplicate)?;
     Ok(duplicate)
 }
 
-struct Entry { tuple: Tuple, keys: [Key; 2], _socket: OwnedSocket }
+struct Entry {
+    tuple: Tuple,
+    keys: [Key; 2],
+    _socket: OwnedSocket,
+}
 // Every use of this WFP session is serialized by the State mutex.
 // A transaction begins and ends on the same thread.
 struct Dynamic(Engine);
 unsafe impl Send for Dynamic {}
-struct CapturePermits { luid: u64, keys: [Key; 8] }
+struct CapturePermits {
+    luid: u64,
+    keys: [Key; 8],
+}
 struct State {
-    engine: Option<Dynamic>, retired: bool, next: u64, live: HashMap<u64, Entry>,
+    engine: Option<Dynamic>,
+    retired: bool,
+    next: u64,
+    live: HashMap<u64, Entry>,
     capture: Option<CapturePermits>,
     link: Option<LinkControl>,
 }
 impl State {
     fn retire(&mut self) -> io::Result<()> {
         self.retired = true;
-        if let Some(engine) = self.engine.as_mut() { engine.0.close()?; }
+        if let Some(engine) = self.engine.as_mut() {
+            engine.0.close()?;
+        }
         self.engine = None;
         self.live.clear();
         self.capture = None;
@@ -118,8 +193,11 @@ impl Drop for State {
     }
 }
 struct Inner {
-    plan: GuardPlan, identity: Identity, physical: PhysicalInterface,
-    control: HashSet<SocketAddr>, state: Mutex<State>,
+    plan: GuardPlan,
+    identity: Identity,
+    physical: PhysicalInterface,
+    control: HashSet<SocketAddr>,
+    state: Mutex<State>,
 }
 impl Inner {
     fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
@@ -134,40 +212,61 @@ impl Inner {
     }
     fn remove(&self, id: u64) -> io::Result<()> {
         let mut state = self.lock()?;
-        if state.retired || !state.live.contains_key(&id) { return Ok(()); }
+        if state.retired || !state.live.contains_key(&id) {
+            return Ok(());
+        }
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let entry = state.live.get(&id).ok_or_else(denied)?;
             let tx = engine.transaction(false)?;
             for (i, key) in entry.keys.iter().copied().enumerate() {
-                with_filter(&self.plan, &self.identity, entry.tuple, key, i == 1, |expected| {
-                    verify(engine, &self.plan, expected)?;
-                    check(unsafe { FwpmFilterDeleteByKey0(engine.0, &expected.filterKey) })
-                })?;
+                with_filter(
+                    &self.plan,
+                    &self.identity,
+                    entry.tuple,
+                    key,
+                    i == 1,
+                    |expected| {
+                        verify(engine, &self.plan, expected)?;
+                        check(unsafe { FwpmFilterDeleteByKey0(engine.0, &expected.filterKey) })
+                    },
+                )?;
             }
             tx.commit()?;
             let tx = engine.transaction(true)?;
             for key in entry.keys {
                 let mut found = Allocated::<FWPM_FILTER0>::empty();
                 let status = unsafe { FwpmFilterGetByKey0(engine.0, &guid(key), &mut found.0) };
-                if status != FWP_E_FILTER_NOT_FOUND as u32 { return Err(denied()); }
+                if status != FWP_E_FILTER_NOT_FOUND as u32 {
+                    return Err(denied());
+                }
             }
             tx.commit()
         })();
-        if let Err(error) = result { state.retire()?; return Err(error); }
+        if let Err(error) = result {
+            state.retire()?;
+            return Err(error);
+        }
         state.live.remove(&id);
         Ok(())
     }
 }
 
-struct Permit { inner: Arc<Inner>, id: u64 }
+struct Permit {
+    inner: Arc<Inner>,
+    id: u64,
+}
 impl Drop for Permit {
-    fn drop(&mut self) { let _ = self.inner.remove(self.id); }
+    fn drop(&mut self) {
+        let _ = self.inner.remove(self.id);
+    }
 }
 
 /// Owner-side WFP socket factory adapter. It is not a service, IPC endpoint
 /// or product readiness claim. TUN and link-control permits are separate.
-pub struct WindowsRegistrar { inner: Arc<Inner> }
+pub struct WindowsRegistrar {
+    inner: Arc<Inner>,
+}
 
 impl WindowsRegistrar {
     pub(super) fn check_service_image(image: &Path) -> io::Result<()> {
@@ -178,25 +277,47 @@ impl WindowsRegistrar {
     /// The caller attests protected installation ancestry, executable and
     /// service configuration. The plan is the current durable pending
     /// journal. The control endpoints are the applied protected DoH pins.
-    pub unsafe fn for_verified_service(plan: GuardPlan, physical: PhysicalInterface,
-        verified_image: &Path, control: &[SocketAddr]) -> io::Result<Self> {
+    pub unsafe fn for_verified_service(
+        plan: GuardPlan,
+        physical: PhysicalInterface,
+        verified_image: &Path,
+        control: &[SocketAddr],
+    ) -> io::Result<Self> {
         plan.validate()?;
         physical.verify()?;
-        if control.is_empty() || control.len() > 8 || control.iter().any(|peer| {
-            peer.port() != 443 || !allowed_destination(peer.ip(), false) || !valid_local(*peer)
-        }) { return Err(denied()); }
+        if control.is_empty()
+            || control.len() > 8
+            || control.iter().any(|peer| {
+                peer.port() != 443 || !allowed_destination(peer.ip(), false) || !valid_local(*peer)
+            })
+        {
+            return Err(denied());
+        }
         let identity = Identity::current(verified_image)?;
         let engine = Engine::open_with_flags(FWPM_SESSION_FLAG_DYNAMIC)?;
         {
             let tx = engine.transaction(true)?;
-            if inspect(&engine, &plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(&engine, &plan)? != Observation::Exact {
+                return Err(denied());
+            }
             tx.commit()?;
         }
-        Ok(Self { inner: Arc::new(Inner {
-            plan, identity, physical, control: control.iter().copied().collect(),
-            state: Mutex::new(State { engine: Some(Dynamic(engine)), retired: false,
-                next: 0, live: HashMap::new(), capture: None, link: None }),
-        }) })
+        Ok(Self {
+            inner: Arc::new(Inner {
+                plan,
+                identity,
+                physical,
+                control: control.iter().copied().collect(),
+                state: Mutex::new(State {
+                    engine: Some(Dynamic(engine)),
+                    retired: false,
+                    next: 0,
+                    live: HashMap::new(),
+                    capture: None,
+                    link: None,
+                }),
+            }),
+        })
     }
     /// Admit only the OS DHCP client on the pinned NIC, to its observed
     /// DHCP server or fixed local discovery destination. No DNS exception.
@@ -204,11 +325,15 @@ impl WindowsRegistrar {
         self.inner.physical.verify()?;
         let link = LinkControl::new(self.inner.physical)?;
         let mut state = self.inner.lock()?;
-        if state.retired || state.link.is_some() { return Err(denied()); }
+        if state.retired || state.link.is_some() {
+            return Err(denied());
+        }
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(false)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
             link.install(engine, &self.inner.plan)?;
             tx.commit()?;
             let tx = engine.transaction(true)?;
@@ -216,7 +341,10 @@ impl WindowsRegistrar {
             tx.commit()?;
             self.inner.physical.verify()
         })();
-        if let Err(error) = result { state.retire()?; return Err(error); }
+        if let Err(error) = result {
+            state.retire()?;
+            return Err(error);
+        }
         state.link = Some(link);
         Ok(())
     }
@@ -224,23 +352,36 @@ impl WindowsRegistrar {
     /// Called only after owned route and DNS readback, on the exact ring
     /// and journaled GUID/LUID/index. All user capture permits are
     /// dynamic and disappear with the same session as carrier permits.
-    pub fn authorize_capture(&self, record: &Record, capture: &OwnedCapture, ring: &Ring) -> io::Result<()> {
-        if record.phase() != Phase::Pending || record.guard() != &self.inner.plan
-            || !same(record.adapter_guid(), *ring.guid()) {
+    pub fn authorize_capture(
+        &self,
+        record: &Record,
+        capture: &OwnedCapture,
+        ring: &Ring,
+    ) -> io::Result<()> {
+        if record.phase() != Phase::Pending
+            || record.guard() != &self.inner.plan
+            || !same(record.adapter_guid(), *ring.guid())
+        {
             return Err(denied());
         }
         capture.verify_ring(ring)?;
         let luid = unsafe { ring.luid().Value };
         let index = ring.interface_index()?;
-        if luid == self.inner.physical.luid() || !record.recorded_capture_matches(luid, index)
-            || record.observed_capture()?.is_none() {
+        if luid == self.inner.physical.luid()
+            || !record.recorded_capture_matches(luid, index)
+            || record.observed_capture()?.is_none()
+        {
             return Err(denied());
         }
         let mut state = self.inner.lock()?;
-        if state.retired || state.capture.is_some() { return Err(denied()); }
+        if state.retired || state.capture.is_some() {
+            return Err(denied());
+        }
         let rng = SystemRandom::new();
         let mut keys = [[0; 16]; 8];
-        for key in &mut keys { *key = fresh(&rng)?; }
+        for key in &mut keys {
+            *key = fresh(&rng)?;
+        }
         if keys.iter().copied().collect::<HashSet<_>>().len() != keys.len() {
             return Err(denied());
         }
@@ -248,7 +389,9 @@ impl WindowsRegistrar {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let security = Security::new()?;
             let tx = engine.transaction(false)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
             for (i, key) in keys.into_iter().enumerate() {
                 with_capture_filter(&self.inner.plan, luid, key, i, |rule| {
                     check(unsafe { FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut()) })?;
@@ -257,85 +400,155 @@ impl WindowsRegistrar {
             }
             tx.commit()?;
             let tx = engine.transaction(true)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
             for (i, key) in keys.into_iter().enumerate() {
-                with_capture_filter(&self.inner.plan, luid, key, i, |rule| verify(engine, &self.inner.plan, rule))?;
+                with_capture_filter(&self.inner.plan, luid, key, i, |rule| {
+                    verify(engine, &self.inner.plan, rule)
+                })?;
             }
             tx.commit()?;
             capture.verify_ring(ring)
         })();
-        if let Err(error) = result { state.retire()?; return Err(error); }
+        if let Err(error) = result {
+            state.retire()?;
+            return Err(error);
+        }
         state.capture = Some(CapturePermits { luid, keys });
         Ok(())
     }
 
-    fn register(&self, socket: &impl AsRawSocket, local: SocketAddr, peer: SocketAddr,
-        protocol: u8) -> io::Result<Lease> {
-        let tuple = Tuple { local, peer, protocol, luid: self.inner.physical.luid() };
+    fn register(
+        &self,
+        socket: &impl AsRawSocket,
+        local: SocketAddr,
+        peer: SocketAddr,
+        protocol: u8,
+    ) -> io::Result<Lease> {
+        let tuple = Tuple {
+            local,
+            peer,
+            protocol,
+            luid: self.inner.physical.luid(),
+        };
         tuple.validate()?;
         self.inner.physical.pin_socket(socket, peer, local)?;
         let retained = retain_socket(socket)?;
         let mut state = self.inner.lock()?;
-        if state.retired || state.live.len() >= MAX_PERMITS
-            || state.live.values().any(|entry| entry.tuple.local == local && entry.tuple.protocol == protocol) {
+        if state.retired
+            || state.live.len() >= MAX_PERMITS
+            || state
+                .live
+                .values()
+                .any(|entry| entry.tuple.local == local && entry.tuple.protocol == protocol)
+        {
             return Err(denied());
         }
         let id = state.next.checked_add(1).ok_or_else(denied)?;
         state.next = id;
         let rng = SystemRandom::new();
         let keys = [fresh(&rng)?, fresh(&rng)?];
-        if keys[0] == keys[1] { return Err(denied()); }
+        if keys[0] == keys[1] {
+            return Err(denied());
+        }
         // Retain the endpoint before committing: uncertainty cannot free
         // the local port while a permit may exist.
-        state.live.insert(id, Entry { tuple, keys, _socket: retained });
+        state.live.insert(
+            id,
+            Entry {
+                tuple,
+                keys,
+                _socket: retained,
+            },
+        );
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let security = Security::new()?;
             let tx = engine.transaction(false)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
             for (i, key) in keys.into_iter().enumerate() {
-                with_filter(&self.inner.plan, &self.inner.identity, tuple, key, i == 1, |rule| {
-                    check(unsafe { FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut()) })?;
-                    verify(engine, &self.inner.plan, rule)
-                })?;
+                with_filter(
+                    &self.inner.plan,
+                    &self.inner.identity,
+                    tuple,
+                    key,
+                    i == 1,
+                    |rule| {
+                        check(unsafe {
+                            FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut())
+                        })?;
+                        verify(engine, &self.inner.plan, rule)
+                    },
+                )?;
             }
             tx.commit()?;
             let tx = engine.transaction(true)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
             for (i, key) in keys.into_iter().enumerate() {
-                with_filter(&self.inner.plan, &self.inner.identity, tuple, key, i == 1,
-                    |rule| verify(engine, &self.inner.plan, rule))?;
+                with_filter(
+                    &self.inner.plan,
+                    &self.inner.identity,
+                    tuple,
+                    key,
+                    i == 1,
+                    |rule| verify(engine, &self.inner.plan, rule),
+                )?;
             }
             tx.commit()?;
             self.inner.physical.verify()
         })();
-        if let Err(error) = result { state.retire()?; return Err(error); }
-        Ok(Lease::retain(Permit { inner: self.inner.clone(), id }))
+        if let Err(error) = result {
+            state.retire()?;
+            return Err(error);
+        }
+        Ok(Lease::retain(Permit {
+            inner: self.inner.clone(),
+            id,
+        }))
     }
     pub fn verify_live(&self) -> io::Result<()> {
         let mut state = self.inner.lock()?;
-        if state.retired { return Err(denied()); }
+        if state.retired {
+            return Err(denied());
+        }
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
             let tx = engine.transaction(true)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact { return Err(denied()); }
-            if let Some(link) = &state.link { link.verify(engine, &self.inner.plan)?; }
+            if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                return Err(denied());
+            }
+            if let Some(link) = &state.link {
+                link.verify(engine, &self.inner.plan)?;
+            }
             if let Some(capture) = &state.capture {
                 for (i, key) in capture.keys.into_iter().enumerate() {
-                    with_capture_filter(&self.inner.plan, capture.luid, key, i,
-                        |rule| verify(engine, &self.inner.plan, rule))?;
+                    with_capture_filter(&self.inner.plan, capture.luid, key, i, |rule| {
+                        verify(engine, &self.inner.plan, rule)
+                    })?;
                 }
             }
             tx.commit()?;
             self.inner.physical.verify()
         })();
-        if let Err(error) = result { state.retire()?; return Err(error); }
+        if let Err(error) = result {
+            state.retire()?;
+            return Err(error);
+        }
         Ok(())
     }
-    pub fn revoke(&self) -> io::Result<()> { self.inner.lock()?.retire() }
+    pub fn revoke(&self) -> io::Result<()> {
+        self.inner.lock()?.retire()
+    }
 }
 impl Drop for WindowsRegistrar {
-    fn drop(&mut self) { let _ = self.revoke(); }
+    fn drop(&mut self) {
+        let _ = self.revoke();
+    }
 }
 impl Registrar for WindowsRegistrar {
     fn tcp(&self, socket: &TcpSocket, peer: SocketAddr) -> io::Result<Lease> {
@@ -345,12 +558,18 @@ impl Registrar for WindowsRegistrar {
         self.register(socket, socket.local_addr()?, peer, 17)
     }
     fn control_tcp(&self, socket: &TcpSocket, peer: SocketAddr) -> io::Result<Lease> {
-        if !self.inner.control.contains(&peer) { return Err(denied()); }
+        if !self.inner.control.contains(&peer) {
+            return Err(denied());
+        }
         self.tcp(socket, peer)
     }
     fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-        if self.inner.lock()?.retired { return Err(denied()); }
+        if self.inner.lock()?.retired {
+            return Err(denied());
+        }
         self.inner.physical.source(peer)
     }
-    fn retire(&self) -> io::Result<()> { self.revoke() }
+    fn retire(&self) -> io::Result<()> {
+        self.revoke()
+    }
 }

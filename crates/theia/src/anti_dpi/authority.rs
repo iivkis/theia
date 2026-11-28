@@ -53,7 +53,10 @@ fn floor_path(path: &Path) -> Result<PathBuf, ConfigError> {
     Ok(path.with_file_name(format!(".anti-dpi-floor-{hex}.toml")))
 }
 
-fn policy_floor_path(path: &Path, mode: crate::config::IngressMode) -> Result<PathBuf, ConfigError> {
+fn policy_floor_path(
+    path: &Path,
+    mode: crate::config::IngressMode,
+) -> Result<PathBuf, ConfigError> {
     let mut floor = floor_path(path)?;
     if mode == crate::config::IngressMode::Tun {
         floor.set_extension("tun.toml");
@@ -190,7 +193,11 @@ impl Candidate {
         match config.ingress_mode {
             crate::config::IngressMode::SystemProxy => {
                 let _ = writeln!(text, "\nWindows System Proxy: Pass/Modify/Drop.");
-                let _ = writeln!(text, "HTTP: {}; SOCKS5: {}", config.proxy.http_listen, config.proxy.socks5_listen);
+                let _ = writeln!(
+                    text,
+                    "HTTP: {}; SOCKS5: {}",
+                    config.proxy.http_listen, config.proxy.socks5_listen
+                );
             }
             crate::config::IngressMode::Tun => {
                 let _ = writeln!(text, "\nWindows TUN: machine-wide IPv4/IPv6 TCP/UDP capture. Requires the protected Windows owner service, signed Wintun and explicit host-scope consent. During recovery the network may remain blocked.");

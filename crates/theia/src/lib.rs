@@ -144,7 +144,9 @@ pub enum Command {
         enroll: bool,
     },
     AntiDpiTunService,
-    AntiDpiTunDisconnect { confirm: Option<[u8; 32]> },
+    AntiDpiTunDisconnect {
+        confirm: Option<[u8; 32]>,
+    },
     AntiDpiTunRecover {
         confirm: Option<[u8; 32]>,
     },

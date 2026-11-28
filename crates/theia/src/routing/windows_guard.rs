@@ -4,13 +4,13 @@
 //! No product activation here: the machine owner must establish the
 //! control-plane, live permits and capture before opening admission.
 
-mod link_control;
 pub mod journal;
+mod link_control;
 pub mod owner;
-pub mod service;
-pub mod recovery;
 mod permit;
+pub mod recovery;
 pub mod registrar;
+pub mod service;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,18 @@ use std::{ffi::c_void, io, ptr};
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{LocalFree, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, GENERIC_ALL, HANDLE},
+        Foundation::{
+            LocalFree, FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, GENERIC_ALL, HANDLE,
+        },
         NetworkManagement::WindowsFilteringPlatform::*,
         Security::{
-            Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
             GetAce, GetSecurityDescriptorControl, IsValidAcl, IsWellKnownSid,
-            WinBuiltinAdministratorsSid, WinLocalSystemSid, WinAuthenticatedUserSid, ACCESS_ALLOWED_ACE, ACL,
-            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
         },
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
@@ -85,7 +89,11 @@ impl GuardPlan {
         for key in &mut filters {
             *key = fresh(&rng)?;
         }
-        let plan = Self { sublayer: fresh(&rng)?, marker: fresh(&rng)?, filters };
+        let plan = Self {
+            sublayer: fresh(&rng)?,
+            marker: fresh(&rng)?,
+            filters,
+        };
         plan.validate()?;
         Ok(plan)
     }
@@ -143,9 +151,17 @@ fn rule(plan: &GuardPlan, index: usize) -> Rule {
     let boot = (8..16).contains(&index);
     Rule {
         layer,
-        sublayer: if boot { FWPM_SUBLAYER_UNIVERSAL } else { plan.sublayer_key() },
+        sublayer: if boot {
+            FWPM_SUBLAYER_UNIVERSAL
+        } else {
+            plan.sublayer_key()
+        },
         key: guid(plan.filters[index]),
-        flags: if boot { FWPM_FILTER_FLAG_BOOTTIME } else { FWPM_FILTER_FLAG_PERSISTENT },
+        flags: if boot {
+            FWPM_FILTER_FLAG_BOOTTIME
+        } else {
+            FWPM_FILTER_FLAG_PERSISTENT
+        },
         protocol: if slot % 2 == 0 { 6 } else { 17 },
         loopback,
     }
@@ -153,27 +169,46 @@ fn rule(plan: &GuardPlan, index: usize) -> Rule {
 
 impl Rule {
     fn weight(self) -> u64 {
-        if self.loopback { LOOPBACK_WEIGHT } else { BLOCK_WEIGHT }
+        if self.loopback {
+            LOOPBACK_WEIGHT
+        } else {
+            BLOCK_WEIGHT
+        }
     }
     fn action(self) -> FWP_ACTION_TYPE {
-        if self.loopback { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK }
+        if self.loopback {
+            FWP_ACTION_PERMIT
+        } else {
+            FWP_ACTION_BLOCK
+        }
     }
     fn count(self) -> usize {
-        if self.loopback { 2 } else { 1 }
+        if self.loopback {
+            2
+        } else {
+            1
+        }
     }
     fn conditions(self) -> [FWPM_FILTER_CONDITION0; 2] {
         [
             FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_IP_PROTOCOL, matchType: FWP_MATCH_EQUAL,
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_UINT8, Anonymous: FWP_CONDITION_VALUE0_0 { uint8: self.protocol },
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint8: self.protocol,
+                    },
                 },
             },
             FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_FLAGS, matchType: FWP_MATCH_FLAGS_ALL_SET,
+                fieldKey: FWPM_CONDITION_FLAGS,
+                matchType: FWP_MATCH_FLAGS_ALL_SET,
                 conditionValue: FWP_CONDITION_VALUE0 {
                     r#type: FWP_UINT32,
-                    Anonymous: FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK },
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
+                    },
                 },
             },
         ]
@@ -186,10 +221,20 @@ impl Engine {
         Self::open_with_flags(0)
     }
     fn open_with_flags(flags: u32) -> io::Result<Self> {
-        let session = FWPM_SESSION0 { flags, txnWaitTimeoutInMSec: 3000, ..Default::default() };
+        let session = FWPM_SESSION0 {
+            flags,
+            txnWaitTimeoutInMSec: 3000,
+            ..Default::default()
+        };
         let mut handle = ptr::null_mut();
         check(unsafe {
-            FwpmEngineOpen0(ptr::null(), RPC_C_AUTHN_WINNT, ptr::null(), &session, &mut handle)
+            FwpmEngineOpen0(
+                ptr::null(),
+                RPC_C_AUTHN_WINNT,
+                ptr::null(),
+                &session,
+                &mut handle,
+            )
         })?;
         if handle.is_null() {
             return Err(denied());
@@ -206,8 +251,13 @@ impl Engine {
     }
 
     fn transaction(&self, readonly: bool) -> io::Result<Transaction<'_>> {
-        check(unsafe { FwpmTransactionBegin0(self.0, if readonly { FWPM_TXN_READ_ONLY } else { 0 }) })?;
-        Ok(Transaction { engine: self, active: true })
+        check(unsafe {
+            FwpmTransactionBegin0(self.0, if readonly { FWPM_TXN_READ_ONLY } else { 0 })
+        })?;
+        Ok(Transaction {
+            engine: self,
+            active: true,
+        })
     }
 }
 impl Drop for Engine {
@@ -230,7 +280,9 @@ impl Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.active {
-            unsafe { FwpmTransactionAbort0(self.engine.0); }
+            unsafe {
+                FwpmTransactionAbort0(self.engine.0);
+            }
         }
     }
 }
@@ -248,7 +300,9 @@ impl<T> Drop for Allocated<T> {
     fn drop(&mut self) {
         if !self.0.is_null() {
             let mut raw = self.0.cast::<c_void>();
-            unsafe { FwpmFreeMemory0(&mut raw); }
+            unsafe {
+                FwpmFreeMemory0(&mut raw);
+            }
         }
     }
 }
@@ -261,9 +315,15 @@ impl Security {
     fn from_sddl(sddl: &str) -> io::Result<Self> {
         let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut sd = ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut()
-        ) } == 0 {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         if sd.is_null() {
@@ -274,7 +334,11 @@ impl Security {
 }
 impl Drop for Security {
     fn drop(&mut self) {
-        if !self.0.is_null() { unsafe { LocalFree(self.0); } }
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
     }
 }
 
@@ -286,11 +350,27 @@ fn exact_security(engine: &Engine, key: &GUID, sublayer: bool) -> io::Result<boo
     let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     check(unsafe {
         if sublayer {
-            FwpmSubLayerGetSecurityInfoByKey0(engine.0, key, info, &mut owner, &mut group,
-                &mut dacl, ptr::null_mut(), &mut descriptor.0)
+            FwpmSubLayerGetSecurityInfoByKey0(
+                engine.0,
+                key,
+                info,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor.0,
+            )
         } else {
-            FwpmFilterGetSecurityInfoByKey0(engine.0, key, info, &mut owner, &mut group,
-                &mut dacl, ptr::null_mut(), &mut descriptor.0)
+            FwpmFilterGetSecurityInfoByKey0(
+                engine.0,
+                key,
+                info,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor.0,
+            )
         }
     })?;
     Ok(exact_admin_acl(descriptor.0, owner, group, dacl, FWPM_ALL))
@@ -299,14 +379,23 @@ fn exact_security(engine: &Engine, key: &GUID, sublayer: bool) -> io::Result<boo
 // Also used by the protected registry/mutex owner; the allocator remains
 // the responsibility of the caller of the native security query.
 fn exact_admin_acl(
-    descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
-    dacl: *mut ACL, expected_access: u32,
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    group: PSID,
+    dacl: *mut ACL,
+    expected_access: u32,
 ) -> bool {
     exact_machine_acl(descriptor, owner, group, dacl, expected_access, None)
 }
 
-fn exact_machine_acl(descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
-    dacl: *mut ACL, expected_access: u32, public_read: Option<u32>) -> bool {
+fn exact_machine_acl(
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    group: PSID,
+    dacl: *mut ACL,
+    expected_access: u32,
+    public_read: Option<u32>,
+) -> bool {
     if descriptor.is_null() || owner.is_null() || group.is_null() || dacl.is_null() {
         return false;
     }
@@ -315,7 +404,8 @@ fn exact_machine_acl(descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
     unsafe {
         if IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0
             || IsWellKnownSid(group, WinBuiltinAdministratorsSid) == 0
-            || IsValidAcl(dacl) == 0 || (*dacl).AceCount != 2 + u16::from(public_read.is_some())
+            || IsValidAcl(dacl) == 0
+            || (*dacl).AceCount != 2 + u16::from(public_read.is_some())
         {
             return false;
         }
@@ -338,7 +428,9 @@ fn exact_machine_acl(descriptor: PSECURITY_DESCRIPTOR, owner: PSID, group: PSID,
             }
             let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
             if IsWellKnownSid(sid, WinAuthenticatedUserSid) != 0
-                && public_read == Some(ace.Mask) && !readers {
+                && public_read == Some(ace.Mask)
+                && !readers
+            {
                 readers = true;
                 continue;
             }
@@ -361,11 +453,15 @@ fn name() -> Vec<u16> {
     NAME.encode_utf16().chain([0]).collect()
 }
 fn marker(plan: &GuardPlan) -> FWP_BYTE_BLOB {
-    FWP_BYTE_BLOB { size: 16, data: plan.marker.as_ptr().cast_mut() }
+    FWP_BYTE_BLOB {
+        size: 16,
+        data: plan.marker.as_ptr().cast_mut(),
+    }
 }
 
 fn exact_marker(blob: FWP_BYTE_BLOB, plan: &GuardPlan) -> bool {
-    blob.size == 16 && !blob.data.is_null()
+    blob.size == 16
+        && !blob.data.is_null()
         && unsafe { std::slice::from_raw_parts(blob.data, 16) } == plan.marker
 }
 fn exact_name(data: FWPM_DISPLAY_DATA0) -> bool {
@@ -381,20 +477,29 @@ fn exact_name(data: FWPM_DISPLAY_DATA0) -> bool {
 }
 
 fn exact_sub(s: &FWPM_SUBLAYER0, plan: &GuardPlan) -> bool {
-    same(s.subLayerKey, plan.sublayer_key()) && exact_name(s.displayData)
+    same(s.subLayerKey, plan.sublayer_key())
+        && exact_name(s.displayData)
         && s.flags == FWPM_SUBLAYER_FLAG_PERSISTENT
-        && s.providerKey.is_null() && exact_marker(s.providerData, plan)
+        && s.providerKey.is_null()
+        && exact_marker(s.providerData, plan)
         && s.weight == SUB_WEIGHT
 }
 fn exact_filter(f: &FWPM_FILTER0, r: Rule, plan: &GuardPlan) -> bool {
-    let flags_ok = f.flags == r.flags || (r.flags == FWPM_FILTER_FLAG_BOOTTIME
-        && f.flags == (r.flags | FWPM_FILTER_FLAG_DISABLED));
-    if !same(f.filterKey, r.key) || !same(f.layerKey, r.layer)
-        || !same(f.subLayerKey, r.sublayer) || !flags_ok
-        || !f.providerKey.is_null() || !exact_marker(f.providerData, plan)
-        || !exact_name(f.displayData) || f.action.r#type != r.action()
-        || unsafe { f.Anonymous.rawContext } != 0 || !f.reserved.is_null()
-        || f.weight.r#type != FWP_UINT64 || f.numFilterConditions != r.count() as u32
+    let flags_ok = f.flags == r.flags
+        || (r.flags == FWPM_FILTER_FLAG_BOOTTIME
+            && f.flags == (r.flags | FWPM_FILTER_FLAG_DISABLED));
+    if !same(f.filterKey, r.key)
+        || !same(f.layerKey, r.layer)
+        || !same(f.subLayerKey, r.sublayer)
+        || !flags_ok
+        || !f.providerKey.is_null()
+        || !exact_marker(f.providerData, plan)
+        || !exact_name(f.displayData)
+        || f.action.r#type != r.action()
+        || unsafe { f.Anonymous.rawContext } != 0
+        || !f.reserved.is_null()
+        || f.weight.r#type != FWP_UINT64
+        || f.numFilterConditions != r.count() as u32
         || f.filterCondition.is_null()
     {
         return false;
@@ -408,13 +513,20 @@ fn exact_filter(f: &FWPM_FILTER0, r: Rule, plan: &GuardPlan) -> bool {
         let mut protocol = false;
         let mut loopback = false;
         for c in conditions {
-            if !protocol && same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL)
-                && c.matchType == FWP_MATCH_EQUAL && c.conditionValue.r#type == FWP_UINT8
-                && c.conditionValue.Anonymous.uint8 == r.protocol {
+            if !protocol
+                && same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL)
+                && c.matchType == FWP_MATCH_EQUAL
+                && c.conditionValue.r#type == FWP_UINT8
+                && c.conditionValue.Anonymous.uint8 == r.protocol
+            {
                 protocol = true;
-            } else if r.loopback && !loopback && same(c.fieldKey, FWPM_CONDITION_FLAGS)
-                && c.matchType == FWP_MATCH_FLAGS_ALL_SET && c.conditionValue.r#type == FWP_UINT32
-                && c.conditionValue.Anonymous.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK {
+            } else if r.loopback
+                && !loopback
+                && same(c.fieldKey, FWPM_CONDITION_FLAGS)
+                && c.matchType == FWP_MATCH_FLAGS_ALL_SET
+                && c.conditionValue.r#type == FWP_UINT32
+                && c.conditionValue.Anonymous.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK
+            {
                 loopback = true;
             } else {
                 return false;
@@ -432,7 +544,8 @@ fn inspect(engine: &Engine, plan: &GuardPlan) -> io::Result<Observation> {
     let mut exact = false;
     if present {
         check(status)?;
-        exact = exact_sub(sub.as_ref()?, plan) && exact_security(engine, &plan.sublayer_key(), true)?;
+        exact =
+            exact_sub(sub.as_ref()?, plan) && exact_security(engine, &plan.sublayer_key(), true)?;
     }
     for i in 0..COUNT {
         let r = rule(plan, i);
@@ -444,19 +557,33 @@ fn inspect(engine: &Engine, plan: &GuardPlan) -> io::Result<Observation> {
         }
         check(status)?;
         any = true;
-        let matches = exact_filter(filter.as_ref()?, r, plan) && exact_security(engine, &r.key, false)?;
+        let matches =
+            exact_filter(filter.as_ref()?, r, plan) && exact_security(engine, &r.key, false)?;
         exact &= matches;
     }
-    Ok(if !any { Observation::Absent } else if exact { Observation::Exact } else { Observation::Conflict })
+    Ok(if !any {
+        Observation::Absent
+    } else if exact {
+        Observation::Exact
+    } else {
+        Observation::Conflict
+    })
 }
 
 fn add(engine: &Engine, plan: &GuardPlan) -> io::Result<()> {
     let security = Security::new()?;
     let mut name = name();
-    let display = FWPM_DISPLAY_DATA0 { name: name.as_mut_ptr(), description: ptr::null_mut() };
+    let display = FWPM_DISPLAY_DATA0 {
+        name: name.as_mut_ptr(),
+        description: ptr::null_mut(),
+    };
     let sub = FWPM_SUBLAYER0 {
-        subLayerKey: plan.sublayer_key(), displayData: display, flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
-        providerData: marker(plan), weight: SUB_WEIGHT, ..Default::default()
+        subLayerKey: plan.sublayer_key(),
+        displayData: display,
+        flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+        providerData: marker(plan),
+        weight: SUB_WEIGHT,
+        ..Default::default()
     };
     check(unsafe { FwpmSubLayerAdd0(engine.0, &sub, security.0) })?;
     for i in 0..COUNT {
@@ -464,11 +591,24 @@ fn add(engine: &Engine, plan: &GuardPlan) -> io::Result<()> {
         let mut conditions = r.conditions();
         let mut weight = r.weight();
         let f = FWPM_FILTER0 {
-            filterKey: r.key, displayData: display, flags: r.flags, providerData: marker(plan),
-            layerKey: r.layer, subLayerKey: r.sublayer,
-            weight: FWP_VALUE0 { r#type: FWP_UINT64, Anonymous: FWP_VALUE0_0 { uint64: &mut weight } },
-            numFilterConditions: r.count() as u32, filterCondition: conditions.as_mut_ptr(),
-            action: FWPM_ACTION0 { r#type: r.action(), ..Default::default() },
+            filterKey: r.key,
+            displayData: display,
+            flags: r.flags,
+            providerData: marker(plan),
+            layerKey: r.layer,
+            subLayerKey: r.sublayer,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut weight,
+                },
+            },
+            numFilterConditions: r.count() as u32,
+            filterCondition: conditions.as_mut_ptr(),
+            action: FWPM_ACTION0 {
+                r#type: r.action(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         check(unsafe { FwpmFilterAdd0(engine.0, &f, security.0, ptr::null_mut()) })?;
@@ -557,10 +697,31 @@ mod tests {
         for i in 0..COUNT {
             let r = rule(&plan, i);
             assert_eq!(r.protocol, if i % 2 == 0 { 6 } else { 17 });
-            assert_eq!(r.flags, if (8..16).contains(&i) { FWPM_FILTER_FLAG_BOOTTIME } else { FWPM_FILTER_FLAG_PERSISTENT });
-            assert!(same(r.sublayer, if (8..16).contains(&i) { FWPM_SUBLAYER_UNIVERSAL } else { plan.sublayer_key() }));
+            assert_eq!(
+                r.flags,
+                if (8..16).contains(&i) {
+                    FWPM_FILTER_FLAG_BOOTTIME
+                } else {
+                    FWPM_FILTER_FLAG_PERSISTENT
+                }
+            );
+            assert!(same(
+                r.sublayer,
+                if (8..16).contains(&i) {
+                    FWPM_SUBLAYER_UNIVERSAL
+                } else {
+                    plan.sublayer_key()
+                }
+            ));
             assert_eq!(r.loopback, i >= 16);
-            assert_eq!(r.action(), if i >= 16 { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK });
+            assert_eq!(
+                r.action(),
+                if i >= 16 {
+                    FWP_ACTION_PERMIT
+                } else {
+                    FWP_ACTION_BLOCK
+                }
+            );
             assert_eq!(r.count(), if i >= 16 { 2 } else { 1 });
             for j in 0..i {
                 assert!(!same(r.key, rule(&plan, j).key));
@@ -578,7 +739,10 @@ mod tests {
             let conditions = rule.conditions();
             assert!(same(conditions[1].fieldKey, FWPM_CONDITION_FLAGS));
             assert_eq!(conditions[1].matchType, FWP_MATCH_FLAGS_ALL_SET);
-            assert_eq!(unsafe { conditions[1].conditionValue.Anonymous.uint32 }, FWP_CONDITION_FLAG_IS_LOOPBACK);
+            assert_eq!(
+                unsafe { conditions[1].conditionValue.Anonymous.uint32 },
+                FWP_CONDITION_FLAG_IS_LOOPBACK
+            );
         }
     }
 

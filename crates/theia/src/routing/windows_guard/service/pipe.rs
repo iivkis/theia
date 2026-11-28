@@ -3,13 +3,27 @@
 use super::{denied, digest, hex, installation::ServiceHandle};
 use crate::anti_dpi::session::{Binding, Control, Phase};
 use sha2::{Digest, Sha256};
-use std::{io, os::windows::io::AsRawHandle, ptr, sync::{Arc, mpsc}, time::Duration};
-use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions}, time::timeout};
+use std::{
+    io,
+    os::windows::io::AsRawHandle,
+    ptr,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    time::timeout,
+};
 use windows_sys::Win32::{
     Foundation::LocalFree,
-    Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
-    System::{Pipes::GetNamedPipeServerProcessId, Services::{SERVICE_RUNNING, SERVICE_STOPPED}},
+    Security::{
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
+    },
+    System::{
+        Pipes::GetNamedPipeServerProcessId,
+        Services::{SERVICE_RUNNING, SERVICE_STOPPED},
+    },
 };
 
 const NAME: &str = r"\\.\pipe\theia-f20-machine-v1";
@@ -25,28 +39,67 @@ pub(super) fn confirm(binding: Binding) -> [u8; 32] {
     h.finalize().into()
 }
 fn parse_binding(instance: &str, revision: &str, policy: &str) -> Option<Binding> {
-    if revision.starts_with('0') || revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    Some(Binding { instance: digest(instance)?, revision: revision.parse().ok()?, digest: digest(policy)? })
+    if revision.starts_with('0')
+        || revision.is_empty()
+        || !revision.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(Binding {
+        instance: digest(instance)?,
+        revision: revision.parse().ok()?,
+        digest: digest(policy)?,
+    })
 }
 fn create_named(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    let sddl: Vec<u16> = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)".encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let mut sd = ptr::null_mut();
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) } == 0
-        || sd.is_null() { return Err(denied()); }
-    let mut attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(denied());
+    }
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
     let mut options = ServerOptions::new();
-    options.first_pipe_instance(first).max_instances(2).reject_remote_clients(true);
-    let result = unsafe { options.create_with_security_attributes_raw(name, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast()) };
-    unsafe { LocalFree(sd); }
+    options
+        .first_pipe_instance(first)
+        .max_instances(2)
+        .reject_remote_clients(true);
+    let result = unsafe {
+        options.create_with_security_attributes_raw(
+            name,
+            (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
+        )
+    };
+    unsafe {
+        LocalFree(sd);
+    }
     result
 }
 async fn read_line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
     let mut bytes = Vec::new();
     while bytes.len() < LIMIT {
         let b = stream.read_u8().await?;
-        if b == b'\n' { return String::from_utf8(bytes).map_err(|_| denied()); }
-        if !(0x20..=0x7e).contains(&b) { return Err(denied()); }
+        if b == b'\n' {
+            return String::from_utf8(bytes).map_err(|_| denied());
+        }
+        if !(0x20..=0x7e).contains(&b) {
+            return Err(denied());
+        }
         bytes.push(b);
     }
     Err(denied())
@@ -57,10 +110,16 @@ async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> io::R
     stream.flush().await
 }
 
-pub(super) struct Server { current: NamedPipeServer, control: Arc<Control> }
+pub(super) struct Server {
+    current: NamedPipeServer,
+    control: Arc<Control>,
+}
 impl Server {
     pub(super) fn bind(control: Arc<Control>) -> io::Result<Self> {
-        Ok(Self { current: create_named(NAME, true)?, control })
+        Ok(Self {
+            current: create_named(NAME, true)?,
+            control,
+        })
     }
     pub(super) async fn serve(mut self) -> io::Result<()> {
         loop {
@@ -71,32 +130,58 @@ impl Server {
         }
     }
 }
-async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, control: &Control) -> io::Result<()> {
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    control: &Control,
+) -> io::Result<()> {
     let line = read_line(&mut stream).await?;
     let fields = line.split(' ').collect::<Vec<_>>();
     match fields.as_slice() {
         ["status"] => {
             let state = control.status();
             let phase = match state.phase {
-                Phase::Starting => "starting", Phase::Connected => "connected",
-                Phase::Stopping => "stopping", Phase::Stopped => "stopped", Phase::Failed => "failed",
+                Phase::Starting => "starting",
+                Phase::Connected => "connected",
+                Phase::Stopping => "stopping",
+                Phase::Stopped => "stopped",
+                Phase::Failed => "failed",
             };
-            write_line(&mut stream, &format!("theia-f20-machine-v1 status {} {} {} {} {}",
-                hex(state.binding.instance), state.binding.revision, hex(state.binding.digest),
-                phase, u8::from(state.admitting))).await
+            write_line(
+                &mut stream,
+                &format!(
+                    "theia-f20-machine-v1 status {} {} {} {} {}",
+                    hex(state.binding.instance),
+                    state.binding.revision,
+                    hex(state.binding.digest),
+                    phase,
+                    u8::from(state.admitting)
+                ),
+            )
+            .await
         }
         ["release", instance, revision, policy, pin] => {
             let binding = parse_binding(instance, revision, policy).ok_or_else(denied)?;
-            if digest(pin) != Some(confirm(binding)) || !control.matches(binding) { return Err(denied()); }
+            if digest(pin) != Some(confirm(binding)) || !control.matches(binding) {
+                return Err(denied());
+            }
             let (reply, ack) = control.disconnect_bound(binding).map_err(|_| denied())?;
             loop {
                 match reply.try_recv() {
                     Ok(Ok(())) => break,
                     Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => return Err(denied()),
-                    Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
                 }
             }
-            write_line(&mut stream, &format!("theia-f20-machine-v1 release-accepted {}", hex(binding.instance))).await?;
+            write_line(
+                &mut stream,
+                &format!(
+                    "theia-f20-machine-v1 release-accepted {}",
+                    hex(binding.instance)
+                ),
+            )
+            .await?;
             let _ = ack.send(());
             Ok(())
         }
@@ -106,37 +191,68 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, control: &Cont
 
 pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<String> {
     let before = service.status()?;
-    if before.dwCurrentState != SERVICE_RUNNING || before.dwProcessId == 0 { return Err(denied()); }
+    if before.dwCurrentState != SERVICE_RUNNING || before.dwProcessId == 0 {
+        return Err(denied());
+    }
     let mut client = ClientOptions::new().open(NAME)?;
     let mut server_pid = 0;
     if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut server_pid) } == 0
-        || server_pid != before.dwProcessId {
+        || server_pid != before.dwProcessId
+    {
         return Err(denied());
     }
     let after = service.status()?;
-    if after.dwProcessId != server_pid || after.dwCurrentState != SERVICE_RUNNING { return Err(denied()); }
+    if after.dwProcessId != server_pid || after.dwCurrentState != SERVICE_RUNNING {
+        return Err(denied());
+    }
     timeout(TIMEOUT, async {
         write_line(&mut client, request).await?;
         read_line(&mut client).await
-    }).await.map_err(|_| io::ErrorKind::TimedOut)?
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }
 pub(super) fn connected_binding(response: &str) -> Option<Binding> {
     let fields = response.split(' ').collect::<Vec<_>>();
-    let ["theia-f20-machine-v1", "status", instance, revision, policy, "connected", "1"] = fields.as_slice()
-        else { return None; };
+    let ["theia-f20-machine-v1", "status", instance, revision, policy, "connected", "1"] =
+        fields.as_slice()
+    else {
+        return None;
+    };
     parse_binding(instance, revision, policy)
 }
-pub(super) async fn disconnect(service: &ServiceHandle, expected: Option<[u8; 32]>) -> io::Result<String> {
+pub(super) async fn disconnect(
+    service: &ServiceHandle,
+    expected: Option<[u8; 32]>,
+) -> io::Result<String> {
     let status = query(service, "status").await?;
     let binding = connected_binding(&status).ok_or_else(denied)?;
     let confirmation = confirm(binding);
     let Some(expected) = expected else {
         return Ok(format!("TUN scope release will restore owned network settings and remove Guard. Subsequent OS traffic is not protected.\nConfirm with: theia anti-dpi tun-disconnect --confirm {}", hex(confirmation)));
     };
-    if expected != confirmation { return Err(denied()); }
-    let response = query(service, &format!("release {} {} {} {}", hex(binding.instance),
-        binding.revision, hex(binding.digest), hex(confirmation))).await?;
-    if response != format!("theia-f20-machine-v1 release-accepted {}", hex(binding.instance)) { return Err(denied()); }
+    if expected != confirmation {
+        return Err(denied());
+    }
+    let response = query(
+        service,
+        &format!(
+            "release {} {} {} {}",
+            hex(binding.instance),
+            binding.revision,
+            hex(binding.digest),
+            hex(confirmation)
+        ),
+    )
+    .await?;
+    if response
+        != format!(
+            "theia-f20-machine-v1 release-accepted {}",
+            hex(binding.instance)
+        )
+    {
+        return Err(denied());
+    }
     // A reply only acknowledges admission closure. Confirm actual service
     // completion and absence of durable intent before claiming release.
     for _ in 0..150 {
@@ -144,7 +260,9 @@ pub(super) async fn disconnect(service: &ServiceHandle, expected: Option<[u8; 32
         if state.dwCurrentState == SERVICE_STOPPED {
             return if state.dwWin32ExitCode == 0 && !crate::windows_mode::recovery_pending()? {
                 Ok("TUN stopped; exact owned capture restored and Guard released.".into())
-            } else { Err(denied()) };
+            } else {
+                Err(denied())
+            };
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -161,11 +279,18 @@ mod tests {
     async fn exchange(control: &Control, line: &str) -> (io::Result<()>, io::Result<String>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(r"\\.\pipe\theia-f20-ipc-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            r"\\.\pipe\theia-f20-ipc-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let server = create_named(&name, true).unwrap();
         let mut client = ClientOptions::new().open(&name).unwrap();
         let mut pid = 0;
-        assert_ne!(unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) }, 0);
+        assert_ne!(
+            unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) },
+            0
+        );
         assert_eq!(pid, std::process::id());
         let server = async {
             server.connect().await?;
@@ -175,7 +300,9 @@ mod tests {
             write_line(&mut client, line).await?;
             read_line(&mut client).await
         };
-        timeout(TIMEOUT, async { tokio::join!(server, client) }).await.unwrap()
+        timeout(TIMEOUT, async { tokio::join!(server, client) })
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -188,9 +315,24 @@ mod tests {
         server.unwrap();
         assert_eq!(connected_binding(&response.unwrap()), Some(binding));
         for wrong in [
-            format!("release {} 8 {} {}", hex(binding.instance), hex(binding.digest), hex(confirm(binding))),
-            format!("release {} 7 {} {}", hex(binding.instance), hex(binding.digest), hex([3;32])),
-            format!("release {} 7 {} {} extra", hex(binding.instance), hex(binding.digest), hex(confirm(binding))),
+            format!(
+                "release {} 8 {} {}",
+                hex(binding.instance),
+                hex(binding.digest),
+                hex(confirm(binding))
+            ),
+            format!(
+                "release {} 7 {} {}",
+                hex(binding.instance),
+                hex(binding.digest),
+                hex([3; 32])
+            ),
+            format!(
+                "release {} 7 {} {} extra",
+                hex(binding.instance),
+                hex(binding.digest),
+                hex(confirm(binding))
+            ),
             "dial 1.1.1.1:443".to_owned(),
         ] {
             let (server, client) = exchange(&control, &wrong).await;
@@ -199,7 +341,12 @@ mod tests {
             assert!(commands.try_recv().is_err());
             assert!(control.ready());
         }
-        let line = format!("release {} 7 {} {}", hex(binding.instance), hex(binding.digest), hex(confirm(binding)));
+        let line = format!(
+            "release {} 7 {} {}",
+            hex(binding.instance),
+            hex(binding.digest),
+            hex(confirm(binding))
+        );
         let accept = async {
             match commands.recv().await.unwrap() {
                 Command::Disconnect { prior, reply, ack } => {
@@ -213,7 +360,13 @@ mod tests {
         };
         let ((server, reply), ()) = tokio::join!(exchange(&control, &line), accept);
         server.unwrap();
-        assert_eq!(reply.unwrap(), format!("theia-f20-machine-v1 release-accepted {}", hex(binding.instance)));
+        assert_eq!(
+            reply.unwrap(),
+            format!(
+                "theia-f20-machine-v1 release-accepted {}",
+                hex(binding.instance)
+            )
+        );
         assert!(!control.ready());
         let (server, _) = exchange(&control, &line).await;
         assert!(server.is_err());
@@ -221,10 +374,26 @@ mod tests {
 
     #[test]
     fn release_is_bound_to_exact_instance_revision_and_policy() {
-        let b = Binding { instance: [1;32], revision: 1, digest: [2;32] };
+        let b = Binding {
+            instance: [1; 32],
+            revision: 1,
+            digest: [2; 32],
+        };
         assert_ne!(confirm(b), confirm(Binding { revision: 2, ..b }));
-        assert_ne!(confirm(b), confirm(Binding { instance: [3;32], ..b }));
-        assert_ne!(confirm(b), confirm(Binding { digest: [3;32], ..b }));
+        assert_ne!(
+            confirm(b),
+            confirm(Binding {
+                instance: [3; 32],
+                ..b
+            })
+        );
+        assert_ne!(
+            confirm(b),
+            confirm(Binding {
+                digest: [3; 32],
+                ..b
+            })
+        );
         assert!(parse_binding(&hex(b.instance), "01", &hex(b.digest)).is_none());
     }
 }

@@ -4,11 +4,26 @@
 mod installation;
 mod pipe;
 use super::{denied, owner::MachineOwner};
-use crate::{anti_dpi::{authority::Candidate, session::Control}, config::IngressMode,
-    routing::{carrier_socket::windows_route_binding, tun_ledger::store::Store, wintun::{Driver, PhysicalInterface}}};
+use crate::{
+    anti_dpi::{authority::Candidate, session::Control},
+    config::IngressMode,
+    routing::{
+        carrier_socket::windows_route_binding,
+        tun_ledger::store::Store,
+        wintun::{Driver, PhysicalInterface},
+    },
+};
 use installation::{Installed, ServiceHandle, SERVICE_NAME};
-use std::{io, net::SocketAddr, ptr,
-    sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use windows_sys::Win32::{
     Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
     System::Services::*,
@@ -17,31 +32,47 @@ use windows_sys::Win32::{
 static STOP: AtomicBool = AtomicBool::new(false);
 static SERVICE_FAILED: AtomicBool = AtomicBool::new(false);
 
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
 pub(super) fn hex(bytes: [u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut result = String::with_capacity(64);
-    for b in bytes { let _ = write!(result, "{b:02x}"); }
+    for b in bytes {
+        let _ = write!(result, "{b:02x}");
+    }
     result
 }
 pub(super) fn digest(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     let mut bytes = [0; 32];
-    for (i, b) in bytes.iter_mut().enumerate() { *b = u8::from_str_radix(&s[i*2..i*2+2],16).ok()?; }
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
     (bytes != [0; 32]).then_some(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Operation { Connect, Enroll, Apply }
+enum Operation {
+    Connect,
+    Enroll,
+    Apply,
+}
 fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
     match args {
         [] => Ok(None), // no auto-connect, including after reboot
         [action, expected] => {
             let action = match action.as_str() {
-                "connect" => Operation::Connect, "enroll" => Operation::Enroll,
-                "apply" => Operation::Apply, _ => return Err(denied()),
+                "connect" => Operation::Connect,
+                "enroll" => Operation::Enroll,
+                "apply" => Operation::Apply,
+                _ => return Err(denied()),
             };
             Ok(Some((action, digest(expected).ok_or_else(denied)?)))
         }
@@ -52,48 +83,84 @@ fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
 fn report(handle: SERVICE_STATUS_HANDLE, state: u32, failed: bool) -> io::Result<()> {
     let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
     let status = SERVICE_STATUS {
-        dwServiceType: SERVICE_WIN32_OWN_PROCESS, dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
-        dwWin32ExitCode: if failed { ERROR_SERVICE_SPECIFIC_ERROR } else { 0 },
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: if failed {
+            ERROR_SERVICE_SPECIFIC_ERROR
+        } else {
+            0
+        },
         dwServiceSpecificExitCode: u32::from(failed),
-        dwCheckPoint: u32::from(pending), dwWaitHint: if pending { 60000 } else { 0 },
+        dwCheckPoint: u32::from(pending),
+        dwWaitHint: if pending { 60000 } else { 0 },
     };
-    if unsafe { SetServiceStatus(handle, &status) } == 0 { return Err(io::Error::last_os_error()); }
+    if unsafe { SetServiceStatus(handle, &status) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
-unsafe extern "system" fn handler(control: u32, _: u32, _: *mut std::ffi::c_void,
-    _: *mut std::ffi::c_void) -> u32 {
+unsafe extern "system" fn handler(
+    control: u32,
+    _: u32,
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+) -> u32 {
     match control {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => { STOP.store(true, Ordering::Release); 0 }
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Ordering::Release);
+            0
+        }
         SERVICE_CONTROL_INTERROGATE => 0,
         _ => ERROR_CALL_NOT_IMPLEMENTED,
     }
 }
 
 fn read_args(argc: u32, argv: *mut *mut u16) -> io::Result<Vec<String>> {
-    if !(1..=3).contains(&argc) || argv.is_null() { return Err(denied()); }
+    if !(1..=3).contains(&argc) || argv.is_null() {
+        return Err(denied());
+    }
     let mut args = Vec::new();
     for i in 1..argc as usize {
         let p = unsafe { *argv.add(i) };
-        if p.is_null() { return Err(denied()); }
+        if p.is_null() {
+            return Err(denied());
+        }
         let mut len = 0;
-        while len < 128 && unsafe { *p.add(len) } != 0 { len += 1; }
-        if len == 128 { return Err(denied()); }
-        let value = String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) }).map_err(|_| denied())?;
-        if !value.is_ascii() { return Err(denied()); }
+        while len < 128 && unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        if len == 128 {
+            return Err(denied());
+        }
+        let value = String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) })
+            .map_err(|_| denied())?;
+        if !value.is_ascii() {
+            return Err(denied());
+        }
         args.push(value);
     }
     Ok(args)
 }
 unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let name = wide(SERVICE_NAME);
-    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), ptr::null()) };
-    if handle.is_null() { SERVICE_FAILED.store(true, Ordering::Release); return; }
+    let handle =
+        unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), ptr::null()) };
+    if handle.is_null() {
+        SERVICE_FAILED.store(true, Ordering::Release);
+        return;
+    }
     let result = std::panic::catch_unwind(|| -> io::Result<()> {
         report(handle, SERVICE_START_PENDING, false)?;
         let args = read_args(argc, argv)?;
         let installed = Installed::verify_current()?;
-        let Some((action, expected)) = operation(&args)? else { return Ok(()); };
+        let Some((action, expected)) = operation(&args)? else {
+            return Ok(());
+        };
         run_operation(installed, action, expected, handle)
     });
     let failed = !matches!(result, Ok(Ok(())));
@@ -104,27 +171,46 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
 pub fn dispatch() -> io::Result<()> {
     let mut name = wide(SERVICE_NAME);
     let table = [
-        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
-        SERVICE_TABLE_ENTRYW { lpServiceName: ptr::null_mut(), lpServiceProc: None },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: ptr::null_mut(),
+            lpServiceProc: None,
+        },
     ];
-    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 { return Err(io::Error::last_os_error()); }
-    if SERVICE_FAILED.load(Ordering::Acquire) { return Err(denied()); }
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if SERVICE_FAILED.load(Ordering::Acquire) {
+        return Err(denied());
+    }
     Ok(())
 }
 
-fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
-    handle: SERVICE_STATUS_HANDLE) -> io::Result<()> {
+fn run_operation(
+    installed: Installed,
+    action: Operation,
+    expected: [u8; 32],
+    handle: SERVICE_STATUS_HANDLE,
+) -> io::Result<()> {
     let candidate = installed.candidate()?;
-    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+    if candidate.digest() != expected
+        || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
+    {
         return Err(denied());
     }
     match action {
         Operation::Enroll => {
             let _mode = crate::windows_mode::ModeLease::machine()?;
             let journal = super::journal::MachineJournal::acquire()?;
-            if journal.read()?.is_some() { return Err(denied()); }
+            if journal.read()?.is_some() {
+                return Err(denied());
+            }
             // Explicit initial enrollment; no missing-ledger reset on Connect.
-            let store = Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())?;
+            let store =
+                Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())?;
             candidate.enroll(expected).map_err(|_| denied())?;
             drop(store);
             return Ok(());
@@ -132,7 +218,9 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
         Operation::Apply => {
             let _mode = crate::windows_mode::ModeLease::machine()?;
             let journal = super::journal::MachineJournal::acquire()?;
-            if journal.read()?.is_some() { return Err(denied()); }
+            if journal.read()?.is_some() {
+                return Err(denied());
+            }
             let _store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
             candidate.apply(expected).map_err(|_| denied())?;
             return Ok(());
@@ -141,13 +229,21 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
     }
     let active = Arc::new(candidate.activate().map_err(|_| denied())?);
     let settings = &active.document().anti_dpi;
-    if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) { return Err(denied()); }
+    if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
+        return Err(denied());
+    }
     let resolver = settings.resolver.as_ref().ok_or_else(denied)?;
-    let controls: Vec<_> = resolver.bootstrap.iter().map(|ip| SocketAddr::new(*ip, 443)).collect();
+    let controls: Vec<_> = resolver
+        .bootstrap
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, 443))
+        .collect();
     let mut index = None;
     for peer in &controls {
         let (_, actual) = windows_route_binding(*peer).ok_or_else(denied)?;
-        if index.is_some_and(|prior| prior != actual) { return Err(denied()); }
+        if index.is_some_and(|prior| prior != actual) {
+            return Err(denied());
+        }
         index = Some(actual);
     }
     let physical = PhysicalInterface::pin(index.ok_or_else(denied)?)?;
@@ -156,7 +252,9 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
     let store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
     let driver = unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256)? };
     let (control, commands) = Control::channel().map_err(|_| denied())?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let server = pipe::Server::bind(control.clone())?;
         let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
@@ -192,22 +290,33 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
 
 /// Only the exact installed machine policy may be edited with a machine ACL.
 /// Keep both native mode exclusion and the verified parent handle through CAS.
-pub(crate) fn machine_policy_lease(path: &std::path::Path)
-    -> io::Result<Option<(crate::windows_mode::ModeLease, std::fs::File)>> {
-    if path.file_name().and_then(|s| s.to_str()).is_none_or(|s| !s.eq_ignore_ascii_case("anti-dpi.toml")) {
+pub(crate) fn machine_policy_lease(
+    path: &std::path::Path,
+) -> io::Result<Option<(crate::windows_mode::ModeLease, std::fs::File)>> {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_none_or(|s| !s.eq_ignore_ascii_case("anti-dpi.toml"))
+    {
         return Ok(None);
     }
     let root = installation::root()?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     if !root.exists() || std::fs::canonicalize(parent)? != std::fs::canonicalize(&root)? {
         return Ok(None);
     }
     let lease = crate::windows_mode::ModeLease::machine()?;
-    if crate::windows_mode::recovery_pending()? { return Err(denied()); }
+    if crate::windows_mode::recovery_pending()? {
+        return Err(denied());
+    }
     let directory = installation::protected(&root, true)?;
     // Refuse an unexpected existing leaf before the CAS writer.
-    if path.exists() { let _ = installation::protected(path, false)?; }
+    if path.exists() {
+        let _ = installation::protected(path, false)?;
+    }
     Ok(Some((lease, directory)))
 }
 
@@ -220,7 +329,9 @@ fn installed_candidate(candidate: &Candidate) -> io::Result<()> {
 }
 
 pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
-    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+    if candidate.digest() != expected
+        || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
+    {
         return Err(denied());
     }
     // Caller-side exact saved/applied policy is checked before invoking SCM.
@@ -231,7 +342,9 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
     let state = service.status()?;
     if state.dwCurrentState == SERVICE_STOPPED {
         service.start("connect", expected)?;
-    } else if state.dwCurrentState != SERVICE_RUNNING && state.dwCurrentState != SERVICE_START_PENDING {
+    } else if state.dwCurrentState != SERVICE_RUNNING
+        && state.dwCurrentState != SERVICE_START_PENDING
+    {
         return Err(denied());
     }
     for _ in 0..600 {
@@ -243,7 +356,9 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
             }
             return Err(denied());
         }
-        if state.dwCurrentState == SERVICE_STOPPED { return Err(denied()); }
+        if state.dwCurrentState == SERVICE_STOPPED {
+            return Err(denied());
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(io::ErrorKind::TimedOut.into())
@@ -252,19 +367,25 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
 /// Administrative publication of the fixed protected machine policy.
 /// Setup does not start capture or change WFP.
 pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> io::Result<String> {
-    if candidate.digest() != expected || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun {
+    if candidate.digest() != expected
+        || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
+    {
         return Err(denied());
     }
     installed_candidate(&candidate)?;
     let service = ServiceHandle::open_for_start()?;
-    if service.status()?.dwCurrentState != SERVICE_STOPPED { return Err(denied()); }
+    if service.status()?.dwCurrentState != SERVICE_STOPPED {
+        return Err(denied());
+    }
     service.start(if enroll { "enroll" } else { "apply" }, expected)?;
     for _ in 0..600 {
         let status = service.status()?;
         if status.dwCurrentState == SERVICE_STOPPED {
             return if status.dwWin32ExitCode == 0 {
                 Ok("Protected TUN policy published; no capture or WFP changes.".into())
-            } else { Err(denied()) };
+            } else {
+                Err(denied())
+            };
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -284,26 +405,54 @@ pub async fn disconnect(confirm: Option<[u8; 32]>) -> io::Result<String> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UiState { Unavailable, Disconnected, Preparing, Connected, Stopping, Recovery, Unknown }
+pub(crate) enum UiState {
+    Unavailable,
+    Disconnected,
+    Preparing,
+    Connected,
+    Stopping,
+    Recovery,
+    Unknown,
+}
 impl UiState {
     pub(crate) fn busy(self) -> bool {
-        matches!(self, Self::Preparing | Self::Connected | Self::Stopping | Self::Recovery | Self::Unknown)
+        matches!(
+            self,
+            Self::Preparing | Self::Connected | Self::Stopping | Self::Recovery | Self::Unknown
+        )
     }
 }
 pub(crate) async fn ui_state() -> UiState {
     let pending = match crate::windows_mode::recovery_pending() {
-        Ok(value) => value, Err(_) => return UiState::Unknown,
+        Ok(value) => value,
+        Err(_) => return UiState::Unknown,
     };
     let service = match ServiceHandle::open_for_status() {
         Ok(service) => service,
-        Err(_) => return if pending { UiState::Recovery } else { UiState::Unavailable },
+        Err(_) => {
+            return if pending {
+                UiState::Recovery
+            } else {
+                UiState::Unavailable
+            }
+        }
     };
-    let state = match service.status() { Ok(state) => state, Err(_) => return UiState::Unknown };
+    let state = match service.status() {
+        Ok(state) => state,
+        Err(_) => return UiState::Unknown,
+    };
     match state.dwCurrentState {
         SERVICE_RUNNING => {
-            if pipe::query(&service, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).is_some() {
+            if pipe::query(&service, "status")
+                .await
+                .ok()
+                .and_then(|line| pipe::connected_binding(&line))
+                .is_some()
+            {
                 UiState::Connected
-            } else { UiState::Unknown }
+            } else {
+                UiState::Unknown
+            }
         }
         SERVICE_START_PENDING => UiState::Preparing,
         SERVICE_STOP_PENDING => UiState::Stopping,
@@ -312,8 +461,12 @@ pub(crate) async fn ui_state() -> UiState {
         _ => UiState::Unknown,
     }
 }
-pub(crate) fn recovery_confirmation(preview: &str) -> Option<[u8;32]> {
-    preview.lines().last()?.strip_prefix("Run: theia anti-dpi tun-recover --confirm ").and_then(digest)
+pub(crate) fn recovery_confirmation(preview: &str) -> Option<[u8; 32]> {
+    preview
+        .lines()
+        .last()?
+        .strip_prefix("Run: theia anti-dpi tun-recover --confirm ")
+        .and_then(digest)
 }
 
 pub async fn status() -> io::Result<String> {
@@ -336,7 +489,10 @@ mod tests {
     fn scm_never_autoconnects_or_accepts_unbounded_parameters() {
         assert_eq!(operation(&[]).unwrap(), None);
         let pin = hex([7; 32]);
-        assert_eq!(operation(&["connect".into(), pin.clone()]).unwrap(), Some((Operation::Connect, [7;32])));
+        assert_eq!(
+            operation(&["connect".into(), pin.clone()]).unwrap(),
+            Some((Operation::Connect, [7; 32]))
+        );
         assert!(operation(&["connect".into(), pin.clone(), "C:\\foreign".into()]).is_err());
         assert!(operation(&["connect".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["release".into(), pin]).is_err());

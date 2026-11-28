@@ -2,24 +2,35 @@
 //! session, configuration path or process ID. The lock is thread-affine:
 //! a future service owner must keep it on its dedicated native owner thread.
 //! No runtime activation or automatic release on Drop.
-use super::{check, denied, exact_admin_acl, exact_machine_acl, fresh, guid, observe, GuardPlan, Key, Observation, Security};
+use super::{
+    check, denied, exact_admin_acl, exact_machine_acl, fresh, guid, observe, GuardPlan, Key,
+    Observation, Security,
+};
 use ring::rand::SystemRandom;
 use serde::{Deserialize, Serialize};
 use std::{io, marker::PhantomData, ptr, rc::Rc};
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
-        NetworkManagement::{IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex}, Ndis::NET_LUID_LH},
+        Foundation::{
+            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HANDLE, WAIT_ABANDONED,
+            WAIT_OBJECT_0,
+        },
+        NetworkManagement::{
+            IpHelper::{ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex},
+            Ndis::NET_LUID_LH,
+        },
         Security::{
-            Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT, SE_REGISTRY_KEY, SE_OBJECT_TYPE},
+            Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_REGISTRY_KEY},
             ACL, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
             PSID, SECURITY_ATTRIBUTES,
         },
         System::{
-            Registry::{RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW, RegQueryValueExW,
-                RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WOW64_64KEY, REG_BINARY,
-                REG_OPTION_NON_VOLATILE},
+            Registry::{
+                RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW,
+                RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS,
+                KEY_READ, KEY_WOW64_64KEY, REG_BINARY, REG_OPTION_NON_VOLATILE,
+            },
             Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         },
     },
@@ -46,9 +57,16 @@ fn check_acl(handle: HANDLE, object: SE_OBJECT_TYPE, access: u32) -> io::Result<
     let mut acl: *mut ACL = ptr::null_mut();
     let mut descriptor = Security(ptr::null_mut());
     check(unsafe {
-        GetSecurityInfo(handle, object,
+        GetSecurityInfo(
+            handle,
+            object,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner, &mut group, &mut acl, ptr::null_mut(), &mut descriptor.0)
+            &mut owner,
+            &mut group,
+            &mut acl,
+            ptr::null_mut(),
+            &mut descriptor.0,
+        )
     })?;
     let exact = if object == SE_REGISTRY_KEY {
         exact_machine_acl(descriptor.0, owner, group, acl, access, Some(KEY_READ))
@@ -77,14 +95,18 @@ impl Lock {
             return Err(io::Error::last_os_error());
         }
         if let Err(error) = check_acl(handle, SE_KERNEL_OBJECT, MUTEX_ALL_ACCESS) {
-            unsafe { CloseHandle(handle); }
+            unsafe {
+                CloseHandle(handle);
+            }
             return Err(error);
         }
         // Never block a management caller on a different owner. An
         // abandoned lock only allows reading/recovering the existing intent.
         let result = unsafe { WaitForSingleObject(handle, 0) };
         if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
-            unsafe { CloseHandle(handle); }
+            unsafe {
+                CloseHandle(handle);
+            }
             return Err(io::ErrorKind::WouldBlock.into());
         }
         HELD.with(|held| held.set(true));
@@ -93,7 +115,10 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        unsafe { ReleaseMutex(self.0); CloseHandle(self.0); }
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
         HELD.with(|held| held.set(false));
     }
 }
@@ -109,9 +134,17 @@ impl Registry {
         let mut handle = ptr::null_mut();
         let mut disposition = 0;
         check(unsafe {
-            RegCreateKeyExW(HKEY_LOCAL_MACHINE, wide(REGISTRY_KEY).as_ptr(), 0, ptr::null(),
-                REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &attrs,
-                &mut handle, &mut disposition)
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide(REGISTRY_KEY).as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+                &attrs,
+                &mut handle,
+                &mut disposition,
+            )
         })?;
         let key = Self(handle);
         key.verify()?;
@@ -122,10 +155,17 @@ impl Registry {
     fn open_existing() -> io::Result<Option<Self>> {
         let mut handle = ptr::null_mut();
         let result = unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(REGISTRY_KEY).as_ptr(), 0,
-                KEY_ALL_ACCESS | KEY_WOW64_64KEY, &mut handle)
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide(REGISTRY_KEY).as_ptr(),
+                0,
+                KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+                &mut handle,
+            )
         };
-        if result == ERROR_FILE_NOT_FOUND { return Ok(None); }
+        if result == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
         check(result)?;
         let key = Self(handle);
         key.verify()?;
@@ -138,7 +178,9 @@ impl Registry {
 }
 impl Drop for Registry {
     fn drop(&mut self) {
-        unsafe { RegCloseKey(self.0); }
+        unsafe {
+            RegCloseKey(self.0);
+        }
     }
 }
 
@@ -176,8 +218,13 @@ impl Record {
     fn new(policy_digest: [u8; 32]) -> io::Result<Self> {
         let rng = SystemRandom::new();
         let record = Self {
-            version: 1, nonce: fresh(&rng)?, adapter: fresh(&rng)?, policy_digest,
-            guard: GuardPlan::fresh()?, phase: Phase::Pending, capture: None,
+            version: 1,
+            nonce: fresh(&rng)?,
+            adapter: fresh(&rng)?,
+            policy_digest,
+            guard: GuardPlan::fresh()?,
+            phase: Phase::Pending,
+            capture: None,
         };
         record.validate()?;
         Ok(record)
@@ -185,11 +232,16 @@ impl Record {
 
     fn validate(&self) -> io::Result<()> {
         self.guard.validate()?;
-        if self.version != 1 || !valid_key(self.nonce) || !valid_key(self.adapter)
+        if self.version != 1
+            || !valid_key(self.nonce)
+            || !valid_key(self.adapter)
             || self.policy_digest == [0; 32]
             || self.nonce == self.adapter
-            || [self.nonce, self.adapter].iter().any(|key| *key == self.guard.sublayer
-                || *key == self.guard.marker || self.guard.filters.contains(key))
+            || [self.nonce, self.adapter].iter().any(|key| {
+                *key == self.guard.sublayer
+                    || *key == self.guard.marker
+                    || self.guard.filters.contains(key)
+            })
             || self.capture.is_some_and(|c| c.luid == 0 || c.index == 0)
         {
             return Err(denied());
@@ -224,8 +276,12 @@ impl Record {
         check(result)?;
         let mut index = 0;
         check(unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) })?;
-        let identity = CaptureIdentity { luid: unsafe { luid.Value }, index };
-        if identity.luid == 0 || identity.index == 0
+        let identity = CaptureIdentity {
+            luid: unsafe { luid.Value },
+            index,
+        };
+        if identity.luid == 0
+            || identity.index == 0
             || self.capture.is_some_and(|owned| owned != identity)
         {
             return Err(denied());
@@ -265,13 +321,23 @@ impl MachineJournal {
     pub fn acquire() -> io::Result<Self> {
         let lock = Lock::acquire()?;
         let key = Registry::open()?;
-        Ok(Self { key, _lock: lock, _thread: PhantomData })
+        Ok(Self {
+            key,
+            _lock: lock,
+            _thread: PhantomData,
+        })
     }
 
     pub(super) fn acquire_existing() -> io::Result<Option<Self>> {
         let lock = Lock::acquire()?;
-        let Some(key) = Registry::open_existing()? else { return Ok(None); };
-        Ok(Some(Self { key, _lock: lock, _thread: PhantomData }))
+        let Some(key) = Registry::open_existing()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            key,
+            _lock: lock,
+            _thread: PhantomData,
+        }))
     }
 
     pub fn read(&self) -> io::Result<Option<Record>> {
@@ -279,8 +345,14 @@ impl MachineJournal {
         let name = wide(VALUE);
         let (mut kind, mut length) = (0, 0);
         let result = unsafe {
-            RegQueryValueExW(self.key.0, name.as_ptr(), ptr::null(), &mut kind,
-                ptr::null_mut(), &mut length)
+            RegQueryValueExW(
+                self.key.0,
+                name.as_ptr(),
+                ptr::null(),
+                &mut kind,
+                ptr::null_mut(),
+                &mut length,
+            )
         };
         if result == ERROR_FILE_NOT_FOUND {
             return Ok(None);
@@ -291,8 +363,14 @@ impl MachineJournal {
         }
         let mut bytes = vec![0; length as usize];
         check(unsafe {
-            RegQueryValueExW(self.key.0, name.as_ptr(), ptr::null(), &mut kind,
-                bytes.as_mut_ptr(), &mut length)
+            RegQueryValueExW(
+                self.key.0,
+                name.as_ptr(),
+                ptr::null(),
+                &mut kind,
+                bytes.as_mut_ptr(),
+                &mut length,
+            )
         })?;
         if kind != REG_BINARY || bytes.len() != length as usize {
             return Err(denied());
@@ -306,8 +384,14 @@ impl MachineJournal {
             return Err(denied());
         }
         check(unsafe {
-            RegSetValueExW(self.key.0, wide(VALUE).as_ptr(), 0, REG_BINARY,
-                bytes.as_ptr(), bytes.len() as u32)
+            RegSetValueExW(
+                self.key.0,
+                wide(VALUE).as_ptr(),
+                0,
+                REG_BINARY,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
         })?;
         check(unsafe { RegFlushKey(self.key.0) })?;
         if self.read()?.as_ref() != Some(next) {
@@ -327,7 +411,8 @@ impl MachineJournal {
     /// Persist the exact LUID/index only after matching the fresh journal
     /// GUID. An interrupted create remains recoverable via that GUID.
     pub fn record_capture(&self, expected: &Record) -> io::Result<Record> {
-        if expected.phase != Phase::Pending || expected.capture.is_some()
+        if expected.phase != Phase::Pending
+            || expected.capture.is_some()
             || observe(expected.guard())? != Observation::Exact
         {
             return Err(denied());
@@ -342,7 +427,8 @@ impl MachineJournal {
     /// admission, revoked permits and cleaned all exact owned capture.
     /// Positive adapter absence is independently checked here.
     pub fn authorize_release(&self, expected: &Record) -> io::Result<Record> {
-        if expected.phase != Phase::Pending || expected.observed_capture()?.is_some()
+        if expected.phase != Phase::Pending
+            || expected.observed_capture()?.is_some()
             || observe(expected.guard())? == Observation::Conflict
         {
             return Err(denied());

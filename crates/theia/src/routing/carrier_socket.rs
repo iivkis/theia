@@ -89,10 +89,7 @@ pub(crate) fn active() -> bool {
 /// Native Windows carriers must reserve an exclusive local endpoint
 /// before bind. A later tuple registration cannot repair shared binding.
 pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
-    #[cfg(all(
-        target_os = "windows",
-        target_arch = "x86_64"
-    ))]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     if active() {
         return super::windows_carrier::prepare_carrier_tcp(socket);
     }
@@ -108,10 +105,7 @@ pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
     Ok(())
 }
 pub(crate) async fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    #[cfg(all(
-        target_os = "windows",
-        target_arch = "x86_64"
-    ))]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     if active() {
         return super::windows_carrier::bind_carrier_udp(address);
     }

@@ -69,7 +69,13 @@ impl Device for Link {
             return None;
         }
         let rx = self.rx.pop_front()?;
-        Some((Rx(rx), Tx { queue: &mut self.tx, fault: &mut self.fault }))
+        Some((
+            Rx(rx),
+            Tx {
+                queue: &mut self.tx,
+                fault: &mut self.fault,
+            },
+        ))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
         (self.tx.len() < QUEUE).then_some(Tx {
@@ -86,16 +92,18 @@ impl Device for Link {
     }
 }
 
-
 pub mod flow_stack {
-    use super::{Link, MTU, TCP_BYTES, UDP_BYTES};
     #[cfg(test)]
     use super::QUEUE;
+    use super::{Link, MTU, TCP_BYTES, UDP_BYTES};
     use smoltcp::{
         iface::{Config, Interface, SocketHandle, SocketSet},
         socket::{tcp, udp},
         time::{Duration, Instant},
-        wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
+        wire::{
+            HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket,
+            UdpPacket,
+        },
     };
     use std::{
         collections::{BTreeMap, HashMap},
@@ -108,7 +116,10 @@ pub mod flow_stack {
     pub const MAX_FLOWS: usize = 128;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-    pub enum Transport { Tcp, Udp }
+    pub enum Transport {
+        Tcp,
+        Udp,
+    }
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
     pub struct Tuple {
         pub source: SocketAddr,
@@ -118,14 +129,19 @@ pub mod flow_stack {
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
     pub struct FlowId(u64);
     impl FlowId {
-        pub fn incarnation(self) -> u64 { self.0 }
+        pub fn incarnation(self) -> u64 {
+            self.0
+        }
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct OutputTicket(u64);
     /// The owner distinguishes local transport control from actual peer data.
     /// A zero-length UDP datagram is still a payload delivery.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum OutputKind { TcpControl, Payload }
+    pub enum OutputKind {
+        TcpControl,
+        Payload,
+    }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct OutputMeta {
         pub flow: FlowId,
@@ -156,7 +172,9 @@ pub mod flow_stack {
     }
 
     fn packet(frame: &[u8]) -> Result<(Tuple, bool, OutputKind), Error> {
-        if frame.is_empty() || frame.len() > MTU { return Err(Error::Invalid); }
+        if frame.is_empty() || frame.len() > MTU {
+            return Err(Error::Invalid);
+        }
         let (src, dst, proto, payload) = match frame[0] >> 4 {
             4 => {
                 let p = Ipv4Packet::new_checked(frame).map_err(|_| Error::Invalid)?;
@@ -166,47 +184,84 @@ pub mod flow_stack {
                 if usize::from(p.total_len()) != frame.len() || !p.verify_checksum() {
                     return Err(Error::Invalid);
                 }
-                (IpAddress::from(p.src_addr()), IpAddress::from(p.dst_addr()), p.next_header(), p.payload())
+                (
+                    IpAddress::from(p.src_addr()),
+                    IpAddress::from(p.dst_addr()),
+                    p.next_header(),
+                    p.payload(),
+                )
             }
             6 => {
                 let p = Ipv6Packet::new_checked(frame).map_err(|_| Error::Invalid)?;
-                if p.total_len() != frame.len() { return Err(Error::Invalid); }
-                (IpAddress::from(p.src_addr()), IpAddress::from(p.dst_addr()), p.next_header(), p.payload())
+                if p.total_len() != frame.len() {
+                    return Err(Error::Invalid);
+                }
+                (
+                    IpAddress::from(p.src_addr()),
+                    IpAddress::from(p.dst_addr()),
+                    p.next_header(),
+                    p.payload(),
+                )
             }
             _ => return Err(Error::Unsupported),
         };
-        if !src.is_unicast() || !dst.is_unicast() || src == dst
-            || [IpAddr::from(src), IpAddr::from(dst)].iter().any(|ip| {
-                matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
-            })
+        if !src.is_unicast()
+            || !dst.is_unicast()
+            || src == dst
+            || [IpAddr::from(src), IpAddr::from(dst)]
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()))
         {
             return Err(Error::Invalid);
         }
         let (source, destination, transport, initial, kind) = match proto {
             IpProtocol::Tcp => {
                 let p = TcpPacket::new_checked(payload).map_err(|_| Error::Invalid)?;
-                if !p.verify_checksum(&src, &dst) { return Err(Error::Invalid); }
+                if !p.verify_checksum(&src, &dst) {
+                    return Err(Error::Invalid);
+                }
                 // No TCP Fast Open/early data until the owner can prove the
                 // pre-SYN reservation and first-payload contract for it.
                 let initial = p.syn() && !p.ack() && !p.rst() && !p.fin() && p.payload().is_empty();
-                (p.src_port(), p.dst_port(), Transport::Tcp, initial,
-                    if p.payload().is_empty() { OutputKind::TcpControl } else { OutputKind::Payload })
+                (
+                    p.src_port(),
+                    p.dst_port(),
+                    Transport::Tcp,
+                    initial,
+                    if p.payload().is_empty() {
+                        OutputKind::TcpControl
+                    } else {
+                        OutputKind::Payload
+                    },
+                )
             }
             IpProtocol::Udp => {
                 let p = UdpPacket::new_checked(payload).map_err(|_| Error::Invalid)?;
                 if usize::from(p.len()) != payload.len() || !p.verify_checksum(&src, &dst) {
                     return Err(Error::Invalid);
                 }
-                (p.src_port(), p.dst_port(), Transport::Udp, true, OutputKind::Payload)
+                (
+                    p.src_port(),
+                    p.dst_port(),
+                    Transport::Udp,
+                    true,
+                    OutputKind::Payload,
+                )
             }
             _ => return Err(Error::Unsupported),
         };
-        if source == 0 || destination == 0 { return Err(Error::Invalid); }
-        Ok((Tuple {
-            source: SocketAddr::new(src.into(), source),
-            destination: SocketAddr::new(dst.into(), destination),
-            transport,
-        }, initial, kind))
+        if source == 0 || destination == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok((
+            Tuple {
+                source: SocketAddr::new(src.into(), source),
+                destination: SocketAddr::new(dst.into(), destination),
+                transport,
+            },
+            initial,
+            kind,
+        ))
     }
 
     struct Slot {
@@ -231,11 +286,22 @@ pub mod flow_stack {
             let mut iface = Interface::new(cfg, &mut link, now);
             let prefix = if tuple.destination.is_ipv4() { 32 } else { 128 };
             iface.update_ip_addrs(|ips| {
-                ips.push(IpCidr::new(tuple.destination.ip().into(), prefix)).expect("one IP address");
+                ips.push(IpCidr::new(tuple.destination.ip().into(), prefix))
+                    .expect("one IP address");
             });
             match tuple.source.ip() {
-                IpAddr::V4(ip) => { iface.routes_mut().add_default_ipv4_route(ip).map_err(|_| Error::Stack)?; }
-                IpAddr::V6(ip) => { iface.routes_mut().add_default_ipv6_route(ip).map_err(|_| Error::Stack)?; }
+                IpAddr::V4(ip) => {
+                    iface
+                        .routes_mut()
+                        .add_default_ipv4_route(ip)
+                        .map_err(|_| Error::Stack)?;
+                }
+                IpAddr::V6(ip) => {
+                    iface
+                        .routes_mut()
+                        .add_default_ipv6_route(ip)
+                        .map_err(|_| Error::Stack)?;
+                }
             }
             let mut sockets = SocketSet::new(Vec::new());
             let handle = match tuple.transport {
@@ -250,28 +316,53 @@ pub mod flow_stack {
                 }
                 Transport::Udp => {
                     let mut socket = udp::Socket::new(
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_BYTES]),
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_BYTES]),
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0; UDP_BYTES],
+                        ),
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0; UDP_BYTES],
+                        ),
                     );
                     socket.bind(tuple.destination).map_err(|_| Error::Stack)?;
                     sockets.add(socket)
                 }
             };
-            Ok(Self { tuple, iface, sockets, handle, link, admitted: false, revoked: false,
-                closing: false, abort_pending: false })
+            Ok(Self {
+                tuple,
+                iface,
+                sockets,
+                handle,
+                link,
+                admitted: false,
+                revoked: false,
+                closing: false,
+                abort_pending: false,
+            })
         }
 
         fn poll(&mut self, now: Instant) -> Result<(), Error> {
-            if self.revoked || !self.admitted { return Ok(()); }
-            if self.link.fault { return Err(Error::Stack); }
+            if self.revoked || !self.admitted {
+                return Ok(());
+            }
+            if self.link.fault {
+                return Err(Error::Stack);
+            }
             let _ = self.iface.poll(now, &mut self.link, &mut self.sockets);
             self.abort_pending = false;
-            if self.link.fault { return Err(Error::Stack); }
+            if self.link.fault {
+                return Err(Error::Stack);
+            }
             Ok(())
         }
 
-        fn tcp(&mut self) -> &mut tcp::Socket<'static> { self.sockets.get_mut(self.handle) }
-        fn udp(&mut self) -> &mut udp::Socket<'static> { self.sockets.get_mut(self.handle) }
+        fn tcp(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut(self.handle)
+        }
+        fn udp(&mut self) -> &mut udp::Socket<'static> {
+            self.sockets.get_mut(self.handle)
+        }
     }
 
     pub struct FlowStack {
@@ -295,31 +386,59 @@ pub mod flow_stack {
             {
                 return Err(Error::Invalid);
             }
-            Ok(Self { slots: BTreeMap::new(), by_tuple: HashMap::new(), sources: [v4, v6],
-                seed, now: 0, next: 0, ticket: 0, cursor: FlowId(0), pending: None })
+            Ok(Self {
+                slots: BTreeMap::new(),
+                by_tuple: HashMap::new(),
+                sources: [v4, v6],
+                seed,
+                now: 0,
+                next: 0,
+                ticket: 0,
+                cursor: FlowId(0),
+                pending: None,
+            })
         }
 
-        pub fn ids(&self) -> Vec<FlowId> { self.slots.keys().copied().collect() }
-        pub fn tuple(&self, id: FlowId) -> Option<Tuple> { self.slots.get(&id).map(|s| s.tuple) }
+        pub fn ids(&self) -> Vec<FlowId> {
+            self.slots.keys().copied().collect()
+        }
+        pub fn tuple(&self, id: FlowId) -> Option<Tuple> {
+            self.slots.get(&id).map(|s| s.tuple)
+        }
 
         /// The caller can stop admission before any new socket is allocated.
         /// No SYN/ACK is emitted here; poll() is a distinct step after bounded
         /// reservation and notification of the native owner.
         pub fn ingest(&mut self, frame: &[u8], allow_new: bool) -> Result<Ingress, Error> {
             let (tuple, initial, _) = packet(frame)?;
-            if !self.sources.contains(&Some(tuple.source.ip())) { return Err(Error::Invalid); }
+            if !self.sources.contains(&Some(tuple.source.ip())) {
+                return Err(Error::Invalid);
+            }
             if let Some(id) = self.by_tuple.get(&tuple).copied() {
                 let slot = self.slots.get_mut(&id).ok_or(Error::Stack)?;
-                if slot.closing { return Err(Error::Closed); }
-                if !slot.link.push(frame) { return Err(Error::Backpressure); }
+                if slot.closing {
+                    return Err(Error::Closed);
+                }
+                if !slot.link.push(frame) {
+                    return Err(Error::Backpressure);
+                }
                 return Ok(Ingress::Existing(id));
             }
-            if !initial || !allow_new { return Err(Error::Closed); }
-            if self.slots.len() >= MAX_FLOWS { return Err(Error::Capacity); }
+            if !initial || !allow_new {
+                return Err(Error::Closed);
+            }
+            if self.slots.len() >= MAX_FLOWS {
+                return Err(Error::Capacity);
+            }
             let id = FlowId(self.next.checked_add(1).ok_or(Error::Capacity)?);
-            let mut slot = Slot::new(tuple, self.seed ^ id.0.wrapping_mul(0x9e3779b97f4a7c15),
-                Instant::from_millis(self.now))?;
-            if !slot.link.push(frame) { return Err(Error::Backpressure); }
+            let mut slot = Slot::new(
+                tuple,
+                self.seed ^ id.0.wrapping_mul(0x9e3779b97f4a7c15),
+                Instant::from_millis(self.now),
+            )?;
+            if !slot.link.push(frame) {
+                return Err(Error::Backpressure);
+            }
             self.next = id.0;
             self.slots.insert(id, slot);
             self.by_tuple.insert(tuple, id);
@@ -331,7 +450,9 @@ pub mod flow_stack {
         /// datagram, or application data leaves the stack.
         pub fn admit(&mut self, id: FlowId) -> Result<(), Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            if slot.revoked || slot.closing { return Err(Error::Closed); }
+            if slot.revoked || slot.closing {
+                return Err(Error::Closed);
+            }
             slot.admitted = true;
             Ok(())
         }
@@ -346,7 +467,9 @@ pub mod flow_stack {
             slot.abort_pending = false;
             slot.link.rx.clear();
             slot.link.tx.clear();
-            if self.pending.is_some_and(|(flow, _)| flow == id) { self.pending = None; }
+            if self.pending.is_some_and(|(flow, _)| flow == id) {
+                self.pending = None;
+            }
             match slot.tuple.transport {
                 Transport::Tcp => slot.tcp().abort(),
                 Transport::Udp => slot.udp().close(),
@@ -355,10 +478,14 @@ pub mod flow_stack {
         }
 
         pub fn poll(&mut self, ms: i64) -> Result<(), Error> {
-            if ms < self.now { return Err(Error::Invalid); }
+            if ms < self.now {
+                return Err(Error::Invalid);
+            }
             self.now = ms;
             // Work is bounded by the fixed number of slots and queue capacities.
-            for slot in self.slots.values_mut() { slot.poll(Instant::from_millis(ms))?; }
+            for slot in self.slots.values_mut() {
+                slot.poll(Instant::from_millis(ms))?;
+            }
             Ok(())
         }
 
@@ -366,17 +493,25 @@ pub mod flow_stack {
         /// including zero-length payloads. A too-small buffer consumes nothing.
         pub fn read(&mut self, id: FlowId, out: &mut [u8]) -> Result<Read, Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            if slot.closing { return Err(Error::Closed); }
-            if !slot.admitted { return Err(Error::Backpressure); }
+            if slot.closing {
+                return Err(Error::Closed);
+            }
+            if !slot.admitted {
+                return Err(Error::Backpressure);
+            }
             match slot.tuple.transport {
                 Transport::Tcp => {
                     let s = slot.tcp();
                     if s.can_recv() {
-                        if out.is_empty() { return Err(Error::Backpressure); }
+                        if out.is_empty() {
+                            return Err(Error::Backpressure);
+                        }
                         return s.recv_slice(out).map(Read::Data).map_err(|_| Error::Stack);
                     }
                     Ok(match s.state() {
-                        tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => Read::Pending,
+                        tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => {
+                            Read::Pending
+                        }
                         tcp::State::Closed => return Err(Error::Closed),
                         _ if s.may_recv() => Read::Pending,
                         _ => Read::Eof,
@@ -386,12 +521,18 @@ pub mod flow_stack {
                     let expected = slot.tuple.source;
                     let local = slot.tuple.destination.ip();
                     let s = slot.udp();
-                    if !s.can_recv() { return Ok(Read::Pending); }
+                    if !s.can_recv() {
+                        return Ok(Read::Pending);
+                    }
                     let (data, meta) = s.peek().map_err(|_| Error::Stack)?;
-                    if meta.endpoint != smoltcp::wire::IpEndpoint::from(expected) || meta.local_address != Some(local.into()) {
+                    if meta.endpoint != smoltcp::wire::IpEndpoint::from(expected)
+                        || meta.local_address != Some(local.into())
+                    {
                         return Err(Error::Stack);
                     }
-                    if data.len() > out.len() { return Err(Error::Backpressure); }
+                    if data.len() > out.len() {
+                        return Err(Error::Backpressure);
+                    }
                     let (n, _) = s.recv_slice(out).map_err(|_| Error::Stack)?;
                     Ok(Read::Data(n))
                 }
@@ -402,23 +543,35 @@ pub mod flow_stack {
         /// accepts the entire datagram or returns Backpressure, with no truncation.
         pub fn write(&mut self, id: FlowId, data: &[u8]) -> Result<usize, Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            if slot.closing { return Err(Error::Closed); }
-            if !slot.admitted { return Err(Error::Backpressure); }
+            if slot.closing {
+                return Err(Error::Closed);
+            }
+            if !slot.admitted {
+                return Err(Error::Backpressure);
+            }
             match slot.tuple.transport {
                 Transport::Tcp => {
                     let s = slot.tcp();
                     if !s.may_send() {
-                        return Err(if matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived) {
-                            Error::Backpressure
-                        } else { Error::Closed });
+                        return Err(
+                            if matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived) {
+                                Error::Backpressure
+                            } else {
+                                Error::Closed
+                            },
+                        );
                     }
-                    if !s.can_send() { return Err(Error::Backpressure); }
+                    if !s.can_send() {
+                        return Err(Error::Backpressure);
+                    }
                     s.send_slice(data).map_err(|_| Error::Stack)
                 }
                 Transport::Udp => {
                     let tuple = slot.tuple;
                     let max = MTU - if tuple.source.is_ipv4() { 28 } else { 48 };
-                    if data.len() > max { return Err(Error::Unsupported); }
+                    if data.len() > max {
+                        return Err(Error::Unsupported);
+                    }
                     let s = slot.udp();
                     match s.send_slice(data, tuple.source) {
                         Ok(()) => Ok(data.len()),
@@ -431,47 +584,74 @@ pub mod flow_stack {
 
         pub fn write_capacity(&mut self, id: FlowId) -> Result<usize, Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            if slot.closing { return Err(Error::Closed); }
-            if !slot.admitted { return Ok(0); }
+            if slot.closing {
+                return Err(Error::Closed);
+            }
+            if !slot.admitted {
+                return Ok(0);
+            }
             Ok(match slot.tuple.transport {
                 Transport::Tcp => {
                     let s = slot.tcp();
-                    if s.can_send() { s.send_capacity() - s.send_queue() } else { 0 }
+                    if s.can_send() {
+                        s.send_capacity() - s.send_queue()
+                    } else {
+                        0
+                    }
                 }
                 Transport::Udp => {
                     let s = slot.udp();
                     // Reserve one entire maximum packet worth of storage in the
                     // echo harness before consuming its corresponding input.
-                    if s.can_send() && s.send_queue() + MTU <= UDP_BYTES { MTU } else { 0 }
+                    if s.can_send() && s.send_queue() + MTU <= UDP_BYTES {
+                        MTU
+                    } else {
+                        0
+                    }
                 }
             })
         }
 
         pub fn finish_tx(&mut self, id: FlowId) -> Result<(), Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            if slot.tuple.transport != Transport::Tcp || slot.closing { return Err(Error::Closed); }
-            if !slot.admitted { return Err(Error::Backpressure); }
+            if slot.tuple.transport != Transport::Tcp || slot.closing {
+                return Err(Error::Closed);
+            }
+            if !slot.admitted {
+                return Err(Error::Backpressure);
+            }
             let s = slot.tcp();
             if matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived) {
                 return Err(Error::Backpressure);
             }
-            if s.may_send() { s.close(); }
+            if s.may_send() {
+                s.close();
+            }
             Ok(())
         }
 
         /// Abort is terminal. Drop old staged data before sending a possible TCP
         /// RST; do not make room by evicting an unrelated live flow.
         pub fn abort(&mut self, id: FlowId) -> Result<(), Error> {
-            if self.slots.get(&id).is_some_and(|s| !s.admitted || s.revoked) {
+            if self
+                .slots
+                .get(&id)
+                .is_some_and(|s| !s.admitted || s.revoked)
+            {
                 return self.revoke(id);
             }
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
             slot.closing = true;
             slot.link.rx.clear();
             slot.link.tx.clear();
-            if self.pending.is_some_and(|(flow, _)| flow == id) { self.pending = None; }
+            if self.pending.is_some_and(|(flow, _)| flow == id) {
+                self.pending = None;
+            }
             match slot.tuple.transport {
-                Transport::Tcp => { slot.tcp().abort(); slot.abort_pending = true; }
+                Transport::Tcp => {
+                    slot.tcp().abort();
+                    slot.abort_pending = true;
+                }
                 Transport::Udp => slot.udp().close(),
             }
             Ok(())
@@ -481,11 +661,15 @@ pub mod flow_stack {
         /// and all queued output has been committed or explicitly aborted.
         pub fn reap(&mut self, id: FlowId) -> Result<(), Error> {
             let slot = self.slots.get_mut(&id).ok_or(Error::Stale)?;
-            let finished = slot.revoked || match slot.tuple.transport {
-                Transport::Tcp => slot.tcp().state() == tcp::State::Closed,
-                Transport::Udp => slot.closing,
-            };
-            if !finished || slot.abort_pending || !slot.link.rx.is_empty() || !slot.link.tx.is_empty()
+            let finished = slot.revoked
+                || match slot.tuple.transport {
+                    Transport::Tcp => slot.tcp().state() == tcp::State::Closed,
+                    Transport::Udp => slot.closing,
+                };
+            if !finished
+                || slot.abort_pending
+                || !slot.link.rx.is_empty()
+                || !slot.link.tx.is_empty()
                 || self.pending.is_some_and(|(flow, _)| flow == id)
             {
                 return Err(Error::Backpressure);
@@ -502,31 +686,52 @@ pub mod flow_stack {
             let (id, ticket) = if let Some(pending) = self.pending {
                 pending
             } else {
-                let id = self.slots.range((Excluded(self.cursor), Unbounded))
+                let id = self
+                    .slots
+                    .range((Excluded(self.cursor), Unbounded))
                     .chain(self.slots.range(..=self.cursor))
                     .find(|(_, slot)| slot.admitted && !slot.revoked && !slot.link.tx.is_empty())
                     .map(|(id, _)| *id);
-                let Some(id) = id else { return Ok(None); };
+                let Some(id) = id else {
+                    return Ok(None);
+                };
                 self.ticket = self.ticket.checked_add(1).ok_or(Error::Capacity)?;
                 let ticket = OutputTicket(self.ticket);
                 self.pending = Some((id, ticket));
                 (id, ticket)
             };
             let slot = self.slots.get(&id).ok_or(Error::Stack)?;
-            if !slot.admitted || slot.revoked { return Err(Error::Stale); }
+            if !slot.admitted || slot.revoked {
+                return Err(Error::Stale);
+            }
             let frame = slot.link.tx.front().ok_or(Error::Stack)?;
             let (reverse, _, kind) = packet(frame)?;
-            if reverse.source != slot.tuple.destination || reverse.destination != slot.tuple.source
-                || reverse.transport != slot.tuple.transport {
+            if reverse.source != slot.tuple.destination
+                || reverse.destination != slot.tuple.source
+                || reverse.transport != slot.tuple.transport
+            {
                 return Err(Error::Stack);
             }
-            Ok(Some((OutputMeta { flow: id, tuple: slot.tuple, ticket, kind }, frame)))
+            Ok(Some((
+                OutputMeta {
+                    flow: id,
+                    tuple: slot.tuple,
+                    ticket,
+                    kind,
+                },
+                frame,
+            )))
         }
 
         pub fn commit_output(&mut self, ticket: OutputTicket) -> Result<(), Error> {
             let (id, expected) = self.pending.ok_or(Error::Stale)?;
-            if ticket != expected { return Err(Error::Stale); }
-            self.slots.get_mut(&id).and_then(|s| s.link.tx.pop_front()).ok_or(Error::Stack)?;
+            if ticket != expected {
+                return Err(Error::Stale);
+            }
+            self.slots
+                .get_mut(&id)
+                .and_then(|s| s.link.tx.pop_front())
+                .ok_or(Error::Stack)?;
             self.pending = None;
             self.cursor = id;
             Ok(())
@@ -542,17 +747,30 @@ pub mod flow_stack {
             cfg.random_seed = 9;
             let mut iface = Interface::new(cfg, &mut link, Instant::from_millis(0));
             iface.update_ip_addrs(|ips| {
-                ips.push(IpCidr::new(local.into(), if local.is_ipv4() { 32 } else { 128 })).unwrap();
+                ips.push(IpCidr::new(
+                    local.into(),
+                    if local.is_ipv4() { 32 } else { 128 },
+                ))
+                .unwrap();
             });
             match destination {
-                IpAddr::V4(ip) => { iface.routes_mut().add_default_ipv4_route(ip).unwrap(); }
-                IpAddr::V6(ip) => { iface.routes_mut().add_default_ipv6_route(ip).unwrap(); }
+                IpAddr::V4(ip) => {
+                    iface.routes_mut().add_default_ipv4_route(ip).unwrap();
+                }
+                IpAddr::V6(ip) => {
+                    iface.routes_mut().add_default_ipv6_route(ip).unwrap();
+                }
             }
             (iface, link, SocketSet::new(Vec::new()))
         }
 
-        fn pump(stack: &mut FlowStack, iface: &mut Interface, link: &mut Link,
-            sockets: &mut SocketSet<'_>, ms: i64) {
+        fn pump(
+            stack: &mut FlowStack,
+            iface: &mut Interface,
+            link: &mut Link,
+            sockets: &mut SocketSet<'_>,
+            ms: i64,
+        ) {
             let _ = iface.poll(Instant::from_millis(ms), link, sockets);
             while let Some(frame) = link.tx.pop_front() {
                 if let Ingress::New(id, _) = stack.ingest(&frame, true).unwrap() {
@@ -570,17 +788,30 @@ pub mod flow_stack {
 
         #[test]
         fn simultaneous_tcp_same_destination_and_independent_half_close() {
-            for (src, dst) in [("192.0.2.1", "203.0.113.17"), ("2001:db8::1", "2001:db8:1::17")] {
+            for (src, dst) in [
+                ("192.0.2.1", "203.0.113.17"),
+                ("2001:db8::1", "2001:db8:1::17"),
+            ] {
                 let src: IpAddr = src.parse().unwrap();
                 let dst: IpAddr = dst.parse().unwrap();
-                let mut stack = FlowStack::new(src.is_ipv4().then_some(src), src.is_ipv6().then_some(src), 13).unwrap();
+                let mut stack = FlowStack::new(
+                    src.is_ipv4().then_some(src),
+                    src.is_ipv6().then_some(src),
+                    13,
+                )
+                .unwrap();
                 let (mut iface, mut link, mut sockets) = peer(src, dst);
-                let handles: Vec<_> = (0..2).map(|n| {
-                    let mut tcp = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
-                        tcp::SocketBuffer::new(vec![0; TCP_BYTES]));
-                    tcp.connect(iface.context(), SocketAddr::new(dst, 443), 41000u16 + n).unwrap();
-                    sockets.add(tcp)
-                }).collect();
+                let handles: Vec<_> = (0..2)
+                    .map(|n| {
+                        let mut tcp = tcp::Socket::new(
+                            tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                            tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                        );
+                        tcp.connect(iface.context(), SocketAddr::new(dst, 443), 41000u16 + n)
+                            .unwrap();
+                        sockets.add(tcp)
+                    })
+                    .collect();
                 let mut sent = [false; 2];
                 let mut received = [false; 2];
                 let mut done = [false; 2];
@@ -604,13 +835,17 @@ pub mod flow_stack {
                     for id in stack.ids() {
                         let mut data = [0; 32];
                         match stack.read(id, &mut data) {
-                            Ok(Read::Data(n)) => { assert_eq!(stack.write(id, &data[..n]).unwrap(), n); }
+                            Ok(Read::Data(n)) => {
+                                assert_eq!(stack.write(id, &data[..n]).unwrap(), n);
+                            }
                             Ok(Read::Eof) => stack.finish_tx(id).unwrap(),
                             Ok(Read::Pending) | Err(Error::Closed) => {}
                             Err(e) => panic!("read: {e:?}"),
                         }
                     }
-                    if done == [true; 2] { break; }
+                    if done == [true; 2] {
+                        break;
+                    }
                 }
                 assert_eq!(done, [true; 2]);
                 assert_eq!(stack.ids().len(), 2);
@@ -637,8 +872,12 @@ pub mod flow_stack {
             let _ = iface.poll(Instant::from_millis(0), &mut link, &mut sockets);
             let frame = link.tx.pop_front().unwrap();
             assert_eq!(stack.ingest(&frame, false), Err(Error::Closed));
-            let Ingress::New(id, _) = stack.ingest(&frame, true).unwrap() else { panic!() };
-            for _ in 1..QUEUE { stack.ingest(&frame, true).unwrap(); }
+            let Ingress::New(id, _) = stack.ingest(&frame, true).unwrap() else {
+                panic!()
+            };
+            for _ in 1..QUEUE {
+                stack.ingest(&frame, true).unwrap();
+            }
             assert_eq!(stack.ingest(&frame, true), Err(Error::Backpressure));
             stack.poll(1).unwrap();
             assert_eq!(stack.read(id, &mut []), Err(Error::Backpressure));
@@ -662,10 +901,20 @@ pub mod flow_stack {
             assert_eq!(stack.commit_output(ticket), Err(Error::Stale));
             assert!(link.push(&original));
             let _ = iface.poll(Instant::from_millis(3), &mut link, &mut sockets);
-            assert_eq!(sockets.get_mut::<udp::Socket>(handle).recv().unwrap().0.len(), 0);
+            assert_eq!(
+                sockets
+                    .get_mut::<udp::Socket>(handle)
+                    .recv()
+                    .unwrap()
+                    .0
+                    .len(),
+                0
+            );
             stack.abort(id).unwrap();
             stack.reap(id).unwrap();
-            let Ingress::New(next, _) = stack.ingest(&frame, true).unwrap() else { panic!() };
+            let Ingress::New(next, _) = stack.ingest(&frame, true).unwrap() else {
+                panic!()
+            };
             assert_ne!(next, id);
             assert_eq!(stack.write(id, &[1]), Err(Error::Stale));
             // Revocation while a reply is waiting on the Wintun send ring
@@ -684,12 +933,13 @@ pub mod flow_stack {
             stack.poll(6).unwrap();
             assert!(stack.peek_output().unwrap().is_none());
             stack.reap(next).unwrap();
-            let Ingress::New(third, _) = stack.ingest(&frame, true).unwrap() else { panic!() };
+            let Ingress::New(third, _) = stack.ingest(&frame, true).unwrap() else {
+                panic!()
+            };
             assert_ne!(third, next);
             assert_eq!(stack.read(third, &mut []), Err(Error::Backpressure));
         }
     }
-
 }
 #[cfg(test)]
 mod tests {
@@ -697,12 +947,16 @@ mod tests {
     #[test]
     fn bounded_queues_and_backpressure() {
         let mut link = Link::default();
-        for _ in 0..QUEUE { assert!(link.push(&[0; MTU])); }
+        for _ in 0..QUEUE {
+            assert!(link.push(&[0; MTU]));
+        }
         assert!(!link.push(&[1]));
         assert!(!link.push(&[0; MTU + 1]));
         assert_eq!(link.rx.len(), QUEUE);
         for _ in 0..QUEUE {
-            link.transmit(Instant::from_millis(0)).unwrap().consume(1, |b| b[0] = 9);
+            link.transmit(Instant::from_millis(0))
+                .unwrap()
+                .consume(1, |b| b[0] = 9);
         }
         assert!(link.transmit(Instant::from_millis(0)).is_none());
         assert!(link.receive(Instant::from_millis(0)).is_none());

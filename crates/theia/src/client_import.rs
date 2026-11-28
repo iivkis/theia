@@ -375,7 +375,10 @@ mod private_windows {
     }
     #[cfg(target_arch = "x86_64")]
     pub(super) fn machine_file(path: &Path) -> io::Result<File> {
-        file_with_descriptor(path, descriptor_from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?)
+        file_with_descriptor(
+            path,
+            descriptor_from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?,
+        )
     }
     #[cfg(test)]
     pub(super) fn broad_file(path: &Path) -> io::Result<File> {

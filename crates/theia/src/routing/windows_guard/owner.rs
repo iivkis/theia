@@ -1,9 +1,23 @@
 //! Native machine owner. Holds the thread-affine lock for the entire
 //! protected capture lifetime; neither Drop nor cancellation releases WFP.
-use super::{denied, install, observe, release, journal::{MachineJournal, Record},
-    registrar::WindowsRegistrar, Observation};
-use crate::routing::wintun::{capture::{check_pool_conflicts, OwnedCapture}, Driver, PhysicalInterface, Ring};
-use std::{io, net::SocketAddr, path::Path, sync::Arc, time::{Duration, Instant}};
+use super::{
+    denied, install,
+    journal::{MachineJournal, Record},
+    observe,
+    registrar::WindowsRegistrar,
+    release, Observation,
+};
+use crate::routing::wintun::{
+    capture::{check_pool_conflicts, OwnedCapture},
+    Driver, PhysicalInterface, Ring,
+};
+use std::{
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub struct MachineOwner {
     journal: MachineJournal,
@@ -24,18 +38,30 @@ impl MachineOwner {
     /// provenance, trusted physical scope, and absence of conflicting
     /// external/proxy owners. A failed prepare retains durable intent and
     /// any installed baseline for offline recovery.
-    pub unsafe fn prepare(driver: Driver, image: &Path, physical: PhysicalInterface,
-        expected: [u8; 32], control: &[SocketAddr]) -> io::Result<Self> {
+    pub unsafe fn prepare(
+        driver: Driver,
+        image: &Path,
+        physical: PhysicalInterface,
+        expected: [u8; 32],
+        control: &[SocketAddr],
+    ) -> io::Result<Self> {
         WindowsRegistrar::check_service_image(image)?;
         physical.verify()?;
         check_pool_conflicts(None)?;
         let mode = crate::windows_mode::ModeLease::machine()?;
         let journal = MachineJournal::acquire()?;
-        if journal.read()?.is_some() { return Err(denied()); }
+        if journal.read()?.is_some() {
+            return Err(denied());
+        }
         let mut record = journal.begin(expected)?;
         install(record.guard())?;
         let registrar = Arc::new(unsafe {
-            WindowsRegistrar::for_verified_service(record.guard().clone(), physical, image, control)?
+            WindowsRegistrar::for_verified_service(
+                record.guard().clone(),
+                physical,
+                image,
+                control,
+            )?
         });
         registrar.authorize_link_control()?;
         let adapter = driver.create_adapter(record.adapter_guid())?;
@@ -51,11 +77,22 @@ impl MachineOwner {
         if journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
             return Err(denied());
         }
-        Ok(Self { journal, _mode: mode, record, registrar, capture, ring: Some(ring) })
+        Ok(Self {
+            journal,
+            _mode: mode,
+            record,
+            registrar,
+            capture,
+            ring: Some(ring),
+        })
     }
 
-    pub(crate) fn parts(&mut self) -> io::Result<(&mut Ring, &OwnedCapture, Arc<WindowsRegistrar>)> {
-        if self.journal.read()?.as_ref() != Some(&self.record) { return Err(denied()); }
+    pub(crate) fn parts(
+        &mut self,
+    ) -> io::Result<(&mut Ring, &OwnedCapture, Arc<WindowsRegistrar>)> {
+        if self.journal.read()?.as_ref() != Some(&self.record) {
+            return Err(denied());
+        }
         let ring = self.ring.as_mut().ok_or_else(denied)?;
         self.capture.verify_ring(ring)?;
         self.registrar.verify_live()?;
@@ -66,14 +103,20 @@ impl MachineOwner {
     /// and all carrier work has drained. SCM STOP/SHUTDOWN is not release.
     pub(crate) fn release(mut self) -> io::Result<()> {
         self.registrar.revoke()?;
-        if self.journal.read()?.as_ref() != Some(&self.record) { return Err(denied()); }
+        if self.journal.read()?.as_ref() != Some(&self.record) {
+            return Err(denied());
+        }
         let guard = || matches!(observe(self.record.guard()), Ok(Observation::Exact));
-        if !guard() { return Err(denied()); }
+        if !guard() {
+            return Err(denied());
+        }
         self.capture.cleanup(guard)?;
         drop(self.ring.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.record.observed_capture()?.is_some() {
-            if Instant::now() >= deadline || !guard() { return Err(denied()); }
+            if Instant::now() >= deadline || !guard() {
+                return Err(denied());
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         let authorized = self.journal.authorize_release(&self.record)?;

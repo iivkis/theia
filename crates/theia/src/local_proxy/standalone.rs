@@ -1788,12 +1788,12 @@ async fn run_inner(
         .and(job_cleanup.map_err(|_| ClientError::Timeout))
 }
 
-
 // The machine-owner path is intentionally distinct from the ordinary
 // WinINet owner. It shares the relay actor, but never applies proxy settings.
 #[cfg(target_arch = "x86_64")]
 pub(crate) async fn run_owned_tun(
-    active: Arc<Active>, expected: [u8; 32],
+    active: Arc<Active>,
+    expected: [u8; 32],
     mut owner: routing::windows_guard::owner::MachineOwner,
     mut store: routing::tun_ledger::store::Store,
     control: Arc<Control>,
@@ -1805,7 +1805,14 @@ pub(crate) async fn run_owned_tun(
         let guard: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || monitor.verify_live().is_ok());
         let serving = tun_actor::serve_wintun(
-            active, expected, control.clone(), ring, capture, &mut store, registrar, guard,
+            active,
+            expected,
+            control.clone(),
+            ring,
+            capture,
+            &mut store,
+            registrar,
+            guard,
         );
         tokio::pin!(serving);
         let mut explicit_release = false;
@@ -1846,10 +1853,17 @@ pub(crate) async fn run_owned_tun(
     };
     control.set_phase(Phase::Stopping);
     let result = result.and_then(|_| {
-        if explicit_release { owner.release().map_err(|_| denied()) }
-        else { Err(denied()) }
+        if explicit_release {
+            owner.release().map_err(|_| denied())
+        } else {
+            Err(denied())
+        }
     });
-    control.set_phase(if result.is_ok() { Phase::Stopped } else { Phase::Failed });
+    control.set_phase(if result.is_ok() {
+        Phase::Stopped
+    } else {
+        Phase::Failed
+    });
     result
 }
 

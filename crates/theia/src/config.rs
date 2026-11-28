@@ -598,8 +598,11 @@ pub(crate) fn valid_remote(raw: &str) -> bool {
 impl ClientDocument {
     fn validate(&self) -> Check {
         validate_shared(self.schema_version, &self.management, &self.ui)?;
-        ensure(self.client.ingress_mode == IngressMode::SystemProxy,
-            "client.ingress_mode", "TUN is not supported by SmartTheia")?;
+        ensure(
+            self.client.ingress_mode == IngressMode::SystemProxy,
+            "client.ingress_mode",
+            "TUN is not supported by SmartTheia",
+        )?;
         ensure(
             !self.client.profiles.is_empty(),
             "client.profiles",

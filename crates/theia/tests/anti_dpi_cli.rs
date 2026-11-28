@@ -130,7 +130,6 @@ fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-
 #[test]
 fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     let dir = std::env::temp_dir().join(format!("theia-f20-tun-preview-{}", std::process::id()));
@@ -139,7 +138,10 @@ fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     let source = include_str!("../../../examples/anti-dpi.toml");
     let invoke = |command: &str| {
         Command::new(env!("CARGO_BIN_EXE_theia"))
-            .args(["anti-dpi", command, "--config"]).arg(&path).output().unwrap()
+            .args(["anti-dpi", command, "--config"])
+            .arg(&path)
+            .output()
+            .unwrap()
     };
     std::fs::write(&path, source).unwrap();
     let proxy = invoke("connect");
@@ -151,16 +153,27 @@ fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     let tun = invoke("connect");
     assert!(tun.status.success());
     let tun = String::from_utf8(tun.stdout).unwrap();
-    let pin = |text: &str| text.split("Confirm policy SHA256=").nth(1).unwrap()
-        .lines().next().unwrap().trim().to_owned();
+    let pin = |text: &str| {
+        text.split("Confirm policy SHA256=")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
     assert_ne!(pin(&proxy), pin(&tun));
     assert!(tun.contains("machine-wide IPv4/IPv6 TCP/UDP capture"));
     assert!(tun.contains("interrupted service retains Guard"));
     // A foreign configuration path and zero confirmation must never
     // initiate SCM/Guard, even on a Windows machine with an installed owner.
     let bad = Command::new(env!("CARGO_BIN_EXE_theia"))
-        .args(["anti-dpi", "connect", "--config"]).arg(&path)
-        .args(["--confirm", &"00".repeat(32)]).output().unwrap();
+        .args(["anti-dpi", "connect", "--config"])
+        .arg(&path)
+        .args(["--confirm", &"00".repeat(32)])
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
@@ -173,7 +186,10 @@ fn machine_management_rejects_extra_arguments_before_native_operations() {
         vec!["anti-dpi", "tun-recover", "--confirm", "invalid"],
         vec!["anti-dpi", "tun-disconnect", "--confirm", "invalid"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_theia")).args(args).output().unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(result.status.code(), Some(2));
     }
 }

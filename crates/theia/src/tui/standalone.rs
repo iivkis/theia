@@ -642,8 +642,14 @@ fn policy_text(doc: &Document) -> String {
         "Ревизия: {} · Правил: {}\n{}\n",
         local.revision,
         local.rules.len(),
-        if local.ingress_mode == crate::config::IngressMode::Tun { "TUN · системный TCP/UDP IPv4/IPv6".into() }
-        else { format!("Системный прокси · HTTP {} · SOCKS5 {}", local.proxy.http_listen, local.proxy.socks5_listen) }
+        if local.ingress_mode == crate::config::IngressMode::Tun {
+            "TUN · системный TCP/UDP IPv4/IPv6".into()
+        } else {
+            format!(
+                "Системный прокси · HTTP {} · SOCKS5 {}",
+                local.proxy.http_listen, local.proxy.socks5_listen
+            )
+        }
     );
     let _ = writeln!(
         text,
@@ -695,10 +701,7 @@ fn policy_text(doc: &Document) -> String {
             "ВНИМАНИЕ: подключение недоступно до настройки DNS и разрешения выхода в интернет."
         );
     }
-    let _ = writeln!(
-        text,
-        "Прямое подключение раскрывает публичный IP."
-    );
+    let _ = writeln!(text, "Прямое подключение раскрывает публичный IP.");
     text
 }
 
@@ -893,7 +896,7 @@ use crate::routing::windows_guard::service::{self as tun_service, UiState as Tun
 #[cfg(all(windows, target_arch = "x86_64"))]
 enum TunResult {
     Action(Result<String, String>, Option<u64>),
-    ReleasePreview(Result<[u8;32], String>),
+    ReleasePreview(Result<[u8; 32], String>),
     RecoveryPreview(Result<String, String>),
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -901,18 +904,28 @@ fn tun_worker<T: Send + 'static>(
     task: impl FnOnce() -> T + Send + 'static,
 ) -> Option<mpsc::Receiver<T>> {
     let (send, receive) = mpsc::channel();
-    thread::Builder::new().name("theia-f20-management".into()).stack_size(8 * 1024 * 1024)
-        .spawn(move || { let _ = send.send(task()); }).ok()?;
+    thread::Builder::new()
+        .name("theia-f20-management".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _ = send.send(task());
+        })
+        .ok()?;
     Some(receive)
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_call<T>(future: impl std::future::Future<Output = io::Result<T>>) -> Result<T, String> {
-    tun_runtime().and_then(|runtime| runtime.block_on(future))
-        .map_err(|error| format!("TUN: {error}. Проверьте права, установку и состояние восстановления."))
+    tun_runtime()
+        .and_then(|runtime| runtime.block_on(future))
+        .map_err(|error| {
+            format!("TUN: {error}. Проверьте права, установку и состояние восстановления.")
+        })
 }
 
 struct Panel {
@@ -1106,24 +1119,35 @@ impl Panel {
     }
 
     fn selected_tun(&self) -> bool {
-        Document::read(&self.path).is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
+        Document::read(&self.path)
+            .is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn start_tun(&mut self, task: impl FnOnce() -> TunResult + Send + 'static) {
         if self.tun_task.is_none() {
             self.tun_task = tun_worker(task);
-            self.notice = if self.tun_task.is_some() { "Выполняется операция TUN…".into() } else { "Не удалось запустить управление TUN.".into() };
+            self.notice = if self.tun_task.is_some() {
+                "Выполняется операция TUN…".into()
+            } else {
+                "Не удалось запустить управление TUN.".into()
+            };
         }
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn poll_tun(&mut self) {
-        let response = self.tun_task.as_ref().and_then(|task| match task.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Disconnected) => Some(TunResult::Action(Err("Ответ службы не получен; проверьте состояние.".into()), None)),
-            Err(mpsc::TryRecvError::Empty) => None,
-        });
+        let response = self
+            .tun_task
+            .as_ref()
+            .and_then(|task| match task.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(TunResult::Action(
+                    Err("Ответ службы не получен; проверьте состояние.".into()),
+                    None,
+                )),
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
         if let Some(response) = response {
             self.tun_task = None;
             self.tun_checked = None;
@@ -1139,33 +1163,51 @@ impl Panel {
                     self.notice = result.unwrap_or_else(|error| error);
                 }
                 TunResult::ReleasePreview(result) => match result {
-                    Ok(pin) => { self.review = Some(Review::TunDisconnect(pin)); self.review_scroll = 0; self.confirm_selected = false; }
+                    Ok(pin) => {
+                        self.review = Some(Review::TunDisconnect(pin));
+                        self.review_scroll = 0;
+                        self.confirm_selected = false;
+                    }
                     Err(error) => self.notice = error,
                 },
                 TunResult::RecoveryPreview(result) => match result {
                     Ok(preview) => {
                         if let Some(pin) = tun_service::recovery_confirmation(&preview) {
                             self.review = Some(Review::TunRecover(pin, preview));
-                            self.review_scroll = 0; self.confirm_selected = false;
-                        } else { self.notice = preview; }
+                            self.review_scroll = 0;
+                            self.confirm_selected = false;
+                        } else {
+                            self.notice = preview;
+                        }
                     }
                     Err(error) => self.notice = error,
                 },
             }
         }
-        let status = self.tun_status_task.as_ref().and_then(|task| match task.try_recv() {
-            Ok(state) => Some(state),
-            Err(mpsc::TryRecvError::Disconnected) => Some(TunState::Unknown),
-            Err(mpsc::TryRecvError::Empty) => None,
-        });
+        let status = self
+            .tun_status_task
+            .as_ref()
+            .and_then(|task| match task.try_recv() {
+                Ok(state) => Some(state),
+                Err(mpsc::TryRecvError::Disconnected) => Some(TunState::Unknown),
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
         if let Some(status) = status {
             self.tun_state = status;
             self.tun_status_task = None;
         }
-        if self.tun_status_task.is_none() && self.tun_task.is_none()
-            && self.tun_checked.is_none_or(|last| last.elapsed() >= Duration::from_secs(2)) {
+        if self.tun_status_task.is_none()
+            && self.tun_task.is_none()
+            && self
+                .tun_checked
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        {
             self.tun_checked = Some(Instant::now());
-            self.tun_status_task = tun_worker(|| tun_runtime().map(|runtime| runtime.block_on(tun_service::ui_state())).unwrap_or(TunState::Unknown));
+            self.tun_status_task = tun_worker(|| {
+                tun_runtime()
+                    .map(|runtime| runtime.block_on(tun_service::ui_state()))
+                    .unwrap_or(TunState::Unknown)
+            });
         }
     }
 
@@ -1824,7 +1866,11 @@ impl Panel {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    if matches!(self.tun_state, TunState::Preparing | TunState::Stopping | TunState::Unknown) && self.selected_tun() {
+                    if matches!(
+                        self.tun_state,
+                        TunState::Preparing | TunState::Stopping | TunState::Unknown
+                    ) && self.selected_tun()
+                    {
                         actions.retain(|a| a.key != 'p');
                     }
                     if self.tun_state == TunState::Connected && !self.owner_active() {
@@ -1835,15 +1881,26 @@ impl Panel {
                         actions.insert(0, item('v', "Восстановить TUN"));
                     }
                     if !self.owner_active() && !self.tun_state.busy() {
-                        actions.push(item('g', if self.selected_tun() { "Выбрать системный прокси" } else { "Выбрать TUN" }));
+                        actions.push(item(
+                            'g',
+                            if self.selected_tun() {
+                                "Выбрать системный прокси"
+                            } else {
+                                "Выбрать TUN"
+                            },
+                        ));
                     }
                 }
                 actions.push(item('d', "Проверить сайты без подключения"));
                 let recovery = {
                     #[cfg(all(windows, target_arch = "x86_64"))]
-                    { self.tun_state == TunState::Recovery }
+                    {
+                        self.tun_state == TunState::Recovery
+                    }
                     #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    { false }
+                    {
+                        false
+                    }
                 };
                 if cfg!(windows) && !self.owner_active() && !self.selected_tun() && !recovery {
                     actions.push(item('v', "Проверить и восстановить системный прокси"));
@@ -2083,7 +2140,9 @@ impl Panel {
 
     fn key(&mut self, code: KeyCode) -> Result<bool, TuiError> {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.tun_task.is_some() { return Ok(false); }
+        if self.tun_task.is_some() {
+            return Ok(false);
+        }
         #[cfg(windows)]
         if self.apply_reply.is_some() {
             return Ok(false);
@@ -2198,15 +2257,26 @@ impl Panel {
                             };
                             }
                             Review::Policy(candidate, enroll) => {
-                                if candidate.document().anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
+                                if candidate.document().anti_dpi.ingress_mode
+                                    == crate::config::IngressMode::Tun
+                                {
                                     #[cfg(all(windows, target_arch = "x86_64"))]
                                     {
                                         let revision = candidate.document().anti_dpi.revision;
                                         let digest = candidate.digest();
-                                        self.start_tun(move || TunResult::Action(tun_call(tun_service::publish(candidate, digest, enroll)), Some(revision)));
+                                        self.start_tun(move || {
+                                            TunResult::Action(
+                                                tun_call(tun_service::publish(
+                                                    candidate, digest, enroll,
+                                                )),
+                                                Some(revision),
+                                            )
+                                        });
                                     }
                                     #[cfg(not(all(windows, target_arch = "x86_64")))]
-                                    { self.notice = "TUN доступен только на Windows x64.".into(); }
+                                    {
+                                        self.notice = "TUN доступен только на Windows x64.".into();
+                                    }
                                     return Ok(false);
                                 }
                                 #[cfg(windows)]
@@ -2270,16 +2340,33 @@ impl Panel {
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunConnect(candidate) => {
                                 let digest = candidate.digest();
-                                self.start_tun(move || TunResult::Action(tun_call(tun_service::connect(candidate, digest)), None));
+                                self.start_tun(move || {
+                                    TunResult::Action(
+                                        tun_call(tun_service::connect(candidate, digest)),
+                                        None,
+                                    )
+                                });
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunDisconnect(pin) => {
-                                self.start_tun(move || TunResult::Action(tun_call(tun_service::disconnect(Some(pin))), None));
+                                self.start_tun(move || {
+                                    TunResult::Action(
+                                        tun_call(tun_service::disconnect(Some(pin))),
+                                        None,
+                                    )
+                                });
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunRecover(pin, _) => {
-                                self.start_tun(move || TunResult::Action(crate::routing::windows_guard::recovery::review_or_release(Some(pin))
-                                    .map_err(|error| error.to_string()), None));
+                                self.start_tun(move || {
+                                    TunResult::Action(
+                                        crate::routing::windows_guard::recovery::review_or_release(
+                                            Some(pin),
+                                        )
+                                        .map_err(|error| error.to_string()),
+                                        None,
+                                    )
+                                });
                             }
                             #[cfg(windows)]
                             Review::Connect(candidate, review) => {
@@ -2508,24 +2595,39 @@ impl Panel {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    if self.tun_state.busy() { self.notice = "Сначала проверьте состояние TUN и восстановление.".into(); return Ok(false); }
-                    match (Document::read(&self.path), crate::config::editor_bytes(&self.path)) {
+                    if self.tun_state.busy() {
+                        self.notice = "Сначала проверьте состояние TUN и восстановление.".into();
+                        return Ok(false);
+                    }
+                    match (
+                        Document::read(&self.path),
+                        crate::config::editor_bytes(&self.path),
+                    ) {
                         (Ok(doc), Ok(bytes)) => {
                             let mut next = doc.clone();
-                            next.anti_dpi.ingress_mode = if next.anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
-                                crate::config::IngressMode::SystemProxy
-                            } else { crate::config::IngressMode::Tun };
+                            next.anti_dpi.ingress_mode =
+                                if next.anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
+                                    crate::config::IngressMode::SystemProxy
+                                } else {
+                                    crate::config::IngressMode::Tun
+                                };
                             if let Some(revision) = next.anti_dpi.revision.checked_add(1) {
                                 next.anti_dpi.revision = revision;
-                                self.review = Some(Review::Save(Box::new(Draft::new(doc, Some(bytes))), next));
-                                self.review_scroll = 0; self.confirm_selected = false;
+                                self.review = Some(Review::Save(
+                                    Box::new(Draft::new(doc, Some(bytes))),
+                                    next,
+                                ));
+                                self.review_scroll = 0;
+                                self.confirm_selected = false;
                             }
                         }
                         _ => self.notice = "Сначала сохраните корректную конфигурацию.".into(),
                     }
                 }
                 #[cfg(not(all(windows, target_arch = "x86_64")))]
-                { self.notice = "TUN доступен только на Windows x64.".into(); }
+                {
+                    self.notice = "TUN доступен только на Windows x64.".into();
+                }
             }
             KeyCode::Char('p') if self.page != DIAGNOSTICS => {
                 if self.page != CONNECTION {
@@ -2534,7 +2636,9 @@ impl Panel {
                 }
                 self.confirm_selected = false;
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                if self.session.is_none() && (self.selected_tun() || self.tun_state == TunState::Connected) {
+                if self.session.is_none()
+                    && (self.selected_tun() || self.tun_state == TunState::Connected)
+                {
                     self.review_scroll = 0;
                     match self.tun_state {
                         TunState::Connected => self.start_tun(|| TunResult::ReleasePreview(tun_call(tun_service::release_preview()))),
@@ -2580,11 +2684,17 @@ impl Panel {
                     self.notice = "System Proxy MVP доступен только на Windows.".into();
                 }
             }
-            KeyCode::Char('v') if self.page == CONNECTION =>
-            {
+            KeyCode::Char('v') if self.page == CONNECTION => {
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                if self.session.is_none() && (self.selected_tun() || self.tun_state == TunState::Recovery) {
-                    self.start_tun(|| TunResult::RecoveryPreview(crate::routing::windows_guard::recovery::review_or_release(None).map_err(|e| e.to_string())));
+                if self.session.is_none()
+                    && (self.selected_tun() || self.tun_state == TunState::Recovery)
+                {
+                    self.start_tun(|| {
+                        TunResult::RecoveryPreview(
+                            crate::routing::windows_guard::recovery::review_or_release(None)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
                     return Ok(false);
                 }
                 #[cfg(windows)]
@@ -2759,7 +2869,12 @@ impl Panel {
 
     fn owner_text(&self) -> &'static str {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.selected_tun() || matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery) {
+        if self.selected_tun()
+            || matches!(
+                self.tun_state,
+                TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery
+            )
+        {
             return match self.tun_state {
                 TunState::Unavailable => "Нужна установка службы и Wintun / права администратора",
                 TunState::Disconnected => "TUN отключён",
@@ -2911,7 +3026,10 @@ impl Panel {
                 } else if !self.selected_tun() {
                     let _ = writeln!(text, "При чужом владельце отключите его штатно.");
                 }
-                let _ = writeln!(text, "\nПодключение и восстановление требуют отдельного подтверждения.");
+                let _ = writeln!(
+                    text,
+                    "\nПодключение и восстановление требуют отдельного подтверждения."
+                );
             }
             STATISTICS => {
                 let _ = writeln!(
