@@ -180,7 +180,7 @@ fn run_operation(installed: Installed, action: Operation, expected: [u8; 32],
                     if STOP.load(Ordering::Acquire) {
                         if !stopping { report(handle, SERVICE_STOP_PENDING, false)?; stopping = true; }
                         control.disconnect(); // SCM stop is not scope release
-                    } else if control.ready() && !running {
+                    } else if control.status().admitting && !running {
                         report(handle, SERVICE_RUNNING, false)?;
                         running = true;
                     }

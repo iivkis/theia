@@ -349,6 +349,8 @@ struct Actor<'a, R> {
     stack: FlowStack,
     ring: &'a mut R,
     store: &'a mut Store,
+    capture_live: &'a dyn Fn() -> bool,
+    capture_checked: Instant,
     jobs: HashMap<FlowId, Job>,
     started: Instant,
     retired: bool,
@@ -412,6 +414,15 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn tick(&mut self) -> Result<(), ClientError> {
+        // A silent/idle ring must not mask policy loss or a DNS/route
+        // change. WFP is checked separately by Runtime before egress.
+        if !self.runtime.live() || !self.runtime.snapshot()?.live() {
+            return Err(denied());
+        }
+        if self.capture_checked.elapsed() >= Duration::from_millis(250) {
+            if !(self.capture_live)() { return Err(denied()); }
+            self.capture_checked = Instant::now();
+        }
         let mut frame = [0; MTU];
         for _ in 0..WORK {
             if !self.runtime.live() { return Err(denied()); }
@@ -541,7 +552,8 @@ pub(super) async fn serve_wintun(
     owned_capture.verify_ring(ring).map_err(|_| denied())?;
     let capture = Capture { interface: ring.interface_index().map_err(|_| denied())?,
         source4: SOURCE4.into(), source6: SOURCE6.into(), dns4: DNS4.into(), dns6: DNS6.into() };
-    serve_owned(active, expected, control, ring, store, capture, registrar, guard).await
+    let capture_live = || owned_capture.verify().is_ok();
+    serve_owned(active, expected, control, ring, store, capture, registrar, guard, &capture_live).await
 }
 
 /// Called by the protected machine owner only after installing and reading
@@ -553,8 +565,9 @@ pub(super) async fn serve_owned<R: PacketRing>(
     active: Arc<Active>, expected: [u8; 32], control: Arc<Control>,
     ring: &mut R, store: &mut Store, capture: Capture,
     registrar: Arc<dyn carrier_socket::Registrar>, guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    capture_live: &dyn Fn() -> bool,
 ) -> Result<(), ClientError> {
-    if active.policy().digest() != expected || !active.live() || !capture.valid() || !guard()
+    if !capture_live() || active.policy().digest() != expected || !active.live() || !capture.valid() || !guard()
         || control.stop.load(Ordering::Acquire) {
         return Err(denied());
     }
@@ -573,13 +586,13 @@ pub(super) async fn serve_owned<R: PacketRing>(
         resolver_slots: crate::net::probe::PriorityBudget::new(), flows: FlowTable::standalone(),
         tun_evidence: dpi::StandaloneEvidence::new(), native_tun: true,
         native_guard: Some(guard.clone()), control: control.clone() });
-    if !guard() || network_scope::generation() != Some(epoch) || !runtime.snapshot()?.live() {
+    if !guard() || !capture_live() || network_scope::generation() != Some(epoch) || !runtime.snapshot()?.live() {
         return Err(denied());
     }
     control.set_phase(Phase::Connected);
     runtime.publication_status();
     let result = Actor { runtime: runtime.clone(), registrar, capture, stack, ring, store,
-        jobs: HashMap::new(), started: Instant::now(), retired: false }.run().await;
+        capture_live, capture_checked: Instant::now(), jobs: HashMap::new(), started: Instant::now(), retired: false }.run().await;
     control.set_phase(if result.is_ok() { Phase::Stopping } else { Phase::Failed });
     result
 }

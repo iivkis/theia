@@ -1824,6 +1824,9 @@ impl Panel {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
+                    if matches!(self.tun_state, TunState::Preparing | TunState::Stopping | TunState::Unknown) && self.selected_tun() {
+                        actions.retain(|a| a.key != 'p');
+                    }
                     if self.tun_state == TunState::Connected && !self.owner_active() {
                         actions.retain(|a| a.key != 'p');
                         actions.insert(0, item('p', "Отключить TUN"));
@@ -1836,7 +1839,13 @@ impl Panel {
                     }
                 }
                 actions.push(item('d', "Проверить сайты без подключения"));
-                if cfg!(windows) && !self.owner_active() && !self.selected_tun() {
+                let recovery = {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    { self.tun_state == TunState::Recovery }
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    { false }
+                };
+                if cfg!(windows) && !self.owner_active() && !self.selected_tun() && !recovery {
                     actions.push(item('v', "Проверить и восстановить системный прокси"));
                 }
                 actions
