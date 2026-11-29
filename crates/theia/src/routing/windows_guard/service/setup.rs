@@ -520,6 +520,7 @@ fn encoded_script() -> String {
 enum SetupTrace {
     Phase(u32),
     RepairStep(u32),
+    AclFailure(u32, u32),
     Native(u32, i32),
     Failure(u32, u32, i32, u32),
 }
@@ -538,6 +539,13 @@ fn setup_trace(line: &str) -> Option<SetupTrace> {
     let event = match tag {
         "THEIA_SETUP_PHASE" => SetupTrace::Phase(phase),
         "THEIA_SETUP_NATIVE" => SetupTrace::Native(phase, fields.next()?.parse().ok()?),
+        "THEIA_SETUP_ACL_FAILURE" => {
+            let component = fields.next()?.parse().ok()?;
+            if component > 10 {
+                return None;
+            }
+            SetupTrace::AclFailure(phase, component)
+        }
         "THEIA_SETUP_ERROR" => SetupTrace::Failure(
             phase,
             fields.next()?.parse().ok()?,
@@ -569,6 +577,28 @@ fn record_setup_trace(output: &[u8]) {
                     "tun_setup",
                     "repair_step",
                     "step" = Value::Count(u64::from(step))
+                );
+            }
+            Some(SetupTrace::AclFailure(phase, component)) => {
+                let name = match component {
+                    1 => "installation-root",
+                    2 => "theia-exe",
+                    3 => "policy",
+                    4 => "wintun",
+                    5 => "license",
+                    6 => "setup-marker",
+                    7 => "manifest",
+                    8 => "ledger",
+                    9 => "geodata",
+                    10 => "backup-exe",
+                    _ => "other-protected-entry",
+                };
+                crate::diag!(
+                    Error,
+                    "tun_setup",
+                    "installer_acl_mismatch",
+                    "phase" = Value::Count(u64::from(phase)),
+                    "entry" = Value::Label(name)
                 );
             }
             Some(SetupTrace::Native(phase, code)) => {
@@ -1273,6 +1303,12 @@ mod tests {
     #[test]
     fn installer_trace_accepts_only_typed_fields() {
         assert_eq!(
+            setup_trace("THEIA_SETUP_ACL_FAILURE 31 2"),
+            Some(SetupTrace::AclFailure(31, 2))
+        );
+        assert_eq!(setup_trace("THEIA_SETUP_ACL_FAILURE 31 11"), None);
+        assert_eq!(setup_trace("THEIA_SETUP_ACL_FAILURE 31 secret-path"), None);
+        assert_eq!(
             setup_trace("THEIA_SETUP_PHASE 25"),
             Some(SetupTrace::Phase(25))
         );
@@ -1406,6 +1442,36 @@ try {
     $declined = $_.Exception.Data['TheiaSetupExit'] -eq 20
 }
 if (!$declined) { throw 'Declined setup did not return the typed input failure.' }
+$verify = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-ProtectedDescriptor'}, $true)
+if ($null -eq $verify) { throw 'Missing semantic ACL verifier.' }
+. ([ScriptBlock]::Create($verify.Extent.Text))
+# Real .NET security descriptors in the same PowerShell 5.1 as the installer.
+# The reported failure was P versus PAI, with identical ACEs.
+foreach ($sddl in @(
+    'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:PAI(A;;FA;;;BA)(A;;FA;;;SY)',
+    'O:BAG:BAD:P(A;;GA;;;SY)(A;;FA;;;BA)'
+)) {
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    if (!(Test-ProtectedDescriptor $descriptor)) { throw "Equivalent protected descriptor rejected: $sddl" }
+}
+foreach ($sddl in @(
+    'O:BAG:BAD:AI(A;;FA;;;SY)(A;;FA;;;BA)',
+    'O:SYG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;WD)',
+    'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)',
+    'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;SY)',
+    'O:BAG:BAD:P(A;;FA;;;SY)(A;;FR;;;BA)',
+    'O:BAG:BAD:P(A;ID;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:P(D;;FA;;;SY)(A;;FA;;;BA)',
+    'O:BAG:BAD:P'
+)) {
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    if (Test-ProtectedDescriptor $descriptor) { throw "Unexpected ACL accepted: $sddl" }
+}
 $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ExactNames'}, $true)
 if ($null -eq $function) { throw 'Missing inventory verifier.' }
 . ([ScriptBlock]::Create($function.Extent.Text))
