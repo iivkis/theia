@@ -3550,7 +3550,11 @@ impl Panel {
             .filter(|c| !c.stale && c.protocol == base.protocol && c.path == base.path
                 && c.endpoint == base.endpoint && c.source == base.source
                 && c.policy_action == base.policy_action && c.attempts == 1
-                && c.actual_modification == Some(true))
+                && c.actual_modification == Some(true)
+                && (c.status != CellStatus::Available
+                    || (c.reason == Reason::None && c.network == Stage::Passed
+                        && c.tls == Stage::Passed && c.application == Stage::Passed
+                        && c.http_status.is_some_and(|code| (200..=299).contains(&code)))))
             .min_by_key(|c| (c.status != CellStatus::Available, c.duration_ms, c.strategy_id));
         (direct, compared)
     }
@@ -4501,6 +4505,45 @@ mod tests {
         capture("anti-dpi-routing-delete-preview", &mut panel);
         panel.key(KeyCode::Esc).unwrap();
         assert_eq!(Document::read(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn diagnostic_summary_does_not_compare_stale_or_different_endpoints() {
+        use crate::anti_dpi::diagnostic::Protocol;
+        let path = std::env::temp_dir().join(format!("theia-f20-summary-{}", std::process::id())).join("anti-dpi.toml");
+        let mut panel = Panel::new(path).unwrap();
+        let host = "example.org".to_owned();
+        let sample = |strategy_id, modified| CellResult {
+            domain: host.clone(),
+            protocol: Protocol::TcpHttps,
+            strategy_id,
+            path: DiagnosticPath::StrategyProbe,
+            status: CellStatus::Available,
+            network: Stage::Passed,
+            tls: Stage::Passed,
+            application: Stage::Passed,
+            reason: Reason::None,
+            actual_modification: Some(modified),
+            http_status: Some(200),
+            duration_ms: 100,
+            attempts: 1,
+            endpoint: Some("192.0.2.1:443".parse().unwrap()),
+            source: Some("192.0.2.2".parse().unwrap()),
+            policy_action: Some(crate::anti_dpi::Decision::Pass),
+            stale: false,
+        };
+        panel.results.insert((host.clone(), "direct"), sample("direct", false));
+        let key = (host.clone(), "tcp_header");
+        panel.results.insert(key.clone(), sample("tcp_header", true));
+        assert!(panel.summary_pair(&host).1.is_some());
+        panel.results.get_mut(&key).unwrap().endpoint = Some("192.0.2.3:443".parse().unwrap());
+        assert!(panel.summary_pair(&host).1.is_none());
+        panel.results.insert(key.clone(), sample("tcp_header", true));
+        panel.results.get_mut(&key).unwrap().stale = true;
+        assert!(panel.summary_pair(&host).1.is_none());
+        panel.results.insert(key.clone(), sample("tcp_header", true));
+        panel.results.get_mut(&key).unwrap().actual_modification = Some(false);
+        assert!(panel.summary_pair(&host).1.is_none());
     }
 
     #[test]
