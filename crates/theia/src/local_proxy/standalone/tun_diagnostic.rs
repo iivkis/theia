@@ -431,14 +431,16 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         result = async {
             let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
             if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
-            let wire = match strategy {
-                Some(strategy) => dpi::transform_tcp(&prefix, &reservation.name, strategy)
-                    .ok_or_else(denied)?,
-                None => prefix,
-            };
+            if let Some(strategy) = strategy {
+                let wire = dpi::transform_tcp(&prefix, &reservation.name, strategy)
+                    .ok_or_else(denied)?;
+                let check = || if live() { Ok(()) } else { Err(denied()) };
+                let emitted = || reservation.emitted(native.incarnation, &target, true);
+                return dpi::relay_diagnostic_modify(stream, origin, prefix.len(), wire, &flow, &check, &emitted).await;
+            }
             let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
-            origin.write_all(&wire).await.map_err(|_| ClientError::Io)?;
-            reservation.emitted(native.incarnation, &target, strategy.is_some())?;
+            origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;
+            reservation.emitted(native.incarnation, &target, false)?;
             let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
             copy_native_tcp(&mut app, &mut origin, &live).await
         } => result,
@@ -531,12 +533,6 @@ pub(super) async fn relay_udp(
         _ = revoked(&live) => return Err(denied()),
         data = queued.recv() => data.ok_or_else(denied)?,
     };
-    let parts = udp_first(column, &native.address, &first)?;
-    let stun = column.protocol() == diagnostic::Protocol::Stun;
-    let mut transactions = BindingTransactions::default();
-    if stun && !transactions.admit(&first) {
-        return Err(denied());
-    }
     let (origin, _admission) = udp_origin(&target, &live).await?;
     let registrar = carrier_socket::capture_registrar().ok_or_else(denied)?;
     let mut sink = UdpDown::Tun {
@@ -545,6 +541,33 @@ pub(super) async fn relay_udp(
         output,
         registrar,
     };
+    if let Column::Udp(Some(strategy), _) = column {
+        let Address::Dns(name) = &native.address else { return Err(denied()); };
+        // Same first-flight and receive deadlines as production Modify.
+        let check = || if live() { Ok(()) } else { Err(denied()) };
+        let emitted = || reservation.emitted(native.incarnation, &target, true);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
+        let down = forward_modified_udp(
+            &runtime, &target, &flow, None, &native.address, column.port(), &mut sink, rx,
+        );
+        return tokio::select! {
+            biased;
+            _ = revoked(&live) => Err(denied()),
+            result = async {
+                tokio::try_join!(
+                    udp_relay::relay_diagnostic_modify(&origin, name, strategy, first, queued, tx, &flow, &check, &emitted),
+                    down,
+                )?;
+                Ok(())
+            } => result,
+        };
+    }
+    let parts = udp_first(column, &native.address, &first)?;
+    let stun = column.protocol() == diagnostic::Protocol::Stun;
+    let mut transactions = BindingTransactions::default();
+    if stun && !transactions.admit(&first) {
+        return Err(denied());
+    }
     flow.commit(action)?;
     for part in &parts {
         send_udp(&origin, part, None, &live, None).await?;
