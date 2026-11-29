@@ -206,11 +206,17 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
     }
     io_stage("tun_recovery", "verify_snapshot", || steps.verify(review))?;
     if let Review::CapturePresent { capture, kind } = review {
-        io_stage("tun_recovery", "cleanup_capture", || steps.cleanup(capture, kind))?;
+        io_stage("tun_recovery", "cleanup_capture", || {
+            steps.cleanup(capture, kind)
+        })?;
     }
-    io_stage("tun_recovery", "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage("tun_recovery", "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
     io_stage("tun_recovery", "authorize_release", || steps.authorize())?;
-    io_stage("tun_recovery", "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage("tun_recovery", "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
     io_stage("tun_recovery", "release_wfp", || steps.release())?;
     io_stage("tun_recovery", "finish_journal", || steps.finish())
 }

@@ -10071,7 +10071,10 @@ pub fn run(role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiErro
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) => {
-                    if model.screen == Screen::Help && !interaction.value_preview && key.kind == KeyEventKind::Press {
+                    if model.screen == Screen::Help
+                        && !interaction.value_preview
+                        && key.kind == KeyEventKind::Press
+                    {
                         let text = match key.code {
                             KeyCode::F(8) => Some(crate::diagnostics::export_message()),
                             KeyCode::F(9) => Some(crate::diagnostics::trace_status()),

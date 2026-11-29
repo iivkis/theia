@@ -47,10 +47,18 @@ impl MachineOwner {
         control: &[SocketAddr],
     ) -> io::Result<Self> {
         io_stage("tun_owner", "continuity_arm", super::continuity::arm)?;
-        io_stage("tun_owner", "service_image", || WindowsRegistrar::check_service_image(image))?;
+        io_stage("tun_owner", "service_image", || {
+            WindowsRegistrar::check_service_image(image)
+        })?;
         io_stage("tun_owner", "physical_scope", || physical.verify())?;
-        io_stage("tun_owner", "address_pool_conflicts", || check_pool_conflicts(None))?;
-        let mode = io_stage("tun_owner", "mode_lease", crate::windows_mode::ModeLease::machine)?;
+        io_stage("tun_owner", "address_pool_conflicts", || {
+            check_pool_conflicts(None)
+        })?;
+        let mode = io_stage(
+            "tun_owner",
+            "mode_lease",
+            crate::windows_mode::ModeLease::machine,
+        )?;
         let journal = io_stage("tun_owner", "journal_acquire", MachineJournal::acquire)?;
         if journal.read()?.is_some() {
             return Err(denied());
@@ -63,17 +71,31 @@ impl MachineOwner {
         let registrar = Arc::new(io_stage("tun_owner", "registrar_create", || unsafe {
             WindowsRegistrar::for_verified_service(record.guard().clone(), physical, image, control)
         })?);
-        io_stage("tun_owner", "authorize_link_control", || registrar.authorize_link_control())?;
-        let adapter = io_stage("tun_owner", "wintun_create_adapter", || driver.create_adapter(record.adapter_guid()))?;
-        record = io_stage("tun_owner", "journal_record_capture", || journal.record_capture(&record))?;
-        let capture = io_stage("tun_owner", "capture_identity", || OwnedCapture::new(&adapter))?;
+        io_stage("tun_owner", "authorize_link_control", || {
+            registrar.authorize_link_control()
+        })?;
+        let adapter = io_stage("tun_owner", "wintun_create_adapter", || {
+            driver.create_adapter(record.adapter_guid())
+        })?;
+        record = io_stage("tun_owner", "journal_record_capture", || {
+            journal.record_capture(&record)
+        })?;
+        let capture = io_stage("tun_owner", "capture_identity", || {
+            OwnedCapture::new(&adapter)
+        })?;
         let guarded = || registrar.verify_live().is_ok();
-        io_stage("tun_owner", "install_addresses", || capture.install_addresses(guarded))?;
-        io_stage("tun_owner", "install_routes", || capture.install_routes(guarded))?;
+        io_stage("tun_owner", "install_addresses", || {
+            capture.install_addresses(guarded)
+        })?;
+        io_stage("tun_owner", "install_routes", || {
+            capture.install_routes(guarded)
+        })?;
         io_stage("tun_owner", "install_dns", || capture.install_dns(guarded))?;
         let ring = io_stage("tun_owner", "wintun_start_ring", || adapter.start())?;
         io_stage("tun_owner", "verify_ring", || capture.verify_ring(&ring))?;
-        io_stage("tun_owner", "authorize_capture", || registrar.authorize_capture(&record, &capture, &ring))?;
+        io_stage("tun_owner", "authorize_capture", || {
+            registrar.authorize_capture(&record, &capture, &ring)
+        })?;
         if journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
             return Err(denied());
         }
@@ -113,7 +135,9 @@ impl MachineOwner {
         if !guard() {
             return Err(denied());
         }
-        io_stage("tun_owner", "cleanup_capture", || self.capture.cleanup(guard))?;
+        io_stage("tun_owner", "cleanup_capture", || {
+            self.capture.cleanup(guard)
+        })?;
         drop(self.ring.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.record.capture_absent()? {
@@ -137,12 +161,16 @@ impl MachineOwner {
         if !guard() {
             return Err(denied());
         }
-        let authorized = io_stage("tun_owner", "authorize_release", || self.journal.authorize_release(&self.record))?;
+        let authorized = io_stage("tun_owner", "authorize_release", || {
+            self.journal.authorize_release(&self.record)
+        })?;
         if !guard() {
             return Err(denied());
         }
         io_stage("tun_owner", "wfp_release", || release(authorized.guard()))?;
-        io_stage("tun_owner", "journal_finish", || self.journal.finish(&authorized))
+        io_stage("tun_owner", "journal_finish", || {
+            self.journal.finish(&authorized)
+        })
     }
 }
 impl Drop for MachineOwner {

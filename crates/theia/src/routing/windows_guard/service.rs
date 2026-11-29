@@ -175,13 +175,22 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
             Operation::Enroll => "enroll",
             Operation::Apply => "apply",
         };
-        crate::diag!(Info, "tun_owner", "operation_started", "operation" = Value::Label(label));
+        crate::diag!(
+            Info,
+            "tun_owner",
+            "operation_started",
+            "operation" = Value::Label(label)
+        );
         run_operation(installed, action, expected, handle)
     });
     match &result {
         Ok(Ok(())) => crate::diag!(Info, "tun_owner", "operation_completed"),
-        Ok(Err(error)) => crate::diag!(Error, "tun_owner", "operation_failed",
-            "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))),
+        Ok(Err(error)) => crate::diag!(
+            Error,
+            "tun_owner",
+            "operation_failed",
+            "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+        ),
         Err(_) => crate::diag!(Error, "tun_owner", "operation_panicked"),
     };
     let failed = !matches!(result, Ok(Ok(())));
@@ -263,7 +272,9 @@ fn run_operation(
     expected: [u8; 32],
     handle: SERVICE_STATUS_HANDLE,
 ) -> io::Result<()> {
-    let candidate = io_stage("tun_service", "read_installed_candidate", || installed.candidate())?;
+    let candidate = io_stage("tun_service", "read_installed_candidate", || {
+        installed.candidate()
+    })?;
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -295,7 +306,9 @@ fn run_operation(
         }
         Operation::Connect => {}
     }
-    let active = Arc::new(io_stage("tun_service", "activate_policy", || candidate.activate().map_err(|_| denied()))?);
+    let active = Arc::new(io_stage("tun_service", "activate_policy", || {
+        candidate.activate().map_err(|_| denied())
+    })?);
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
         return Err(denied());
@@ -314,11 +327,17 @@ fn run_operation(
         }
         index = Some(actual);
     }
-    let physical = io_stage("tun_service", "pin_physical_interface", || PhysicalInterface::pin(index.ok_or_else(denied)?))?;
+    let physical = io_stage("tun_service", "pin_physical_interface", || {
+        PhysicalInterface::pin(index.ok_or_else(denied)?)
+    })?;
     // Refuse existing foreign VPN/forwarding scopes before native mutation.
     io_stage("tun_service", "verify_physical_scope", || physical.verify())?;
-    let store = io_stage("tun_service", "open_ledger", || Store::open(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
-    let driver = io_stage("tun_service", "load_wintun", || unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256) })?;
+    let store = io_stage("tun_service", "open_ledger", || {
+        Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
+    })?;
+    let driver = io_stage("tun_service", "load_wintun", || unsafe {
+        Driver::load_verified(&installed.dll, installed.dll_sha256)
+    })?;
     let (control, commands) = Control::channel().map_err(|_| denied())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

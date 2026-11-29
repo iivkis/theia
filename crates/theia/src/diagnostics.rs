@@ -94,27 +94,52 @@ pub fn init() {
 // The caller creates and verifies the administrator-only directory first.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn init_protected(directory: Option<&Path>) {
-    let _ = LOGGER.get_or_init(|| {
-        match directory.map(|path| open_logger_in(path, Level::Info)) {
+    let _ = LOGGER.get_or_init(
+        || match directory.map(|path| open_logger_in(path, Level::Info)) {
             Some(Ok(logger)) => Some(logger),
             _ => {
                 eprintln!("theia: protected trace unavailable; diagnostics are incomplete");
                 None
             }
-        }
-    });
+        },
+    );
 }
 
 /// Log native operation boundaries without formatting errors or their inputs.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn io_stage<T>(component: &'static str, stage: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn io_stage<T>(
+    component: &'static str,
+    stage: &'static str,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let id = next_id();
     let start = Instant::now();
-    emit(Level::Info, component, "stage_started", &[("stage", Value::Label(stage)), ("operation", Value::Count(id))], file!(), line!());
+    emit(
+        Level::Info,
+        component,
+        "stage_started",
+        &[
+            ("stage", Value::Label(stage)),
+            ("operation", Value::Count(id)),
+        ],
+        file!(),
+        line!(),
+    );
     let result = work();
     let elapsed = start.elapsed().as_millis() as u64;
     match &result {
-        Ok(_) => emit(Level::Info, component, "stage_completed", &[("stage", Value::Label(stage)), ("operation", Value::Count(id)), ("duration_ms", Value::Count(elapsed))], file!(), line!()),
+        Ok(_) => emit(
+            Level::Info,
+            component,
+            "stage_completed",
+            &[
+                ("stage", Value::Label(stage)),
+                ("operation", Value::Count(id)),
+                ("duration_ms", Value::Count(elapsed)),
+            ],
+            file!(),
+            line!(),
+        ),
         Err(error) => {
             let category = match error.kind() {
                 io::ErrorKind::PermissionDenied => "permission_denied",
@@ -127,7 +152,23 @@ pub(crate) fn io_stage<T>(component: &'static str, stage: &'static str, work: im
                 io::ErrorKind::WouldBlock => "would_block",
                 _ => "other",
             };
-            emit(Level::Error, component, "stage_failed", &[("stage", Value::Label(stage)), ("operation", Value::Count(id)), ("duration_ms", Value::Count(elapsed)), ("category", Value::Label(category)), ("os_code", Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)))], file!(), line!());
+            emit(
+                Level::Error,
+                component,
+                "stage_failed",
+                &[
+                    ("stage", Value::Label(stage)),
+                    ("operation", Value::Count(id)),
+                    ("duration_ms", Value::Count(elapsed)),
+                    ("category", Value::Label(category)),
+                    (
+                        "os_code",
+                        Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)),
+                    ),
+                ],
+                file!(),
+                line!(),
+            );
         }
     }
     result
@@ -300,7 +341,15 @@ fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
     let lease = reserve_session(directory, &base, MAX_SESSIONS, SystemTime::now())?;
     let name = format!("{base}.log");
     let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES)?;
-    sink.write(&format!("unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), std::process::id(), crate::version()))?;
+    sink.write(&format!(
+        "unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        std::process::id(),
+        crate::version()
+    ))?;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let lost = dropped.clone();
@@ -356,7 +405,8 @@ fn trace_base(name: &str, suffix: &str) -> Option<(String, u128)> {
     let base = name.strip_suffix(suffix)?;
     let core = base.strip_prefix("theia-")?.strip_suffix(".trace")?;
     let (pid, stamp) = core.split_once('-')?;
-    if pid.is_empty() || stamp.is_empty()
+    if pid.is_empty()
+        || stamp.is_empty()
         || !pid.bytes().all(|b| b.is_ascii_digit())
         || !stamp.bytes().all(|b| b.is_ascii_digit())
     {
@@ -383,7 +433,12 @@ fn lock_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn reserve_session(directory: &Path, base: &str, limit: usize, now: SystemTime) -> io::Result<fs::File> {
+fn reserve_session(
+    directory: &Path,
+    base: &str,
+    limit: usize,
+    now: SystemTime,
+) -> io::Result<fs::File> {
     let admission = lock_file(&directory.join(".theia-trace-admission.lock"))?;
     // Short, bounded retry for simultaneous startup. Never wait on a
     // potentially stalled process while holding a runtime or network lock.
@@ -402,14 +457,19 @@ fn reserve_session(directory: &Path, base: &str, limit: usize, now: SystemTime) 
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some((base, stamp)) = name.to_str().and_then(|n| trace_base(n, ".lease")) else { continue };
+        let Some((base, stamp)) = name.to_str().and_then(|n| trace_base(n, ".lease")) else {
+            continue;
+        };
         sessions.push((stamp, base));
         if sessions.len() > 4096 {
             return Err(io::Error::other("trace inventory exceeds limit"));
         }
     }
     sessions.sort_unstable();
-    let now_ns = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let now_ns = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let mut count = sessions.len();
     for (stamp, old) in sessions {
         let expired = now_ns.saturating_sub(stamp) >= RETENTION.as_nanos();
@@ -417,7 +477,9 @@ fn reserve_session(directory: &Path, base: &str, limit: usize, now: SystemTime) 
             continue;
         }
         let lease_path = directory.join(format!("{old}.lease"));
-        let Ok(lease) = lock_file(&lease_path) else { continue };
+        let Ok(lease) = lock_file(&lease_path) else {
+            continue;
+        };
         if lease.try_lock().is_err() {
             continue; // a live writer owns this session
         }
@@ -426,7 +488,9 @@ fn reserve_session(directory: &Path, base: &str, limit: usize, now: SystemTime) 
             let path = directory.join(format!("{old}{suffix}"));
             match fs::symlink_metadata(&path) {
                 Ok(meta) if crate::bounded_input::regular_file(&meta) => {
-                    if fs::remove_file(path).is_err() { removed = false; }
+                    if fs::remove_file(path).is_err() {
+                        removed = false;
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => removed = false,
@@ -438,11 +502,15 @@ fn reserve_session(directory: &Path, base: &str, limit: usize, now: SystemTime) 
         }
     }
     if count >= limit {
-        return Err(io::Error::other("trace storage reserved by active sessions"));
+        return Err(io::Error::other(
+            "trace storage reserved by active sessions",
+        ));
     }
     let lease_path = directory.join(format!("{base}.lease"));
     let lease = lock_file(&lease_path)?;
-    lease.try_lock().map_err(|_| io::Error::other("trace session busy"))?;
+    lease
+        .try_lock()
+        .map_err(|_| io::Error::other("trace session busy"))?;
     Ok(lease)
 }
 
@@ -453,9 +521,15 @@ pub fn trace_status() -> String {
         Some(Some(_)) => "Журнал: активен",
         _ => "Журнал: недоступен или отключён",
     };
-    let path = LOGGER.get().and_then(Option::as_ref)
+    let path = LOGGER
+        .get()
+        .and_then(Option::as_ref)
         .map_or_else(log_directory, |logger| logger.directory.clone());
-    let display: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+    let display: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     let result = format!("{status}\nКаталог: {display}");
     #[cfg(all(windows, target_arch = "x86_64"))]
     let result = format!("{result}\nTUN: %ProgramFiles%\\TheiaF20Logs (доступ администратора).");
@@ -465,7 +539,9 @@ pub fn trace_status() -> String {
 /// Explicit local export of recent trace segments, no network and no
 /// configuration/ledger files. A separate new file is never overwritten.
 pub fn export_recent() -> io::Result<PathBuf> {
-    let logger = LOGGER.get().and_then(Option::as_ref)
+    let logger = LOGGER
+        .get()
+        .and_then(Option::as_ref)
         .ok_or_else(|| io::Error::other("trace unavailable"))?;
     flush();
     export_from(&logger.directory)
@@ -475,21 +551,40 @@ pub fn export_recent() -> io::Result<PathBuf> {
 pub(crate) fn export_message() -> String {
     let result = match export_recent() {
         Ok(path) => {
-            let display: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+            let display: String = path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
             format!("Журнал сохранён локально:\n{display}")
         }
-        Err(error) => format!("Экспорт журнала не выполнен ({:?}).\n{}", error.kind(), trace_status()),
+        Err(error) => format!(
+            "Экспорт журнала не выполнен ({:?}).\n{}",
+            error.kind(),
+            trace_status()
+        ),
     };
     #[cfg(all(windows, target_arch = "x86_64"))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
             Ok(path) => {
-                let display: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+                let display: String = path
+                    .to_string_lossy()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 format!("Системный журнал TUN сохранён:\n{display}")
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => "Системных журналов TUN пока нет.".into(),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into(),
-            Err(error) => format!("Экспорт системного журнала не выполнен ({:?}).", error.kind()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "Системных журналов TUN пока нет.".into()
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into()
+            }
+            Err(error) => format!(
+                "Экспорт системного журнала не выполнен ({:?}).",
+                error.kind()
+            ),
         };
         format!("{result}\n\n{machine}")
     };
@@ -503,7 +598,10 @@ pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some((_, stamp)) = trace_base(name, ".log").or_else(|| trace_base(name, ".log.1")) else { continue };
+        let Some((_, stamp)) = trace_base(name, ".log").or_else(|| trace_base(name, ".log.1"))
+        else {
+            continue;
+        };
         let meta = fs::symlink_metadata(entry.path())?;
         if crate::bounded_input::regular_file(&meta) {
             sources.push((stamp, name.to_owned()));
@@ -514,37 +612,55 @@ pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
     }
     sources.sort_unstable();
     sources.reverse();
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let output = directory.join(format!("theia-diagnostic-{stamp}.txt"));
     let mut file = new_file(&output)?;
     let result = (|| -> io::Result<()> {
         let mut remaining = EXPORT_MAX_BYTES;
         let mut copied = 0;
         for (_, name) in sources {
-            if remaining <= 512 { break; }
+            if remaining <= 512 {
+                break;
+            }
             let mut options = fs::OpenOptions::new();
             options.read(true);
             crate::bounded_input::no_follow(&mut options);
-            let Ok(mut source) = options.open(directory.join(&name)) else { continue };
+            let Ok(mut source) = options.open(directory.join(&name)) else {
+                continue;
+            };
             let meta = source.metadata()?;
-            if !crate::bounded_input::regular_file(&meta) { continue; }
+            if !crate::bounded_input::regular_file(&meta) {
+                continue;
+            }
             let take = meta.len().min(EXPORT_SEGMENT_BYTES).min(remaining - 512);
             source.seek(SeekFrom::Start(meta.len() - take))?;
             let mut bytes = Vec::new();
             source.take(take).read_to_end(&mut bytes)?;
             // A tail can start in a partial record. Keep only complete lines.
             let start = if meta.len() > take {
-                bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1)
-            } else { 0 };
+                bytes
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1)
+            } else {
+                0
+            };
             let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-            if start >= end { continue; }
+            if start >= end {
+                continue;
+            }
             let header = format!("\n--- {name} (recent complete records) ---\n");
             file.write_all(header.as_bytes())?;
             file.write_all(&bytes[start..end])?;
             remaining -= (header.len() + end - start) as u64;
             copied += 1;
         }
-        if copied == 0 { return Err(io::Error::other("no readable trace records")); }
+        if copied == 0 {
+            return Err(io::Error::other("no readable trace records"));
+        }
         file.sync_all()
     })();
     drop(file);

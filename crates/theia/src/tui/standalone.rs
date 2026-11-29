@@ -3914,7 +3914,10 @@ impl Panel {
             self.owner_text(),
             &self.file_state(document.as_ref()),
         );
-        let modal = self.draft.is_some() || self.catalogue_draft.is_some() || self.review.is_some() || self.trace_result.is_some();
+        let modal = self.draft.is_some()
+            || self.catalogue_draft.is_some()
+            || self.review.is_some()
+            || self.trace_result.is_some();
         let body = if modal {
             parts[1]
         } else if let Some([nav, _, details]) = workspace_columns(parts[1]) {
