@@ -207,11 +207,42 @@ impl Plan {
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
-            code @ 20..=37 => Err(format!("{} Код: {code}. Журнал: logs рядом с программой. Системные подробности доступны в экспорте журналов.", install_failure_text(code))),
+            code if install_status(code).is_some() => Err(format!("{} Журнал: logs рядом с программой.", install_status_message(code).unwrap_or_default())),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
 }
+// A Windows process exit code is a DWORD. Preserve typed Win32 failures
+// across UAC without granting ordinary users access to protected logs.
+fn install_status(code: u32) -> Option<(u32, Option<u32>)> {
+    if (20..=37).contains(&code) {
+        return Some((code, None));
+    }
+    let phase = (code >> 16) & 0xff;
+    let os = code & 0xffff;
+    (code >> 24 == 0x54 && (20..=37).contains(&phase) && os != 0)
+        .then_some((phase, Some(os)))
+}
+
+fn install_status_message(code: u32) -> Option<String> {
+    let (phase, os) = install_status(code)?;
+    if let Some(os) = os {
+        crate::diag!(Error, "tun_setup", "helper_native_failure",
+            "phase" = Value::Count(u64::from(phase)),
+            "os_code" = Value::Count(u64::from(os)));
+    }
+    let detail = match (phase, os) {
+        (37, Some(32 | 33)) => "EXE занят другим процессом. Закройте другие экземпляры Theia и повторите восстановление.",
+        (37, Some(5)) => "Windows отказала в замене EXE. Проверьте права и блокировку файла защитным ПО; не отключайте защиту.",
+        (37, Some(112)) => "Недостаточно места для атомарного обновления EXE.",
+        _ => install_failure_text(phase),
+    };
+    Some(match os {
+        Some(os) => format!("{detail} Код: {phase}, Windows: {os}."),
+        None => format!("{detail} Код: {phase}."),
+    })
+}
+
 fn install_failure_text(code: u32) -> &'static str {
     match code {
         20 => "Не удалось проверить исходные файлы или права установки. Проверьте сохранённую конфигурацию.",
@@ -239,7 +270,7 @@ fn install_failure_text(code: u32) -> &'static str {
 struct InstallFailure(u32);
 impl std::fmt::Display for InstallFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(install_failure_text(self.0))
+        out.write_str(install_failure_text(install_status(self.0).map_or(self.0, |(phase, _)| phase)))
     }
 }
 impl std::error::Error for InstallFailure {}
@@ -409,7 +440,14 @@ try {
     exit 0
 } catch {
     $code = $_.Exception.Data['TheiaSetupExit']
-    if ($code -is [int] -and $code -ge 20 -and $code -le 37) { exit $code }
+    if ($code -is [int] -and $code -ge 20 -and $code -le 37) {
+        $hr = $_.Exception.Data['TheiaSetupHResult']
+        if ($hr -is [int] -and ($hr -shr 16) -eq -32761 -and ($hr -band 65535) -ne 0) {
+            # Tagged Win32 error: phase in bits 16..23 and OS code in low 16.
+            exit (0x54000000 -bor ($code -shl 16) -bor ($hr -band 65535))
+        }
+        exit $code
+    }
     exit 20
 }
 "#;
@@ -655,7 +693,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let code = status
             .code()
             .and_then(|code| u32::try_from(code).ok())
-            .filter(|code| (20..=37).contains(code));
+            .filter(|code| install_status(*code).is_some());
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
@@ -997,6 +1035,16 @@ mod tests {
     }
 
     #[test]
+    fn tagged_native_failure_preserves_phase_and_windows_code() {
+        let code = 0x54000000 | (37 << 16) | 32;
+        assert_eq!(install_status(code), Some((37, Some(32))));
+        assert_eq!(install_status(37), Some((37, None)));
+        assert_eq!(install_status(0x54000000 | (38 << 16) | 32), None);
+        assert_eq!(install_status(0x54000000 | (37 << 16)), None);
+        assert!(install_status_message(code).unwrap().contains("Windows: 32"));
+    }
+
+    #[test]
     fn installer_failure_codes_are_distinct() {
         let messages: std::collections::BTreeSet<_> = (20..=37).map(install_failure_text).collect();
         assert_eq!(messages.len(), 18);
@@ -1036,6 +1084,20 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) ('theia-repair-test-'+[Guid]::NewGui
 [void][IO.Directory]::CreateDirectory($dir)
 try {
     Assert-ExactNames $dir @()
+    $replace = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Replace-PendingImage'}, $true)
+    if ($null -eq $replace) { throw 'Missing repair replacement function.' }
+    . ([ScriptBlock]::Create($replace.Extent.Text))
+    $old = Join-Path $dir 'old'
+    $new = Join-Path $dir 'new'
+    $backup = Join-Path $dir 'backup'
+    [IO.File]::WriteAllText($old, 'old')
+    [IO.File]::WriteAllText($new, 'new')
+    Replace-PendingImage $new $old $backup
+    if ([IO.File]::ReadAllText($old) -cne 'new' -or [IO.File]::ReadAllText($backup) -cne 'old' -or (Test-Path -LiteralPath $new)) {
+        throw 'Native repair replacement did not preserve the old image.'
+    }
+    [IO.File]::Delete($old)
+    [IO.File]::Delete($backup)
     [IO.File]::WriteAllText((Join-Path $dir 'owned'), 'fixture')
     Assert-ExactNames $dir @('owned')
     foreach ($names in @(@{values=@()}, @{values=@('foreign')}, @{values=@('owned','missing')})) {
@@ -1044,7 +1106,7 @@ try {
         if (!$rejected) { throw 'Foreign or missing inventory was accepted.' }
     }
 } finally {
-    [IO.File]::Delete((Join-Path $dir 'owned'))
+    foreach ($leaf in @('owned','old','new','backup')) { [IO.File]::Delete((Join-Path $dir $leaf)) }
     [IO.Directory]::Delete($dir, $false)
 }
 "#;
