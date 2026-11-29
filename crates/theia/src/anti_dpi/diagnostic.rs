@@ -39,6 +39,28 @@ pub(crate) struct RunContext<'a> {
     pub permits: Option<&'a crate::net::probe::PriorityBudget>,
 }
 
+/// Requested evidence path, independently of saved production ingress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagnosticPath {
+    #[default]
+    StrategyProbe,
+    TunIngress,
+}
+impl DiagnosticPath {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::StrategyProbe => "strategy-probe",
+            Self::TunIngress => "tun-ingress",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::StrategyProbe => "Проверка стратегии (без перехвата)",
+            Self::TunIngress => "Через TUN",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     TcpHttps,
@@ -84,6 +106,7 @@ pub enum Reason {
     Protocol,
     NoTransformation,
     ProtectiveDenial,
+    TunIngressUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +114,7 @@ pub struct CellResult {
     pub domain: String,
     pub protocol: Protocol,
     pub strategy_id: &'static str,
+    pub path: DiagnosticPath,
     pub status: CellStatus,
     pub network: Stage,
     pub tls: Stage,
@@ -164,6 +188,7 @@ impl Column {
             domain: domain.to_owned(),
             protocol: self.protocol(),
             strategy_id: self.id(),
+            path: DiagnosticPath::StrategyProbe,
             status: CellStatus::NotChecked,
             network: Stage::NotRun,
             tls: Stage::NotRun,
@@ -263,6 +288,7 @@ pub struct Plan {
     hosts: Vec<String>,
     endpoints: BTreeMap<String, EndpointMetadata>,
     digest: [u8; 32],
+    path: DiagnosticPath,
 }
 
 impl Plan {
@@ -270,6 +296,15 @@ impl Plan {
         config_path: &Path,
         overlay_path: Option<&Path>,
         hosts: &[String],
+    ) -> Result<Self, ConfigError> {
+        Self::prepare_for(config_path, overlay_path, hosts, DiagnosticPath::StrategyProbe)
+    }
+
+    pub fn prepare_for(
+        config_path: &Path,
+        overlay_path: Option<&Path>,
+        hosts: &[String],
+        path: DiagnosticPath,
     ) -> Result<Self, ConfigError> {
         let saved = Saved::read(&super::authority::canonical_config_path(config_path)?)?;
         let document = Document::parse(saved.text()?)?;
@@ -324,6 +359,7 @@ impl Plan {
         }
         let mut hash = Sha256::new();
         field(&mut hash, b"theia/standalone/diagnostic/v3");
+        field(&mut hash, path.id().as_bytes());
         field(&mut hash, b"quic-initial-decoalesce-or-crypto-split/v1");
         saved.hash(&mut hash);
         if let Some(overlay) = &overlay {
@@ -363,8 +399,11 @@ impl Plan {
             hosts,
             endpoints,
             digest: hash.finalize().into(),
+            path,
         })
     }
+
+    pub fn path(&self) -> DiagnosticPath { self.path }
 
     pub fn digest(&self) -> [u8; 32] {
         self.digest
@@ -384,6 +423,7 @@ impl Plan {
 
     /// Maximum number of runnable target probes, excluding DNS preparation.
     pub(crate) fn runnable_cells(&self) -> usize {
+        if self.path == DiagnosticPath::TunIngress { return 0; }
         self.endpoints
             .values()
             .map(|endpoint| {
@@ -438,6 +478,9 @@ impl Plan {
     }
 
     pub fn preview(&self) -> String {
+        if self.path == DiagnosticPath::TunIngress {
+            return format!("Diagnostic preview (no network requests)\nPath: tun-ingress\nLive capture evidence is unavailable; no probes will run.\nConfirm exact plan with SHA256={}", hex(self.digest));
+        }
         let mut result = format!(
             "Diagnostic preview (no network requests)\nCatalogue: {VERSION}, SHA256={}\nPolicy revision: {}\nTargets ({}):\n",
             hex(Catalog::builtin_digest()), self.policy.revision(), self.hosts.len(),
@@ -471,7 +514,10 @@ impl Plan {
     /// Localized, typed presentation of the exact reviewed plan. The CLI
     /// keeps its stable technical representation separately.
     pub(crate) fn ui_preview(&self, owned: bool) -> String {
-        let mut result = String::new();
+        if self.path == DiagnosticPath::TunIngress {
+            return format!("Через TUN: проверка реального захвата недоступна.\nОтдельная матрица без сетевых запросов, без подмены прямой проверкой.\nЦелей: {} · ячеек: {}.\nSHA256 плана: {}", self.hosts.len(), self.planned_cells(), hex(self.digest));
+        }
+        let mut result = format!("{}\n", self.path.label());
         let runnable = self.runnable_cells();
         let skipped = self.planned_cells() - runnable;
         let _ = writeln!(result, "Проверить {} сайт(ов)?\nЗапланировано сетевых проверок сайтов: {runnable}. Недоступных ячеек: {skipped}.", self.hosts.len());
@@ -569,6 +615,9 @@ impl Plan {
                 "confirmation or saved document changed; review again",
             ));
         }
+        if self.path == DiagnosticPath::TunIngress {
+            return Ok(self.unavailable_tun(cancel, &mut progress));
+        }
         // This is the existing per-user System Proxy owner reservation.
         // No apply() call: diagnostics must not change any OS settings.
         #[cfg(windows)]
@@ -612,7 +661,8 @@ impl Plan {
         context: RunContext<'_>,
         mut progress: impl FnMut(&[CellResult]),
     ) -> Result<Report, ConfigError> {
-        if self.digest != confirmation
+        if self.path != DiagnosticPath::StrategyProbe
+            || self.digest != confirmation
             || !self.files_current()
             || !context.active.matches_path(&self.saved.path)
             || context.active.policy().digest() != self.policy.digest()
@@ -626,6 +676,42 @@ impl Plan {
             ));
         }
         self.run_context(context, &mut progress).await
+    }
+
+    // Never relabel physical carrier probes as captured application traffic.
+    // Until a bound native ingress executor exists this path performs zero I/O.
+    fn unavailable_tun(
+        &self,
+        cancel: &AtomicBool,
+        progress: &mut impl FnMut(&[CellResult]),
+    ) -> Report {
+        let mut cells = Vec::new();
+        for host in &self.hosts {
+            let endpoint = &self.endpoints[host];
+            let stun = self.document.anti_dpi.consent.direct_dpi_stun;
+            let row = columns().into_iter()
+                .filter(|column| column.planned(endpoint))
+                .map(|column| {
+                    let mut cell = column.cell(host, endpoint, stun);
+                    cell.path = DiagnosticPath::TunIngress;
+                    if cancel.load(Ordering::Acquire) {
+                        stopped(&mut cell, Reason::Cancelled);
+                    } else if cell.reason == Reason::None {
+                        cell.status = CellStatus::Unsupported;
+                        cell.reason = Reason::TunIngressUnavailable;
+                    }
+                    cell
+                })
+                .collect::<Vec<_>>();
+            progress(&row);
+            cells.extend(row);
+        }
+        Report {
+            catalog_version: VERSION,
+            catalog_digest: Catalog::builtin_digest(),
+            plan_digest: self.digest,
+            cells,
+        }
     }
 
     async fn run_context(
@@ -1089,6 +1175,7 @@ pub(crate) fn recommend_tcp<'a>(
         .filter(|cell| {
             cell.domain == direct.domain
                 && cell.protocol == direct.protocol
+                && cell.path == direct.path
                 && Strategy::ALL
                     .iter()
                     .any(|strategy| strategy.id() == cell.strategy_id)
@@ -1126,8 +1213,8 @@ impl Report {
         );
         for cell in &self.cells {
             let _ = writeln!(result,
-                "{}\t{:?}\t{}\t{:?}\tDNS/route={:?}\tnetwork={:?}\tTLS={:?}\tapp={:?}\tHTTP={:?}\tmodified={:?}\t{}ms\tattempts={}\t{:?}\tstale={}",
-                cell.domain, cell.protocol, cell.strategy_id, cell.status, cell.policy_action,
+                "{}\t{:?}\t{}\t{:?}\tpath={}\tDNS/route={:?}\tnetwork={:?}\tTLS={:?}\tapp={:?}\tHTTP={:?}\tmodified={:?}\t{}ms\tattempts={}\t{:?}\tstale={}",
+                cell.domain, cell.protocol, cell.strategy_id, cell.status, cell.path.id(), cell.policy_action,
                 cell.network, cell.tls, cell.application, cell.http_status, cell.actual_modification,
                 cell.duration_ms, cell.attempts, cell.reason, cell.stale,
             );
@@ -1141,8 +1228,8 @@ impl Report {
         let mut counts = std::collections::BTreeMap::new();
         for cell in &self.cells {
             let key = format!(
-                "{:?}\t{}\t{:?}\t{:?}\tstale={}",
-                cell.protocol, cell.strategy_id, cell.status, cell.reason, cell.stale
+                "{:?}\t{}\t{:?}\t{:?}\tstale={}\tpath={}",
+                cell.protocol, cell.strategy_id, cell.status, cell.reason, cell.stale, cell.path.id()
             );
             let entry = counts.entry(key).or_insert((0usize, 0u128));
             entry.0 += 1;
@@ -1256,6 +1343,9 @@ mod tests {
         assert_eq!(recommend_tcp(&direct, [&header, &middle]), Some(&middle));
         middle.stale = true;
         assert_eq!(recommend_tcp(&direct, [&header, &middle]), Some(&header));
+        header.path = DiagnosticPath::TunIngress;
+        assert!(recommend_tcp(&direct, [&header]).is_none());
+        header.path = DiagnosticPath::StrategyProbe;
         header.actual_modification = Some(false);
         assert!(recommend_tcp(&direct, [&header, &middle]).is_none());
         header.actual_modification = Some(true);
@@ -1266,6 +1356,36 @@ mod tests {
         assert!(recommend_tcp(&direct, [&header]).is_none());
         direct.status = CellStatus::Available;
         assert!(recommend_tcp(&direct, [&header]).is_none());
+    }
+
+    #[tokio::test]
+    async fn requested_tun_path_never_substitutes_probe_evidence() {
+        let dir = std::env::temp_dir().join(format!("theia-tun-path-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let dir = Scratch(dir);
+        let config = dir.0.join("anti-dpi.toml");
+        let text = include_str!("../../../../examples/anti-dpi.toml");
+        std::fs::write(&config, text).unwrap();
+        let hosts = vec!["www.youtube.com".to_owned()];
+        let probe = Plan::prepare(&config, None, &hosts).unwrap();
+        let tun = Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress).unwrap();
+        assert_ne!(probe.digest(), tun.digest());
+        assert_eq!(tun.runnable_cells(), 0);
+        let pin = tun.digest();
+        let report = tun.run(pin, &AtomicBool::new(false)).await.unwrap();
+        for id in ["tcp_header", "tcp_middle", "tcp_balanced", "quic_v1_initial_split", "quic_v2_initial_split", "stun_fingerprint"] {
+            let cell = report.cells.iter().find(|c| c.strategy_id == id).unwrap();
+            assert_eq!(cell.path, DiagnosticPath::TunIngress);
+            assert_eq!(cell.attempts, 0);
+            assert_ne!(cell.status, CellStatus::Available);
+            assert_eq!(cell.actual_modification, None);
+        }
+        assert!(report.render().contains("path=tun-ingress"));
+        assert!(report.anonymous_summary().contains("path=tun-ingress"));
     }
 
     #[test]

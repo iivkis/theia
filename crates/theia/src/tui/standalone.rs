@@ -10,7 +10,7 @@ use crate::anti_dpi::{
     authority::Candidate,
     catalog::{Catalog, Overlay, MAX_JOB_DOMAINS, VERSION},
     diagnostic::{
-        recommend_tcp, strategy_columns, CellResult, CellStatus, Plan, Reason, Report, Stage,
+        recommend_tcp, strategy_columns, CellResult, CellStatus, DiagnosticPath, Plan, Reason, Report, Stage,
     },
     Document,
 };
@@ -103,6 +103,7 @@ fn reason(value: Reason) -> &'static str {
         Reason::Protocol => "Некорректный ответ протокола",
         Reason::NoTransformation => "Фактическая модификация не подтверждена",
         Reason::ProtectiveDenial => "Защитный отказ политики",
+        Reason::TunIngressUnavailable => "Проверка реального захвата TUN недоступна; сетевые запросы не выполнялись",
     }
 }
 fn status_long(value: CellStatus) -> &'static str {
@@ -946,6 +947,13 @@ fn tun_call<T>(future: impl std::future::Future<Output = io::Result<T>>) -> Resu
         })
 }
 
+#[derive(Default)]
+struct DiagnosticSnapshot {
+    results: BTreeMap<(String, &'static str), CellResult>,
+    hosts: BTreeSet<String>,
+    context: Option<ReportContext>,
+}
+
 struct Panel {
     #[cfg(all(windows, target_arch = "x86_64"))]
     tun_state: TunState,
@@ -962,6 +970,8 @@ struct Panel {
     catalog: Catalog,
     selected: BTreeSet<String>,
     results: BTreeMap<(String, &'static str), CellResult>,
+    diagnostic_path: DiagnosticPath,
+    other_report: DiagnosticSnapshot,
     report_only: bool,
     report_hosts: BTreeSet<String>,
     diagnostic_menu: bool,
@@ -1053,6 +1063,8 @@ impl Panel {
             catalog,
             selected: BTreeSet::new(),
             results: BTreeMap::new(),
+            diagnostic_path: DiagnosticPath::StrategyProbe,
+            other_report: DiagnosticSnapshot::default(),
             report_only: false,
             report_hosts: BTreeSet::new(),
             diagnostic_menu: false,
@@ -1133,7 +1145,33 @@ impl Panel {
         }
     }
 
+    fn switch_diagnostic_path(&mut self) {
+        if self.worker.is_some() || self.review.is_some() { return; }
+        self.diagnostic_path = match self.diagnostic_path {
+            DiagnosticPath::StrategyProbe => DiagnosticPath::TunIngress,
+            DiagnosticPath::TunIngress => DiagnosticPath::StrategyProbe,
+        };
+        std::mem::swap(&mut self.results, &mut self.other_report.results);
+        std::mem::swap(&mut self.report_hosts, &mut self.other_report.hosts);
+        std::mem::swap(&mut self.report_context, &mut self.other_report.context);
+        if let Some(context) = &mut self.report_context {
+            if !context.current(&self.path, &self.overlay_path) {
+                context.stale = true;
+                for cell in self.results.values_mut() { cell.stale = true; }
+            }
+        }
+        self.report_only = self.report_only && !self.report_hosts.is_empty();
+        self.row = 0;
+        self.offset = 0;
+        self.filter.clear();
+        self.action = 0;
+        self.diagnostic_menu = false;
+        self.notice = self.diagnostic_path.label().into();
+    }
+
     fn mark_stale(&mut self) {
+        if let Some(context) = &mut self.other_report.context { context.stale = true; }
+        for cell in self.other_report.results.values_mut() { cell.stale = true; }
         if let Some(context) = &mut self.report_context {
             context.stale = true;
         }
@@ -1982,7 +2020,8 @@ impl Panel {
     }
 
     fn selected_recommendation(&self) -> Option<&CellResult> {
-        if self.group != 0
+        if self.diagnostic_path != DiagnosticPath::StrategyProbe
+            || self.group != 0
             || self.worker.is_some()
             || !self.report_only
             || !self
@@ -2090,6 +2129,10 @@ impl Panel {
                 item('v', "Вернуться к каталогу сайтов"),
                 item('[', "Предыдущий протокол"),
                 item(']', "Следующий протокол"),
+                item('g', match self.diagnostic_path {
+                    DiagnosticPath::StrategyProbe => "Через TUN",
+                    DiagnosticPath::TunIngress => "Проверка стратегии",
+                }),
             ];
             if self.selected_recommendation().is_some() {
                 items.push(item('u', "Подготовить правило Anti-DPI для сайта"));
@@ -2114,6 +2157,10 @@ impl Panel {
                 item('h', "Указать / снять свой QUIC v1 (UDP 443)"),
                 item('H', "Указать / снять свой QUIC v2 (UDP 443)"),
                 item('S', "Указать / снять STUN для сервера (UDP 3478)"),
+                item('g', match self.diagnostic_path {
+                    DiagnosticPath::StrategyProbe => "Через TUN",
+                    DiagnosticPath::TunIngress => "Проверка стратегии",
+                }),
             ];
             if !self.report_hosts.is_empty() {
                 items.push(item('v', "Открыть последний отчёт"));
@@ -2180,7 +2227,7 @@ impl Panel {
                     .overlay_bytes
                     .as_ref()
                     .map(|_| self.overlay_path.as_path());
-                match Plan::prepare(&self.path, overlay, &hosts) {
+                match Plan::prepare_for(&self.path, overlay, &hosts, self.diagnostic_path) {
                     Ok(plan) => self.review = Some(Review::Diagnostic(plan)),
                     Err(error) => self.notice = error.to_string(),
                 }
@@ -2362,6 +2409,10 @@ impl Panel {
                                 |_| "Локальная политика применена; сеть и системный прокси не изменены.".into());
                             }
                             Review::Diagnostic(plan) => {
+                                if plan.path() != self.diagnostic_path {
+                                    self.notice = "Режим диагностики изменился. Повторите подтверждение.".into();
+                                    return Ok(false);
+                                }
                                 self.results.clear();
                                 self.report_hosts = self.selected.clone();
                                 self.report_only = true;
@@ -2371,7 +2422,8 @@ impl Panel {
                                 self.report_context =
                                     ReportContext::read(&self.path, self.overlay_bytes.clone());
                                 #[cfg(windows)]
-                                if let Some(session) = &self.session {
+                                if plan.path() == DiagnosticPath::StrategyProbe {
+                                    if let Some(session) = &self.session {
                                     match Worker::start_owned(plan, &session.control) {
                                         Ok(worker) => {
                                             self.worker = Some(worker);
@@ -2382,6 +2434,7 @@ impl Panel {
                                         Err(error) => self.notice = error,
                                     }
                                     return Ok(false);
+                                    }
                                 }
                                 self.worker = Some(Worker::start(plan)?);
                                 self.notice =
@@ -2795,6 +2848,7 @@ impl Panel {
                     self.notice = "Сначала штатно отключите собственную сессию.".into();
                 }
             }
+            KeyCode::Char('g') if self.page == DIAGNOSTICS => self.switch_diagnostic_path(),
             KeyCode::Char('v') if self.page == DIAGNOSTICS => {
                 if self.report_hosts.is_empty() {
                     self.notice = "Сначала выберите сайты и запустите проверку.".into();
@@ -3293,7 +3347,7 @@ impl Panel {
             Constraint::Length(2),
         ])
         .split(area);
-        let text = format!("Выберите сайты для проверки · отмечено {}/64\nПоиск: {} · доступно в списке: {}\nПробел — отметить; Enter — проверить; Tab — действия.", self.selected.len(), if self.filter.is_empty() { "нет" } else { &self.filter }, self.visible().len());
+        let text = format!("{} · отмечено {}/64\nПоиск: {} · доступно в списке: {}\nПробел — отметить; Enter — проверить; g — режим.", self.diagnostic_path.label(), self.selected.len(), if self.filter.is_empty() { "нет" } else { &self.filter }, self.visible().len());
         super::panel(
             frame,
             regions[0],
@@ -3421,8 +3475,8 @@ impl Panel {
             )
         };
         let header = format!(
-            "{view} · {progress}\n{} · сайтов: {}\n{totals}\n{hint}",
-            groups[self.group],
+            "{view} · {progress}\n{} · {} · сайтов: {}\n{totals}\n{hint}",
+            self.diagnostic_path.label(), groups[self.group],
             self.visible().len()
         );
         let header_h = if area.width < 90 { 7 } else { 5 };
@@ -4080,6 +4134,7 @@ mod tests {
                 domain: host.clone(),
                 protocol: Protocol::TcpHttps,
                 strategy_id: "direct",
+                path: DiagnosticPath::StrategyProbe,
                 status: if available {
                     CellStatus::Available
                 } else {
@@ -4124,6 +4179,7 @@ mod tests {
                         domain: host.clone(),
                         protocol,
                         strategy_id,
+                        path: DiagnosticPath::StrategyProbe,
                         status: if protocol == Protocol::TcpHttps {
                             CellStatus::Cancelled
                         } else {
@@ -4333,6 +4389,25 @@ mod tests {
         panel.key(KeyCode::Enter).unwrap();
         assert!(panel.details);
         assert!(panel.review.is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn switching_diagnostic_path_keeps_report_hosts_separate_and_is_offline() {
+        let path = std::env::temp_dir().join(format!("theia-f20-path-{}", std::process::id())).join("anti-dpi.toml");
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.key(KeyCode::Esc).unwrap();
+        panel.open_page(DIAGNOSTICS);
+        let host = panel.catalog.entries()[0].hostname.clone();
+        panel.report_hosts.insert(host.clone());
+        panel.report_only = true;
+        panel.key(KeyCode::Char('g')).unwrap();
+        assert_eq!(panel.diagnostic_path, DiagnosticPath::TunIngress);
+        assert!(panel.report_hosts.is_empty());
+        panel.key(KeyCode::Char('g')).unwrap();
+        assert_eq!(panel.diagnostic_path, DiagnosticPath::StrategyProbe);
+        assert!(panel.report_hosts.contains(&host));
+        assert!(panel.worker.is_none());
         assert!(!path.exists());
     }
 
