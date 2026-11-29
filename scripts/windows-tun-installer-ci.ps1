@@ -34,6 +34,46 @@ function Invoke-Helper([string]$Executable, [string]$Verb) {
         return $proc.ExitCode
     } finally { $proc.Dispose() }
 }
+# Read OS state independently of the embedded installer's finalizer.
+function Assert-AdminDacl([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [int[]]$Masks, [string]$Label) {
+    $present = [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent
+    if (($Descriptor.ControlFlags -band $present) -ne $present -or
+        $null -eq $Descriptor.DiscretionaryAcl -or $Descriptor.DiscretionaryAcl.Count -ne 2) {
+        throw "Unexpected DACL for $Label"
+    }
+    $principals = @()
+    foreach ($entry in $Descriptor.DiscretionaryAcl) {
+        if ($entry.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+            $entry.AceFlags -ne [Security.AccessControl.AceFlags]::None -or
+            $entry.AccessMask -notin $Masks) { throw "Unexpected ACE for $Label" }
+        $principals += $entry.SecurityIdentifier.Value
+    }
+    if (($principals | Sort-Object) -join ',' -cne 'S-1-5-18,S-1-5-32-544') {
+        throw "Unexpected ACL principals for $Label"
+    }
+}
+function Assert-InstalledSecurity {
+    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TheiaF20Owner'
+    if ((Get-ItemPropertyValue -LiteralPath $serviceKey -Name ServiceSidType) -ne 1) {
+        throw 'SCM service SID was not restored to unrestricted.'
+    }
+    $sdOutput = @(& $sc sdshow $service)
+    if ($LASTEXITCODE -ne 0) { throw 'SCM security descriptor readback failed.' }
+    $sddl = @($sdOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(O:|G:|D:)' })
+    if ($sddl.Count -ne 1) { throw 'Expected one native SCM security descriptor.' }
+    $serviceSd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl[0])
+    Assert-AdminDacl $serviceSd @(0x000f01ff) 'SCM service'
+    foreach ($name in @('', 'ledger', 'theia.exe', 'anti-dpi.toml', 'install.toml', 'wintun.dll', 'LICENSE-Wintun.txt')) {
+        $path = if ($name) { Join-Path $root $name } else { $root }
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected reparse point: $name" }
+        $acl = Get-Acl -LiteralPath $path
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if (!$acl.AreAccessRulesProtected -or $sd.Owner.Value -ne 'S-1-5-32-544' -or
+            $sd.Group.Value -ne 'S-1-5-32-544') { throw "Unexpected protected ownership: $name" }
+        Assert-AdminDacl $sd @(0x10000000, 0x001f01ff) $name
+    }
+}
 function Assert-Complete([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
@@ -42,6 +82,7 @@ function Assert-Complete([string]$Expected) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
+    Assert-InstalledSecurity
     if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0 -or (Test-Path -LiteralPath $journal)) {
         throw 'Setup unexpectedly activated capture or created recovery intent.'
     }
