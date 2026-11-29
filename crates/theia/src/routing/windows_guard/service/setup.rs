@@ -2,6 +2,9 @@
 //! mutable downloaded script or a shell command derived from configuration.
 //! The fixed elevated entry copies a pinned snapshot and installs only the
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
+mod broker;
+pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
+
 use super::{
     digest, hex,
     installation::{self, ServiceHandle},
@@ -281,7 +284,7 @@ impl Drop for Com {
         unsafe { CoUninitialize() };
     }
 }
-fn elevate(image: &Path, args: &str) -> Result<u32, String> {
+fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
     let system = windows_mode::known_folder(&FOLDERID_System)
         .map_err(|_| "Не удалось определить системный каталог.".to_owned())?;
     let verb = wide(OsStr::new("runas"));
@@ -329,9 +332,12 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         "helper_spawned",
         "child_pid" = Value::Count(u64::from(helper_pid))
     );
-    // The TUI already runs this on its management worker. Keep the operation
-    // pending until the elevated helper exits, rather than permitting a
-    // second operation while the first still owns the setup lease.
+    Ok(process)
+}
+
+fn elevate(image: &Path, args: &str) -> Result<u32, String> {
+    let process = spawn_elevated(image, args)?;
+    // Keep the operation pending until the elevated helper exits.
     if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
         return Err(
             "Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into(),
@@ -783,6 +789,9 @@ pub fn dispatch(args: &[String]) -> u32 {
 }
 
 fn dispatch_inner(args: &[String]) -> u32 {
+    if args.first().is_some_and(|verb| verb == "tun-ui-session") {
+        return broker::dispatch(&args[1..]);
+    }
     let image = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return EXIT_CHANGED,
