@@ -157,15 +157,23 @@ impl Runtime {
         &self,
         active: &Arc<Active>,
         name: &str,
+        diagnostic: bool,
     ) -> Result<dns::Pins, dns::DnsError> {
         let live =
             || self.live() && active.live() && active.document().anti_dpi.consent.direct_egress;
         let _permit = tokio::select! {
             biased;
             _ = revoked(&live) => return Err(dns::DnsError::Cancelled),
-            result = timeout(Duration::from_secs(6), self.resolver_slots.production(1)) =>
-                result.map_err(|_| dns::DnsError::Timeout)?
-                    .map_err(|_| dns::DnsError::Limit)?,
+            result = async {
+                if diagnostic {
+                    self.resolver_slots.diagnostic(Instant::now() + Duration::from_secs(6))
+                        .await.ok_or(dns::DnsError::Limit)
+                } else {
+                    timeout(Duration::from_secs(6), self.resolver_slots.production(1))
+                        .await.map_err(|_| dns::DnsError::Timeout)?
+                        .map_err(|_| dns::DnsError::Limit)
+                }
+            } => result?,
         };
         dns::resolve(
             active.document().anti_dpi.resolver.as_ref(),
@@ -186,6 +194,18 @@ impl Runtime {
         allow_modify: bool,
         family_v4: Option<bool>,
     ) -> Result<Target, ClientError> {
+        self.target_for(active, address, port, allow_modify, family_v4, false).await
+    }
+
+    async fn target_for(
+        &self,
+        active: &Arc<Active>,
+        address: &Address,
+        port: u16,
+        allow_modify: bool,
+        family_v4: Option<bool>,
+        diagnostic: bool,
+    ) -> Result<Target, ClientError> {
         if !self.live()
             || !active.live()
             || !active.document().anti_dpi.consent.direct_egress
@@ -205,7 +225,7 @@ impl Runtime {
                     _ => {}
                 }
                 let result =
-                    self.resolve_pins(active, &name)
+                    self.resolve_pins(active, &name, diagnostic)
                         .await
                         .map_err(|error| match error {
                             dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
@@ -914,7 +934,7 @@ async fn prepare_virtual_dns(
         tokio::select! {
             biased;
             _ = revoked(&live) => return Err(denied()),
-            pins = runtime.resolve_pins(&result.active, &name) => pins,
+            pins = runtime.resolve_pins(&result.active, &name, result.diagnostic.is_some()) => pins,
         }
     };
     if let Ok(pins) = pins {
@@ -1652,7 +1672,7 @@ async fn diagnostic(runtime: Arc<Runtime>, job: Job) {
             return;
         }
     };
-    let ready = || runtime.live() && active.live();
+    let ready = || runtime.live() && active.live() && runtime.control.matches(job.binding);
     let result = job
         .plan
         .run_owned(

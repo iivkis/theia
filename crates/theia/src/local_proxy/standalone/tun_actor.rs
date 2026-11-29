@@ -434,7 +434,7 @@ struct Actor<'a, R> {
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
         self.diagnostic_registry.retire();
-        abort(&self.diagnostic_worker);
+        if let Some(worker) = &self.diagnostic_worker { worker.abort(); }
         self.runtime.revoke();
         if !self.retired {
             let _ = self.registrar.retire();

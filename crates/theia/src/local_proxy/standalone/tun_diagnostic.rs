@@ -162,9 +162,11 @@ impl Registry {
             return Ok(None);
         };
         // A retired matching tuple is never converted into another diagnostic.
-        if Instant::now() >= reservation.deadline { return Ok(None); }
         reservation.claim(incarnation, name)?;
         Ok(Some(reservation.clone()))
+    }
+    fn policy_mismatch(&self) -> bool {
+        self.slot.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|r| r.policy_mismatch()))
     }
     pub(super) fn retire(&self) {
         if let Ok(slot) = self.slot.lock() {
@@ -188,7 +190,8 @@ async fn exact_target(
     let Address::Dns(name) = &native.address else { return Err(denied()); };
     let active = runtime.snapshot()?;
     let consent = &active.document().anti_dpi.consent;
-    if reservation.column != Some(column) || reservation.name != *name
+    if !runtime.native_tun || !carrier_socket::active()
+        || reservation.column != Some(column) || reservation.name != *name
         || native.key.destination.port() != column.port()
         || !reservation.live()
         || (column.modifies() && !consent.direct_dpi)
@@ -200,7 +203,7 @@ async fn exact_target(
     let mut target = tokio::select! {
         biased;
         _ = revoked(&live) => return Err(denied()),
-        result = runtime.target(&active, &native.address, column.port(), true, Some(true)) => result?,
+        result = runtime.target_for(&active, &native.address, column.port(), true, Some(true), true) => result?,
     };
     if target.decision != expected_decision(column) {
         reservation.mismatch();
@@ -522,6 +525,13 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
     let mut cells = Vec::new();
     for (column, mut cell) in job.plan.tun_cells() {
         if cell.reason == Reason::None {
+            if column.modifies() && !active.document().anti_dpi.consent.direct_dpi {
+                cell.status = CellStatus::PolicyDenied;
+                cell.reason = Reason::ProtectiveDenial;
+                if job.updates.send(DiagnosticUpdate::Cells(vec![cell.clone()])).is_err() { return; }
+                cells.push(cell);
+                continue;
+            }
             let start = Instant::now();
             let deadline = (start + CELL).min(job_deadline);
             let live = || context() && !job.cancel.load(Ordering::Acquire) && Instant::now() < deadline;
@@ -531,11 +541,19 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
                 _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout),
                 result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),deadline,&live) => result,
             };
+            let mismatch = registry.policy_mismatch();
             registry.retire();
             if !context() { diagnostic::stopped(&mut cell,Reason::ContextChanged); }
             else if job.cancel.load(Ordering::Acquire) { diagnostic::stopped(&mut cell,Reason::Cancelled); }
             else if Instant::now() >= job_deadline { diagnostic::stopped(&mut cell,Reason::Budget); }
-            else if result.is_err() { diagnostic::stopped(&mut cell,Reason::TunCaptureUnconfirmed); }
+            else if result.is_err() {
+                if mismatch && cell.attempts != 0 {
+                    cell.status = CellStatus::PolicyDenied;
+                    cell.reason = Reason::TunPolicyMismatch;
+                } else {
+                    diagnostic::stopped(&mut cell,Reason::TunCaptureUnconfirmed);
+                }
+            }
             cell.duration_ms = start.elapsed().as_millis();
         }
         if job.updates.send(DiagnosticUpdate::Cells(vec![cell.clone()])).is_err() { return; }

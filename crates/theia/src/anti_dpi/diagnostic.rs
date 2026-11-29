@@ -132,7 +132,7 @@ pub struct CellResult {
     pub stale: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Column {
     Tcp(Option<Strategy>),
     Udp(Option<UdpStrategy>, Protocol),
