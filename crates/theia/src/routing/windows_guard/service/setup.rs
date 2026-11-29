@@ -1025,64 +1025,93 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
 }
 
 fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBuf)> {
-    let root = installation::root()?;
-    if image_hash.is_some() {
-        installation::layout_for_setup(&root).map_err(|_| denied())?;
-    } else {
-        installation::layout_at(&root).map_err(|_| denied())?;
+    fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        diagnostics::io_stage("tun_setup_readback", name, work)
     }
-    let _directory = installation::protected(&root, true)?;
+    let root = stage("root", installation::root)?;
+    stage("layout", || {
+        if image_hash.is_some() {
+            installation::layout_for_setup(&root).map_err(|_| denied())
+        } else {
+            installation::layout_at(&root).map_err(|_| denied())
+        }
+    })?;
+    let _directory = stage("root_acl", || installation::protected(&root, true))?;
     let image = root.join("theia.exe");
-    let mut file = installation::protected(&image, false)?;
-    let mut bytes = Vec::new();
-    (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
-    if bytes.is_empty()
-        || bytes.len() as u64 > MAX_IMAGE
-        || image_hash.is_some_and(|expected| hash(&bytes) != expected)
-    {
-        return Err(denied());
-    }
-    let mut dll = installation::protected(&root.join("wintun.dll"), false)?;
-    let mut manifest = installation::protected(&root.join("install.toml"), false)?;
-    let mut text = String::new();
-    (&mut manifest).take(4097).read_to_string(&mut text)?;
-    if text.len() > 4096 {
-        return Err(denied());
-    }
-    let manifest = installation::parse_manifest(&text)?;
-    let mut dll_bytes = Vec::new();
-    (&mut dll)
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_end(&mut dll_bytes)?;
-    if !(4096..=16 * 1024 * 1024).contains(&dll_bytes.len()) || hash(&dll_bytes) != manifest.0 {
-        return Err(denied());
-    }
-    let _ledger = installation::protected(&root.join("ledger"), true)?;
-    let policy = root.join("anti-dpi.toml");
-    let _policy = installation::protected(&policy, false)?;
-    let doc = Document::read(&policy).map_err(|_| denied())?;
-    if let Some(data) = &doc.anti_dpi.geodata {
-        let expected = root.join("geodata");
-        let _dir = installation::protected(&expected, true)?;
-        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+    let mut file = stage("image_acl", || installation::protected(&image, false))?;
+    stage("image_digest", || {
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()
+            || bytes.len() as u64 > MAX_IMAGE
+            || image_hash.is_some_and(|expected| hash(&bytes) != expected)
+        {
             return Err(denied());
         }
-        let _site = installation::protected(
-            &expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))),
-            false,
-        )?;
-        let _ip = installation::protected(
-            &expected.join(format!(
-                "{}-geoip-lite.dat",
-                hex(data.manifest.geoip_sha256)
-            )),
-            false,
-        )?;
+        Ok(())
+    })?;
+    let mut dll = stage("driver_acl", || {
+        installation::protected(&root.join("wintun.dll"), false)
+    })?;
+    let mut manifest = stage("manifest_acl", || {
+        installation::protected(&root.join("install.toml"), false)
+    })?;
+    let manifest = stage("manifest", || {
+        let mut text = String::new();
+        (&mut manifest).take(4097).read_to_string(&mut text)?;
+        if text.len() > 4096 {
+            return Err(denied());
+        }
+        installation::parse_manifest(&text)
+    })?;
+    stage("driver_digest", || {
+        let mut dll_bytes = Vec::new();
+        (&mut dll)
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut dll_bytes)?;
+        if !(4096..=16 * 1024 * 1024).contains(&dll_bytes.len()) || hash(&dll_bytes) != manifest.0 {
+            return Err(denied());
+        }
+        Ok(())
+    })?;
+    let _ledger = stage("ledger_acl", || {
+        installation::protected(&root.join("ledger"), true)
+    })?;
+    let policy = root.join("anti-dpi.toml");
+    let _policy = stage("policy_acl", || installation::protected(&policy, false))?;
+    let doc = stage("policy_parse", || Document::read(&policy).map_err(|_| denied()))?;
+    if let Some(data) = &doc.anti_dpi.geodata {
+        let expected = root.join("geodata");
+        let _dir = stage("geodata_acl", || installation::protected(&expected, true))?;
+        stage("geodata_path", || {
+            if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        let _site = stage("geosite_acl", || {
+            installation::protected(
+                &expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))),
+                false,
+            )
+        })?;
+        let _ip = stage("geoip_acl", || {
+            installation::protected(
+                &expected.join(format!(
+                    "{}-geoip-lite.dat",
+                    hex(data.manifest.geoip_sha256)
+                )),
+                false,
+            )
+        })?;
     }
-    crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())?;
-    ServiceHandle::open_for_status()?;
+    stage("policy_candidate", || {
+        crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())
+    })?;
+    stage("scm", ServiceHandle::open_for_status)?;
     Ok((image, policy))
 }
+
 fn open_panel() -> io::Result<()> {
     let (image, policy) = verify_installed(None)?;
     Command::new(image)
