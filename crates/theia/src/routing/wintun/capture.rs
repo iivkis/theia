@@ -305,6 +305,11 @@ fn route_row(owner: Identity, ip: IpAddr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
     row.PreferredLifetime = u32::MAX;
     row.Metric = 0;
     row.Protocol = MIB_IPPROTO_NETMGMT;
+    // Never advertise capture routes. Do not inherit the sentinel/default
+    // values returned by InitializeIpForwardEntry for these booleans.
+    row.Publish = false;
+    row.AutoconfigureAddress = false;
+    row.Loopback = false;
     row.Origin = NlroManual;
     row.Immortal = true;
     row
@@ -916,6 +921,9 @@ mod tests {
         assert!(!automatic_route(&route));
         route.Protocol = MIB_IPPROTO_LOCAL;
         assert!(automatic_route(&route));
+        route.Publish = true;
+        assert!(!automatic_route(&route));
+        route.Publish = false;
         route.DestinationPrefix.Prefix = sockaddr("192.0.2.0".parse().unwrap());
         assert!(!automatic_route(&route));
         route.DestinationPrefix.Prefix = sockaddr("224.0.0.0".parse().unwrap());
