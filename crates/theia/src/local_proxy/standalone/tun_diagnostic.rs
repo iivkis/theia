@@ -431,14 +431,16 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         result = async {
             let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
             if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
-            let wire = match strategy {
-                Some(strategy) => dpi::transform_tcp(&prefix, &reservation.name, strategy)
-                    .ok_or_else(denied)?,
-                None => prefix,
-            };
+            if let Some(strategy) = strategy {
+                let wire = dpi::transform_tcp(&prefix, &reservation.name, strategy)
+                    .ok_or_else(denied)?;
+                let check = || if live() { Ok(()) } else { Err(denied()) };
+                let emitted = || reservation.emitted(native.incarnation, &target, true);
+                return dpi::relay_diagnostic_modify(stream, origin, prefix, wire, &flow, &check, &emitted).await;
+            }
             let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
-            origin.write_all(&wire).await.map_err(|_| ClientError::Io)?;
-            reservation.emitted(native.incarnation, &target, strategy.is_some())?;
+            origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;
+            reservation.emitted(native.incarnation, &target, false)?;
             let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
             copy_native_tcp(&mut app, &mut origin, &live).await
         } => result,

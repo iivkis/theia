@@ -1316,6 +1316,55 @@ pub(crate) async fn read_tcp_hint(
     Ok((prefix, name))
 }
 
+/// Shared first modified flight. The caller must commit its exact flow
+/// action before calling. The emission hook records only a complete write,
+/// never a response or successful application exchange.
+async fn modified_first_flight(
+    origin: &mut TcpStream,
+    wire: &[u8],
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
+) -> Result<tcp::ServerFlight, ClientError> {
+    timeout(FIRST_FLIGHT, async {
+        tcp::write_checked(origin, wire, check).await?;
+        check()?;
+        emitted()?;
+        tcp::read_server_hello(origin).await
+    }).await.map_err(|_| ClientError::Timeout)?
+}
+
+/// Exact diagnostic strategy uses the same bounded first flight and
+/// guarded bidirectional pump, but no production cache or traffic meter.
+/// No fallback is available once the flow is committed.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
+    mut client: T,
+    mut origin: TcpStream,
+    prefix: Vec<u8>,
+    wire: Vec<u8>,
+    flow: &super::flow::FlowLease,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
+) -> Result<(), ClientError> {
+    check()?;
+    flow.commit(super::PacketAction::Modify)?;
+    let result = modified_first_flight(&mut origin, &wire, check, emitted).await;
+    check()?;
+    let response = match result? {
+        tcp::ServerFlight::Hello(response) => response,
+        tcp::ServerFlight::Alert(alert) => {
+            timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &alert, check))
+                .await.map_err(|_| ClientError::Timeout)??;
+            return Err(ClientError::Tls);
+        }
+    };
+    timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &response, check))
+        .await.map_err(|_| ClientError::Timeout)??;
+    super::client_state::relay_direct_after_first(
+        client, origin, prefix.len(), response.len(), Some(flow), check, false,
+    ).await.0
+}
+
 impl Tunnel {
     pub(crate) fn diagnostic_strategy(&self) -> &'static str {
         match self.strategy {
@@ -1423,27 +1472,11 @@ impl Tunnel {
         // From the first attempted write onward, even a partial write or
         // timeout is terminal for this stream. Never replay it over the VPS.
         let started = std::time::Instant::now();
-        let response = timeout(FIRST_FLIGHT, async {
-            let mut pending = transformed.as_slice();
-            while !pending.is_empty() {
-                check_scope()?;
-                let count = self
-                    .target
-                    .write(pending)
-                    .await
-                    .map_err(|_| ClientError::Io)?;
-                if count == 0 {
-                    return Err(ClientError::Io);
-                }
-                pending = &pending[count..];
-            }
-            tcp::read_server_hello(&mut self.target).await
-        })
-        .await;
+        let response = modified_first_flight(&mut self.target, &transformed, &check_scope, &|| Ok(())).await;
         check_scope()?;
         let response = match response {
-            Ok(Ok(tcp::ServerFlight::Hello(response))) => response,
-            Ok(Ok(tcp::ServerFlight::Alert(alert))) => {
+            Ok(tcp::ServerFlight::Hello(response)) => response,
+            Ok(tcp::ServerFlight::Alert(alert)) => {
                 self.engine
                     .cache
                     .failed(&self.key, self.strategy, &self.lease);
@@ -1460,20 +1493,15 @@ impl Tunnel {
                 .map_err(|_| ClientError::Timeout)??;
                 return Err(ClientError::Tls);
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 self.engine
                     .cache
                     .failed(&self.key, self.strategy, &self.lease);
                 crate::traffic::dpi_first_failure();
+                if matches!(error, ClientError::Timeout) {
+                    crate::traffic::dpi_timeout();
+                }
                 return Err(error);
-            }
-            Err(_) => {
-                self.engine
-                    .cache
-                    .failed(&self.key, self.strategy, &self.lease);
-                crate::traffic::dpi_first_failure();
-                crate::traffic::dpi_timeout();
-                return Err(ClientError::Timeout);
             }
         };
         check_scope()?;
@@ -1495,6 +1523,7 @@ impl Tunnel {
             response.len(),
             flow,
             &check_scope,
+            true,
         )
         .await;
         // A ServerHello alone is insufficient evidence of usable application
