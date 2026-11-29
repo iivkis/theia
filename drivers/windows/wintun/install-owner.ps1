@@ -356,6 +356,7 @@ try {
         $phase = 37
         try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
         $repairStep = 1
+        try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
         $oldImageHash = (Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash
         if ($oldImageHash -ine $TheiaSha256) {
             try {
@@ -363,28 +364,35 @@ try {
                     # Copy and pin the original before requesting a same-volume
                     # native rename. Do not merge old Windows file metadata.
                     $repairStep = 2
+                    try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                     $oldBytes = Read-Bounded $existingImage 128MB
                     Assert-BytesHash $oldBytes $oldImageHash
                     Write-Protected $backupImage $oldBytes
                     Assert-ProtectedEntry $backupImage $false
                     Assert-Hash $backupImage $oldImageHash
                     $repairStep = 3
+                    try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                     $stageId = $stage.Substring($root.Length + 7)
                     [Console]::WriteLine("THEIA_SETUP_SWAP $stageId $($oldImageHash.ToLowerInvariant()) $($TheiaSha256.ToLowerInvariant())")
                     $response = [Console]::In.ReadLine()
-                    if ($response -cnotmatch '^THEIA_SETUP_SWAP_RESULT (-1|[0-9]{1,5})$') { throw 'Native swap result not confirmed.' }
-                    $nativeCode = [int]$Matches[1]
+                    if ($response -cmatch '^THEIA_SETUP_SWAP_RESULT (-1|[0-9]{1,5})$') {
+                        $nativeCode = [int]$Matches[1]
+                    } else { throw 'Native swap result not confirmed.' }
                     if ($nativeCode -lt 0) { throw 'Native swap verification rejected.' }
                     if ($nativeCode -ne 0) { throw ([ComponentModel.Win32Exception]::new($nativeCode)) }
                 } else {
                     $repairStep = 3
+                    try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                     Replace-PendingImage $image $existingImage $backupImage
                 }
                 $repairStep = 4
+                try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                 Assert-ProtectedEntry $existingImage $false
                 $repairStep = 5
+                try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                 Assert-Hash $existingImage $TheiaSha256
                 $repairStep = 6
+                try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                 Assert-ProtectedEntry $backupImage $false
                 Assert-Hash $backupImage $oldImageHash
             } catch {
@@ -401,6 +409,7 @@ try {
                 throw
             }
             $repairStep = 7
+            try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
             [IO.File]::Delete($backupImage)
             try { [Console]::WriteLine("THEIA_SETUP_NATIVE 37 0") } catch { }
         }

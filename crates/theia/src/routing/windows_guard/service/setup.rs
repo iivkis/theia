@@ -675,6 +675,7 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
 
 #[derive(Default)]
 struct RepairEvidence {
+    phase: u32,
     step: u32,
     category: u32,
     os: Option<u32>,
@@ -683,7 +684,10 @@ struct RepairEvidence {
 impl RepairEvidence {
     fn observe(&mut self, line: &[u8]) {
         match std::str::from_utf8(line).ok().and_then(setup_trace) {
-            Some(SetupTrace::RepairStep(step)) => {
+            Some(SetupTrace::Phase(phase)) => {
+                self.phase = phase;
+            }
+            Some(SetupTrace::RepairStep(step)) if self.phase == 37 => {
                 self.step = step;
                 self.category = 0;
                 self.os = None;
@@ -841,25 +845,26 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
                     if !oversized && line.starts_with(b"THEIA_SETUP_SWAP") {
                         if !swap_attempted {
                             swap_attempted = true;
-                            let result = if repair {
-                                swap_request(&line)
-                                    .ok_or_else(denied)
-                                    .and_then(|(stage, old, new)| native_swap(stage, old, new, image_hash))
-                            } else {
-                                Err(denied())
-                            };
-                            let code = result.err().map_or(0, |error| {
-                                error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
-                            });
-                            evidence.step = 3;
-                            evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
-                            crate::diag!(
-                                Info,
-                                "tun_setup",
-                                "native_image_swap",
-                                "os_code" = Value::Count(u64::from(code as u32))
-                            );
                             if let Ok(mut input) = input_receiver.recv() {
+                                // Initial script and data writes must have
+                                // completed before any mutation is allowed.
+                                let result = if repair && evidence.phase == 37 && evidence.step == 3 {
+                                    swap_request(&line)
+                                        .ok_or_else(denied)
+                                        .and_then(|(stage, old, new)| native_swap(stage, old, new, image_hash))
+                                } else {
+                                    Err(denied())
+                                };
+                                let code = result.err().map_or(0, |error| {
+                                    error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
+                                });
+                                evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
+                                crate::diag!(
+                                    Info,
+                                    "tun_setup",
+                                    "native_image_swap",
+                                    "os_code" = Value::Count(u64::from(code as u32))
+                                );
                                 let _ = writeln!(input, "THEIA_SETUP_SWAP_RESULT {code}");
                                 let _ = input.flush();
                             }
@@ -900,7 +905,8 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
             writeln!(input, "{}", STANDARD.encode(pair.geosite()))?;
             writeln!(input, "{}", STANDARD.encode(pair.geoip()))?;
         }
-        input_sender.send(input).map_err(|_| denied())?;
+        // A child that exits without requesting a swap needs no response.
+        let _ = input_sender.send(input);
         Ok(())
     })();
     drop(input_sender);
@@ -1294,6 +1300,7 @@ mod tests {
         assert!(install_status_message(0x56040007).unwrap().contains("Этап 4"));
         assert_eq!(install_status(0x55080020), None);
         let mut evidence = RepairEvidence::default();
+        evidence.observe(b"THEIA_SETUP_PHASE 37");
         evidence.observe(b"THEIA_SETUP_REPAIR_STEP 4");
         evidence.observe(b"THEIA_SETUP_ERROR 37 7 -2146233087 42");
         assert_eq!(evidence.refine_exit(37), 0x56040007);
@@ -1454,9 +1461,19 @@ if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
 $e = [Exception]::new('fixture')
 $e.Data['TheiaSetupExit'] = 27
 if ($env:THEIA_TEST_NATIVE -eq '1') { $e.Data['TheiaSetupHResult'] = [int]-2147024891 }
+if ($env:THEIA_TEST_NATIVE -in @('2','3')) {
+    [Console]::WriteLine('THEIA_SETUP_PHASE 37')
+    [Console]::WriteLine('THEIA_SETUP_REPAIR_STEP 3')
+    $reply = [Console]::In.ReadLine()
+    if ($reply -cne 'THEIA_SETUP_SWAP_RESULT 32') { throw 'Missing private swap reply' }
+    $e.Data['TheiaSetupExit'] = [int]37
+    $e.Data['TheiaSetupRepairStep'] = [int]3
+    $e.Data['TheiaSetupCategory'] = [int]7
+    if ($env:THEIA_TEST_NATIVE -eq '2') { $e.Data['TheiaSetupWin32'] = [int]32 }
+}
 throw $e
 "#;
-        for native in [false, true] {
+        for mode in ["0", "1", "2", "3"] {
             let mut child = Command::new(&powershell)
                 .args([
                     "-NoLogo",
@@ -1466,7 +1483,7 @@ throw $e
                     &encoded_script(),
                 ])
                 .env("THEIA_SETUP_EXE", "literal test value")
-                .env("THEIA_TEST_NATIVE", if native { "1" } else { "0" })
+                .env("THEIA_TEST_NATIVE", mode)
                 .env("THEIA_SETUP_REPAIR", "1")
                 .env_remove("THEIA_SETUP_SITE_SHA")
                 .env_remove("THEIA_SETUP_IP_SHA")
@@ -1481,26 +1498,31 @@ throw $e
                 let mut input = child.stdin.take().unwrap();
                 writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
                 writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
+                if matches!(mode, "2" | "3") {
+                    writeln!(input, "THEIA_SETUP_SWAP_RESULT 32").unwrap();
+                }
             }
             let output = child.wait_with_output().unwrap();
             assert_eq!(
                 output.status.code(),
-                Some(if native {
-                    0x54000000 | (27 << 16) | 5
-                } else {
-                    27
+                Some(match mode {
+                    "0" => 27,
+                    "1" => 0x54000000 | (27 << 16) | 5,
+                    "2" => 0x55030020,
+                    _ => 0x56030007,
                 })
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
             let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
-            assert_eq!(
-                events,
-                vec![
-                    SetupTrace::Phase(27),
-                    SetupTrace::Native(27, 5),
-                    SetupTrace::Failure(27, 7, -2147024891, 42),
-                ]
-            );
+            let mut expected = vec![
+                SetupTrace::Phase(27),
+                SetupTrace::Native(27, 5),
+                SetupTrace::Failure(27, 7, -2147024891, 42),
+            ];
+            if matches!(mode, "2" | "3") {
+                expected.extend([SetupTrace::Phase(37), SetupTrace::RepairStep(3)]);
+            }
+            assert_eq!(events, expected);
         }
     }
 
