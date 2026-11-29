@@ -21,11 +21,13 @@ $config = Join-Path $work 'anti-dpi.toml'
 $marker = Join-Path $root 'setup-pending'
 $foreign = Join-Path $root 'foreign-fixture'
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-function Invoke-Helper([string]$Executable, [string]$Verb) {
+function Invoke-Helper([string]$Executable, [string]$Verb, [string]$ConfigDigest = '', [string]$ImageDigest = '') {
+    if (!$ConfigDigest) { $ConfigDigest = Hash $config }
+    if (!$ImageDigest) { $ImageDigest = Hash $Executable }
     $token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config)).TrimEnd('=').Replace('+','-').Replace('/','_')
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Executable
-    $start.Arguments = "anti-dpi $Verb $token $(Hash $config) $(Hash $Executable)"
+    $start.Arguments = "anti-dpi $Verb $token $ConfigDigest $ImageDigest"
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $proc = [Diagnostics.Process]::Start($start)
@@ -82,17 +84,32 @@ function Assert-Complete([string]$Expected) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
+    if ($svc.PathName -cne ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service')) {
+        throw 'SCM executable binding differs from the installed image.'
+    }
     Assert-InstalledSecurity
+    $dll = Join-Path $root 'wintun.dll'
+    if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') { throw 'Installed Wintun signature is invalid.' }
+    $manifest = [IO.File]::ReadAllText((Join-Path $root 'install.toml'))
+    if ($manifest -cnotmatch ('\Aversion = 1\r?\ndll_sha256 = "'+(Hash $dll)+'"\r?\nlineage = "[0-9a-f]{64}"\r?\n\z')) {
+        throw 'Manifest does not bind the installed Wintun image.'
+    }
     if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0 -or (Test-Path -LiteralPath $journal)) {
         throw 'Setup unexpectedly activated capture or created recovery intent.'
     }
 }
-function Write-PendingMarker {
+function Assert-NoInstallation {
+    if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $journal) -or
+        (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+        throw 'Rejected setup mutated the machine.'
+    }
+}
+function Write-PendingMarker([string]$Contents = 'theia-f20-setup-v1') {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
     try {
-        $bytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
+        $bytes = [Text.Encoding]::ASCII.GetBytes($Contents)
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
@@ -108,6 +125,19 @@ try {
     $policy = [IO.File]::ReadAllText($example).Replace('ingress_mode = "system_proxy"', 'ingress_mode = "tun"')
     [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
 
+    Write-Host 'Native installer E2E: stale approval and non-TUN policy rejected before publication'
+    $zero = '0' * 64
+    foreach ($case in @('policy', 'image')) {
+        $code = if ($case -eq 'policy') { Invoke-Helper $Image 'tun-setup' $zero } else { Invoke-Helper $Image 'tun-setup' '' $zero }
+        if ($code -ne 10) { throw "Invalid approval was not rejected: $case ($code)" }
+        Assert-NoInstallation
+    }
+    [IO.File]::WriteAllText($config, [IO.File]::ReadAllText($example), [Text.UTF8Encoding]::new($false))
+    $code = Invoke-Helper $Image 'tun-setup'
+    if ($code -ne 10) { throw "Non-TUN policy was not rejected: $code" }
+    Assert-NoInstallation
+    [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
+
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
     $code = Invoke-Helper $old 'tun-setup'
     if ($code -ne 0) { throw "Clean install failed: $code" }
@@ -115,6 +145,21 @@ try {
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
+
+    Write-Host 'Native installer E2E: clean install over existing installation rejected'
+    $code = Invoke-Helper $Image 'tun-setup'
+    if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
+    Assert-Complete $old
+
+    Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
+    Write-PendingMarker 'invalid-marker'
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 31 -or [IO.File]::ReadAllText($marker) -cne 'invalid-marker' -or
+        (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
+        throw "Invalid marker was not preserved: $code"
+    }
+    [IO.File]::Delete($marker)
+    Assert-Complete $old
 
     # Simulate the precise persisted state of an interrupted pre-activation
     # install: all objects owned, stopped SCM, empty ledger, pending marker.
@@ -146,7 +191,7 @@ try {
     # logs directory for a completed installation, unlike a pending setup.
     Write-Host 'Native installer E2E: completed installation cannot be repaired'
     $code = Invoke-Helper $old 'tun-setup-repair'
-    if ($code -eq 0) { throw 'Completed installation was silently replaced.' }
+    if ($code -ne 31) { throw "Completed installation did not reject repair: $code" }
     Assert-Complete $Image
     Write-Host 'Native installer E2E passed.'
 } finally {
