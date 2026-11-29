@@ -392,7 +392,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
     } else {
         PacketAction::Pass
     };
-    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(
+    let flow = Arc::new(runtime.flows.begin_native_diagnostic(
         pin,
         native.key,
         native.address.clone(),
@@ -425,8 +425,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             origin.write_all(&wire).await.map_err(|_| ClientError::Io)?;
             reservation.emitted(native.incarnation, &target, strategy.is_some())?;
             let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
-            tokio::io::copy_bidirectional(&mut app, &mut origin).await.map_err(|_| ClientError::Io)?;
-            Ok(())
+            copy_native_tcp(&mut app, &mut origin, &live).await
         } => result,
     };
     life.drained = result.is_ok();
@@ -503,7 +502,7 @@ pub(super) async fn relay_udp(
     } else {
         PacketAction::Pass
     };
-    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(
+    let flow = Arc::new(runtime.flows.begin_native_diagnostic(
         pin,
         native.key,
         native.address.clone(),
@@ -534,30 +533,15 @@ pub(super) async fn relay_udp(
         send_udp(&origin, part, None, &live, None).await?;
     }
     reservation.emitted(native.incarnation, &target, column.modifies())?;
-    let mut buffer = vec![0; crate::protocol::MAX_DATAGRAM + 1];
-    loop {
-        tokio::select! {
-            biased;
-            _ = revoked(&live) => return Err(denied()),
-            outgoing = queued.recv() => {
-                let Some(data) = outgoing else { return Ok(()); };
-                if stun {
-                    if !transactions.admit(&data) { return Err(denied()); }
-                    let strategy = if column.modifies() { BindingStrategy::Fingerprint } else { BindingStrategy::Plain };
-                    let wire = dpi::udp::prepare_binding(&data, strategy).ok_or_else(denied)?;
-                    send_udp(&origin, &wire, None, &live, None).await?;
-                } else {
-                    send_udp(&origin, &data, None, &live, None).await?;
-                }
-            }
-            received = origin.recv(&mut buffer) => {
-                let count = received.map_err(|_| ClientError::Io)?;
-                if count > crate::protocol::MAX_DATAGRAM { continue; }
-                if stun && !transactions.accept(&buffer[..count]) { continue; }
-                sink.send(&runtime, &target, &flow, None, &native.address, column.port(), &buffer[..count]).await?;
-            }
-        }
-    }
+    let binding = stun.then_some((transactions, if column.modifies() {
+        BindingStrategy::Fingerprint
+    } else {
+        BindingStrategy::Plain
+    }));
+    connected_udp_loop(
+        &runtime, &target, &flow, &origin, &native.address, column.port(), &mut sink,
+        &mut queued, action, ConnectedUdp::Diagnostic(binding),
+    ).await
 }
 
 fn dns_query(name: &str, family: Family) -> Result<Vec<u8>, Failure> {
@@ -1138,6 +1122,12 @@ mod tests {
 
     #[test]
     fn six_strategy_payloads_cross_shared_l3_stack_and_transform_exactly() {
+        for ipv6 in [false, true] {
+            six_strategy_roundtrips(ipv6);
+        }
+    }
+
+    fn six_strategy_roundtrips(ipv6: bool) {
         use crate::routing::tun_stack::flow_stack::{tests::diagnostic_roundtrip, Transport as L3};
         use crate::{quic_core::wire::Version, reality_quic_wire as wire};
         use dpi::udp::BindingStrategy;
@@ -1146,7 +1136,7 @@ mod tests {
         let hello = dpi::packet_test_hello(name);
         let mut tcp_outputs = Vec::new();
         for strategy in dpi::Strategy::ALL {
-            diagnostic_roundtrip(L3::Tcp, 443, &hello, |_, payload| {
+            diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
                 let output = dpi::transform_tcp(payload, name, strategy).unwrap();
                 assert_ne!(output, payload);
                 assert!(
@@ -1164,7 +1154,7 @@ mod tests {
         ] {
             let initial = wire::test_initial(version.wire(), &dpi::packet_test_quic_hello(name));
             let column = Column::Udp(Some(UdpStrategy::Quic(version)), protocol);
-            diagnostic_roundtrip(L3::Udp, 443, &initial, |_, payload| {
+            diagnostic_roundtrip(ipv6, L3::Udp, 443, &initial, |_, payload| {
                 let output = udp_first(column, &address, payload).unwrap();
                 assert!(output.len() > 1 || output[0].as_slice() != payload);
                 let control = udp_first(Column::Udp(None, protocol), &address, payload).unwrap();
@@ -1183,7 +1173,7 @@ mod tests {
             Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
             diagnostic::Protocol::Stun,
         );
-        diagnostic_roundtrip(L3::Udp, 3478, &request, |_, payload| {
+        diagnostic_roundtrip(ipv6, L3::Udp, 3478, &request, |_, payload| {
             let output = udp_first(column, &address, payload).unwrap();
             assert_eq!(output.len(), 1);
             assert_eq!(output[0].len(), payload.len() + 8);

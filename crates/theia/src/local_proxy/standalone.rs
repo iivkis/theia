@@ -629,6 +629,22 @@ fn publish_tcp_permit(
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+async fn copy_native_tcp(
+    local: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    origin: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        _ = revoked(live) => Err(denied()),
+        result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(local, origin)) =>
+            result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
+            }),
+    }
+}
+
 // The TUN driver owns the bounded application stream/packet buffers. It
 // supplies the accepted native tuple, not a guessed SNI or a proxy hop.
 // The native owner must supply the actual isolated ring and scoped registrar.
@@ -724,12 +740,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let mut origin = GuardedIo::new(origin, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.uploaded);
-            let result = tokio::select! {
-                biased;
-                _ = revoked(&live) => Err(denied()),
-                result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(&mut local, &mut origin)) =>
-                    result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|_| ClientError::Io),
-            };
+            let result = copy_native_tcp(&mut local, &mut origin, &live).await;
             life.drained = result.is_ok();
             result
         }
@@ -1435,32 +1446,76 @@ async fn relay_udp(
     )?);
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
     let (origin, _admission) = udp_origin(&target, &live).await?;
+    send_udp(&origin, &first, None, &live, Some(&flow)).await?;
+    runtime.control.uploaded.fetch_add(first.len() as u64, Ordering::Relaxed);
+    connected_udp_loop(
+        &runtime, &target, &flow, &origin, &address, port, &mut down, &mut queued,
+        PacketAction::Pass, ConnectedUdp::ProductionPass,
+    ).await
+}
+
+enum ConnectedUdp {
+    ProductionPass,
+    #[cfg(target_arch = "x86_64")]
+    Diagnostic(Option<(dpi::udp::BindingTransactions, dpi::udp::BindingStrategy)>),
+}
+
+/// Common bounded connected-datagram pump. Diagnostic transactions and
+/// production statistics remain separate; the caller owns first-flight
+/// validation, actual emission proof, socket admission and flow commitment.
+#[allow(clippy::too_many_arguments)]
+async fn connected_udp_loop(
+    runtime: &Arc<Runtime>,
+    target: &Arc<Target>,
+    flow: &Arc<FlowLease>,
+    origin: &UdpSocket,
+    address: &Address,
+    port: u16,
+    down: &mut UdpDown,
+    queued: &mut mpsc::Receiver<Vec<u8>>,
+    action: PacketAction,
+    mut mode: ConnectedUdp,
+) -> Result<(), ClientError> {
+    let live = || target.live(runtime) && flow.check_live(action).is_ok();
+    let production = matches!(mode, ConnectedUdp::ProductionPass);
     let activity = udp_relay::Activity::new();
     let mut buffer = vec![0; 65536];
-    send_udp(&origin, &first, None, &live, Some(&flow)).await?;
-    runtime
-        .control
-        .uploaded
-        .fetch_add(first.len() as u64, Ordering::Relaxed);
     activity.touch();
     loop {
         tokio::select! {
             biased;
             _ = revoked(&live) => return Err(denied()),
-            _ = activity.expire() => return Ok(()),
+            _ = activity.expire(), if production => return Ok(()),
             outgoing = queued.recv() => {
                 let Some(data) = outgoing else { return Ok(()) };
                 if !live() { return Err(denied()); }
-                send_udp(&origin, &data, None, &live, Some(&flow)).await?;
-                runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
-                activity.touch();
+                let wire = match &mut mode {
+                    #[cfg(target_arch = "x86_64")]
+                    ConnectedUdp::Diagnostic(Some((transactions, strategy))) => {
+                        if !transactions.admit(&data) { return Err(denied()); }
+                        dpi::udp::prepare_binding(&data, *strategy).ok_or_else(denied)?
+                    }
+                    _ => std::borrow::Cow::Borrowed(data.as_slice()),
+                };
+                send_udp(origin, &wire, None, &live, production.then_some(flow.as_ref())).await?;
+                if production {
+                    runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    activity.touch();
+                }
             }
             received = origin.recv(&mut buffer) => {
                 let count = received.map_err(|_| ClientError::Io)?;
                 if !live() { return Err(denied()); }
-                down.send(&runtime, &target, &flow, None, &address, port, &buffer[..count]).await?;
-                runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
-                activity.touch();
+                if !production && count > crate::protocol::MAX_DATAGRAM { continue; }
+                #[cfg(target_arch = "x86_64")]
+                if let ConnectedUdp::Diagnostic(Some((transactions, _))) = &mut mode {
+                    if !transactions.accept(&buffer[..count]) { continue; }
+                }
+                down.send(runtime, target, flow, None, address, port, &buffer[..count]).await?;
+                if production {
+                    runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
+                    activity.touch();
+                }
             }
         }
     }
