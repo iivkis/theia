@@ -55,6 +55,37 @@ function New-ProtectedAcl([bool]$Directory) {
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     $acl
 }
+# Match the native exact_admin_acl policy, not the serialization of SDDL.
+# Windows may set SE_DACL_AUTO_INHERITED (AI) during an atomic replacement
+# without granting inherited access. Actual inherited/propagating ACEs,
+# non-admin principals, and unprotected DACLs remain forbidden.
+function Test-ProtectedDescriptor([Security.AccessControl.RawSecurityDescriptor]$Descriptor) {
+    $admins = 'S-1-5-32-544'
+    $system = 'S-1-5-18'
+    if ($null -eq $Descriptor -or $null -eq $Descriptor.Owner -or
+        $null -eq $Descriptor.Group -or
+        $Descriptor.Owner.Value -cne $admins -or $Descriptor.Group.Value -cne $admins) { return $false }
+    $required = [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent -bor
+        [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected
+    if (($Descriptor.ControlFlags -band $required) -ne $required) { return $false }
+    $dacl = $Descriptor.DiscretionaryAcl
+    if ($null -eq $dacl -or $dacl.Count -ne 2) { return $false }
+    $seenSystem = $false
+    $seenAdmins = $false
+    foreach ($ace in $dacl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or
+            $ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+            $ace.AceFlags -ne [Security.AccessControl.AceFlags]::None -or
+            $ace.AccessMask -notin @(0x10000000, 0x001f01ff)) { return $false }
+        if ($ace.SecurityIdentifier.Value -ceq $system -and !$seenSystem) {
+            $seenSystem = $true
+        } elseif ($ace.SecurityIdentifier.Value -ceq $admins -and !$seenAdmins) {
+            $seenAdmins = $true
+        } else { return $false }
+    }
+    return ($seenSystem -and $seenAdmins)
+}
+
 function Assert-ProtectedEntry([string]$Path, [bool]$Directory) {
     $item = Get-Item -LiteralPath $Path -Force
     if ([bool]$item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -65,10 +96,26 @@ function Assert-ProtectedEntry([string]$Path, [bool]$Directory) {
         if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse ancestry rejected.' }
         $parent = $parent.Parent
     }
-    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group -bor [Security.AccessControl.AccessControlSections]::Access
-    $expected = (New-ProtectedAcl $Directory).GetSecurityDescriptorSddlForm($sections)
-    $actual = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections)
-    if ($actual -cne $expected) { throw 'Installation ACL differs from the protected setup ACL.' }
+    $acl = Get-Acl -LiteralPath $Path
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if (!(Test-ProtectedDescriptor $descriptor)) {
+        # Only a fixed component identifier may leave the privileged trace.
+        $component = switch -CaseSensitive ($item.Name) {
+            'TheiaF20' { 1 }
+            'theia.exe' { 2 }
+            'anti-dpi.toml' { 3 }
+            'wintun.dll' { 4 }
+            'LICENSE-Wintun.txt' { 5 }
+            'setup-pending' { 6 }
+            'install.toml' { 7 }
+            'ledger' { 8 }
+            'geodata' { 9 }
+            'previous-theia.exe' { 10 }
+            default { 0 }
+        }
+        try { [Console]::WriteLine("THEIA_SETUP_ACL_FAILURE $phase $component") } catch { }
+        throw 'Installation ACL differs from the protected setup ACL.'
+    }
 }
 function Assert-ExactNames([string]$Path, [string[]]$Names) {
     $actual = @(Get-ChildItem -LiteralPath $Path -Force | ForEach-Object { $_.Name })
