@@ -48,7 +48,6 @@ fn scm_query_buffer() -> ScmQueryBuffer {
     [0; SCM_QUERY_MAX_BYTES / std::mem::size_of::<usize>()]
 }
 
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
