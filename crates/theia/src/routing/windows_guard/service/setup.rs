@@ -1079,7 +1079,9 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     })?;
     let policy = root.join("anti-dpi.toml");
     let _policy = stage("policy_acl", || installation::protected(&policy, false))?;
-    let doc = stage("policy_parse", || Document::read(&policy).map_err(|_| denied()))?;
+    let doc = stage("policy_parse", || {
+        Document::read(&policy).map_err(|_| denied())
+    })?;
     if let Some(data) = &doc.anti_dpi.geodata {
         let expected = root.join("geodata");
         let _dir = stage("geodata_acl", || installation::protected(&expected, true))?;

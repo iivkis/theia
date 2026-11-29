@@ -248,7 +248,8 @@ impl ServiceHandle {
                 std::mem::size_of_val(&sid) as u32,
                 &mut needed,
             )
-        } == 0 {
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         if sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED {
@@ -283,24 +284,29 @@ impl ServiceHandle {
             };
             let mut control = 0;
             let mut revision = 0;
-            let has_control = unsafe {
-                GetSecurityDescriptorControl(sd, &mut control, &mut revision)
-            } != 0;
+            let has_control =
+                unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } != 0;
             crate::diag!(
                 Warn,
                 "tun_owner_installation",
                 "scm_acl_mismatch",
                 "owner_admin" = crate::diagnostics::Value::Flag(
-                    !owner.is_null() && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0
+                    !owner.is_null()
+                        && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0
                 ),
                 "group_admin" = crate::diagnostics::Value::Flag(
-                    !group.is_null() && unsafe { IsWellKnownSid(group, WinBuiltinAdministratorsSid) } != 0
+                    !group.is_null()
+                        && unsafe { IsWellKnownSid(group, WinBuiltinAdministratorsSid) } != 0
                 ),
                 "dacl_present" = crate::diagnostics::Value::Flag(present != 0 && !acl.is_null()),
-                "protected" = crate::diagnostics::Value::Flag(has_control && control & SE_DACL_PROTECTED != 0),
-                "ace_count" = crate::diagnostics::Value::Count(
-                    if acl.is_null() { 0 } else { u64::from(unsafe { (*acl).AceCount }) }
-                )
+                "protected" = crate::diagnostics::Value::Flag(
+                    has_control && control & SE_DACL_PROTECTED != 0
+                ),
+                "ace_count" = crate::diagnostics::Value::Count(if acl.is_null() {
+                    0
+                } else {
+                    u64::from(unsafe { (*acl).AceCount })
+                })
             );
             return Err(denied());
         }
