@@ -236,6 +236,9 @@ enum SetupStep {
 
 struct Draft {
     sites: Option<SitePicker>,
+    #[cfg(windows)]
+    live_review: Option<crate::anti_dpi::session::Binding>,
+    routing_review: Option<RoutingPanel>,
     step: SetupStep,
     choice: usize,
     input_backup: Option<[String; 5]>,
@@ -276,6 +279,9 @@ impl Draft {
         ];
         Self {
             sites: None,
+            #[cfg(windows)]
+            live_review: None,
+            routing_review: None,
             step: if expected.is_none() {
                 SetupStep::Mode
             } else {
@@ -711,7 +717,7 @@ fn plain_summary(doc: &Document) -> String {
         .iter()
         .filter(|r| r.action == crate::routing::Action::DirectDpi)
         .count();
-    format!("Что будет после сохранения?\n• Настройки будут записаны только после подтверждения.\n• Подключение использует сохранённые настройки. При активной сессии изменения требуют применения.\n• Правил Anti-DPI: {modify}. Выход в интернет: {}. Anti-DPI: {}.\n• DNS: {}. Публичный IP виден получателям при выходе в сеть.\n• Если Anti-DPI не сработает, соответствующее соединение будет заблокировано.\n\nТочные параметры и порядок правил:", yes(local.consent.direct_egress), yes(local.consent.direct_dpi), local.resolver.as_ref().map_or("не настроен", |r| r.hostname.as_str()))
+    format!("Что будет после сохранения?\n• Настройки будут записаны только после подтверждения.\n• Подключение использует сохранённые настройки.\n• Правил Anti-DPI: {modify}. Выход в интернет: {}. Anti-DPI: {}.\n• DNS: {}. Публичный IP виден получателям при выходе в сеть.\n• Если Anti-DPI не сработает, соответствующее соединение будет заблокировано.\n\nТочные параметры и порядок правил:", yes(local.consent.direct_egress), yes(local.consent.direct_dpi), local.resolver.as_ref().map_or("не настроен", |r| r.hostname.as_str()))
 }
 
 fn policy_text(doc: &Document) -> String {
@@ -1615,16 +1621,32 @@ impl Panel {
                     _ => return Err("Неполная пара GeoData".into()),
                 };
             next.prepare().map_err(|e| e.to_string())?;
-            next.save(&self.path, Some(&bytes))
-                .map_err(|e| format!("{e:?}"))
+            Ok::<(), String>(())
         })();
         match result {
             Ok(()) => {
-                self.notice =
-                    "Правила сохранены. Для публикации отдельно примените политику.".into();
-                self.applied_revision = None;
-                self.mark_stale();
-                self.open_routing();
+                #[allow(unused_mut)]
+                let mut draft = Draft::new(document, Some(bytes));
+                #[cfg(windows)]
+                if let Some(session) = &self.session {
+                    let status = session.control.status();
+                    if !status.admitting || !session.control.matches(status.binding) {
+                        panel.message = "Дождитесь готовности подключения.".into();
+                        self.routing = Some((panel, draft.original, draft.expected.unwrap_or_default()));
+                        return;
+                    }
+                    draft.live_review = Some(status.binding);
+                }
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if self.tun_state == TunState::Connected {
+                    panel.message = "Сначала отключите TUN.".into();
+                    self.routing = Some((panel, draft.original, draft.expected.unwrap_or_default()));
+                    return;
+                }
+                draft.routing_review = Some(panel);
+                self.review = Some(Review::Save(Box::new(draft), next));
+                self.confirm_selected = false;
+                self.review_scroll = 0;
             }
             Err(error) => {
                 panel.message = error;
@@ -1691,9 +1713,41 @@ impl Panel {
         }
     }
 
+    fn restore_save_draft(&mut self, mut draft: Draft) {
+        if let Some(panel) = draft.routing_review.take() {
+            if let Some(bytes) = draft.expected.take() {
+                self.routing = Some((panel, draft.original, bytes));
+                return;
+            }
+        }
+        self.draft = Some(draft);
+    }
+
     fn preview_draft(&mut self, mut draft: Draft) {
         match draft.next_document() {
             Ok(next) => {
+                #[cfg(windows)]
+                {
+                    draft.live_review = None;
+                    if let Some(session) = &self.session {
+                        let status = session.control.status();
+                        if !status.admitting || !session.control.matches(status.binding)
+                            || next.anti_dpi.proxy != draft.original.anti_dpi.proxy
+                            || next.anti_dpi.ingress_mode != draft.original.anti_dpi.ingress_mode
+                        {
+                            draft.error = "Для изменения режима или локальных адресов сначала отключитесь.".into();
+                            self.draft = Some(draft);
+                            return;
+                        }
+                        draft.live_review = Some(status.binding);
+                    }
+                }
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if self.tun_state == TunState::Connected {
+                    draft.error = "Изменение активного TUN требует безопасного переподключения. Сначала отключите TUN.".into();
+                    self.draft = Some(draft);
+                    return;
+                }
                 self.review = Some(Review::Save(Box::new(draft), next));
                 self.review_scroll = 0;
                 self.confirm_selected = false;
@@ -2527,7 +2581,7 @@ impl Panel {
             match code {
                 KeyCode::Esc => {
                     if let Some(Review::Save(draft, _)) = self.review.take() {
-                        self.draft = Some(*draft);
+                        self.restore_save_draft(*draft);
                     }
                 }
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
@@ -2535,7 +2589,7 @@ impl Panel {
                 }
                 KeyCode::Enter if !self.confirm_selected => {
                     if let Some(Review::Save(draft, _)) = self.review.take() {
-                        self.draft = Some(*draft);
+                        self.restore_save_draft(*draft);
                     }
                 }
                 KeyCode::Up => self.review_scroll = self.review_scroll.saturating_sub(1),
@@ -2559,6 +2613,22 @@ impl Panel {
                                     self.notice = "Условия изменились. Правило не сохранено; повторите диагностику.".into();
                                     return Ok(false);
                                 }
+                                #[cfg(windows)]
+                                if match (&self.session, draft.live_review) {
+                                    (Some(session), Some(binding)) => !session.control.matches(binding),
+                                    (None, None) => false,
+                                    _ => true,
+                                } {
+                                    self.notice = "Состояние подключения изменилось. Повторите подтверждение.".into();
+                                    self.restore_save_draft(*draft);
+                                    return Ok(false);
+                                }
+                                #[cfg(all(windows, target_arch = "x86_64"))]
+                                if self.tun_state == TunState::Connected {
+                                    self.notice = "Сначала отключите TUN; настройки не изменены.".into();
+                                    self.restore_save_draft(*draft);
+                                    return Ok(false);
+                                }
                                 match next.save(&self.path, draft.expected.as_deref()) {
                                     Ok(()) => {
                                         self.notice = "Настройки сохранены. Сеть не запускалась.".into();
@@ -2566,12 +2636,29 @@ impl Panel {
                                         self.newly_saved = draft.first_run() || self.newly_saved;
                                         self.mark_stale();
                                         self.open_page(CONNECTION);
+                                        #[cfg(windows)]
+                                        if let (Some(session), Some(binding)) = (&self.session, draft.live_review) {
+                                            let apply = Candidate::read(&self.path)
+                                                .and_then(|candidate| {
+                                                    if candidate.document() != &next {
+                                                        return Err(crate::anti_dpi::invalid("anti_dpi", "saved policy changed before publication"));
+                                                    }
+                                                    session.control.apply_bound(binding, candidate)
+                                                });
+                                            match apply {
+                                                Ok(reply) => {
+                                                    self.apply_reply = Some(reply);
+                                                    self.notice = "Настройки сохранены. Применение изменений…".into();
+                                                }
+                                                Err(error) => self.notice = format!("Настройки сохранены, но не применены: {error}."),
+                                            }
+                                        }
                                     }
                                     Err(error) => {
                                         let mut draft = *draft;
                                         draft.error =
                                             format!("Сохранение не подтверждено: {error:?}");
-                                        self.draft = Some(draft);
+                                        self.restore_save_draft(draft);
                                     }
                                 }
                             }
@@ -4074,7 +4161,11 @@ impl Panel {
                         let after = if draft.delete_rule { "Правило будет удалено".into() } else { next.anti_dpi.rules[index].domains.iter().map(|d| d.strip_prefix("full:").unwrap_or(d)).collect::<Vec<_>>().join(", ") };
                         format!("Правило №{}: {}\nБыло: {before}\nСтанет: {after}\nСайты вне этого правила будут обработаны остальными правилами или напрямую при отсутствии совпадений.\n\n", index + 1, old.name)
                     } else { String::new() };
-                    ("Проверьте настройки перед сохранением", format!("{}\n\n{change}{}\n\n{}", if draft.first_run() { "Создать новый файл без перезаписи." } else { "Сохранить изменения, не применяя их." }, plain_summary(next), policy_text(next)), "Сохранить")
+                    #[cfg(windows)]
+                    let live = draft.live_review.is_some();
+                    #[cfg(not(windows))]
+                    let live = false;
+                    (if live { "Применить изменения" } else { "Сохранить настройки" }, format!("{}\n\n{change}{}\n\n{}", if live { "Сохранить и применить настройки в текущем подключении. Прежние потоки будут отозваны." } else if draft.first_run() { "Создать новый файл без перезаписи." } else { "Настройки будут использованы при следующем подключении." }, plain_summary(next), policy_text(next)), if live { "Применить" } else { "Сохранить" })
                 },
                 Review::DiscardRouting => ("Отменить черновик?", "Несохранённые изменения маршрутизации будут потеряны. Рабочая политика не меняется.".into(), "Отменить изменения"),
                 Review::TraceExport => ("Журналы Theia", format!("{}\n\nЭкспортировать последние записи в отдельные локальные файлы (до 16 MiB на каталог). Системные журналы TUN включаются при наличии прав. Конфигурация и журнал восстановления не включаются. Ничего не отправляется.", crate::diagnostics::trace_status()), "Экспортировать"),
