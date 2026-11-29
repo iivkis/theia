@@ -66,7 +66,9 @@ async fn shared_port_reservations_keep_both_protocols_owned() {
         let pair = reserve_pair().await;
         assert_eq!(pair.0.local_addr().unwrap(), pair.2);
         assert_eq!(pair.1.local_addr().unwrap(), pair.2);
-        assert!(!pairs.iter().any(|other: &(TcpListener, std::net::UdpSocket, SocketAddr)| other.2 == pair.2));
+        assert!(!pairs
+            .iter()
+            .any(|other: &(TcpListener, std::net::UdpSocket, SocketAddr)| other.2 == pair.2));
         pairs.push(pair);
     }
 }
@@ -89,7 +91,8 @@ async fn fixture(both: bool) -> Loopback {
     // TCP together before publishing the endpoint, retaining both handles.
     let (listener, socket, address) = reserve_pair().await;
     let (endpoint, socket) = if both {
-        let config = quic_transport::server_config(vec![cert.clone()], key.clone_key().into()).unwrap();
+        let config =
+            quic_transport::server_config(vec![cert.clone()], key.clone_key().into()).unwrap();
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(config),

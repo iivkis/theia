@@ -364,7 +364,11 @@ impl ServiceHandle {
             OpenServiceW(
                 manager.0,
                 wide(SERVICE_NAME).as_ptr(),
-                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                SERVICE_QUERY_CONFIG
+                    | SERVICE_QUERY_STATUS
+                    | READ_CONTROL
+                    | WRITE_DAC
+                    | WRITE_OWNER,
             )
         };
         if service.is_null() {

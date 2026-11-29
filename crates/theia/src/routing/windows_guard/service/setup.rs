@@ -1164,8 +1164,12 @@ fn dispatch_inner(args: &[String]) -> u32 {
         return match ServiceHandle::finalize_setup_security() {
             Ok(()) => 0,
             Err(error) => {
-                crate::diag!(Error, "tun_setup", "scm_security_finalize_failed",
-                    "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                crate::diag!(
+                    Error,
+                    "tun_setup",
+                    "scm_security_finalize_failed",
+                    "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+                );
                 28
             }
         };

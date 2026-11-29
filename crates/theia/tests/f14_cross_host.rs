@@ -83,7 +83,10 @@ fn installed_owner_has_exact_native_security_descriptor() {
 
     assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-    assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
     struct Handle(SC_HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -101,20 +104,43 @@ fn installed_owner_has_exact_native_security_descriptor() {
     let sd = buffer.as_mut_ptr().cast();
     unsafe {
         // OWNER | GROUP | DACL, in bytes, not machine words.
-        assert_ne!(QueryServiceObjectSecurity(service.0, 7, sd, 8192, &mut needed), 0);
+        assert_ne!(
+            QueryServiceObjectSecurity(service.0, 7, sd, 8192, &mut needed),
+            0
+        );
         let mut owner = null_mut();
         let mut group = null_mut();
         let mut acl: *mut ACL = null_mut();
         let (mut present, mut defaulted) = (0, 0);
-        assert_ne!(GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted), 0);
-        assert_ne!(GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted), 0);
+        assert_ne!(
+            GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted),
+            0
+        );
+        assert_ne!(
+            GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted),
+            0
+        );
         assert!(!owner.is_null() && !group.is_null());
-        assert_ne!(IsWellKnownSid(owner, WinBuiltinAdministratorsSid), 0, "SCM owner");
-        assert_ne!(IsWellKnownSid(group, WinBuiltinAdministratorsSid), 0, "SCM group");
-        assert_ne!(GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted), 0);
+        assert_ne!(
+            IsWellKnownSid(owner, WinBuiltinAdministratorsSid),
+            0,
+            "SCM owner"
+        );
+        assert_ne!(
+            IsWellKnownSid(group, WinBuiltinAdministratorsSid),
+            0,
+            "SCM group"
+        );
+        assert_ne!(
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+            0
+        );
         assert!(present != 0 && !acl.is_null());
         let (mut control, mut revision) = (0, 0);
-        assert_ne!(GetSecurityDescriptorControl(sd, &mut control, &mut revision), 0);
+        assert_ne!(
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+            0
+        );
         assert_ne!(control & 0x1000, 0, "protected DACL");
         assert_eq!((*acl).AceCount, 2);
         let mut principals = Vec::new();
