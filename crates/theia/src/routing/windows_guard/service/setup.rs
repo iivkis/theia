@@ -262,7 +262,7 @@ fn install_failure_text(code: u32) -> &'static str {
         34 => "Обнаружено состояние DNS ledger предыдущей активации. Требуется восстановление; оно не сброшено.",
         35 => "Установленный драйвер, лицензия или manifest не совпадает с проверенным пакетом.",
         36 => "Существующая служба TUN не соответствует ожидаемой остановленной службе. Она не изменена.",
-        37 => "Не удалось атомарно обновить EXE незавершённой установки. Закройте старый экземпляр и повторите восстановление.",
+        37 => "Не удалось подтвердить атомарное обновление EXE. Подробности в журнале; не удаляйте установленные файлы вручную.",
         _ => "Результат установки не подтверждён.",
     }
 }
@@ -1096,8 +1096,16 @@ try {
     if ([IO.File]::ReadAllText($old) -cne 'new' -or [IO.File]::ReadAllText($backup) -cne 'old' -or (Test-Path -LiteralPath $new)) {
         throw 'Native repair replacement did not preserve the old image.'
     }
-    [IO.File]::Delete($old)
     [IO.File]::Delete($backup)
+    [IO.File]::WriteAllText($new, 'third')
+    $locked = [IO.File]::Open($old, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $refused = $false
+        try { Replace-PendingImage $new $old $backup } catch { $refused = $true }
+        if (!$refused) { throw 'Replacement ignored sharing restrictions.' }
+    } finally { $locked.Dispose() }
+    if ([IO.File]::ReadAllText($old) -cne 'new') { throw 'Locked image changed.' }
+    foreach ($leaf in @($old,$new,$backup)) { [IO.File]::Delete($leaf) }
     [IO.File]::WriteAllText((Join-Path $dir 'owned'), 'fixture')
     Assert-ExactNames $dir @('owned')
     foreach ($names in @(@{values=@()}, @{values=@('foreign')}, @{values=@('owned','missing')})) {
@@ -1158,9 +1166,11 @@ if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
 [Console]::WriteLine('untrusted fixture content')
 $e = [Exception]::new('fixture')
 $e.Data['TheiaSetupExit'] = 27
+if ($env:THEIA_TEST_NATIVE -eq '1') { $e.Data['TheiaSetupHResult'] = [int]-2147024891 }
 throw $e
 "#;
-        let mut child = Command::new(powershell)
+        for native in [false, true] {
+        let mut child = Command::new(&powershell)
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -1169,6 +1179,7 @@ throw $e
                 &encoded_script(),
             ])
             .env("THEIA_SETUP_EXE", "literal test value")
+            .env("THEIA_TEST_NATIVE", if native { "1" } else { "0" })
             .env("THEIA_SETUP_REPAIR", "1")
             .env_remove("THEIA_SETUP_SITE_SHA")
             .env_remove("THEIA_SETUP_IP_SHA")
@@ -1185,7 +1196,7 @@ throw $e
             writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
         }
         let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(27));
+        assert_eq!(output.status.code(), Some(if native { 0x54000000 | (27 << 16) | 5 } else { 27 }));
         let stdout = String::from_utf8_lossy(&output.stdout);
         let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
         assert_eq!(
@@ -1196,6 +1207,7 @@ throw $e
                 SetupTrace::Failure(27, 7, -2147024891, 42),
             ]
         );
+        }
     }
 
     #[test]
