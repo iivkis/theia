@@ -491,7 +491,15 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
             .and_then(|store| store.load_pinned(&data.manifest, &doc.anti_dpi.rules))
             .map_err(|_| denied())?;
-        data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
+        if repair {
+            let expected = root.join("geodata");
+            let _directory = installation::protected(&expected, true)?;
+            if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                return Err(io::Error::other(InstallFailure(32)));
+            }
+        } else {
+            data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
+        }
         Some(pair)
     } else {
         None
@@ -832,6 +840,15 @@ fn dispatch_inner(args: &[String]) -> u32 {
                     (&mut file).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
                     if bytes.len() as u64 > MAX_CONFIG { return Err(denied()); }
                     let doc = parse_policy(&bytes)?;
+                    if let Some(data) = &doc.anti_dpi.geodata {
+                        let expected = root.join("geodata");
+                        let _directory = installation::protected(&expected, true)?;
+                        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                            return Err(io::Error::other(InstallFailure(32)));
+                        }
+                        let _site = installation::protected(&expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))), false)?;
+                        let _ip = installation::protected(&expected.join(format!("{}-geoip-lite.dat", hex(data.manifest.geoip_sha256))), false)?;
+                    }
                     doc.prepare().map_err(|_| denied())?;
                     Ok(doc)
                 })();
