@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -67,6 +68,40 @@ class ToolchainTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rust.prepare((RELEASE, COMMIT), ["clippy"])
             self.assertEqual(run.call_count, 1)
+
+    def test_terminal_provisioning_runs_concurrently_with_toolchain(self):
+        started = threading.Event()
+        rust_ready = threading.Event()
+
+        def packages(args, check):
+            self.assertTrue(check)
+            self.assertEqual(args[-2:], ["pyte==0.8.2", "pywinpty==3.0.5"])
+            started.set()
+            self.assertTrue(rust_ready.wait(timeout=2))
+
+        def prepare(expected, components):
+            self.assertEqual(expected, (RELEASE, COMMIT))
+            self.assertEqual(components, ["llvm-tools-preview"])
+            self.assertTrue(started.wait(timeout=2))
+            rust_ready.set()
+
+        with patch.object(rust.subprocess, "run", side_effect=packages), \
+                patch.object(rust, "prepare", side_effect=prepare):
+            rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], True)
+
+    def test_terminal_provisioning_failure_is_fatal(self):
+        with patch.object(rust, "prepare"), \
+                patch.object(rust.subprocess, "run",
+                             side_effect=subprocess.CalledProcessError(1, ["pip"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], True)
+
+    def test_other_native_jobs_do_not_install_terminal_packages(self):
+        with patch.object(rust, "prepare") as prepare, \
+                patch.object(rust.subprocess, "run") as run:
+            rust.prepare_native((RELEASE, COMMIT), [])
+            prepare.assert_called_once_with((RELEASE, COMMIT), [])
+            run.assert_not_called()
 
     def test_wrong_active_compiler_is_not_accepted(self):
         with patch.object(rust, "ready", return_value=True), \
