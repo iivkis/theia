@@ -76,6 +76,28 @@ function Assert-InstalledSecurity {
         Assert-AdminDacl $sd @(0x10000000, 0x001f01ff) $name
     }
 }
+# Machine trace files and session locks must be independently readable
+# by administrators even when produced by the LocalSystem owner.
+function Assert-ProtectedTraceFiles([string]$Directory) {
+    $items = @(Get-ChildItem -LiteralPath $Directory -Force -File | Where-Object {
+        $_.Name -ceq '.theia-trace-admission.lock' -or
+        $_.Name -cmatch '^theia-[0-9]+-[0-9]+\.trace\.(?:lease|log(?:\.1)?)$'
+    })
+    if (!($items | Where-Object { $_.Name -cmatch '\.trace\.log$' }) -or
+        !($items | Where-Object { $_.Name -cmatch '\.trace\.lease$' })) {
+        throw 'Missing machine trace or lease evidence.'
+    }
+    foreach ($item in $items) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected trace reparse point.' }
+        $acl = Get-Acl -LiteralPath $item.FullName
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if (!$acl.AreAccessRulesProtected -or $sd.Owner.Value -ne 'S-1-5-32-544' -or
+            $sd.Group.Value -ne 'S-1-5-32-544') { throw 'Unexpected machine trace ownership.' }
+        Assert-AdminDacl $sd @(0x10000000, 0x001f01ff) 'machine trace'
+        $read = [IO.File]::Open($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $read.Dispose()
+    }
+}
 function Assert-Complete([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
@@ -223,6 +245,7 @@ try {
         throw "Clean install failed: $code"
     }
     Assert-Complete $old
+    Assert-ProtectedTraceFiles $bootstrap
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
@@ -279,6 +302,8 @@ try {
     if ($result.Code -eq 0) { throw 'SCM finalizer accepted a completed installation.' }
     Assert-Complete $Image
 
+    Assert-ProtectedTraceFiles (Join-Path $root 'logs')
+    Write-Host 'Native installer E2E: verify actual Wintun ABI'
     # Reuse the exact-SHA compiled test executable; no extra Cargo build.
     $abi = @(& $Harness --ignored --exact installed_wintun_loads_native_abi_and_rejects_wrong_digest --nocapture)
     if ($LASTEXITCODE -ne 0 -or ($abi -join "`n") -notmatch 'test installed_wintun_loads_native_abi_and_rejects_wrong_digest \.\.\. ok') {
@@ -290,8 +315,121 @@ try {
     Assert-NoCapture
     $installedPolicy = Join-Path $root 'anti-dpi.toml'
     $arg = '--config "'+$installedPolicy+'"'
+    Write-Host 'Native owner E2E: review installed policy and reject unenrolled Connect'
     $preview = Invoke-InstalledCli ('anti-dpi enroll '+$arg)
-    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Confirm policy SHA256=([0-9a-f]{64})\s*$') {
+    if ($preview.Code -ne 0 -or !($preview.Output -cmatch '(?m)^Confirm policy SHA256=([0-9a-f]{64})\s*) {
+        throw 'Installed CLI did not expose a reviewed policy digest.'
+    }
+    $pin = $Matches[1]
+    # Even a rejected Connect could leave durable state. The disposable
+    # runner owns installation disposal, never the test's finally block.
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
+    if ($result.Code -eq 0) { throw 'Unenrolled policy connected.' }
+    Assert-OwnerOperation $before 'connect' $false
+    Assert-NoCapture
+    if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0) {
+        throw 'Rejected unreviewed connection created a ledger.'
+    }
+
+    Write-Host 'Native owner E2E: publish policy through real LocalSystem service'
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi enroll '+$arg+' --confirm '+$pin)
+    if ($result.Code -ne 0) { throw "Native enrollment failed: $($result.Code)" }
+    Assert-OwnerOperation $before 'enroll' $true
+    Assert-NoCapture
+    $ledgerFloor = Join-Path $root 'ledger\ledger-floor.toml'
+    $ledgerSlot = Join-Path $root 'ledger\ledger-0.toml'
+    $floors = @(Get-ChildItem -LiteralPath $root -Force -File | Where-Object { $_.Name -match '^\.anti-dpi-floor-[0-9a-f]{64}\.tun\.toml$' })
+    if ($floors.Count -ne 1 -or !(Test-Path -LiteralPath $ledgerFloor -PathType Leaf) -or
+        !(Test-Path -LiteralPath $ledgerSlot -PathType Leaf)) {
+        throw 'Native publication did not create its durable ledger and policy floor.'
+    }
+    $floorHash = Hash $floors[0].FullName
+    $ledgerHash = Hash $ledgerFloor
+    $slotHash = Hash $ledgerSlot
+
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi apply '+$arg+' --confirm '+$pin)
+    if ($result.Code -ne 0) { throw "Native apply failed: $($result.Code)" }
+    Assert-OwnerOperation $before 'apply' $true
+    Assert-NoCapture
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
+    if ($result.Code -eq 0) { throw 'Owner connected without egress consent or resolver.' }
+    Assert-OwnerOperation $before 'connect' $false
+    Assert-NoCapture
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash) {
+        throw 'Apply or rejected Connect unexpectedly mutated the approved state.'
+    }
+    $result = Invoke-InstalledCli ('anti-dpi status '+$arg)
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'TUN disconnected; no recorded machine protection') {
+        throw 'CLI did not report the disconnected native owner.'
+    }
+    $result = Invoke-InstalledCli 'anti-dpi tun-recover'
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'No recorded TUN owner transaction') {
+        throw 'Recovery preview did not report the absent machine intent.'
+    }
+    $result = Invoke-InstalledCli ('anti-dpi tun-recover --confirm '+('0'*64))
+    if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
+    Assert-NoCapture
+    Assert-ProtectedTraceFiles (Join-Path $root 'logs')
+    Write-Host 'Native installer E2E passed.'
+} catch {
+    $primaryError = $_
+    # Report the original assertion before any best-effort artifact operation.
+    Write-Host "Native installer E2E failed: $($_.Exception.Message)"
+    Write-Host $_.ScriptStackTrace
+} finally {
+    # Never rewrite source ACLs or copy their security metadata. Read only
+    # regular trace segments, into a newly created CI-owned output file.
+    foreach ($directory in @($bootstrap, (Join-Path $root 'logs'))) {
+        try {
+            if (!(Test-Path -LiteralPath $directory) -or !$env:THEIA_TRACE_DIR) { continue }
+            $item = Get-Item -LiteralPath $directory -Force
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unexpected trace directory.'
+            }
+            [void][IO.Directory]::CreateDirectory($env:THEIA_TRACE_DIR)
+            foreach ($file in @(Get-ChildItem -LiteralPath $directory -File)) {
+                if ($file.Name -cnotmatch '^theia-[0-9]+-[0-9]+\.trace\.log(?:\.1)?$') { continue }
+                try {
+                    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected trace reparse point.' }
+                    $source = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    try {
+                        if ($source.Length -gt 25MB) { throw 'Unexpected trace size.' }
+                        $prefix = if ($directory -eq $bootstrap) { 'bootstrap-' } else { 'installed-' }
+                        $destination = Join-Path $env:THEIA_TRACE_DIR ($prefix+$file.Name)
+                        $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                        try {
+                            $remaining = $source.Length
+                            $buffer = [byte[]]::new(65536)
+                            while ($remaining -gt 0) {
+                                $read = $source.Read($buffer, 0, [int][Math]::Min($remaining, $buffer.Length))
+                                if ($read -le 0) { throw 'Trace changed during export.' }
+                                $output.Write($buffer, 0, $read)
+                                $remaining -= $read
+                            }
+                        } finally { $output.Dispose() }
+                    } finally { $source.Dispose() }
+                } catch {
+                    $cleanupErrors.Add("Trace export $($file.Name): $($_.Exception.Message)")
+                }
+            }
+        } catch { $cleanupErrors.Add("Trace directory export: $($_.Exception.Message)") }
+    }
+    # This job already requires a pristine disposable GitHub-hosted runner.
+    # Do not delete the installed owner, recovery state, protected log/lease
+    # files or a possibly live service. Runner disposal owns that lifecycle.
+    try { Remove-Item -LiteralPath $work -Recurse -Force } catch {
+        $cleanupErrors.Add("Fixture cleanup: $($_.Exception.Message)")
+    }
+}
+foreach ($failure in $cleanupErrors) { Write-Warning $failure }
+if ($null -ne $primaryError) { throw $primaryError }
+if ($cleanupErrors.Count -ne 0) { throw 'Native installer artifact export or fixture cleanup failed.' }
+)) {
         throw 'Installed CLI did not expose a reviewed policy digest.'
     }
     $pin = $Matches[1]
