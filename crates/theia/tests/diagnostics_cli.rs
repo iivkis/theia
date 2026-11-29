@@ -1,7 +1,7 @@
 //! Black-box diagnostics regressions, exercised by native Linux/Windows CI.
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,6 +12,22 @@ fn isolated_dir() -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("theia-trace-cli-{}-{stamp}", std::process::id()))
+}
+
+// Diagnostic retention adds zero-length lease files and an admission lock.
+// Inspect actual trace segments, not the directory's arbitrary first entry.
+fn trace_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("theia-") && name.ends_with(".trace.log"))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 fn invoke(dir: &PathBuf, args: &[&str], disabled: bool) -> std::process::Output {
@@ -42,10 +58,7 @@ fn cli_writes_trace_by_default_without_leaking_arguments_or_credentials() {
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    let files: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+    let files = trace_files(&dir);
     assert_eq!(files.len(), 2, "each process owns an isolated trace");
     let mut combined = String::new();
     for file in files {
@@ -82,7 +95,9 @@ fn trace_files_are_readable_only_by_the_owner() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let log = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let logs = trace_files(&dir);
+    assert_eq!(logs.len(), 1);
+    let log = &logs[0];
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -122,17 +137,57 @@ fn concurrent_cli_startup_shares_new_private_directory_without_stderr() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let traces: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+    let traces = trace_files(&dir);
     assert_eq!(traces.len(), 12);
+    assert_eq!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".trace.lease")
+            })
+            .count(),
+        12
+    );
     for path in traces {
         let content = fs::read_to_string(path).unwrap();
         assert!(content.contains("component=process event=started"));
         assert!(content.contains("component=process event=completed"));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_retention_keeps_recent_sessions_and_unrelated_files() {
+    let dir = isolated_dir();
+    let first = invoke(&dir, &["--version"], false);
+    assert!(first.status.success());
+    assert!(first.stderr.is_empty());
+    let oldest = trace_files(&dir).pop().unwrap();
+    fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+    for _ in 0..theia::diagnostics::MAX_SESSIONS {
+        let output = invoke(&dir, &["--version"], false);
+        assert!(output.status.success());
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let traces = trace_files(&dir);
+    assert_eq!(traces.len(), theia::diagnostics::MAX_SESSIONS);
+    assert!(!oldest.exists());
+    assert_eq!(fs::read(dir.join("unrelated.txt")).unwrap(), b"keep");
+    for trace in traces {
+        assert!(fs::read_to_string(trace)
+            .unwrap()
+            .contains("component=process event=completed"));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -167,7 +222,9 @@ fn quiet_trace_keeps_failures_and_off_overrides_detailed_mode() {
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(2));
-    let log = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let logs = trace_files(&dir);
+    assert_eq!(logs.len(), 1);
+    let log = &logs[0];
     let content = fs::read_to_string(log).unwrap();
     assert!(content.contains("level=ERROR component=process event=failed"));
     assert!(!content.contains("level=INFO"));
@@ -209,7 +266,9 @@ fn default_info_and_explicit_debug_filter_real_client_preflight() {
         }
         let output = process.output().unwrap();
         assert_eq!(output.status.code(), Some(2));
-        let log = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let logs = trace_files(&dir);
+        assert_eq!(logs.len(), 1);
+        let log = &logs[0];
         let content = fs::read_to_string(log).unwrap();
         assert!(content.contains("level=ERROR component=process event=failed"));
         assert_eq!(

@@ -9,6 +9,7 @@ use super::{denied, owner::MachineOwner};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},
     config::IngressMode,
+    diagnostics::{self, io_stage, Value},
     routing::{
         carrier_socket::windows_route_binding,
         tun_ledger::store::Store,
@@ -19,6 +20,8 @@ use installation::{Installed, ServiceHandle, SERVICE_NAME};
 use std::{
     io,
     net::SocketAddr,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    path::PathBuf,
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -28,6 +31,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
     System::Services::*,
 };
 
@@ -159,15 +164,85 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let result = std::panic::catch_unwind(|| -> io::Result<()> {
         report(handle, SERVICE_START_PENDING, false)?;
         let args = read_args(argc, argv)?;
+        crate::diag!(Info, "tun_owner", "verify_installation_started");
         let installed = Installed::verify_current()?;
+        crate::diag!(Info, "tun_owner", "verify_installation_completed");
         let Some((action, expected)) = operation(&args)? else {
             return Ok(());
         };
+        let label = match action {
+            Operation::Connect => "connect",
+            Operation::Enroll => "enroll",
+            Operation::Apply => "apply",
+        };
+        crate::diag!(
+            Info,
+            "tun_owner",
+            "operation_started",
+            "operation" = Value::Label(label)
+        );
         run_operation(installed, action, expected, handle)
     });
+    match &result {
+        Ok(Ok(())) => crate::diag!(Info, "tun_owner", "operation_completed"),
+        Ok(Err(error)) => crate::diag!(
+            Error,
+            "tun_owner",
+            "operation_failed",
+            "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+        ),
+        Err(_) => crate::diag!(Error, "tun_owner", "operation_panicked"),
+    };
     let failed = !matches!(result, Ok(Ok(())));
     SERVICE_FAILED.store(failed, Ordering::Release);
     let _ = report(handle, SERVICE_STOPPED, failed);
+}
+
+// A separate protected sibling keeps diagnostic files out of the installation
+// inventory and recovery ledger. No environment-controlled directory is used.
+fn protected_trace_directory() -> io::Result<PathBuf> {
+    let root = installation::root()?;
+    let parent = root.parent().ok_or_else(denied)?;
+    for part in parent.ancestors() {
+        if part.as_os_str().is_empty() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(part)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied());
+        }
+    }
+    let path = parent.join("TheiaF20Logs");
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: NUL-terminated path and live SECURITY_ATTRIBUTES/descriptor.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &attrs) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    installation::protected(&path, true)?;
+    Ok(path)
+}
+
+/// Read only the fixed, verified machine trace directory. Export never
+/// requests elevation, creates an installation, or uses caller paths.
+pub(crate) fn export_machine_trace() -> io::Result<PathBuf> {
+    let root = installation::root()?;
+    let directory = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
+    // Retain the verified directory handle for the duration of the export.
+    let _pin = installation::protected(&directory, true)?;
+    diagnostics::export_from(&directory)
+}
+
+pub fn init_diagnostics() {
+    diagnostics::init_protected(protected_trace_directory().ok().as_deref());
 }
 
 pub fn dispatch() -> io::Result<()> {
@@ -197,7 +272,9 @@ fn run_operation(
     expected: [u8; 32],
     handle: SERVICE_STATUS_HANDLE,
 ) -> io::Result<()> {
-    let candidate = installed.candidate()?;
+    let candidate = io_stage("tun_service", "read_installed_candidate", || {
+        installed.candidate()
+    })?;
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -229,7 +306,9 @@ fn run_operation(
         }
         Operation::Connect => {}
     }
-    let active = Arc::new(candidate.activate().map_err(|_| denied())?);
+    let active = Arc::new(io_stage("tun_service", "activate_policy", || {
+        candidate.activate().map_err(|_| denied())
+    })?);
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
         return Err(denied());
@@ -248,19 +327,25 @@ fn run_operation(
         }
         index = Some(actual);
     }
-    let physical = PhysicalInterface::pin(index.ok_or_else(denied)?)?;
+    let physical = io_stage("tun_service", "pin_physical_interface", || {
+        PhysicalInterface::pin(index.ok_or_else(denied)?)
+    })?;
     // Refuse existing foreign VPN/forwarding scopes before native mutation.
-    physical.verify()?;
-    let store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
-    let driver = unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256)? };
+    io_stage("tun_service", "verify_physical_scope", || physical.verify())?;
+    let store = io_stage("tun_service", "open_ledger", || {
+        Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
+    })?;
+    let driver = io_stage("tun_service", "load_wintun", || unsafe {
+        Driver::load_verified(&installed.dll, installed.dll_sha256)
+    })?;
     let (control, commands) = Control::channel().map_err(|_| denied())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let server = pipe::Server::bind(control.clone())?;
-        let diagnostics = diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml"))?;
-        let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
+        let server = io_stage("tun_service", "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
+        let diagnostics = io_stage("tun_service", "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
+        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls) })?;
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();
@@ -273,15 +358,19 @@ fn run_operation(
         loop {
             tokio::select! {
                 biased;
-                result = &mut work => return result.map_err(|_| denied()),
+                result = &mut work => {
+                    if result.is_err() { crate::diag!(Error, "tun_service", "runtime_failed"); }
+                    else { crate::diag!(Info, "tun_service", "runtime_finished"); }
+                    return result.map_err(|_| denied());
+                },
                 result = &mut diagnostic_serving => {
                     control.disconnect();
-                    let _ = result;
+                    crate::diag!(Error, "tun_service", "diagnostic_pipe_stopped", "failed" = Value::Flag(result.is_err()));
                     return Err(denied());
                 }
                 result = &mut serving => {
                     control.disconnect();
-                    let _ = result;
+                    crate::diag!(Error, "tun_service", "control_pipe_stopped", "failed" = Value::Flag(result.is_err()));
                     return Err(denied());
                 }
                 _ = interval.tick() => {
@@ -291,6 +380,7 @@ fn run_operation(
                     } else if control.status().admitting && !running {
                         report(handle, SERVICE_RUNNING, false)?;
                         running = true;
+                        crate::diag!(Info, "tun_service", "admission_ready");
                     }
                 }
             }

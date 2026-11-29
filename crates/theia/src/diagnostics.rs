@@ -6,10 +6,10 @@
 
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
         OnceLock,
     },
@@ -21,6 +21,12 @@ use std::{
 pub const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
 const SEGMENT_BYTES: u64 = MAX_LOG_BYTES / 2;
 const QUEUE_CAPACITY: usize = 4096;
+/// Accommodates 12 simultaneous CLI processes plus owner/helper/runtime headroom.
+pub const MAX_SESSIONS: usize = 16;
+const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const EXPORT_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
+const EXPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 static LOGGER: OnceLock<Option<Logger>> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -75,6 +81,7 @@ enum Message {
 }
 
 struct Logger {
+    directory: PathBuf,
     level: Level,
     sender: SyncSender<Message>,
     dropped: std::sync::Arc<AtomicU64>,
@@ -82,6 +89,90 @@ struct Logger {
 
 pub fn init() {
     let _ = LOGGER.get_or_init(start_logger);
+}
+
+// The elevated owner/helper must never follow a user-controlled trace path.
+// The caller creates and verifies the administrator-only directory first.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn init_protected(directory: Option<&Path>) {
+    let _ = LOGGER.get_or_init(
+        || match directory.map(|path| open_logger_in(path, Level::Info)) {
+            Some(Ok(logger)) => Some(logger),
+            _ => {
+                eprintln!("theia: protected trace unavailable; diagnostics are incomplete");
+                None
+            }
+        },
+    );
+}
+
+/// Log native operation boundaries without formatting errors or their inputs.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn io_stage<T>(
+    component: &'static str,
+    stage: &'static str,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let id = next_id();
+    let start = Instant::now();
+    emit(
+        Level::Info,
+        component,
+        "stage_started",
+        &[
+            ("stage", Value::Label(stage)),
+            ("operation", Value::Count(id)),
+        ],
+        file!(),
+        line!(),
+    );
+    let result = work();
+    let elapsed = start.elapsed().as_millis() as u64;
+    match &result {
+        Ok(_) => emit(
+            Level::Info,
+            component,
+            "stage_completed",
+            &[
+                ("stage", Value::Label(stage)),
+                ("operation", Value::Count(id)),
+                ("duration_ms", Value::Count(elapsed)),
+            ],
+            file!(),
+            line!(),
+        ),
+        Err(error) => {
+            let category = match error.kind() {
+                io::ErrorKind::PermissionDenied => "permission_denied",
+                io::ErrorKind::NotFound => "not_found",
+                io::ErrorKind::AlreadyExists => "already_exists",
+                io::ErrorKind::InvalidInput => "invalid_input",
+                io::ErrorKind::InvalidData => "invalid_data",
+                io::ErrorKind::TimedOut => "timed_out",
+                io::ErrorKind::Unsupported => "unsupported",
+                io::ErrorKind::WouldBlock => "would_block",
+                _ => "other",
+            };
+            emit(
+                Level::Error,
+                component,
+                "stage_failed",
+                &[
+                    ("stage", Value::Label(stage)),
+                    ("operation", Value::Count(id)),
+                    ("duration_ms", Value::Count(elapsed)),
+                    ("category", Value::Label(category)),
+                    (
+                        "os_code",
+                        Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)),
+                    ),
+                ],
+                file!(),
+                line!(),
+            );
+        }
+    }
+    result
 }
 
 /// Operation IDs correlate events inside one process without exposing peers.
@@ -238,18 +329,39 @@ fn private_directory(path: &Path) -> io::Result<()> {
 fn open_logger() -> io::Result<Logger> {
     let directory = log_directory();
     private_directory(&directory)?;
+    let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
+    open_logger_in(&directory, level)
+}
+
+fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let name = format!("theia-{}-{stamp}.trace.log", std::process::id());
+    let base = format!("theia-{}-{stamp}.trace", std::process::id());
+    let lease = reserve_session(directory, &base, MAX_SESSIONS, SystemTime::now())?;
+    let name = format!("{base}.log");
     let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES)?;
+    if level.allows(Level::Info) {
+        sink.write(&format!(
+            "unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            std::process::id(),
+            crate::version()
+        ))?;
+    }
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let lost = dropped.clone();
     thread::Builder::new()
         .name("theia-trace-writer".into())
         .spawn(move || {
+            // Held until the writer and its files are closed, even after panic.
+            let _lease = lease;
+            let mut sink = sink;
             while let Ok(message) = receiver.recv() {
                 let count = lost.swap(0, Ordering::Relaxed);
                 if count != 0 {
@@ -258,6 +370,7 @@ fn open_logger() -> io::Result<Logger> {
                         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
                     );
                     if sink.write(&warning).is_err() {
+                        WRITE_FAILED.store(true, Ordering::Release);
                         eprintln!("theia: trace write failed; diagnostics are incomplete");
                         break;
                     }
@@ -265,25 +378,300 @@ fn open_logger() -> io::Result<Logger> {
                 match message {
                     Message::Line(line) => {
                         if sink.write(&line).is_err() {
-                            eprintln!("theia: trace write failed; diagnostics are incomplete");
+                            WRITE_FAILED.store(true, Ordering::Release);
+                        eprintln!("theia: trace write failed; diagnostics are incomplete");
                             break;
                         }
                     }
                     Message::Flush(reply) => {
                         if let Some(file) = sink.file.as_mut() {
-                            let _ = file.flush();
+                            if file.flush().is_err() {
+                                WRITE_FAILED.store(true, Ordering::Release);
+                            }
                         }
                         let _ = reply.send(());
                     }
                 }
             }
         })?;
-    let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
     Ok(Logger {
+        directory: directory.to_path_buf(),
         level,
         sender,
         dropped,
     })
+}
+
+// Match only names generated by this logger; never collect configuration,
+// recovery files, unrelated logs, or paths supplied by the user.
+fn trace_base(name: &str, suffix: &str) -> Option<(String, u128)> {
+    let base = name.strip_suffix(suffix)?;
+    let core = base.strip_prefix("theia-")?.strip_suffix(".trace")?;
+    let (pid, stamp) = core.split_once('-')?;
+    if pid.is_empty()
+        || stamp.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || !stamp.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid.parse::<u32>().ok()?;
+    Some((base.to_owned(), stamp.parse().ok()?))
+}
+
+fn lock_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    crate::bounded_input::no_follow(&mut options);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !crate::bounded_input::regular_file(&meta) || meta.len() != 0 {
+        return Err(io::Error::other("unsafe trace lease"));
+    }
+    Ok(file)
+}
+
+fn reserve_session(
+    directory: &Path,
+    base: &str,
+    limit: usize,
+    now: SystemTime,
+) -> io::Result<fs::File> {
+    let admission = lock_file(&directory.join(".theia-trace-admission.lock"))?;
+    // Short, bounded retry for simultaneous startup. Never wait on a
+    // potentially stalled process while holding a runtime or network lock.
+    let mut acquired = false;
+    for _ in 0..20 {
+        if admission.try_lock().is_ok() {
+            acquired = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !acquired {
+        return Err(io::Error::other("trace admission busy"));
+    }
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((base, stamp)) = name.to_str().and_then(|n| trace_base(n, ".lease")) else {
+            continue;
+        };
+        sessions.push((stamp, base));
+        if sessions.len() > 4096 {
+            return Err(io::Error::other("trace inventory exceeds limit"));
+        }
+    }
+    sessions.sort_unstable();
+    let now_ns = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut count = sessions.len();
+    for (stamp, old) in sessions {
+        let expired = now_ns.saturating_sub(stamp) >= RETENTION.as_nanos();
+        if count < limit && !expired {
+            continue;
+        }
+        let lease_path = directory.join(format!("{old}.lease"));
+        let Ok(lease) = lock_file(&lease_path) else {
+            continue;
+        };
+        if lease.try_lock().is_err() {
+            continue; // a live writer owns this session
+        }
+        let mut removed = true;
+        for suffix in [".log", ".log.1"] {
+            let path = directory.join(format!("{old}{suffix}"));
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if crate::bounded_input::regular_file(&meta) => {
+                    if fs::remove_file(path).is_err() {
+                        removed = false;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => removed = false,
+            }
+        }
+        drop(lease);
+        if removed && fs::remove_file(lease_path).is_ok() {
+            count -= 1;
+        }
+    }
+    if count >= limit {
+        return Err(io::Error::other(
+            "trace storage reserved by active sessions",
+        ));
+    }
+    let lease_path = directory.join(format!("{base}.lease"));
+    let lease = lock_file(&lease_path)?;
+    lease
+        .try_lock()
+        .map_err(|_| io::Error::other("trace session busy"))?;
+    Ok(lease)
+}
+
+/// Status is independent of the networking/ownership state.
+pub fn trace_status() -> String {
+    let status = match LOGGER.get() {
+        Some(Some(_)) if WRITE_FAILED.load(Ordering::Acquire) => "Журнал: ошибка записи",
+        Some(Some(_)) => "Журнал: активен",
+        _ => "Журнал: недоступен или отключён",
+    };
+    let path = LOGGER
+        .get()
+        .and_then(Option::as_ref)
+        .map_or_else(log_directory, |logger| logger.directory.clone());
+    let display: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let result = format!("{status}\nКаталог: {display}");
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let result = format!("{result}\nTUN: %ProgramFiles%\\TheiaF20Logs (доступ администратора).");
+    result
+}
+
+/// Explicit local export of recent trace segments, no network and no
+/// configuration/ledger files. A separate new file is never overwritten.
+pub fn export_recent() -> io::Result<PathBuf> {
+    let logger = LOGGER
+        .get()
+        .and_then(Option::as_ref)
+        .ok_or_else(|| io::Error::other("trace unavailable"))?;
+    flush();
+    export_from(&logger.directory)
+}
+
+/// Shared TUI action: only invoked by explicit user input.
+pub(crate) fn export_message() -> String {
+    let result = match export_recent() {
+        Ok(path) => {
+            let display: String = path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            format!("Журнал сохранён локально:\n{display}")
+        }
+        Err(error) => format!(
+            "Экспорт журнала не выполнен ({:?}).\n{}",
+            error.kind(),
+            trace_status()
+        ),
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let result = {
+        let machine = match crate::routing::windows_guard::service::export_machine_trace() {
+            Ok(path) => {
+                let display: String = path
+                    .to_string_lossy()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                format!("Системный журнал TUN сохранён:\n{display}")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "Системных журналов TUN пока нет.".into()
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into()
+            }
+            Err(error) => format!(
+                "Экспорт системного журнала не выполнен ({:?}).",
+                error.kind()
+            ),
+        };
+        format!("{result}\n\n{machine}")
+    };
+    format!("{result}\n\nПеред отправкой проверьте содержимое. Автоматической отправки нет.")
+}
+
+pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
+    private_directory(directory)?;
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((_, stamp)) = trace_base(name, ".log").or_else(|| trace_base(name, ".log.1"))
+        else {
+            continue;
+        };
+        let meta = fs::symlink_metadata(entry.path())?;
+        if crate::bounded_input::regular_file(&meta) {
+            sources.push((stamp, name.to_owned()));
+        }
+        if sources.len() > 4096 {
+            return Err(io::Error::other("trace inventory exceeds limit"));
+        }
+    }
+    sources.sort_unstable();
+    sources.reverse();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let output = directory.join(format!("theia-diagnostic-{stamp}.txt"));
+    let mut file = new_file(&output)?;
+    let result = (|| -> io::Result<()> {
+        let mut remaining = EXPORT_MAX_BYTES;
+        let mut copied = 0;
+        for (_, name) in sources {
+            if remaining <= 512 {
+                break;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            crate::bounded_input::no_follow(&mut options);
+            let Ok(mut source) = options.open(directory.join(&name)) else {
+                continue;
+            };
+            let meta = source.metadata()?;
+            if !crate::bounded_input::regular_file(&meta) {
+                continue;
+            }
+            let take = meta.len().min(EXPORT_SEGMENT_BYTES).min(remaining - 512);
+            source.seek(SeekFrom::Start(meta.len() - take))?;
+            let mut bytes = Vec::new();
+            source.take(take).read_to_end(&mut bytes)?;
+            // A tail can start in a partial record. Keep only complete lines.
+            let start = if meta.len() > take {
+                bytes
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1)
+            } else {
+                0
+            };
+            let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            if start >= end {
+                continue;
+            }
+            let header = format!("\n--- {name} (recent complete records) ---\n");
+            file.write_all(header.as_bytes())?;
+            file.write_all(&bytes[start..end])?;
+            remaining -= (header.len() + end - start) as u64;
+            copied += 1;
+        }
+        if copied == 0 {
+            return Err(io::Error::other("no readable trace records"));
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&output);
+        return Err(error);
+    }
+    Ok(output)
 }
 
 struct RotatingFile {
@@ -380,6 +768,47 @@ mod tests {
         let dir = env::temp_dir().join(format!("theia-trace-test-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn retention_never_removes_live_or_unrelated_files() {
+        let dir = directory();
+        let now = UNIX_EPOCH + Duration::from_secs(9 * 24 * 60 * 60);
+        let old = "theia-1-1.trace";
+        let live = "theia-2-777600000000000.trace";
+        let new = "theia-3-777600000000001.trace";
+        let old_lease = reserve_session(&dir, old, 2, UNIX_EPOCH).unwrap();
+        fs::write(dir.join(format!("{old}.log")), b"old\n").unwrap();
+        drop(old_lease);
+        let live_lease = reserve_session(&dir, live, 2, UNIX_EPOCH).unwrap();
+        fs::write(dir.join(format!("{live}.log")), b"live\n").unwrap();
+        fs::write(dir.join("anti-dpi.toml"), b"unrelated").unwrap();
+        let new_lease = reserve_session(&dir, new, 2, now).unwrap();
+        assert!(!dir.join(format!("{old}.log")).exists());
+        assert!(dir.join(format!("{live}.log")).exists());
+        assert!(dir.join("anti-dpi.toml").exists());
+        assert!(reserve_session(&dir, "theia-4-777600000000002.trace", 2, now).is_err());
+        drop((live_lease, new_lease));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_copies_only_named_trace_segments_and_preserves_input() {
+        let dir = directory();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(dir.join("theia-1-123.trace.log"), b"event=fixture\npartial").unwrap();
+        fs::write(dir.join("anti-dpi.toml"), b"not-for-export").unwrap();
+        let output = export_from(&dir).unwrap();
+        let text = fs::read_to_string(output).unwrap();
+        assert!(text.contains("event=fixture"));
+        assert!(!text.contains("partial"));
+        assert!(!text.contains("not-for-export"));
+        assert!(dir.join("anti-dpi.toml").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

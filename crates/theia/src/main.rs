@@ -31,9 +31,16 @@ fn main() {
             .into_iter()
             .map(std::ffi::OsString::from))
     {
-        if theia::routing::windows_guard::service::dispatch().is_err() {
+        theia::routing::windows_guard::service::init_diagnostics();
+        theia::diag!(Info, "tun_owner", "service_dispatch_started");
+        let result = theia::routing::windows_guard::service::dispatch();
+        if result.is_err() {
+            theia::diag!(Error, "tun_owner", "service_dispatch_failed");
+            diagnostics::flush();
             std::process::exit(2);
         }
+        theia::diag!(Info, "tun_owner", "service_dispatch_finished");
+        diagnostics::flush();
         return;
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
@@ -211,7 +218,12 @@ async fn run() {
         }
         Ok(Command::AntiDpiValidate { config }) => theia::anti_dpi::Document::read(Path::new(&config))
             .map(|_| "standalone configuration structurally valid; no network or OS settings changed".to_owned())
-            .map_err(CliError::Config),
+            .map_err(|error| {
+                // Only the static validator reason is safe; the field may be user-derived.
+                theia::diag!(Error, "anti_dpi", "validation_failed",
+                    "reason" = diagnostics::Value::Label(error.reason));
+                CliError::Config(error)
+            }),
         Ok(Command::AntiDpiPreflight { config }) => theia::anti_dpi::Document::read(Path::new(&config))
             .and_then(|document| document.prepare().map(|_| ()))
             .map(|_| "standalone policy compiled against pinned GeoData; runtime readiness not checked".to_owned())

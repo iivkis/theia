@@ -6,6 +6,7 @@ use super::{
     journal::{encode, CaptureIdentity, MachineJournal, Phase, Record},
     observe, release, Observation,
 };
+use crate::diagnostics::io_stage;
 use crate::routing::wintun::{
     capture::OwnedCapture,
     device::{self, DeviceKind},
@@ -203,15 +204,21 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
     if review == Review::Conflict {
         return Err(denied());
     }
-    steps.verify(review)?;
+    io_stage("tun_recovery", "verify_snapshot", || steps.verify(review))?;
     if let Review::CapturePresent { capture, kind } = review {
-        steps.cleanup(capture, kind)?;
+        io_stage("tun_recovery", "cleanup_capture", || {
+            steps.cleanup(capture, kind)
+        })?;
     }
-    steps.confirm_absent()?;
-    steps.authorize()?;
-    steps.confirm_absent()?;
-    steps.release()?;
-    steps.finish()
+    io_stage("tun_recovery", "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
+    io_stage("tun_recovery", "authorize_release", || steps.authorize())?;
+    io_stage("tun_recovery", "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
+    io_stage("tun_recovery", "release_wfp", || steps.release())?;
+    io_stage("tun_recovery", "finish_journal", || steps.finish())
 }
 
 struct NativeRecovery<'a> {
@@ -277,7 +284,7 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
             Err(denied())
         };
     };
-    let review = snapshot(&record)?;
+    let review = io_stage("tun_recovery", "snapshot", || snapshot(&record))?;
     let digest = confirmation(&record, review)?;
     let Some(confirm) = confirm else {
         let message = match review {
