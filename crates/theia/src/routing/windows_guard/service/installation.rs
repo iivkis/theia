@@ -80,7 +80,11 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
             Err(error) => return Err(SetupIssue::from_layout_error(error)),
         }
     }
-    let missing = if pending { SetupIssue::IncompleteInstallation } else { SetupIssue::InvalidInstallation };
+    let missing = if pending {
+        SetupIssue::IncompleteInstallation
+    } else {
+        SetupIssue::InvalidInstallation
+    };
     for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, missing)?;
     }

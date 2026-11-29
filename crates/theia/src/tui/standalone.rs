@@ -182,39 +182,149 @@ struct SitePicker {
 
 impl SitePicker {
     fn new(doc: &Document) -> Self {
-        let initial: BTreeSet<_> = Draft::simple_rule_indices(doc).into_iter()
+        let initial: BTreeSet<_> = Draft::simple_rule_indices(doc)
+            .into_iter()
             .flat_map(|i| doc.anti_dpi.rules[i].domains.iter())
-            .filter_map(|s| s.strip_prefix("full:").map(str::to_owned)).collect();
-        Self { selected: initial.clone(), custom: initial.clone(), initial, filter: String::new(), input: None, row: 0 }
+            .filter_map(|s| s.strip_prefix("full:").map(str::to_owned))
+            .collect();
+        Self {
+            selected: initial.clone(),
+            custom: initial.clone(),
+            initial,
+            filter: String::new(),
+            input: None,
+            row: 0,
+        }
     }
 
     fn rows(&self, catalogue: &Catalog) -> Vec<(String, String)> {
-        let mut rows: BTreeMap<String, String> = self.custom.iter().map(|h| (h.clone(), "Свой сайт".into())).collect();
+        let mut rows: BTreeMap<String, String> = self
+            .custom
+            .iter()
+            .map(|h| (h.clone(), "Свой сайт".into()))
+            .collect();
         for entry in catalogue.entries() {
-            rows.insert(entry.hostname.clone(), entry.provenance.as_ref().map_or_else(|| "Свой сайт".into(), |p| p.service.to_string()));
+            rows.insert(
+                entry.hostname.clone(),
+                entry
+                    .provenance
+                    .as_ref()
+                    .map_or_else(|| "Свой сайт".into(), |p| p.service.to_string()),
+            );
         }
-        let mut rows: Vec<_> = rows.into_iter().filter(|(h, service)| h.contains(&self.filter) || service.to_lowercase().contains(&self.filter)).collect();
-        rows.sort_by(|a, b| (!self.initial.contains(&a.0), &a.1, &a.0).cmp(&(!self.initial.contains(&b.0), &b.1, &b.0)));
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(h, service)| {
+                h.contains(&self.filter) || service.to_lowercase().contains(&self.filter)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (!self.initial.contains(&a.0), &a.1, &a.0).cmp(&(
+                !self.initial.contains(&b.0),
+                &b.1,
+                &b.0,
+            ))
+        });
         rows
     }
 
     fn render(&self, catalogue: &Catalog, frame: &mut Frame<'_>, area: Rect) {
-        let parts = Layout::vertical([Constraint::Length(3), Constraint::Min(2), Constraint::Length(2)]).split(area);
+        let parts = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(2),
+            Constraint::Length(2),
+        ])
+        .split(area);
         let dirty = self.initial != self.selected;
-        let header = format!("Сайты Anti-DPI · выбрано {}{}\nПоиск: {}", self.selected.len(), if dirty { " · есть изменения" } else { "" }, if self.filter.is_empty() { "все" } else { &self.filter });
-        frame.render_widget(Paragraph::new(header).style(Style::default().fg(TEXT)).wrap(Wrap { trim: true }), parts[0]);
+        let header = format!(
+            "Сайты Anti-DPI · выбрано {}{}\nПоиск: {}",
+            self.selected.len(),
+            if dirty {
+                " · есть изменения"
+            } else {
+                ""
+            },
+            if self.filter.is_empty() {
+                "все"
+            } else {
+                &self.filter
+            }
+        );
+        frame.render_widget(
+            Paragraph::new(header)
+                .style(Style::default().fg(TEXT))
+                .wrap(Wrap { trim: true }),
+            parts[0],
+        );
         let rows = self.rows(catalogue);
         let height = usize::from(parts[1].height.saturating_sub(1)).max(1);
         let row = self.row.min(rows.len().saturating_sub(1));
         let offset = row.saturating_sub(height.saturating_sub(1));
-        let data = rows.iter().enumerate().skip(offset).take(height).map(|(i, (host, service))| {
-            Row::new(vec![if self.selected.contains(host) { "✓" } else { "□" }.to_owned(), format!("{service} · {host}"), if self.initial.contains(host) { "Сохранён" } else { "Каталог" }.to_owned()])
-                .style(Style::default().fg(TEXT).bg(if i == row { FOCUS } else { SURFACE }))
-        }).collect::<Vec<_>>();
-        frame.render_widget(Table::new(data, [Constraint::Length(3), Constraint::Min(12), Constraint::Length(10)]).header(Row::new(["", "Сайт", "Источник"]).style(Style::default().fg(ACCENT))), parts[1]);
-        let hint = self.input.as_ref().map_or_else(|| if dirty { "Enter — проверить изменения · / поиск · + свой сайт".into() } else { "Пробел — изменить выбор · / поиск · + свой сайт".into() },
-            |(custom, value)| format!("{}: {value}", if *custom { "Свой сайт" } else { "Поиск" }));
-        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[2]);
+        let data = rows
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(i, (host, service))| {
+                Row::new(vec![
+                    if self.selected.contains(host) {
+                        "✓"
+                    } else {
+                        "□"
+                    }
+                    .to_owned(),
+                    format!("{service} · {host}"),
+                    if self.initial.contains(host) {
+                        "Сохранён"
+                    } else {
+                        "Каталог"
+                    }
+                    .to_owned(),
+                ])
+                .style(Style::default().fg(TEXT).bg(if i == row {
+                    FOCUS
+                } else {
+                    SURFACE
+                }))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Table::new(
+                data,
+                [
+                    Constraint::Length(3),
+                    Constraint::Min(12),
+                    Constraint::Length(10),
+                ],
+            )
+            .header(Row::new(["", "Сайт", "Источник"]).style(Style::default().fg(ACCENT))),
+            parts[1],
+        );
+        let hint = self.input.as_ref().map_or_else(
+            || {
+                if dirty {
+                    "Enter — проверить изменения · / поиск · + свой сайт".into()
+                } else {
+                    "Пробел — изменить выбор · / поиск · + свой сайт".into()
+                }
+            },
+            |(custom, value)| {
+                format!(
+                    "{}: {value}",
+                    if *custom {
+                        "Свой сайт"
+                    } else {
+                        "Поиск"
+                    }
+                )
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true }),
+            parts[2],
+        );
     }
 }
 
@@ -350,7 +460,9 @@ impl Draft {
     fn paste(&mut self, value: &str) {
         if let Some(picker) = &mut self.sites {
             if let Some((_, text)) = &mut picker.input {
-                if !value.chars().any(char::is_control) && text.len() + value.len() <= 253 { text.push_str(value); }
+                if !value.chars().any(char::is_control) && text.len() + value.len() <= 253 {
+                    text.push_str(value);
+                }
             }
             return;
         }
@@ -591,23 +703,42 @@ impl Draft {
     fn next_document(&self) -> Result<Document, String> {
         let mut next = self.original.clone();
         if let Some(picker) = &self.sites {
-            if picker.initial == picker.selected { return Ok(next); }
+            if picker.initial == picker.selected {
+                return Ok(next);
+            }
             let indices = Self::simple_rule_indices(&self.original);
             for index in indices.into_iter().rev() {
                 let rule = &mut next.anti_dpi.rules[index];
-                rule.domains.retain(|d| d.strip_prefix("full:").is_some_and(|h| picker.selected.contains(h)));
-                if rule.domains.is_empty() { next.anti_dpi.rules.remove(index); }
+                rule.domains.retain(|d| {
+                    d.strip_prefix("full:")
+                        .is_some_and(|h| picker.selected.contains(h))
+                });
+                if rule.domains.is_empty() {
+                    next.anti_dpi.rules.remove(index);
+                }
             }
-            let revision = next.anti_dpi.revision.checked_add(1).ok_or("Исчерпан номер ревизии")?;
-            let additions = picker.selected.difference(&picker.initial).cloned().collect::<Vec<_>>();
+            let revision = next
+                .anti_dpi
+                .revision
+                .checked_add(1)
+                .ok_or("Исчерпан номер ревизии")?;
+            let additions = picker
+                .selected
+                .difference(&picker.initial)
+                .cloned()
+                .collect::<Vec<_>>();
             // Append new sites without changing existing first-match priorities.
             for (i, chunk) in additions.chunks(MAX_JOB_DOMAINS).enumerate() {
                 let mut name = format!("Сайты Anti-DPI ({revision}.{i})");
-                while next.anti_dpi.rules.iter().any(|rule| rule.name == name) { name.push('_'); }
+                while next.anti_dpi.rules.iter().any(|rule| rule.name == name) {
+                    name.push('_');
+                }
                 next.anti_dpi.rules.push(crate::routing::Rule {
-                    name, action: crate::routing::Action::DirectDpi,
+                    name,
+                    action: crate::routing::Action::DirectDpi,
                     domains: chunk.iter().map(|h| format!("full:{h}")).collect(),
-                    ips: Vec::new(), applications: Vec::new(),
+                    ips: Vec::new(),
+                    applications: Vec::new(),
                 });
             }
             next.anti_dpi.revision = revision;
@@ -1054,7 +1185,7 @@ fn tun_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn setup_text(issue: SetupIssue) -> &'static str {
     match issue {
-        SetupIssue::MissingInstallation => "TUN не установлен." ,
+        SetupIssue::MissingInstallation => "TUN не установлен.",
         SetupIssue::IncompleteInstallation => {
             "Установка TUN неполная. Требуется восстановить компоненты, не удаляя журнал."
         }
@@ -1091,8 +1222,23 @@ struct DiagnosticSnapshot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Windows backend observations are unavailable on other targets.
 enum ConnectionView {
-    Configure, Invalid, Dns, Consent, Ready, Preparing, Connected, Interrupted,
-    Stopping, Recovery, Install, Repair, Authority, Unknown, Conflict, Unsupported, Failed,
+    Configure,
+    Invalid,
+    Dns,
+    Consent,
+    Ready,
+    Preparing,
+    Connected,
+    Interrupted,
+    Stopping,
+    Recovery,
+    Install,
+    Repair,
+    Authority,
+    Unknown,
+    Conflict,
+    Unsupported,
+    Failed,
 }
 impl ConnectionView {
     fn status(self) -> &'static str {
@@ -1417,7 +1563,9 @@ impl Panel {
                 self.applied_revision = view.revision;
                 self.newly_saved = false;
             }
-            if changed { self.mark_stale(); }
+            if changed {
+                self.mark_stale();
+            }
             if finished {
                 self.broker = None;
                 self.tun_checked = Some(Instant::now());
@@ -1713,7 +1861,8 @@ impl Panel {
                     let status = session.control.status();
                     if !status.admitting || !session.control.matches(status.binding) {
                         panel.message = "Дождитесь готовности подключения.".into();
-                        self.routing = Some((panel, draft.original, draft.expected.unwrap_or_default()));
+                        self.routing =
+                            Some((panel, draft.original, draft.expected.unwrap_or_default()));
                         return;
                     }
                     draft.live_review = Some(status.binding);
@@ -1723,7 +1872,8 @@ impl Panel {
                     let pin = self.broker.as_ref().and_then(|b| b.snapshot().release);
                     if pin.is_none() {
                         panel.message = "Сначала отключите TUN.".into();
-                        self.routing = Some((panel, draft.original, draft.expected.unwrap_or_default()));
+                        self.routing =
+                            Some((panel, draft.original, draft.expected.unwrap_or_default()));
                         return;
                     }
                     draft.tun_review = pin;
@@ -1816,11 +1966,14 @@ impl Panel {
                     draft.live_review = None;
                     if let Some(session) = &self.session {
                         let status = session.control.status();
-                        if !status.admitting || !session.control.matches(status.binding)
+                        if !status.admitting
+                            || !session.control.matches(status.binding)
                             || next.anti_dpi.proxy != draft.original.anti_dpi.proxy
                             || next.anti_dpi.ingress_mode != draft.original.anti_dpi.ingress_mode
                         {
-                            draft.error = "Для изменения режима или локальных адресов сначала отключитесь.".into();
+                            draft.error =
+                                "Для изменения режима или локальных адресов сначала отключитесь."
+                                    .into();
                             self.draft = Some(draft);
                             return;
                         }
@@ -1832,8 +1985,10 @@ impl Panel {
                     draft.tun_review = None;
                     if self.tun_state == TunState::Connected {
                         let pin = self.broker.as_ref().and_then(|b| b.snapshot().release);
-                        if pin.is_none() || next.anti_dpi.ingress_mode != draft.original.anti_dpi.ingress_mode
-                            || !next.anti_dpi.consent.direct_egress || next.anti_dpi.resolver.is_none()
+                        if pin.is_none()
+                            || next.anti_dpi.ingress_mode != draft.original.anti_dpi.ingress_mode
+                            || !next.anti_dpi.consent.direct_egress
+                            || next.anti_dpi.resolver.is_none()
                         {
                             draft.error = "Для этого изменения сначала отключите TUN.".into();
                             self.draft = Some(draft);
@@ -2003,22 +2158,31 @@ impl Panel {
             (Settings, Some(KeyCode::Char('3'))) => draft.move_to(Advanced),
             (Mode, Some(KeyCode::Char('1'))) => {
                 if cfg!(all(windows, target_arch = "x86_64")) {
-                    draft.original.anti_dpi.ingress_mode = if draft.original.anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
+                    draft.original.anti_dpi.ingress_mode = if draft.original.anti_dpi.ingress_mode
+                        == crate::config::IngressMode::Tun
+                    {
                         crate::config::IngressMode::SystemProxy
-                    } else { crate::config::IngressMode::Tun };
+                    } else {
+                        crate::config::IngressMode::Tun
+                    };
                 }
             }
             (Mode, Some(KeyCode::Char('2'))) => draft.move_to(Domains),
             (Mode, Some(KeyCode::Char('3'))) => draft.move_to(Dns),
             (Mode, Some(KeyCode::Char('4'))) => {
                 draft.flags[0] = !draft.flags[0];
-                if !draft.flags[0] { draft.flags[1] = false; draft.flags[2] = false; }
+                if !draft.flags[0] {
+                    draft.flags[1] = false;
+                    draft.flags[2] = false;
+                }
                 draft.error.clear();
             }
             (Mode, Some(KeyCode::Char('5'))) => {
                 if draft.flags[0] {
                     draft.flags[1] = !draft.flags[1];
-                    if !draft.flags[1] { draft.flags[2] = false; }
+                    if !draft.flags[1] {
+                        draft.flags[2] = false;
+                    }
                     draft.error.clear();
                 } else {
                     draft.error = "Сначала разрешите прямой выход в сеть.".into();
@@ -2136,34 +2300,72 @@ impl Panel {
             match code {
                 KeyCode::Esc => {}
                 KeyCode::Enter if custom => {
-                    let result = crate::routing::domain_name(value.trim()).map_err(|_| "Введите домен без https:// и пути.".to_owned())
-                        .and_then(|host| Catalog::build(&Overlay { custom: vec![host.clone()], ..Overlay::default() }).map(|_| host).map_err(|e| e.to_string()));
+                    let result = crate::routing::domain_name(value.trim())
+                        .map_err(|_| "Введите домен без https:// и пути.".to_owned())
+                        .and_then(|host| {
+                            Catalog::build(&Overlay {
+                                custom: vec![host.clone()],
+                                ..Overlay::default()
+                            })
+                            .map(|_| host)
+                            .map_err(|e| e.to_string())
+                        });
                     match result {
-                        Ok(host) => { picker.custom.insert(host.clone()); picker.selected.insert(host); picker.filter.clear(); picker.row = 0; draft.error.clear(); }
-                        Err(error) => { draft.error = error; picker.input = Some((custom, value)); }
+                        Ok(host) => {
+                            picker.custom.insert(host.clone());
+                            picker.selected.insert(host);
+                            picker.filter.clear();
+                            picker.row = 0;
+                            draft.error.clear();
+                        }
+                        Err(error) => {
+                            draft.error = error;
+                            picker.input = Some((custom, value));
+                        }
                     }
                 }
-                KeyCode::Enter => { picker.filter = value.to_lowercase(); picker.row = 0; }
-                KeyCode::Backspace => { value.pop(); picker.input = Some((custom, value)); }
-                KeyCode::Char(ch) if !ch.is_control() && value.len() < 253 => { value.push(ch); picker.input = Some((custom, value)); }
+                KeyCode::Enter => {
+                    picker.filter = value.to_lowercase();
+                    picker.row = 0;
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    picker.input = Some((custom, value));
+                }
+                KeyCode::Char(ch) if !ch.is_control() && value.len() < 253 => {
+                    value.push(ch);
+                    picker.input = Some((custom, value));
+                }
                 _ => picker.input = Some((custom, value)),
             }
         } else {
             let rows = picker.rows(&self.catalog);
             match code {
-                KeyCode::Esc => { self.notice = "Изменения сайтов отменены.".into(); return; }
+                KeyCode::Esc => {
+                    self.notice = "Изменения сайтов отменены.".into();
+                    return;
+                }
                 KeyCode::Up | KeyCode::BackTab => picker.row = picker.row.saturating_sub(1),
-                KeyCode::Down | KeyCode::Tab => picker.row = (picker.row + 1).min(rows.len().saturating_sub(1)),
+                KeyCode::Down | KeyCode::Tab => {
+                    picker.row = (picker.row + 1).min(rows.len().saturating_sub(1))
+                }
                 KeyCode::PageUp => picker.row = picker.row.saturating_sub(12),
-                KeyCode::PageDown => picker.row = (picker.row + 12).min(rows.len().saturating_sub(1)),
+                KeyCode::PageDown => {
+                    picker.row = (picker.row + 12).min(rows.len().saturating_sub(1))
+                }
                 KeyCode::Char(' ') | KeyCode::Delete => {
                     if let Some((host, _)) = rows.get(picker.row) {
-                        if !picker.selected.remove(host) && code != KeyCode::Delete { picker.selected.insert(host.clone()); }
+                        if !picker.selected.remove(host) && code != KeyCode::Delete {
+                            picker.selected.insert(host.clone());
+                        }
                     }
                 }
                 KeyCode::Char('/') => picker.input = Some((false, picker.filter.clone())),
                 KeyCode::Char('+') => picker.input = Some((true, String::new())),
-                KeyCode::Enter if picker.selected != picker.initial => { self.preview_draft(draft); return; }
+                KeyCode::Enter if picker.selected != picker.initial => {
+                    self.preview_draft(draft);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2174,7 +2376,10 @@ impl Panel {
         let Some(mut draft) = self.draft.take() else {
             return;
         };
-        if draft.sites.is_some() { self.site_picker_key(draft, code); return; }
+        if draft.sites.is_some() {
+            self.site_picker_key(draft, code);
+            return;
+        }
         if draft.step != SetupStep::Advanced {
             self.wizard_key(draft, code);
             return;
@@ -2239,22 +2444,41 @@ impl Panel {
                 let document = Document::read(&self.path).ok();
                 let state = self.connection_view(document.as_ref());
                 let mut actions = state.primary().into_iter().collect::<Vec<_>>();
-                let ready = document.as_ref().is_some_and(|doc| doc.anti_dpi.resolver.is_some() && doc.anti_dpi.consent.direct_egress);
+                let ready = document.as_ref().is_some_and(|doc| {
+                    doc.anti_dpi.resolver.is_some() && doc.anti_dpi.consent.direct_egress
+                });
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    if self.selected_tun() && state == ConnectionView::Unknown && self.broker.is_none() && ready {
+                    if self.selected_tun()
+                        && state == ConnectionView::Unknown
+                        && self.broker.is_none()
+                        && ready
+                    {
                         actions.push(item('i', "Проверить и подключить TUN"));
                     }
                     if document.is_some() && !self.owner_active() && !self.tun_state.busy() {
-                        actions.push(item('g', if self.selected_tun() { "Выбрать системный прокси" } else { "Выбрать TUN" }));
+                        actions.push(item(
+                            'g',
+                            if self.selected_tun() {
+                                "Выбрать системный прокси"
+                            } else {
+                                "Выбрать TUN"
+                            },
+                        ));
                     }
                 }
                 #[cfg(windows)]
                 if let Some(doc) = &document {
                     if self.owner_active() && self.applied_revision != Some(doc.anti_dpi.revision) {
                         actions.push(item('a', "Применить сохранённые изменения"));
-                    } else if ready && state == ConnectionView::Ready && !self.selected_tun() && !self.newly_saved
-                        && Candidate::read(&self.path).is_ok_and(|candidate| candidate.floor_absent().is_ok_and(|absent| absent)) {
+                    } else if ready
+                        && state == ConnectionView::Ready
+                        && !self.selected_tun()
+                        && !self.newly_saved
+                        && Candidate::read(&self.path).is_ok_and(|candidate| {
+                            candidate.floor_absent().is_ok_and(|absent| absent)
+                        })
+                    {
                         actions.push(item('e', "Первичное подключение (новый профиль)"));
                     }
                 }
@@ -2287,7 +2511,7 @@ impl Panel {
                     item('o', "Открыть папку журналов"),
                 ];
                 items
-            },
+            }
             _ => Vec::new(),
         }
     }
@@ -2399,7 +2623,14 @@ impl Panel {
         if self.report_only {
             let mut items = vec![
                 item('j', "Объяснить выбранный результат"),
-                item('y', if self.strategy_details { "Краткие результаты" } else { "Подробные результаты стратегий" }),
+                item(
+                    'y',
+                    if self.strategy_details {
+                        "Краткие результаты"
+                    } else {
+                        "Подробные результаты стратегий"
+                    },
+                ),
                 item('v', "Вернуться к каталогу сайтов"),
                 item(
                     'g',
@@ -2410,7 +2641,10 @@ impl Panel {
                 ),
             ];
             if self.strategy_details {
-                items.extend([item('[', "Предыдущий протокол"), item(']', "Следующий протокол")]);
+                items.extend([
+                    item('[', "Предыдущий протокол"),
+                    item(']', "Следующий протокол"),
+                ]);
             }
             if self.selected_recommendation().is_some() {
                 items.push(item('u', "Добавить сайт в Anti-DPI"));
@@ -2545,7 +2779,10 @@ impl Panel {
 
     fn key(&mut self, code: KeyCode) -> Result<bool, TuiError> {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.tun_task.is_some() || (self.broker.is_some() && matches!(self.tun_state, TunState::Preparing | TunState::Stopping)) {
+        if self.tun_task.is_some()
+            || (self.broker.is_some()
+                && matches!(self.tun_state, TunState::Preparing | TunState::Stopping))
+        {
             return Ok(false);
         }
         #[cfg(windows)]
@@ -2637,7 +2874,9 @@ impl Panel {
                                 }
                                 #[cfg(windows)]
                                 if match (&self.session, draft.live_review) {
-                                    (Some(session), Some(binding)) => !session.control.matches(binding),
+                                    (Some(session), Some(binding)) => {
+                                        !session.control.matches(binding)
+                                    }
                                     (None, None) => false,
                                     _ => true,
                                 } {
@@ -2647,28 +2886,39 @@ impl Panel {
                                 }
                                 #[cfg(all(windows, target_arch = "x86_64"))]
                                 {
-                                    let current = self.broker.as_ref().and_then(|b| b.snapshot().release);
-                                    if (self.tun_state == TunState::Connected && (draft.tun_review.is_none() || current != draft.tun_review))
-                                        || (draft.tun_review.is_some() && self.tun_state != TunState::Connected)
+                                    let current =
+                                        self.broker.as_ref().and_then(|b| b.snapshot().release);
+                                    if (self.tun_state == TunState::Connected
+                                        && (draft.tun_review.is_none()
+                                            || current != draft.tun_review))
+                                        || (draft.tun_review.is_some()
+                                            && self.tun_state != TunState::Connected)
                                     {
-                                        self.notice = "Состояние TUN изменилось; повторите подтверждение.".into();
+                                        self.notice =
+                                            "Состояние TUN изменилось; повторите подтверждение."
+                                                .into();
                                         self.restore_save_draft(*draft);
                                         return Ok(false);
                                     }
                                 }
                                 match next.save(&self.path, draft.expected.as_deref()) {
                                     Ok(()) => {
-                                        self.notice = "Настройки сохранены. Сеть не запускалась.".into();
+                                        self.notice =
+                                            "Настройки сохранены. Сеть не запускалась.".into();
                                         self.applied_revision = None;
                                         self.newly_saved = draft.first_run() || self.newly_saved;
                                         self.mark_stale();
                                         self.open_page(CONNECTION);
                                         #[cfg(all(windows, target_arch = "x86_64"))]
-                                        if let (Some(broker), Some(pin)) = (&self.broker, draft.tun_review) {
+                                        if let (Some(broker), Some(pin)) =
+                                            (&self.broker, draft.tun_review)
+                                        {
                                             match broker.apply(pin, &self.path, &next) {
                                                 Ok(()) => {
                                                     self.tun_state = TunState::Preparing;
-                                                    self.notice = "Настройки сохранены. Переподключение TUN…".into();
+                                                    self.notice =
+                                                        "Настройки сохранены. Переподключение TUN…"
+                                                            .into();
                                                 }
                                                 Err(error) => {
                                                     self.notice = format!("Настройки сохранены, но не применены: {error}");
@@ -2676,7 +2926,9 @@ impl Panel {
                                             }
                                         }
                                         #[cfg(windows)]
-                                        if let (Some(session), Some(binding)) = (&self.session, draft.live_review) {
+                                        if let (Some(session), Some(binding)) =
+                                            (&self.session, draft.live_review)
+                                        {
                                             let apply = Candidate::read(&self.path)
                                                 .and_then(|candidate| {
                                                     if candidate.document() != &next {
@@ -2855,7 +3107,8 @@ impl Panel {
                                         self.broker_generation = 0;
                                         self.tun_state = TunState::Preparing;
                                         self.tun_status_task = None;
-                                        self.notice = "Подготовка TUN · подтвердите запрос Windows.".into();
+                                        self.notice =
+                                            "Подготовка TUN · подтвердите запрос Windows.".into();
                                     }
                                     Err(error) => self.notice = error,
                                 }
@@ -2967,7 +3220,11 @@ impl Panel {
                     draft.values[4] = hosts.into_iter().collect::<Vec<_>>().join(", ");
                     draft.error.clear();
                 }
-                draft.move_to(if draft.first_run() { SetupStep::Mode } else { SetupStep::Domains });
+                draft.move_to(if draft.first_run() {
+                    SetupStep::Mode
+                } else {
+                    SetupStep::Domains
+                });
                 if let Some((selected, filter, row, offset)) = self.setup_catalogue_return.take() {
                     self.selected = selected;
                     self.filter = filter;
@@ -3072,7 +3329,10 @@ impl Panel {
                 return Ok(false);
             }
         }
-        if code == KeyCode::F(2) || (matches!(code, KeyCode::Left | KeyCode::Tab | KeyCode::BackTab) && self.page != DIAGNOSTICS) {
+        if code == KeyCode::F(2)
+            || (matches!(code, KeyCode::Left | KeyCode::Tab | KeyCode::BackTab)
+                && self.page != DIAGNOSTICS)
+        {
             self.navigation = true;
             return Ok(false);
         }
@@ -3118,8 +3378,10 @@ impl Panel {
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
             KeyCode::Char('j') if self.page == CONNECTION => self.details = true,
             KeyCode::Char('o') if matches!(self.page, CONNECTION | SETTINGS) => {
-                self.notice = crate::diagnostics::open_log_directory()
-                    .map_or_else(|error| format!("Не удалось открыть папку журналов: {:?}", error.kind()), |_| "Папка журналов открыта.".into());
+                self.notice = crate::diagnostics::open_log_directory().map_or_else(
+                    |error| format!("Не удалось открыть папку журналов: {:?}", error.kind()),
+                    |_| "Папка журналов открыта.".into(),
+                );
             }
             KeyCode::Char('l') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.review = Some(Review::TraceExport);
@@ -3137,7 +3399,10 @@ impl Panel {
             KeyCode::Char('r')
                 if self.page == CONNECTION
                     && self.selected_tun()
-                    && matches!(self.tun_state, TunState::Unavailable(SetupIssue::IncompleteInstallation)) =>
+                    && matches!(
+                        self.tun_state,
+                        TunState::Unavailable(SetupIssue::IncompleteInstallation)
+                    ) =>
             {
                 match tun_service::setup::Plan::prepare_repair(&self.path) {
                     Ok(plan) => self.review = Some(Review::TunSetup(plan)),
@@ -3152,7 +3417,10 @@ impl Panel {
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
-                let issue = match self.tun_state { TunState::Unavailable(issue) => Some(issue), _ => None };
+                let issue = match self.tun_state {
+                    TunState::Unavailable(issue) => Some(issue),
+                    _ => None,
+                };
                 match tun_service::setup::BrokerPlan::prepare(&self.path, issue) {
                     Ok(plan) => self.review = Some(Review::TunBroker(plan)),
                     _ => self.notice = "Проверьте настройки TUN и журнал.".into(),
@@ -3218,16 +3486,25 @@ impl Panel {
                                 if let Some(pin) = broker.snapshot().release {
                                     self.review = Some(Review::TunDisconnect(pin));
                                 } else {
-                                    self.notice = "Состояние TUN изменилось. Повторите проверку.".into();
+                                    self.notice =
+                                        "Состояние TUN изменилось. Повторите проверку.".into();
                                 }
                             } else {
-                                self.start_tun(|| TunResult::ReleasePreview(tun_call(tun_service::release_preview())));
+                                self.start_tun(|| {
+                                    TunResult::ReleasePreview(tun_call(
+                                        tun_service::release_preview(),
+                                    ))
+                                });
                             }
-                        },
-                        TunState::Disconnected => match tun_service::setup::BrokerPlan::prepare(&self.path, None) {
-                            Ok(plan) => self.review = Some(Review::TunBroker(plan)),
-                            Err(_) => self.notice = "Не удалось проверить настройки TUN.".into(),
-                        },
+                        }
+                        TunState::Disconnected => {
+                            match tun_service::setup::BrokerPlan::prepare(&self.path, None) {
+                                Ok(plan) => self.review = Some(Review::TunBroker(plan)),
+                                Err(_) => {
+                                    self.notice = "Не удалось проверить настройки TUN.".into()
+                                }
+                            }
+                        }
                         TunState::Unavailable(issue) => self.notice = setup_text(issue).into(),
                         TunState::Recovery => {
                             self.notice =
@@ -3492,7 +3769,9 @@ impl Panel {
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            if self.tun_task.is_some() { return ConnectionView::Preparing; }
+            if self.tun_task.is_some() {
+                return ConnectionView::Preparing;
+            }
             match self.tun_state {
                 TunState::Connected => return ConnectionView::Connected,
                 TunState::Preparing => return ConnectionView::Preparing,
@@ -3502,51 +3781,85 @@ impl Panel {
             }
         }
         #[cfg(windows)]
-        if !self.selected_tun() && matches!(self.os_observation, Some(crate::windows_system_proxy::ObservedProxy::Journal(
-            crate::windows_system_proxy::ProxyStatus::PendingOwned |
-            crate::windows_system_proxy::ProxyStatus::PendingConflict |
-            crate::windows_system_proxy::ProxyStatus::PendingAlreadyRestored
-        ))) {
+        if !self.selected_tun()
+            && matches!(
+                self.os_observation,
+                Some(crate::windows_system_proxy::ObservedProxy::Journal(
+                    crate::windows_system_proxy::ProxyStatus::PendingOwned
+                        | crate::windows_system_proxy::ProxyStatus::PendingConflict
+                        | crate::windows_system_proxy::ProxyStatus::PendingAlreadyRestored
+                ))
+            )
+        {
             return ConnectionView::Recovery;
         }
         let Some(doc) = document else {
-            return if std::fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { ConnectionView::Configure } else { ConnectionView::Invalid };
+            return if std::fs::symlink_metadata(&self.path)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                ConnectionView::Configure
+            } else {
+                ConnectionView::Invalid
+            };
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.selected_tun() && self.tun_state == TunState::Unavailable(SetupIssue::IncompleteInstallation) {
+        if self.selected_tun()
+            && self.tun_state == TunState::Unavailable(SetupIssue::IncompleteInstallation)
+        {
             return ConnectionView::Repair;
         }
-        if doc.anti_dpi.resolver.is_none() { return ConnectionView::Dns; }
-        if !doc.anti_dpi.consent.direct_egress { return ConnectionView::Consent; }
+        if doc.anti_dpi.resolver.is_none() {
+            return ConnectionView::Dns;
+        }
+        if !doc.anti_dpi.consent.direct_egress {
+            return ConnectionView::Consent;
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if self.selected_tun() {
             return match self.tun_state {
                 TunState::Unavailable(SetupIssue::MissingInstallation) => ConnectionView::Install,
                 TunState::Unavailable(SetupIssue::IncompleteInstallation) => ConnectionView::Repair,
-                TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => ConnectionView::Authority,
+                TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => {
+                    ConnectionView::Authority
+                }
                 TunState::Unavailable(_) => ConnectionView::Conflict,
                 TunState::Disconnected => ConnectionView::Ready,
                 TunState::Unknown => ConnectionView::Unknown,
                 _ => ConnectionView::Unknown,
             };
         }
-        if cfg!(windows) && !self.selected_tun() { ConnectionView::Ready } else { ConnectionView::Unsupported }
+        if cfg!(windows) && !self.selected_tun() {
+            ConnectionView::Ready
+        } else {
+            ConnectionView::Unsupported
+        }
     }
 
     fn owner_text(&self) -> &'static str {
-        self.connection_view(Document::read(&self.path).ok().as_ref()).status()
+        self.connection_view(Document::read(&self.path).ok().as_ref())
+            .status()
     }
 
     fn connection_details_text(&self) -> String {
         let mut text = self.connection_text(Document::read(&self.path).ok().as_ref());
         use std::fmt::Write as _;
         if let Ok(doc) = Document::read(&self.path) {
-            let _ = write!(text, "\n\nСохранённая ревизия: {}\nПодтверждённая активная ревизия: {}", doc.anti_dpi.revision, self.applied_revision.map_or_else(|| "неизвестна".into(), |rev| rev.to_string()));
+            let _ = write!(
+                text,
+                "\n\nСохранённая ревизия: {}\nПодтверждённая активная ревизия: {}",
+                doc.anti_dpi.revision,
+                self.applied_revision
+                    .map_or_else(|| "неизвестна".into(), |rev| rev.to_string())
+            );
         }
         #[cfg(windows)]
         if let Some(session) = &self.session {
             let s = session.control.status();
-            let _ = write!(text, "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}", s.accepted, s.errors, s.uploaded, s.downloaded);
+            let _ = write!(
+                text,
+                "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}",
+                s.accepted, s.errors, s.uploaded, s.downloaded
+            );
         }
         text
     }
@@ -3579,11 +3892,28 @@ impl Panel {
         let mut text = self.owner_text().to_owned();
         if let Some(doc) = document {
             let local = &doc.anti_dpi;
-            let mode = if local.ingress_mode == crate::config::IngressMode::Tun { "TUN · весь компьютер (TCP/UDP)" } else { "Системный прокси · совместимые приложения" };
-            let sites: BTreeSet<_> = Draft::simple_rule_indices(doc).into_iter()
-                .flat_map(|i| local.rules[i].domains.iter()).collect();
-            let has_modify = local.rules.iter().any(|r| r.action == crate::routing::Action::DirectDpi);
-            let _ = write!(text, "\n\nРежим: {mode}\nDNS: {}\nСайтов в простых правилах: {}", local.resolver.as_ref().map_or("не выбран", |r| r.hostname.as_str()), sites.len());
+            let mode = if local.ingress_mode == crate::config::IngressMode::Tun {
+                "TUN · весь компьютер (TCP/UDP)"
+            } else {
+                "Системный прокси · совместимые приложения"
+            };
+            let sites: BTreeSet<_> = Draft::simple_rule_indices(doc)
+                .into_iter()
+                .flat_map(|i| local.rules[i].domains.iter())
+                .collect();
+            let has_modify = local
+                .rules
+                .iter()
+                .any(|r| r.action == crate::routing::Action::DirectDpi);
+            let _ = write!(
+                text,
+                "\n\nРежим: {mode}\nDNS: {}\nСайтов в простых правилах: {}",
+                local
+                    .resolver
+                    .as_ref()
+                    .map_or("не выбран", |r| r.hostname.as_str()),
+                sites.len()
+            );
             if !has_modify || !local.consent.direct_dpi {
                 text.push_str("\nAnti-DPI не активен");
             }
@@ -3597,7 +3927,11 @@ impl Panel {
         if let Some(session) = &self.session {
             let status = session.control.status();
             if status.admitting {
-                let _ = write!(text, "\nСоединений: {} · Ошибок: {}", status.active, status.errors);
+                let _ = write!(
+                    text,
+                    "\nСоединений: {} · Ошибок: {}",
+                    status.active, status.errors
+                );
             }
         }
         text
@@ -3612,15 +3946,38 @@ impl Panel {
             SETTINGS => {
                 if let Some(doc) = document {
                     let local = &doc.anti_dpi;
-                    let _ = writeln!(text, "DNS: {}\nВыход в интернет: {}\nAnti-DPI: {}\nSTUN: {}\n\n{}", local.resolver.as_ref().map_or("не выбран", |r| r.hostname.as_str()), yes(local.consent.direct_egress), yes(local.consent.direct_dpi), yes(local.consent.direct_dpi_stun), crate::diagnostics::trace_status());
+                    let _ = writeln!(
+                        text,
+                        "DNS: {}\nВыход в интернет: {}\nAnti-DPI: {}\nSTUN: {}\n\n{}",
+                        local
+                            .resolver
+                            .as_ref()
+                            .map_or("не выбран", |r| r.hostname.as_str()),
+                        yes(local.consent.direct_egress),
+                        yes(local.consent.direct_dpi),
+                        yes(local.consent.direct_dpi_stun),
+                        crate::diagnostics::trace_status()
+                    );
                 } else {
                     text = "Сохранённая конфигурация не прочитана. Ошибочный файл не перезаписывается автоматически.".into();
                 }
             }
             ROUTING => {
                 if let Some(local) = local {
-                    let sites: BTreeSet<_> = document.into_iter().flat_map(|doc| Draft::simple_rule_indices(doc).into_iter().flat_map(move |i| doc.anti_dpi.rules[i].domains.iter())).collect();
-                    let _ = writeln!(text, "Сайты в сохранённых списках: {}\nAnti-DPI: {}", sites.len(), yes(local.consent.direct_dpi));
+                    let sites: BTreeSet<_> = document
+                        .into_iter()
+                        .flat_map(|doc| {
+                            Draft::simple_rule_indices(doc)
+                                .into_iter()
+                                .flat_map(move |i| doc.anti_dpi.rules[i].domains.iter())
+                        })
+                        .collect();
+                    let _ = writeln!(
+                        text,
+                        "Сайты в сохранённых списках: {}\nAnti-DPI: {}",
+                        sites.len(),
+                        yes(local.consent.direct_dpi)
+                    );
                     for site in sites.iter().take(5) {
                         let _ = writeln!(text, "✓ {}", site.strip_prefix("full:").unwrap_or(site));
                     }
@@ -3746,11 +4103,9 @@ impl Panel {
             body[1],
         );
         frame.render_widget(
-            Paragraph::new(
-                "Пробел — отметить · Enter — принять выбор",
-            )
-            .style(Style::default().fg(MUTED))
-            .wrap(Wrap { trim: true }),
+            Paragraph::new("Пробел — отметить · Enter — принять выбор")
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true }),
             body[2],
         );
     }
@@ -3834,30 +4189,70 @@ impl Panel {
     fn summary_pair(&self, host: &str) -> (Option<&CellResult>, Option<&CellResult>) {
         let direct = self.results.get(&(host.to_owned(), "direct"));
         let Some(base) = direct.filter(|c| {
-            !c.stale && c.attempts == 1 && c.actual_modification == Some(false)
-                && c.endpoint.is_some() && c.source.is_some()
-                && matches!(c.policy_action, Some(crate::anti_dpi::Decision::Pass | crate::anti_dpi::Decision::Modify))
-        }) else { return (direct, None) };
-        let compared = ["tcp_header", "tcp_middle", "tcp_balanced"].into_iter()
+            !c.stale
+                && c.attempts == 1
+                && c.actual_modification == Some(false)
+                && c.endpoint.is_some()
+                && c.source.is_some()
+                && matches!(
+                    c.policy_action,
+                    Some(crate::anti_dpi::Decision::Pass | crate::anti_dpi::Decision::Modify)
+                )
+        }) else {
+            return (direct, None);
+        };
+        let compared = ["tcp_header", "tcp_middle", "tcp_balanced"]
+            .into_iter()
             .filter_map(|id| self.results.get(&(host.to_owned(), id)))
-            .filter(|c| !c.stale && c.protocol == base.protocol && c.path == base.path
-                && c.endpoint == base.endpoint && c.source == base.source
-                && c.policy_action == base.policy_action && c.attempts == 1
-                && c.actual_modification == Some(true)
-                && (c.status != CellStatus::Available
-                    || (c.reason == Reason::None && c.network == Stage::Passed
-                        && c.tls == Stage::Passed && c.application == Stage::Passed
-                        && c.http_status.is_some_and(|code| (200..=299).contains(&code)))))
-            .min_by_key(|c| (c.status != CellStatus::Available, c.duration_ms, c.strategy_id));
+            .filter(|c| {
+                !c.stale
+                    && c.protocol == base.protocol
+                    && c.path == base.path
+                    && c.endpoint == base.endpoint
+                    && c.source == base.source
+                    && c.policy_action == base.policy_action
+                    && c.attempts == 1
+                    && c.actual_modification == Some(true)
+                    && (c.status != CellStatus::Available
+                        || (c.reason == Reason::None
+                            && c.network == Stage::Passed
+                            && c.tls == Stage::Passed
+                            && c.application == Stage::Passed
+                            && c.http_status
+                                .is_some_and(|code| (200..=299).contains(&code))))
+            })
+            .min_by_key(|c| {
+                (
+                    c.status != CellStatus::Available,
+                    c.duration_ms,
+                    c.strategy_id,
+                )
+            });
         (direct, compared)
     }
 
     fn draw_diagnostic_summary(&mut self, frame: &mut Frame<'_>, area: Rect) {
         use ratatui::widgets::Cell;
-        let parts = Layout::vertical([Constraint::Length(3), Constraint::Min(2), Constraint::Length(2)]).split(area);
-        let progress = self.worker.as_ref().map_or_else(|| "Последняя проверка".to_owned(), |w| format!("Проверка: {} / {}", self.results.len(), w.total));
-        let header = format!("{progress} · {}\nHTTPS (TCP) · результаты других протоколов в подробностях", self.diagnostic_path.label());
-        frame.render_widget(Paragraph::new(header).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[0]);
+        let parts = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(2),
+            Constraint::Length(2),
+        ])
+        .split(area);
+        let progress = self.worker.as_ref().map_or_else(
+            || "Последняя проверка".to_owned(),
+            |w| format!("Проверка: {} / {}", self.results.len(), w.total),
+        );
+        let header = format!(
+            "{progress} · {}\nHTTPS (TCP) · результаты других протоколов в подробностях",
+            self.diagnostic_path.label()
+        );
+        frame.render_widget(
+            Paragraph::new(header)
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true }),
+            parts[0],
+        );
         let height = usize::from(parts[1].height.saturating_sub(1)).max(1);
         let len = self.visible().len();
         self.row = self.row.min(len.saturating_sub(1));
@@ -3865,20 +4260,62 @@ impl Panel {
         if self.row >= self.offset + height {
             self.offset = self.row + 1 - height;
         }
-        let rows = self.visible().into_iter().enumerate().skip(self.offset).take(height).map(|(i, entry)| {
-            let (direct, compared) = self.summary_pair(&entry.hostname);
-            let name = entry.hostname.as_str();
-            let with = compared.map_or("Нет сравнения", |c| status_long(c.status));
-            Row::new(vec![
-                Cell::from(name),
-                Cell::from(direct.map_or("Не проверено", |c| if c.stale { "Устарело" } else { status_long(c.status) })).style(Style::default().fg(cell_color(direct))),
-                Cell::from(with).style(Style::default().fg(cell_color(compared))),
-            ]).style(Style::default().fg(TEXT).bg(if i == self.row { FOCUS } else { SURFACE }))
-        }).collect::<Vec<_>>();
-        frame.render_widget(Table::new(rows, [Constraint::Min(16), Constraint::Length(17), Constraint::Length(19)])
-            .header(Row::new(["Сайт", "Без Anti-DPI", "С Anti-DPI"]).style(Style::default().fg(ACCENT))), parts[1]);
-        let hint = if self.worker.is_some() { "Esc — остановить проверку" } else if self.selected_recommendation().is_some() { "Есть подходящий способ · Tab — действия · y — стратегии" } else { "Tab — действия · y — стратегии · Enter — подробности" };
-        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[2]);
+        let rows = self
+            .visible()
+            .into_iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(height)
+            .map(|(i, entry)| {
+                let (direct, compared) = self.summary_pair(&entry.hostname);
+                let name = entry.hostname.as_str();
+                let with = compared.map_or("Нет сравнения", |c| status_long(c.status));
+                Row::new(vec![
+                    Cell::from(name),
+                    Cell::from(direct.map_or("Не проверено", |c| {
+                        if c.stale {
+                            "Устарело"
+                        } else {
+                            status_long(c.status)
+                        }
+                    }))
+                    .style(Style::default().fg(cell_color(direct))),
+                    Cell::from(with).style(Style::default().fg(cell_color(compared))),
+                ])
+                .style(Style::default().fg(TEXT).bg(if i == self.row {
+                    FOCUS
+                } else {
+                    SURFACE
+                }))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Table::new(
+                rows,
+                [
+                    Constraint::Min(16),
+                    Constraint::Length(17),
+                    Constraint::Length(19),
+                ],
+            )
+            .header(
+                Row::new(["Сайт", "Без Anti-DPI", "С Anti-DPI"]).style(Style::default().fg(ACCENT)),
+            ),
+            parts[1],
+        );
+        let hint = if self.worker.is_some() {
+            "Esc — остановить проверку"
+        } else if self.selected_recommendation().is_some() {
+            "Есть подходящий способ · Tab — действия · y — стратегии"
+        } else {
+            "Tab — действия · y — стратегии · Enter — подробности"
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true }),
+            parts[2],
+        );
     }
 
     fn draw_diagnostics(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -4099,13 +4536,34 @@ impl Panel {
         };
         if self.report_only && !self.strategy_details {
             let (direct, modified) = self.summary_pair(&entry.hostname);
-            let describe = |cell: Option<&CellResult>| cell.map_or_else(
-                || "Нет сопоставимого результата".to_owned(),
-                |c| format!("{} · {}\n{}", if c.stale { "Устарело" } else { status_long(c.status) }, reason(c.reason), cell_explanation(c)),
+            let describe = |cell: Option<&CellResult>| {
+                cell.map_or_else(
+                    || "Нет сопоставимого результата".to_owned(),
+                    |c| {
+                        format!(
+                            "{} · {}\n{}",
+                            if c.stale {
+                                "Устарело"
+                            } else {
+                                status_long(c.status)
+                            },
+                            reason(c.reason),
+                            cell_explanation(c)
+                        )
+                    },
+                )
+            };
+            return format!(
+                "{} · HTTPS (TCP)\n\nБез Anti-DPI:\n{}\n\nС Anti-DPI:\n{}\n\n{}",
+                entry.hostname,
+                describe(direct),
+                describe(modified),
+                if self.selected_recommendation().is_some() {
+                    "В меню действий можно добавить сайт в Anti-DPI."
+                } else {
+                    "Подробная матрица доступна в меню действий."
+                }
             );
-            return format!("{} · HTTPS (TCP)\n\nБез Anti-DPI:\n{}\n\nС Anti-DPI:\n{}\n\n{}",
-                entry.hostname, describe(direct), describe(modified),
-                if self.selected_recommendation().is_some() { "В меню действий можно добавить сайт в Anti-DPI." } else { "Подробная матрица доступна в меню действий." });
         }
         let cols = self.columns();
         let id = cols.get(self.column).copied().flatten();
@@ -4150,22 +4608,48 @@ impl Panel {
     /// Clicking a section only moves the workspace focus. Never invoke
     /// setup, network operations or a review confirmation from navigation.
     fn mouse_navigation(&mut self, x: u16, y: u16, area: Rect) {
-        if self.draft.is_some() || self.catalogue_draft.is_some() || self.review.is_some()
-            || self.trace_result.is_some() || self.routing.is_some() || self.help || self.details
-            || self.editing.is_some() || self.worker.is_some() {
+        if self.draft.is_some()
+            || self.catalogue_draft.is_some()
+            || self.review.is_some()
+            || self.trace_result.is_some()
+            || self.routing.is_some()
+            || self.help
+            || self.details
+            || self.editing.is_some()
+            || self.worker.is_some()
+        {
             return;
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.tun_task.is_some() { return; }
+        if self.tun_task.is_some() {
+            return;
+        }
         #[cfg(windows)]
-        if self.apply_reply.is_some() { return; }
-        if area.width < 40 || area.height < 14 { return; }
-        let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(6), Constraint::Length(3)]).split(area);
-        let nav = workspace_columns(parts[1]).map(|[nav, _, _]| nav).or_else(|| self.navigation.then_some(parts[1]));
+        if self.apply_reply.is_some() {
+            return;
+        }
+        if area.width < 40 || area.height < 14 {
+            return;
+        }
+        let parts = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(6),
+            Constraint::Length(3),
+        ])
+        .split(area);
+        let nav = workspace_columns(parts[1])
+            .map(|[nav, _, _]| nav)
+            .or_else(|| self.navigation.then_some(parts[1]));
         if let Some(nav) = nav {
-            if x > nav.x && x < nav.right().saturating_sub(1) && y > nav.y && y < nav.bottom().saturating_sub(1) {
+            if x > nav.x
+                && x < nav.right().saturating_sub(1)
+                && y > nav.y
+                && y < nav.bottom().saturating_sub(1)
+            {
                 let page = usize::from(y - nav.y - 1);
-                if page < SECTIONS.len() { self.open_page(page); }
+                if page < SECTIONS.len() {
+                    self.open_page(page);
+                }
             }
         }
     }
@@ -4333,8 +4817,16 @@ impl Panel {
             super::panel(
                 frame,
                 body,
-                if self.page == CONNECTION { "Подробности подключения" } else { "Подробности проверки" },
-                &if self.page == CONNECTION { self.connection_details_text() } else { self.detail_text() },
+                if self.page == CONNECTION {
+                    "Подробности подключения"
+                } else {
+                    "Подробности проверки"
+                },
+                &if self.page == CONNECTION {
+                    self.connection_details_text()
+                } else {
+                    self.detail_text()
+                },
                 true,
             );
             footer = "Esc назад · F7 закрыть".into();
@@ -4385,7 +4877,8 @@ impl Panel {
                     if self.strategy_details {
                         "↑ ↓ сайты · ← → ячейки · Tab действия · y сводка · F2 разделы".into()
                     } else {
-                        "↑ ↓ сайты · Enter подробнее · Tab действия · y стратегии · F2 разделы".into()
+                        "↑ ↓ сайты · Enter подробнее · Tab действия · y стратегии · F2 разделы"
+                            .into()
                     }
                 } else {
                     "↑ ↓ сайты · Пробел отметить · Enter проверить · Tab действия · F2 разделы"
@@ -4456,9 +4949,15 @@ pub(super) fn run_in(
                         return Ok(());
                     }
                 }
-                Event::Mouse(mouse) if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) => {
+                Event::Mouse(mouse)
+                    if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) =>
+                {
                     let area = terminal.size()?;
-                    panel.mouse_navigation(mouse.column, mouse.row, Rect::new(0, 0, area.width, area.height));
+                    panel.mouse_navigation(
+                        mouse.column,
+                        mouse.row,
+                        Rect::new(0, 0, area.width, area.height),
+                    );
                 }
                 Event::Paste(value) => {
                     if let Some(draft) = &mut panel.draft {
@@ -4549,7 +5048,9 @@ mod tests {
         capture("anti-dpi-setup-custom-dns", &mut panel);
         panel.key(KeyCode::Esc).unwrap();
         panel.key(KeyCode::Enter).unwrap();
-        for _ in 0..3 { panel.key(KeyCode::Down).unwrap(); }
+        for _ in 0..3 {
+            panel.key(KeyCode::Down).unwrap();
+        }
         capture("anti-dpi-setup-direct", &mut panel);
         panel.key(KeyCode::Enter).unwrap();
         panel.key(KeyCode::Down).unwrap();
@@ -4561,10 +5062,14 @@ mod tests {
         assert!(!path.exists());
         assert!(panel.worker.is_none());
         panel.key(KeyCode::Esc).unwrap();
-        while panel.draft.is_some() { panel.key(KeyCode::Esc).unwrap(); }
+        while panel.draft.is_some() {
+            panel.key(KeyCode::Esc).unwrap();
+        }
         panel.create_config();
         capture("anti-dpi-setup-manual", &mut panel);
-        while panel.draft.is_some() { panel.key(KeyCode::Esc).unwrap(); }
+        while panel.draft.is_some() {
+            panel.key(KeyCode::Esc).unwrap();
+        }
         assert!(!path.exists());
         std::fs::write(
             &path,
@@ -4817,7 +5322,9 @@ mod tests {
     #[test]
     fn diagnostic_summary_does_not_compare_stale_or_different_endpoints() {
         use crate::anti_dpi::diagnostic::Protocol;
-        let path = std::env::temp_dir().join(format!("theia-f20-summary-{}", std::process::id())).join("anti-dpi.toml");
+        let path = std::env::temp_dir()
+            .join(format!("theia-f20-summary-{}", std::process::id()))
+            .join("anti-dpi.toml");
         let mut panel = Panel::new(path).unwrap();
         let host = "example.org".to_owned();
         let sample = |strategy_id, modified| CellResult {
@@ -4839,16 +5346,24 @@ mod tests {
             policy_action: Some(crate::anti_dpi::Decision::Pass),
             stale: false,
         };
-        panel.results.insert((host.clone(), "direct"), sample("direct", false));
+        panel
+            .results
+            .insert((host.clone(), "direct"), sample("direct", false));
         let key = (host.clone(), "tcp_header");
-        panel.results.insert(key.clone(), sample("tcp_header", true));
+        panel
+            .results
+            .insert(key.clone(), sample("tcp_header", true));
         assert!(panel.summary_pair(&host).1.is_some());
         panel.results.get_mut(&key).unwrap().endpoint = Some("192.0.2.3:443".parse().unwrap());
         assert!(panel.summary_pair(&host).1.is_none());
-        panel.results.insert(key.clone(), sample("tcp_header", true));
+        panel
+            .results
+            .insert(key.clone(), sample("tcp_header", true));
         panel.results.get_mut(&key).unwrap().stale = true;
         assert!(panel.summary_pair(&host).1.is_none());
-        panel.results.insert(key.clone(), sample("tcp_header", true));
+        panel
+            .results
+            .insert(key.clone(), sample("tcp_header", true));
         panel.results.get_mut(&key).unwrap().actual_modification = Some(false);
         assert!(panel.summary_pair(&host).1.is_none());
     }
@@ -4857,12 +5372,18 @@ mod tests {
     fn site_picker_preserves_complex_rules_and_only_changes_explicit_sites() {
         let mut doc = Document::parse(include_str!("../../../../examples/anti-dpi.toml")).unwrap();
         let complex = crate::routing::Rule {
-            name: "blocked".into(), action: crate::routing::Action::Blocked,
-            domains: vec!["full:blocked.example.org".into()], ips: Vec::new(), applications: Vec::new(),
+            name: "blocked".into(),
+            action: crate::routing::Action::Blocked,
+            domains: vec!["full:blocked.example.org".into()],
+            ips: Vec::new(),
+            applications: Vec::new(),
         };
         let first = crate::routing::Rule {
-            name: "sites".into(), action: crate::routing::Action::DirectDpi,
-            domains: vec!["full:example.org".into(), "full:example.net".into()], ips: Vec::new(), applications: Vec::new(),
+            name: "sites".into(),
+            action: crate::routing::Action::DirectDpi,
+            domains: vec!["full:example.org".into(), "full:example.net".into()],
+            ips: Vec::new(),
+            applications: Vec::new(),
         };
         doc.anti_dpi.rules = vec![complex.clone(), first];
         let mut draft = Draft::new(doc.clone(), Some(doc.to_toml().unwrap().into_bytes()));
@@ -4882,7 +5403,10 @@ mod tests {
     #[test]
     fn connection_action_never_claims_unknown_is_connected() {
         assert_eq!(ConnectionView::Ready.primary().unwrap().key, 'p');
-        assert_eq!(ConnectionView::Connected.primary().unwrap().label, "Отключить");
+        assert_eq!(
+            ConnectionView::Connected.primary().unwrap().label,
+            "Отключить"
+        );
         assert!(ConnectionView::Unknown.primary().is_none());
         assert!(ConnectionView::Preparing.primary().is_none());
         assert_eq!(ConnectionView::Recovery.primary().unwrap().key, 'v');
@@ -4890,7 +5414,9 @@ mod tests {
 
     #[test]
     fn four_sections_render_at_common_terminal_sizes_without_network() {
-        let path = std::env::temp_dir().join(format!("theia-f20-four-sections-{}", std::process::id())).join("anti-dpi.toml");
+        let path = std::env::temp_dir()
+            .join(format!("theia-f20-four-sections-{}", std::process::id()))
+            .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
         for page in 0..SECTIONS.len() {
@@ -4898,7 +5424,12 @@ mod tests {
             for (width, height) in [(80, 24), (120, 40), (160, 50)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| panel.draw(frame)).unwrap();
-                assert!(terminal.backend().buffer().content().iter().any(|cell| cell.symbol() != " "));
+                assert!(terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .any(|cell| cell.symbol() != " "));
             }
         }
         assert!(panel.worker.is_none());
@@ -4907,7 +5438,12 @@ mod tests {
         panel.key(KeyCode::Char('p')).unwrap(); // hidden connect shortcut
         assert!(panel.review.is_none());
         let area = Rect::new(0, 0, 160, 50);
-        let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(6), Constraint::Length(3)]).split(area);
+        let parts = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(6),
+            Constraint::Length(3),
+        ])
+        .split(area);
         if let Some([nav, _, _]) = workspace_columns(parts[1]) {
             panel.mouse_navigation(nav.x + 1, nav.y + 1 + ROUTING as u16, area);
             assert_eq!(panel.page, ROUTING);
@@ -4923,7 +5459,10 @@ mod tests {
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         assert_eq!(panel.page, CONNECTION);
-        assert_eq!(SECTIONS, ["Подключение", "Сайты", "Диагностика", "Настройки"]);
+        assert_eq!(
+            SECTIONS,
+            ["Подключение", "Сайты", "Диагностика", "Настройки"]
+        );
         assert!(panel.draft.is_some());
         panel.key(KeyCode::Esc).unwrap();
         panel.open_page(DIAGNOSTICS);
@@ -5202,10 +5741,17 @@ mod tests {
         panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap(); // DNS
         panel.key(KeyCode::Enter).unwrap(); // explicit Cloudflare
-        assert_eq!(panel.draft.as_ref().unwrap().values[0], "cloudflare-dns.com");
-        for _ in 0..3 { panel.key(KeyCode::Down).unwrap(); }
+        assert_eq!(
+            panel.draft.as_ref().unwrap().values[0],
+            "cloudflare-dns.com"
+        );
+        for _ in 0..3 {
+            panel.key(KeyCode::Down).unwrap();
+        }
         assert!(!panel.draft.as_ref().unwrap().flags[0]); // focus does not grant consent
-        for _ in 0..2 { panel.key(KeyCode::Down).unwrap(); }
+        for _ in 0..2 {
+            panel.key(KeyCode::Down).unwrap();
+        }
         panel.key(KeyCode::Enter).unwrap(); // review, no network
         assert!(matches!(panel.review, Some(Review::Save(_, _))));
         assert!(!path.exists());

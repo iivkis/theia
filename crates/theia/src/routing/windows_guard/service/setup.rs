@@ -358,8 +358,10 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !repair => {}
         Ok(_) if repair => {
-            let _directory = installation::protected(&root, true).map_err(|_| io::Error::other(InstallFailure(31)))?;
-            let mut marker = installation::protected(&root.join("setup-pending"), false).map_err(|_| io::Error::other(InstallFailure(31)))?;
+            let _directory = installation::protected(&root, true)
+                .map_err(|_| io::Error::other(InstallFailure(31)))?;
+            let mut marker = installation::protected(&root.join("setup-pending"), false)
+                .map_err(|_| io::Error::other(InstallFailure(31)))?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
             if bytes != b"theia-f20-setup-v1" {
@@ -515,7 +517,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         // the download directory to retain the old version or exact TOML.
         let mut original = installation::protected(&root.join("anti-dpi.toml"), false)?;
         let mut bytes = Vec::new();
-        (&mut original).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+        (&mut original)
+            .take(MAX_CONFIG + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_CONFIG || parse_policy(&bytes)? != doc {
             return Err(denied());
         }
@@ -752,7 +756,9 @@ pub(crate) fn first_publication(path: &Path) -> bool {
     installation::setup_policy(path).is_ok()
         && matches!(windows_mode::recovery_pending(), Ok(false))
         && crate::anti_dpi::authority::tun_floor_absent(path).unwrap_or(false)
-        && installation::root().and_then(|root| std::fs::read_dir(root.join("ledger"))).is_ok_and(|mut entries| entries.next().is_none())
+        && installation::root()
+            .and_then(|root| std::fs::read_dir(root.join("ledger")))
+            .is_ok_and(|mut entries| entries.next().is_none())
 }
 
 // Only exact private helper forms are accepted by main, before CLI/runtime
@@ -825,7 +831,10 @@ fn dispatch_inner(args: &[String]) -> u32 {
             };
             if let Err(error) = setup_allowed(repair) {
                 crate::diag!(Warn, "tun_setup", "setup_conflict");
-                return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_CONFLICT, |failure| failure.0);
+                return error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<InstallFailure>())
+                    .map_or(EXIT_CONFLICT, |failure| failure.0);
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
             let doc = if repair {
@@ -837,16 +846,30 @@ fn dispatch_inner(args: &[String]) -> u32 {
                     let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;
                     let mut bytes = Vec::new();
                     (&mut file).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
-                    if bytes.len() as u64 > MAX_CONFIG { return Err(denied()); }
+                    if bytes.len() as u64 > MAX_CONFIG {
+                        return Err(denied());
+                    }
                     let doc = parse_policy(&bytes)?;
                     if let Some(data) = &doc.anti_dpi.geodata {
                         let expected = root.join("geodata");
                         let _directory = installation::protected(&expected, true)?;
-                        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                        if std::fs::canonicalize(&data.directory)?
+                            != std::fs::canonicalize(&expected)?
+                        {
                             return Err(io::Error::other(InstallFailure(32)));
                         }
-                        let _site = installation::protected(&expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))), false)?;
-                        let _ip = installation::protected(&expected.join(format!("{}-geoip-lite.dat", hex(data.manifest.geoip_sha256))), false)?;
+                        let _site = installation::protected(
+                            &expected
+                                .join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))),
+                            false,
+                        )?;
+                        let _ip = installation::protected(
+                            &expected.join(format!(
+                                "{}-geoip-lite.dat",
+                                hex(data.manifest.geoip_sha256)
+                            )),
+                            false,
+                        )?;
                     }
                     doc.prepare().map_err(|_| denied())?;
                     Ok(doc)

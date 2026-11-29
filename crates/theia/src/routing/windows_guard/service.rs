@@ -253,9 +253,9 @@ pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
     let mut last_error = None;
     for directory in [root.join("logs"), bootstrap] {
         // Retain the verified directory handle for the duration of the export.
-        match installation::protected(&directory, true).and_then(|_pin| {
-            diagnostics::export_from(&directory)
-        }) {
+        match installation::protected(&directory, true)
+            .and_then(|_pin| diagnostics::export_from(&directory))
+        {
             Ok(path) => exports.push(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => last_error = Some(error),
@@ -274,7 +274,8 @@ pub fn init_diagnostics() {
 /// The installed executable must not create an unverified log directory
 /// with its interactive token. Use the same fixed machine location as SCM.
 pub fn init_installed_diagnostics() -> bool {
-    let installed = installation::root().and_then(|root| std::fs::canonicalize(root.join("theia.exe")));
+    let installed =
+        installation::root().and_then(|root| std::fs::canonicalize(root.join("theia.exe")));
     let actual = std::env::current_exe().and_then(std::fs::canonicalize);
     if matches!((actual, installed), (Ok(actual), Ok(installed)) if actual == installed) {
         init_diagnostics();
@@ -349,7 +350,10 @@ fn run_operation(
             // an existing lineage; new enrollment must positively prove
             // no previous ledger and no policy floor under machine lease.
             let settings = &candidate.document().anti_dpi;
-            if !settings.consent.direct_egress || settings.resolver.is_none() || STOP.load(Ordering::Acquire) {
+            if !settings.consent.direct_egress
+                || settings.resolver.is_none()
+                || STOP.load(Ordering::Acquire)
+            {
                 return Err(denied());
             }
             let _mode = crate::windows_mode::ModeLease::machine()?;
@@ -358,16 +362,25 @@ fn run_operation(
                 return Err(denied());
             }
             if action == Operation::ConnectNew {
-                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path()).map_err(|_| denied())?
+                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path())
+                    .map_err(|_| denied())?
                     || std::fs::read_dir(&installed.ledger)?.next().is_some()
                 {
                     return Err(denied());
                 }
-                let _store = io_stage("tun_service", "enroll_ledger", || Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
-                io_stage("tun_service", "enroll_policy", || candidate.enroll(expected).map_err(|_| denied()))?;
+                let _store = io_stage("tun_service", "enroll_ledger", || {
+                    Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())
+                })?;
+                io_stage("tun_service", "enroll_policy", || {
+                    candidate.enroll(expected).map_err(|_| denied())
+                })?;
             } else {
-                let _store = io_stage("tun_service", "verify_ledger", || Store::open(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
-                io_stage("tun_service", "apply_policy", || candidate.apply(expected).map_err(|_| denied()))?;
+                let _store = io_stage("tun_service", "verify_ledger", || {
+                    Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
+                })?;
+                io_stage("tun_service", "apply_policy", || {
+                    candidate.apply(expected).map_err(|_| denied())
+                })?;
             }
         }
         Operation::Connect => {}
@@ -550,11 +563,28 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
 }
 
 /// TUI-only composition of explicitly reviewed publication and connection.
-pub(crate) async fn connect_reviewed(candidate: Candidate, expected: [u8; 32], enroll: bool) -> io::Result<String> {
-    connect_operation(candidate, expected, if enroll { "connect-new" } else { "connect-reviewed" }).await
+pub(crate) async fn connect_reviewed(
+    candidate: Candidate,
+    expected: [u8; 32],
+    enroll: bool,
+) -> io::Result<String> {
+    connect_operation(
+        candidate,
+        expected,
+        if enroll {
+            "connect-new"
+        } else {
+            "connect-reviewed"
+        },
+    )
+    .await
 }
 
-async fn connect_operation(candidate: Candidate, expected: [u8; 32], operation: &'static str) -> io::Result<String> {
+async fn connect_operation(
+    candidate: Candidate,
+    expected: [u8; 32],
+    operation: &'static str,
+) -> io::Result<String> {
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -752,8 +782,14 @@ mod tests {
             operation(&["connect".into(), pin.clone()]).unwrap(),
             Some((Operation::Connect, [7; 32]))
         );
-        assert_eq!(operation(&["connect-reviewed".into(), pin.clone()]).unwrap(), Some((Operation::ConnectReviewed, [7; 32])));
-        assert_eq!(operation(&["connect-new".into(), pin.clone()]).unwrap(), Some((Operation::ConnectNew, [7; 32])));
+        assert_eq!(
+            operation(&["connect-reviewed".into(), pin.clone()]).unwrap(),
+            Some((Operation::ConnectReviewed, [7; 32]))
+        );
+        assert_eq!(
+            operation(&["connect-new".into(), pin.clone()]).unwrap(),
+            Some((Operation::ConnectNew, [7; 32]))
+        );
         assert!(operation(&["connect-new".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["connect".into(), pin.clone(), "C:\\foreign".into()]).is_err());
         assert!(operation(&["connect".into(), "00".repeat(32)]).is_err());

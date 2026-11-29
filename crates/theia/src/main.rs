@@ -10,7 +10,10 @@ fn main() {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         if args.first().is_some_and(|arg| arg == "anti-dpi")
             && args.get(1).is_some_and(|arg| {
-                arg == "tun-setup" || arg == "tun-setup-repair" || arg == "tun-setup-open" || arg == "tun-ui-session"
+                arg == "tun-setup"
+                    || arg == "tun-setup-repair"
+                    || arg == "tun-setup-open"
+                    || arg == "tun-ui-session"
             })
         {
             let args = args

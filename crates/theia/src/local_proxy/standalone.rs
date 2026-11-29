@@ -1763,7 +1763,15 @@ pub(crate) async fn run_controlled(
     review: Option<crate::windows_system_proxy::ApplyReview>,
     publish: Option<bool>,
 ) -> Result<(), ClientError> {
-    let outcome = run_inner(candidate, expected, control.clone(), commands, review, publish).await;
+    let outcome = run_inner(
+        candidate,
+        expected,
+        control.clone(),
+        commands,
+        review,
+        publish,
+    )
+    .await;
     control.set_phase(if outcome.is_ok() {
         Phase::Stopped
     } else {
@@ -1827,11 +1835,16 @@ async fn run_inner(
     // CLI Connect still requires prior application; TUI explicitly reviews
     // the same policy and OS scope in its single Connect confirmation.
     if let Some(enroll) = publish {
-        if enroll && candidate.floor_absent().map_err(|_| ClientError::Configuration)? {
+        if enroll
+            && candidate
+                .floor_absent()
+                .map_err(|_| ClientError::Configuration)?
+        {
             candidate.enroll(expected)
         } else {
             candidate.apply(expected)
-        }.map_err(|_| ClientError::Configuration)?;
+        }
+        .map_err(|_| ClientError::Configuration)?;
     }
     let control_path = candidate.path().to_path_buf();
     let active = candidate
