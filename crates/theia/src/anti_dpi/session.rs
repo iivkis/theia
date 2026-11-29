@@ -198,7 +198,10 @@ impl Control {
         updates: mpsc::Sender<DiagnosticUpdate>,
     ) -> Result<(), ConfigError> {
         if !self.matches(binding) {
-            return Err(super::invalid("diagnostic.owner", "owner is not connected or changed"));
+            return Err(super::invalid(
+                "diagnostic.owner",
+                "owner is not connected or changed",
+            ));
         }
         let confirmation = plan.digest();
         self.commands

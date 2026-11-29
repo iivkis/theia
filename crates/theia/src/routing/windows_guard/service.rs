@@ -1,9 +1,9 @@
 //! Protected SCM service entry point for standalone TUN. Service start
 //! arguments contain only an operation and an exact policy digest.
 //! No arbitrary path, route, socket, executable or filter IPC.
+mod diagnostic_pipe;
 mod installation;
 mod pipe;
-mod diagnostic_pipe;
 pub mod setup;
 use super::{denied, owner::MachineOwner};
 use crate::{
@@ -343,17 +343,25 @@ impl std::fmt::Display for SetupIssue {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
             Self::MissingInstallation => "Install the protected TUN service and Wintun first",
-            Self::IncompleteInstallation => "Protected TUN installation is incomplete; repair it before connecting",
+            Self::IncompleteInstallation => {
+                "Protected TUN installation is incomplete; repair it before connecting"
+            }
             Self::WrongPolicy => "Open the installed Program Files\\TheiaF20\\anti-dpi.toml policy",
             Self::Administrator => "Open the TUN management panel as administrator",
-            Self::MissingService => "TheiaF20Owner is not installed; repair the protected installation",
-            Self::InvalidInstallation => "Protected TUN installation or service configuration could not be verified",
+            Self::MissingService => {
+                "TheiaF20Owner is not installed; repair the protected installation"
+            }
+            Self::InvalidInstallation => {
+                "Protected TUN installation or service configuration could not be verified"
+            }
         })
     }
 }
 impl std::error::Error for SetupIssue {}
 impl SetupIssue {
-    pub(super) fn error(self) -> io::Error { io::Error::other(self) }
+    pub(super) fn error(self) -> io::Error {
+        io::Error::other(self)
+    }
     pub(super) fn from_layout_error(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::IncompleteInstallation,
@@ -445,7 +453,9 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     Err(io::ErrorKind::TimedOut.into())
 }
 
-pub(crate) use diagnostic_pipe::{binding_digest as diagnostic_confirmation, diagnostic_binding, run_diagnostic};
+pub(crate) use diagnostic_pipe::{
+    binding_digest as diagnostic_confirmation, diagnostic_binding, run_diagnostic,
+};
 
 pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {
     let service = ServiceHandle::open_for_status()?;
@@ -488,8 +498,10 @@ pub(crate) async fn ui_state(path: &std::path::Path) -> UiState {
             return if pending {
                 UiState::Recovery
             } else {
-                let issue = installation::setup_policy(path).err()
-                    .as_ref().and_then(SetupIssue::from_error)
+                let issue = installation::setup_policy(path)
+                    .err()
+                    .as_ref()
+                    .and_then(SetupIssue::from_error)
                     .unwrap_or_else(|| SetupIssue::from_service_error(&error));
                 UiState::Unavailable(issue)
             }
@@ -517,7 +529,9 @@ pub(crate) async fn ui_state(path: &std::path::Path) -> UiState {
         SERVICE_STOPPED if pending => UiState::Recovery,
         SERVICE_STOPPED => match installation::setup_policy(path) {
             Ok(()) => UiState::Disconnected,
-            Err(error) => UiState::Unavailable(SetupIssue::from_error(&error).unwrap_or(SetupIssue::InvalidInstallation)),
+            Err(error) => UiState::Unavailable(
+                SetupIssue::from_error(&error).unwrap_or(SetupIssue::InvalidInstallation),
+            ),
         },
         _ => UiState::Unknown,
     }
@@ -548,12 +562,22 @@ mod tests {
     use super::*;
     #[test]
     fn setup_issues_are_distinct_from_recovery_and_os_errors() {
-        for issue in [SetupIssue::MissingInstallation, SetupIssue::IncompleteInstallation, SetupIssue::WrongPolicy, SetupIssue::Administrator, SetupIssue::MissingService, SetupIssue::InvalidInstallation] {
+        for issue in [
+            SetupIssue::MissingInstallation,
+            SetupIssue::IncompleteInstallation,
+            SetupIssue::WrongPolicy,
+            SetupIssue::Administrator,
+            SetupIssue::MissingService,
+            SetupIssue::InvalidInstallation,
+        ] {
             assert_eq!(SetupIssue::from_error(&issue.error()), Some(issue));
             assert!(!UiState::Unavailable(issue).busy());
         }
         assert!(UiState::Recovery.busy());
-        assert_eq!(SetupIssue::from_error(&io::Error::from_raw_os_error(3)), None);
+        assert_eq!(
+            SetupIssue::from_error(&io::Error::from_raw_os_error(3)),
+            None
+        );
     }
     #[test]
     fn scm_never_autoconnects_or_accepts_unbounded_parameters() {

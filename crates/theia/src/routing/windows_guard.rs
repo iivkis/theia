@@ -4,11 +4,11 @@
 //! No product activation here: the machine owner must establish the
 //! control-plane, live permits and capture before opening admission.
 
+mod continuity;
 pub mod journal;
 mod link_control;
 pub mod owner;
 mod permit;
-mod continuity;
 pub mod recovery;
 pub mod registrar;
 pub mod service;

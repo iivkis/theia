@@ -1117,7 +1117,15 @@ pub(crate) async fn connect_diagnostic_socket(
     if !super::loopback_pair(local, peer) || socket.peer_addr().map_err(Error::Io)? != peer {
         return Err(Error::Scope);
     }
-    connect_exact_diagnostic(socket, peer, tls, name, version, super::scope::NetworkScope::loopback()).await
+    connect_exact_diagnostic(
+        socket,
+        peer,
+        tls,
+        name,
+        version,
+        super::scope::NetworkScope::loopback(),
+    )
+    .await
 }
 
 /// A captured application socket is distinct from a physical carrier.
@@ -1135,14 +1143,19 @@ pub(crate) async fn connect_captured_diagnostic_socket(
     if crate::routing::carrier_socket::active()
         || socket.local_addr().map_err(Error::Io)? != local
         || socket.peer_addr().map_err(Error::Io)? != peer
-        || ![std::net::IpAddr::from(SOURCE4), std::net::IpAddr::from(SOURCE6)].contains(&local.ip())
+        || ![
+            std::net::IpAddr::from(SOURCE4),
+            std::net::IpAddr::from(SOURCE6),
+        ]
+        .contains(&local.ip())
         || peer.port() != 443
         || crate::routing::windows_carrier::verify_carrier_socket(&socket).is_err()
     {
         return Err(Error::Scope);
     }
     let scope = super::scope::NetworkScope::pinned([local.ip(); 2], [peer.ip(); 2])
-        .filter(|scope| scope.permits(local, peer)).ok_or(Error::Scope)?;
+        .filter(|scope| scope.permits(local, peer))
+        .ok_or(Error::Scope)?;
     connect_exact_diagnostic(socket, peer, tls, name, version, scope).await
 }
 
@@ -1171,12 +1184,7 @@ async fn connect_exact_diagnostic(
         restarted: false,
     };
     establish_inner(
-        SessionIo::direct_carrier(
-            socket,
-            scope,
-            Default::default(),
-            Some(peer),
-        ),
+        SessionIo::direct_carrier(socket, scope, Default::default(), Some(peer)),
         peer,
         route,
         Config::Client { tls, name },

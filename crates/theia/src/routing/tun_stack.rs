@@ -791,25 +791,41 @@ pub mod flow_stack {
         /// privileges are simulated as native Windows evidence.
         #[cfg(all(windows, target_arch = "x86_64"))]
         pub(crate) fn diagnostic_roundtrip(
-            transport: Transport, port: u16, input: &[u8], check: impl FnOnce(Tuple, &[u8]),
+            transport: Transport,
+            port: u16,
+            input: &[u8],
+            check: impl FnOnce(Tuple, &[u8]),
         ) {
             let src: IpAddr = "198.18.127.1".parse().unwrap();
             let dst: IpAddr = "198.18.0.1".parse().unwrap();
             let mut stack = FlowStack::new(Some(src), None, 13).unwrap();
-            let (mut iface, mut link, mut sockets) = peer(src,dst);
+            let (mut iface, mut link, mut sockets) = peer(src, dst);
             let handle = match transport {
                 Transport::Tcp => {
                     let mut socket = tcp::Socket::new(
-                        tcp::SocketBuffer::new(vec![0;TCP_BYTES]), tcp::SocketBuffer::new(vec![0;TCP_BYTES]));
-                    socket.connect(iface.context(), SocketAddr::new(dst,port),41000).unwrap();
+                        tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                        tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                    );
+                    socket
+                        .connect(iface.context(), SocketAddr::new(dst, port), 41000)
+                        .unwrap();
                     sockets.add(socket)
                 }
                 Transport::Udp => {
                     let mut socket = udp::Socket::new(
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY;8],vec![0;UDP_BYTES]),
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY;8],vec![0;UDP_BYTES]));
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0; UDP_BYTES],
+                        ),
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0; UDP_BYTES],
+                        ),
+                    );
                     socket.bind(41000).unwrap();
-                    socket.send_slice(input,SocketAddr::new(dst,port)).unwrap();
+                    socket
+                        .send_slice(input, SocketAddr::new(dst, port))
+                        .unwrap();
                     sockets.add(socket)
                 }
             };
@@ -818,18 +834,18 @@ pub mod flow_stack {
             let mut payload = Vec::new();
             let response = b"diagnostic-peer-reply";
             for tick in 0..500 {
-                pump(&mut stack,&mut iface,&mut link,&mut sockets,tick*20);
+                pump(&mut stack, &mut iface, &mut link, &mut sockets, tick * 20);
                 match transport {
                     Transport::Tcp => {
                         let socket = sockets.get_mut::<tcp::Socket>(handle);
                         if !sent && socket.can_send() {
-                            assert_eq!(socket.send_slice(input).unwrap(),input.len());
+                            assert_eq!(socket.send_slice(input).unwrap(), input.len());
                             sent = true;
                         }
                         if socket.recv_queue() >= response.len() {
-                            let mut received = vec![0;response.len()];
-                            assert_eq!(socket.recv_slice(&mut received).unwrap(),response.len());
-                            assert_eq!(received,response);
+                            let mut received = vec![0; response.len()];
+                            assert_eq!(socket.recv_slice(&mut received).unwrap(), response.len());
+                            assert_eq!(received, response);
                             assert!(check.is_none());
                             return;
                         }
@@ -837,27 +853,27 @@ pub mod flow_stack {
                     Transport::Udp => {
                         let socket = sockets.get_mut::<udp::Socket>(handle);
                         if socket.can_recv() {
-                            let (received,_) = socket.recv().unwrap();
-                            assert_eq!(received,response);
+                            let (received, _) = socket.recv().unwrap();
+                            assert_eq!(received, response);
                             assert!(check.is_none());
                             return;
                         }
                     }
                 }
                 for id in stack.ids() {
-                    let mut bytes = [0;MTU];
-                    match stack.read(id,&mut bytes) {
+                    let mut bytes = [0; MTU];
+                    match stack.read(id, &mut bytes) {
                         Ok(Read::Data(n)) => {
                             payload.extend_from_slice(&bytes[..n]);
                             assert!(payload.len() <= input.len());
                             if payload.len() == input.len() {
-                                assert_eq!(payload,input);
+                                assert_eq!(payload, input);
                                 let tuple = stack.tuple(id).unwrap();
-                                assert_eq!(tuple.source,SocketAddr::new(src,41000));
-                                assert_eq!(tuple.destination,SocketAddr::new(dst,port));
-                                assert_eq!(tuple.transport,transport);
-                                check.take().expect("only one relay invocation")(tuple,&payload);
-                                assert_eq!(stack.write(id,response).unwrap(),response.len());
+                                assert_eq!(tuple.source, SocketAddr::new(src, 41000));
+                                assert_eq!(tuple.destination, SocketAddr::new(dst, port));
+                                assert_eq!(tuple.transport, transport);
+                                check.take().expect("only one relay invocation")(tuple, &payload);
+                                assert_eq!(stack.write(id, response).unwrap(), response.len());
                             }
                         }
                         Ok(Read::Pending) | Err(Error::Backpressure) => {}

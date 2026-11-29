@@ -600,8 +600,15 @@ mod continuity_tests {
     #[test]
     fn uncertainty_retires_capture_and_prevents_re_admission() {
         let mut state = State {
-            engine: None, retired: false, next: 7, live: HashMap::new(),
-            capture: Some(CapturePermits { luid: 42, keys: [[1; 16]; 8] }), link: None,
+            engine: None,
+            retired: false,
+            next: 7,
+            live: HashMap::new(),
+            capture: Some(CapturePermits {
+                luid: 42,
+                keys: [[1; 16]; 8],
+            }),
+            link: None,
         };
         assert!(state.require_continuity(true).is_ok());
         assert!(state.require_continuity(false).is_err());

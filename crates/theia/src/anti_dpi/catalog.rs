@@ -275,9 +275,15 @@ impl Catalog {
                 ));
             }
             match capability {
-                "quic-v1" => { quic_v1.insert(host.to_owned()); }
-                "quic-v2" => { quic_v2.insert(host.to_owned()); }
-                "stun-binding" => { stun.insert(host.to_owned()); }
+                "quic-v1" => {
+                    quic_v1.insert(host.to_owned());
+                }
+                "quic-v2" => {
+                    quic_v2.insert(host.to_owned());
+                }
+                "stun-binding" => {
+                    stun.insert(host.to_owned());
+                }
                 "stun-binding-only" => {
                     stun.insert(host.to_owned());
                     stun_only.insert(host.to_owned());
@@ -471,7 +477,11 @@ mod tests {
     #[test]
     fn embedded_stun_candidate_does_not_imply_quic_or_live_success() {
         let catalog = Catalog::build(&Overlay::default()).unwrap();
-        let entry = catalog.entries().iter().find(|e| e.hostname == "stun.fbsbx.com").unwrap();
+        let entry = catalog
+            .entries()
+            .iter()
+            .find(|e| e.hostname == "stun.fbsbx.com")
+            .unwrap();
         assert_eq!(entry.endpoint.stun, EndpointSupport::StunBindingCandidate);
         assert_eq!(entry.endpoint.tcp_https, EndpointSupport::Unknown);
         assert_eq!(entry.endpoint.quic_v1, EndpointSupport::Unknown);

@@ -10,7 +10,8 @@ use crate::anti_dpi::{
     authority::Candidate,
     catalog::{Catalog, Overlay, MAX_JOB_DOMAINS, VERSION},
     diagnostic::{
-        recommend_tcp, strategy_columns, CellResult, CellStatus, DiagnosticPath, Plan, Reason, Report, Stage,
+        recommend_tcp, strategy_columns, CellResult, CellStatus, DiagnosticPath, Plan, Reason,
+        Report, Stage,
     },
     Document,
 };
@@ -103,7 +104,9 @@ fn reason(value: Reason) -> &'static str {
         Reason::Protocol => "Некорректный ответ протокола",
         Reason::NoTransformation => "Фактическая модификация не подтверждена",
         Reason::ProtectiveDenial => "Защитный отказ политики",
-        Reason::TunIngressUnavailable => "Проверка реального захвата TUN недоступна; сетевые запросы не выполнялись",
+        Reason::TunIngressUnavailable => {
+            "Проверка реального захвата TUN недоступна; сетевые запросы не выполнялись"
+        }
         Reason::TunCaptureUnconfirmed => "Ответ через собственный Wintun-поток не подтверждён",
         Reason::TunPolicyMismatch => "Запрошенная стратегия не разрешена действующей политикой TUN",
     }
@@ -812,7 +815,11 @@ impl Worker {
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn start_tun(path: PathBuf, plan: Plan, binding: crate::anti_dpi::session::Binding) -> Result<Self, TuiError> {
+    fn start_tun(
+        path: PathBuf,
+        plan: Plan,
+        binding: crate::anti_dpi::session::Binding,
+    ) -> Result<Self, TuiError> {
         let total = plan.planned_cells();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -821,12 +828,24 @@ impl Worker {
             .name("theia-f20-tun-diagnostic".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let result = tun_call(tun_service::run_diagnostic(&path, plan, binding, &flag, |cells| {
-                    let _ = send.send(Update::Cells(cells));
-                }));
+                let result = tun_call(tun_service::run_diagnostic(
+                    &path,
+                    plan,
+                    binding,
+                    &flag,
+                    |cells| {
+                        let _ = send.send(Update::Cells(cells));
+                    },
+                ));
                 let _ = send.send(Update::Done(result));
-            }).map_err(|_| TuiError::Io)?;
-        Ok(Self { cancel, updates, thread: Some(thread), total })
+            })
+            .map_err(|_| TuiError::Io)?;
+        Ok(Self {
+            cancel,
+            updates,
+            thread: Some(thread),
+            total,
+        })
     }
 
     fn cancel(&self) {
@@ -918,7 +937,9 @@ impl Drop for OwnedSession {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-use crate::routing::windows_guard::service::{self as tun_service, SetupIssue, UiState as TunState};
+use crate::routing::windows_guard::service::{
+    self as tun_service, SetupIssue, UiState as TunState,
+};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 enum TunResult {
@@ -951,11 +972,17 @@ fn tun_runtime() -> io::Result<tokio::runtime::Runtime> {
 fn setup_text(issue: SetupIssue) -> &'static str {
     match issue {
         SetupIssue::MissingInstallation => "TUN не установлен. Выберите «Установить TUN».",
-        SetupIssue::IncompleteInstallation => "Установка TUN неполная. Требуется восстановить компоненты, не удаляя журнал.",
+        SetupIssue::IncompleteInstallation => {
+            "Установка TUN неполная. Требуется восстановить компоненты, не удаляя журнал."
+        }
         SetupIssue::WrongPolicy => "Откройте защищённую панель TUN.",
         SetupIssue::Administrator => "Откройте защищённую панель TUN с подтверждением UAC.",
-        SetupIssue::MissingService => "Служба TheiaF20Owner отсутствует. Требуется восстановить установку.",
-        SetupIssue::InvalidInstallation => "Защищённая установка TUN не подтверждена. Проверьте конфигурацию службы.",
+        SetupIssue::MissingService => {
+            "Служба TheiaF20Owner отсутствует. Требуется восстановить установку."
+        }
+        SetupIssue::InvalidInstallation => {
+            "Защищённая установка TUN не подтверждена. Проверьте конфигурацию службы."
+        }
     }
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1066,7 +1093,8 @@ impl Panel {
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
         let first_tun = draft.is_none()
-            && Document::read(&path).is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
+            && Document::read(&path)
+                .is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
             && tun_service::setup::first_publication(&path);
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let first_tun = false;
@@ -1169,7 +1197,9 @@ impl Panel {
     }
 
     fn switch_diagnostic_path(&mut self) {
-        if self.worker.is_some() || self.review.is_some() { return; }
+        if self.worker.is_some() || self.review.is_some() {
+            return;
+        }
         self.diagnostic_path = match self.diagnostic_path {
             DiagnosticPath::StrategyProbe => DiagnosticPath::TunIngress,
             DiagnosticPath::TunIngress => DiagnosticPath::StrategyProbe,
@@ -1180,7 +1210,9 @@ impl Panel {
         if let Some(context) = &mut self.report_context {
             if !context.current(&self.path, &self.overlay_path) {
                 context.stale = true;
-                for cell in self.results.values_mut() { cell.stale = true; }
+                for cell in self.results.values_mut() {
+                    cell.stale = true;
+                }
             }
         }
         self.report_only = !self.report_hosts.is_empty();
@@ -1193,8 +1225,12 @@ impl Panel {
     }
 
     fn mark_stale(&mut self) {
-        if let Some(context) = &mut self.other_report.context { context.stale = true; }
-        for cell in self.other_report.results.values_mut() { cell.stale = true; }
+        if let Some(context) = &mut self.other_report.context {
+            context.stale = true;
+        }
+        for cell in self.other_report.results.values_mut() {
+            cell.stale = true;
+        }
         if let Some(context) = &mut self.report_context {
             context.stale = true;
         }
@@ -1289,7 +1325,9 @@ impl Panel {
             if self.tun_state == TunState::Connected && status != TunState::Connected {
                 self.mark_stale();
                 if self.diagnostic_path == DiagnosticPath::TunIngress {
-                    if let Some(worker) = &self.worker { worker.cancel(); }
+                    if let Some(worker) = &self.worker {
+                        worker.cancel();
+                    }
                 }
             }
             self.tun_state = status;
@@ -1406,11 +1444,22 @@ impl Panel {
                             .insert((cell.domain.clone(), cell.strategy_id), cell);
                     }
                     self.notice = match self.diagnostic_path {
-                        DiagnosticPath::StrategyProbe => "Проверка стратегии завершена. Доступность не доказывает обход DPI.",
-                        DiagnosticPath::TunIngress if self.results.values().all(|cell| cell.actual_modification.is_none()) =>
-                            "Нет подтверждённых результатов захвата. Смотрите причины в ячейках.",
-                        DiagnosticPath::TunIngress => "Проверка через TUN завершена. Доступность не доказывает обход DPI.",
-                    }.into();
+                        DiagnosticPath::StrategyProbe => {
+                            "Проверка стратегии завершена. Доступность не доказывает обход DPI."
+                        }
+                        DiagnosticPath::TunIngress
+                            if self
+                                .results
+                                .values()
+                                .all(|cell| cell.actual_modification.is_none()) =>
+                        {
+                            "Нет подтверждённых результатов захвата. Смотрите причины в ячейках."
+                        }
+                        DiagnosticPath::TunIngress => {
+                            "Проверка через TUN завершена. Доступность не доказывает обход DPI."
+                        }
+                    }
+                    .into();
                 }
                 Err(error) => self.notice = error,
             }
@@ -1881,7 +1930,11 @@ impl Panel {
                     let local = &doc.anti_dpi;
                     #[cfg(all(windows, target_arch = "x86_64"))]
                     if self.selected_tun() && matches!(self.tun_state, TunState::Unavailable(_)) {
-                        return vec![item('p', "Подготовить TUN"), item('t', "Настройки"), item('d', "Открыть диагностику")];
+                        return vec![
+                            item('p', "Подготовить TUN"),
+                            item('t', "Настройки"),
+                            item('d', "Открыть диагностику"),
+                        ];
                     }
                     if local.resolver.is_none() || !local.consent.direct_egress {
                         vec![
@@ -1989,7 +2042,10 @@ impl Panel {
                                 actions.insert(0, item('i', "Установить TUN"));
                             } else {
                                 actions.insert(0, item('r', "Восстановить установку TUN"));
-                                if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
+                                if matches!(
+                                    issue,
+                                    SetupIssue::WrongPolicy | SetupIssue::Administrator
+                                ) {
                                     actions.insert(0, item('i', "Открыть панель TUN"));
                                 }
                             }
@@ -2171,10 +2227,13 @@ impl Panel {
                 item('v', "Вернуться к каталогу сайтов"),
                 item('[', "Предыдущий протокол"),
                 item(']', "Следующий протокол"),
-                item('g', match self.diagnostic_path {
-                    DiagnosticPath::StrategyProbe => "Через TUN",
-                    DiagnosticPath::TunIngress => "Проверка стратегии",
-                }),
+                item(
+                    'g',
+                    match self.diagnostic_path {
+                        DiagnosticPath::StrategyProbe => "Через TUN",
+                        DiagnosticPath::TunIngress => "Проверка стратегии",
+                    },
+                ),
             ];
             if self.selected_recommendation().is_some() {
                 items.push(item('u', "Подготовить правило Anti-DPI для сайта"));
@@ -2199,10 +2258,13 @@ impl Panel {
                 item('h', "Указать / снять свой QUIC v1 (UDP 443)"),
                 item('H', "Указать / снять свой QUIC v2 (UDP 443)"),
                 item('S', "Указать / снять STUN для сервера (UDP 3478)"),
-                item('g', match self.diagnostic_path {
-                    DiagnosticPath::StrategyProbe => "Через TUN",
-                    DiagnosticPath::TunIngress => "Проверка стратегии",
-                }),
+                item(
+                    'g',
+                    match self.diagnostic_path {
+                        DiagnosticPath::StrategyProbe => "Через TUN",
+                        DiagnosticPath::TunIngress => "Проверка стратегии",
+                    },
+                ),
             ];
             if !self.report_hosts.is_empty() {
                 items.push(item('v', "Открыть последний отчёт"));
@@ -2275,14 +2337,25 @@ impl Panel {
                         self.notice = "Сначала подключите TUN в разделе подключения.".into();
                         return;
                     }
-                    let plan = match Plan::prepare_for(&self.path, overlay, &hosts, self.diagnostic_path) {
+                    let plan = match Plan::prepare_for(
+                        &self.path,
+                        overlay,
+                        &hosts,
+                        self.diagnostic_path,
+                    ) {
                         Ok(plan) => plan,
-                        Err(error) => { self.notice = error.to_string(); return; }
+                        Err(error) => {
+                            self.notice = error.to_string();
+                            return;
+                        }
                     };
                     let path = self.path.clone();
-                    self.start_tun(move || TunResult::DiagnosticPreview(
-                        tun_call(tun_service::diagnostic_binding(&path, &plan)).map(|binding| (plan, binding))
-                    ));
+                    self.start_tun(move || {
+                        TunResult::DiagnosticPreview(
+                            tun_call(tun_service::diagnostic_binding(&path, &plan))
+                                .map(|binding| (plan, binding)),
+                        )
+                    });
                     return;
                 }
                 match Plan::prepare_for(&self.path, overlay, &hosts, self.diagnostic_path) {
@@ -2468,8 +2541,11 @@ impl Panel {
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunDiagnostic(plan, binding) => {
-                                if self.diagnostic_path != DiagnosticPath::TunIngress || self.tun_state != TunState::Connected {
-                                    self.notice = "Состояние TUN изменилось. Повторите подтверждение.".into();
+                                if self.diagnostic_path != DiagnosticPath::TunIngress
+                                    || self.tun_state != TunState::Connected
+                                {
+                                    self.notice =
+                                        "Состояние TUN изменилось. Повторите подтверждение.".into();
                                     return Ok(false);
                                 }
                                 let worker = Worker::start_tun(self.path.clone(), plan, binding)?;
@@ -2479,13 +2555,16 @@ impl Panel {
                                 self.filter.clear();
                                 self.row = 0;
                                 self.offset = 0;
-                                self.report_context = ReportContext::read(&self.path, self.overlay_bytes.clone());
+                                self.report_context =
+                                    ReportContext::read(&self.path, self.overlay_bytes.clone());
                                 self.worker = Some(worker);
                                 self.notice = "Проверка через TUN · Esc отменяет задание.".into();
                             }
                             Review::Diagnostic(plan) => {
                                 if plan.path() != self.diagnostic_path {
-                                    self.notice = "Режим диагностики изменился. Повторите подтверждение.".into();
+                                    self.notice =
+                                        "Режим диагностики изменился. Повторите подтверждение."
+                                            .into();
                                     return Ok(false);
                                 }
                                 self.results.clear();
@@ -2521,7 +2600,9 @@ impl Panel {
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunSetupOpen => {
-                                self.start_tun(|| TunResult::Action(tun_service::setup::launch_open(), None));
+                                self.start_tun(|| {
+                                    TunResult::Action(tun_service::setup::launch_open(), None)
+                                });
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunConnect(candidate) => {
@@ -2775,11 +2856,18 @@ impl Panel {
             }
             KeyCode::Char('m') if self.page == ROUTING => self.edit_sites(),
             #[cfg(all(windows, target_arch = "x86_64"))]
-            KeyCode::Char('r') if self.page == CONNECTION && self.selected_tun()
-                && matches!(self.tun_state, TunState::Unavailable(issue) if issue != SetupIssue::MissingInstallation) => {
+            KeyCode::Char('r')
+                if self.page == CONNECTION
+                    && self.selected_tun()
+                    && matches!(self.tun_state, TunState::Unavailable(issue) if issue != SetupIssue::MissingInstallation) =>
+            {
                 match tun_service::setup::Plan::prepare_repair(&self.path) {
                     Ok(plan) => self.review = Some(Review::TunSetup(plan)),
-                    Err(_) => self.notice = "Сохраните точную исходную конфигурацию TUN и повторите восстановление.".into(),
+                    Err(_) => {
+                        self.notice =
+                            "Сохраните точную исходную конфигурацию TUN и повторите восстановление."
+                                .into()
+                    }
                 }
                 self.review_scroll = 0;
                 self.confirm_selected = false;
@@ -2787,11 +2875,19 @@ impl Panel {
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
                 match self.tun_state {
-                    TunState::Unavailable(SetupIssue::MissingInstallation) => match tun_service::setup::Plan::prepare(&self.path) {
-                        Ok(plan) => self.review = Some(Review::TunSetup(plan)),
-                        Err(_) => self.notice = "Сохраните корректную конфигурацию TUN и повторите установку.".into(),
-                    },
-                    TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => self.review = Some(Review::TunSetupOpen),
+                    TunState::Unavailable(SetupIssue::MissingInstallation) => {
+                        match tun_service::setup::Plan::prepare(&self.path) {
+                            Ok(plan) => self.review = Some(Review::TunSetup(plan)),
+                            Err(_) => {
+                                self.notice =
+                                    "Сохраните корректную конфигурацию TUN и повторите установку."
+                                        .into()
+                            }
+                        }
+                    }
+                    TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => {
+                        self.review = Some(Review::TunSetupOpen)
+                    }
                     _ => self.notice = "Повторно проверьте состояние установки TUN.".into(),
                 }
                 self.review_scroll = 0;
@@ -2850,13 +2946,19 @@ impl Panel {
                 {
                     self.review_scroll = 0;
                     match self.tun_state {
-                        TunState::Connected => self.start_tun(|| TunResult::ReleasePreview(tun_call(tun_service::release_preview()))),
+                        TunState::Connected => self.start_tun(|| {
+                            TunResult::ReleasePreview(tun_call(tun_service::release_preview()))
+                        }),
                         TunState::Disconnected => match Candidate::read(&self.path) {
                             Ok(candidate) => self.review = Some(Review::TunConnect(candidate)),
                             Err(error) => self.notice = error.to_string(),
                         },
                         TunState::Unavailable(issue) => self.notice = setup_text(issue).into(),
-                        TunState::Recovery => self.notice = "Требуется восстановление TUN. Используйте действие «Восстановить».".into(),
+                        TunState::Recovery => {
+                            self.notice =
+                                "Требуется восстановление TUN. Используйте действие «Восстановить»."
+                                    .into()
+                        }
                         _ => self.notice = "Состояние TUN ещё не подтверждено.".into(),
                     }
                     return Ok(false);
@@ -3217,15 +3319,24 @@ impl Panel {
                                 let mut message = setup_text(issue).to_owned();
                                 if issue == SetupIssue::MissingInstallation {
                                     let _ = writeln!(message, "\n\nTheia скачает и проверит Wintun. Windows запросит права администратора. Сеть не будет переключена до отдельного подключения.");
-                                } else if matches!(issue, SetupIssue::WrongPolicy | SetupIssue::Administrator) {
+                                } else if matches!(
+                                    issue,
+                                    SetupIssue::WrongPolicy | SetupIssue::Administrator
+                                ) {
                                     let _ = writeln!(message, "\n\nПанель откроется в отдельном окне с защищённым профилем.");
                                 }
                                 Some(message)
-                            } else { None }
-                        } else { None }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
                     #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    { None::<String> }
+                    {
+                        None::<String>
+                    }
                 };
                 if let Some(message) = setup_message {
                     // Render through the common panel and action layout.
@@ -3235,7 +3346,9 @@ impl Panel {
                     if let Some(doc) = document {
                         text = self.readiness_text(doc);
                     } else {
-                        text = "Настройки не прочитаны. Сначала создайте или исправьте конфигурацию.".into();
+                        text =
+                            "Настройки не прочитаны. Сначала создайте или исправьте конфигурацию."
+                                .into();
                     }
                     if self.selected_tun() {
                         let _ = writeln!(text, "\n\nTUN: системный TCP/UDP IPv4/IPv6. При аварии требуется восстановление; без подтверждения Guard не снимается.");
@@ -3245,11 +3358,23 @@ impl Panel {
                     #[cfg(windows)]
                     if let Some(session) = &self.session {
                         let status = session.control.status();
-                        let _ = writeln!(text, "Активная ревизия: {} · Приём: {}", status.revision, if status.admitting { "разрешён" } else { "закрыт" });
+                        let _ = writeln!(
+                            text,
+                            "Активная ревизия: {} · Приём: {}",
+                            status.revision,
+                            if status.admitting {
+                                "разрешён"
+                            } else {
+                                "закрыт"
+                            }
+                        );
                     } else if !self.selected_tun() {
                         let _ = writeln!(text, "При чужом владельце отключите его штатно.");
                     }
-                    let _ = writeln!(text, "\nПодключение и восстановление требуют отдельного подтверждения.");
+                    let _ = writeln!(
+                        text,
+                        "\nПодключение и восстановление требуют отдельного подтверждения."
+                    );
                 }
             }
             STATISTICS => {
@@ -3551,7 +3676,8 @@ impl Panel {
         };
         let header = format!(
             "{view} · {progress}\n{} · {} · сайтов: {}\n{totals}\n{hint}",
-            self.diagnostic_path.label(), groups[self.group],
+            self.diagnostic_path.label(),
+            groups[self.group],
             self.visible().len()
         );
         let header_h = if area.width < 90 { 7 } else { 5 };
@@ -4471,7 +4597,9 @@ mod tests {
 
     #[test]
     fn switching_diagnostic_path_keeps_report_hosts_separate_and_is_offline() {
-        let path = std::env::temp_dir().join(format!("theia-f20-path-{}", std::process::id())).join("anti-dpi.toml");
+        let path = std::env::temp_dir()
+            .join(format!("theia-f20-path-{}", std::process::id()))
+            .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
         panel.open_page(DIAGNOSTICS);
@@ -4573,17 +4701,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("theia-f20-tun-setup-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
-        let text = include_str!("../../../../examples/anti-dpi.toml").replace("system_proxy", "tun");
+        let text =
+            include_str!("../../../../examples/anti-dpi.toml").replace("system_proxy", "tun");
         std::fs::write(&path, &text).unwrap();
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.open_page(CONNECTION);
         panel.tun_state = TunState::Unavailable(SetupIssue::MissingInstallation);
-        assert!(panel.actions().iter().any(|a| a.key == 'i' && a.label == "Установить TUN"));
-        assert!(!panel.actions().iter().any(|a| matches!(a.key, 'p' | 'a' | 'e')));
+        assert!(panel
+            .actions()
+            .iter()
+            .any(|a| a.key == 'i' && a.label == "Установить TUN"));
+        assert!(!panel
+            .actions()
+            .iter()
+            .any(|a| matches!(a.key, 'p' | 'a' | 'e')));
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| panel.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        let rendered = buffer.content().chunks(120).map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let rendered = buffer
+            .content()
+            .chunks(120)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(rendered.contains("Установить TUN"));
         panel.tun_state = TunState::Unavailable(SetupIssue::WrongPolicy);
         panel.key(KeyCode::Char('i')).unwrap();

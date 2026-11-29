@@ -401,10 +401,18 @@ pub(crate) async fn exchange_report<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn owned_plan(path: &Path, hosts: &[String]) -> Result<Plan, ManagementError> {
-    owned_plan_for(path, hosts, super::diagnostic::DiagnosticPath::StrategyProbe)
+    owned_plan_for(
+        path,
+        hosts,
+        super::diagnostic::DiagnosticPath::StrategyProbe,
+    )
 }
 
-fn owned_plan_for(path: &Path, hosts: &[String], mode: super::diagnostic::DiagnosticPath) -> Result<Plan, ManagementError> {
+fn owned_plan_for(
+    path: &Path,
+    hosts: &[String],
+    mode: super::diagnostic::DiagnosticPath,
+) -> Result<Plan, ManagementError> {
     let path = super::authority::canonical_config_path(path)
         .map_err(|_| ManagementError::UnsafeEndpoint)?;
     let overlay = path.with_file_name("anti-dpi-domains.toml");
@@ -413,7 +421,8 @@ fn owned_plan_for(path: &Path, hosts: &[String], mode: super::diagnostic::Diagno
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err(ManagementError::UnsafeEndpoint),
     };
-    Plan::prepare_for(&path, overlay.as_deref(), hosts, mode).map_err(|_| ManagementError::CandidateRejected)
+    Plan::prepare_for(&path, overlay.as_deref(), hosts, mode)
+        .map_err(|_| ManagementError::CandidateRejected)
 }
 
 fn bound_confirmation(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
@@ -435,19 +444,33 @@ pub async fn diagnose_owned(
     anonymous: bool,
 ) -> Result<String, ManagementError> {
     #[cfg(target_arch = "x86_64")]
-    if super::Document::read(path).is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun) {
+    if super::Document::read(path)
+        .is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
+    {
         use crate::routing::windows_guard::service;
         let plan = owned_plan_for(path, hosts, super::diagnostic::DiagnosticPath::TunIngress)?;
-        let binding = service::diagnostic_binding(path, &plan).await.map_err(|_| ManagementError::CandidateRejected)?;
+        let binding = service::diagnostic_binding(path, &plan)
+            .await
+            .map_err(|_| ManagementError::CandidateRejected)?;
         let pin = service::diagnostic_confirmation(binding, plan.digest());
         return match confirmation {
-            None => Ok(format!("{}\nOwned TUN instance={} revision={}\nConfirm owned plan SHA256={}",
-                plan.native_preview(), hex(binding.instance), binding.revision, hex(pin))),
+            None => Ok(format!(
+                "{}\nOwned TUN instance={} revision={}\nConfirm owned plan SHA256={}",
+                plan.native_preview(),
+                hex(binding.instance),
+                binding.revision,
+                hex(pin)
+            )),
             Some(value) if value == pin => {
                 let cancel = AtomicBool::new(false);
-                let result = service::run_diagnostic(path, plan, binding, &cancel, |_| {}).await
+                let result = service::run_diagnostic(path, plan, binding, &cancel, |_| {})
+                    .await
                     .map_err(|_| ManagementError::CandidateRejected)?;
-                Ok(if anonymous { result.anonymous_summary() } else { result.render() })
+                Ok(if anonymous {
+                    result.anonymous_summary()
+                } else {
+                    result.render()
+                })
             }
             Some(_) => Err(ManagementError::CandidateRejected),
         };

@@ -2,21 +2,47 @@
 //! mutable downloaded script or a shell command derived from configuration.
 //! The fixed elevated entry copies a pinned snapshot and installs only the
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
-use super::{digest, hex, installation::{self, ServiceHandle}};
+use super::{
+    digest, hex,
+    installation::{self, ServiceHandle},
+};
 use crate::{anti_dpi::Document, config::IngressMode, routing::geodata, windows_mode};
-use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr, fs::{File, OpenOptions}, io::{self, Read, Write},
-    os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}, process::CommandExt},
-    path::{Path, PathBuf}, process::{Command, Stdio}, ptr,
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0},
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
-    System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-        Services::SERVICE_STOPPED, Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW}},
-    UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, FOLDERID_System},
+    Foundation::{
+        CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0,
+    },
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    },
+    System::{
+        Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        Services::SERVICE_STOPPED,
+        Threading::{
+            GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
+        },
+    },
+    UI::Shell::{
+        FOLDERID_System, ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW,
+    },
 };
 
 const SCRIPT: &str = include_str!("../../../../../../drivers/windows/wintun/install-owner.ps1");
@@ -27,31 +53,47 @@ const EXIT_CONFLICT: u32 = 11;
 const EXIT_INSTALL: u32 = 12;
 const EXIT_OPEN: u32 = 13;
 
-fn denied() -> io::Error { io::ErrorKind::PermissionDenied.into() }
-fn hash(bytes: &[u8]) -> [u8; 32] { Sha256::digest(bytes).into() }
+fn denied() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+fn hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 
 fn read_pinned(path: &Path, max: u64) -> io::Result<(File, Vec<u8>)> {
-    if !crate::bounded_input::explicit_file_path(path) { return Err(denied()); }
+    if !crate::bounded_input::explicit_file_path(path) {
+        return Err(denied());
+    }
     for p in path.ancestors() {
-        if p.as_os_str().is_empty() { break; }
+        if p.as_os_str().is_empty() {
+            break;
+        }
         if std::fs::symlink_metadata(p)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(denied());
         }
     }
-    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let meta = file.metadata()?;
     if !crate::bounded_input::regular_file(&meta) || meta.len() == 0 || meta.len() > max {
         return Err(denied());
     }
     let mut bytes = Vec::new();
     (&file).take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != meta.len() { return Err(denied()); }
+    if bytes.len() as u64 != meta.len() {
+        return Err(denied());
+    }
     Ok((file, bytes))
 }
 fn parse_policy(bytes: &[u8]) -> io::Result<Document> {
-    let doc = Document::parse(std::str::from_utf8(bytes).map_err(|_| denied())?)
-        .map_err(|_| denied())?;
-    if doc.anti_dpi.ingress_mode != IngressMode::Tun { return Err(denied()); }
+    let doc =
+        Document::parse(std::str::from_utf8(bytes).map_err(|_| denied())?).map_err(|_| denied())?;
+    if doc.anti_dpi.ingress_mode != IngressMode::Tun {
+        return Err(denied());
+    }
     Ok(doc)
 }
 
@@ -70,7 +112,9 @@ impl Plan {
     pub(crate) fn prepare_repair(path: &Path) -> io::Result<Self> {
         Self::prepare_operation(path, true)
     }
-    pub(crate) fn is_repair(&self) -> bool { self.repair }
+    pub(crate) fn is_repair(&self) -> bool {
+        self.repair
+    }
 
     fn prepare_operation(path: &Path, repair: bool) -> io::Result<Self> {
         let path = crate::anti_dpi::authority::canonical_config_path(path).map_err(|_| denied())?;
@@ -78,20 +122,39 @@ impl Plan {
         parse_policy(&bytes)?.prepare().map_err(|_| denied())?;
         let image = std::env::current_exe()?;
         let (_, exe) = read_pinned(&image, MAX_IMAGE)?;
-        Ok(Self { path, policy: hash(&bytes), image, image_hash: hash(&exe), repair })
+        Ok(Self {
+            path,
+            policy: hash(&bytes),
+            image,
+            image_hash: hash(&exe),
+            repair,
+        })
     }
 
     pub(crate) fn launch(self) -> Result<String, String> {
         self.launch_with(elevate)
     }
 
-    fn launch_with(self, run: impl FnOnce(&Path, &str) -> Result<u32, String>) -> Result<String, String> {
+    fn launch_with(
+        self,
+        run: impl FnOnce(&Path, &str) -> Result<u32, String>,
+    ) -> Result<String, String> {
         let (_policy, bytes) = read_pinned(&self.path, MAX_CONFIG).map_err(|_| changed())?;
         let (_image, exe) = read_pinned(&self.image, MAX_IMAGE).map_err(|_| changed())?;
-        if hash(&bytes) != self.policy || hash(&exe) != self.image_hash { return Err(changed()); }
+        if hash(&bytes) != self.policy || hash(&exe) != self.image_hash {
+            return Err(changed());
+        }
         let token = encode_path(&self.path).map_err(|_| changed())?;
-        let verb = if self.repair { "tun-setup-repair" } else { "tun-setup" };
-        let args = format!("anti-dpi {verb} {token} {} {}", hex(self.policy), hex(self.image_hash));
+        let verb = if self.repair {
+            "tun-setup-repair"
+        } else {
+            "tun-setup"
+        };
+        let args = format!(
+            "anti-dpi {verb} {token} {} {}",
+            hex(self.policy),
+            hex(self.image_hash)
+        );
         match run(&self.image, &args)? {
             0 => Ok("TUN установлен. Служба остановлена; подключение и применение настроек выполняются отдельно.".into()),
             EXIT_CHANGED => Err(changed()),
@@ -128,31 +191,49 @@ impl std::fmt::Display for InstallFailure {
 }
 impl std::error::Error for InstallFailure {}
 
-fn changed() -> String { "Файл конфигурации или программа изменились. Повторите подтверждение установки.".into() }
+fn changed() -> String {
+    "Файл конфигурации или программа изменились. Повторите подтверждение установки.".into()
+}
 
 fn encode_path(path: &Path) -> io::Result<String> {
     let s = path.to_str().ok_or_else(denied)?;
-    if !crate::bounded_input::explicit_file_path(path) || s.len() > 8192 || s.chars().any(char::is_control) { return Err(denied()); }
+    if !crate::bounded_input::explicit_file_path(path)
+        || s.len() > 8192
+        || s.chars().any(char::is_control)
+    {
+        return Err(denied());
+    }
     Ok(URL_SAFE_NO_PAD.encode(s.as_bytes()))
 }
 fn decode_path(token: &str) -> io::Result<PathBuf> {
-    if token.len() > 11000 { return Err(denied()); }
+    if token.len() > 11000 {
+        return Err(denied());
+    }
     let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| denied())?;
     let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| denied())?);
-    if encode_path(&path)? != token { return Err(denied()); }
+    if encode_path(&path)? != token {
+        return Err(denied());
+    }
     Ok(path)
 }
-fn wide(s: &OsStr) -> Vec<u16> { s.encode_wide().chain([0]).collect() }
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain([0]).collect()
+}
 struct Process(HANDLE);
 impl Drop for Process {
-    fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
 }
 struct Com;
 impl Drop for Com {
-    fn drop(&mut self) { unsafe { CoUninitialize() }; }
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 fn elevate(image: &Path, args: &str) -> Result<u32, String> {
-    let system = windows_mode::known_folder(&FOLDERID_System).map_err(|_| "Не удалось определить системный каталог.".to_owned())?;
+    let system = windows_mode::known_folder(&FOLDERID_System)
+        .map_err(|_| "Не удалось определить системный каталог.".to_owned())?;
     let verb = wide(OsStr::new("runas"));
     let file = wide(image.as_os_str());
     let parameters = wide(OsStr::new(args));
@@ -164,31 +245,46 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: verb.as_ptr(), lpFile: file.as_ptr(),
-        lpParameters: parameters.as_ptr(), lpDirectory: directory.as_ptr(),
-        nShow: 1, ..Default::default()
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory.as_ptr(),
+        nShow: 1,
+        ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err(if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            "Запрос UAC отменён. Операция не запускалась.".into()
-        } else { "Не удалось получить права администратора.".into() });
+        return Err(
+            if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                "Запрос UAC отменён. Операция не запускалась.".into()
+            } else {
+                "Не удалось получить права администратора.".into()
+            },
+        );
     }
     let handle = info.hProcess;
-    if handle.is_null() { return Err("Запуск установки не подтверждён.".into()); }
+    if handle.is_null() {
+        return Err("Запуск установки не подтверждён.".into());
+    }
     let process = Process(handle);
     // The TUI already runs this on its management worker. Keep the operation
     // pending until the elevated helper exits, rather than permitting a
     // second operation while the first still owns the setup lease.
     if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
-        return Err("Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into());
+        return Err(
+            "Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into(),
+        );
     }
     let mut exit = 0;
-    if unsafe { GetExitCodeProcess(process.0, &mut exit) } == 0 { return Err("Результат установки неизвестен.".into()); }
+    if unsafe { GetExitCodeProcess(process.0, &mut exit) } == 0 {
+        return Err("Результат установки неизвестен.".into());
+    }
     Ok(exit)
 }
 
 fn setup_allowed(repair: bool) -> io::Result<()> {
-    if windows_mode::recovery_pending()? { return Err(denied()); }
+    if windows_mode::recovery_pending()? {
+        return Err(denied());
+    }
     let root = installation::root()?;
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !repair => {}
@@ -197,7 +293,9 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
             let mut marker = installation::protected(&root.join("setup-pending"), false)?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
-            if bytes != b"theia-f20-setup-v1" { return Err(denied()); }
+            if bytes != b"theia-f20-setup-v1" {
+                return Err(denied());
+            }
             // The installer independently compares every component and
             // verifies any existing service before touching its metadata.
             return Ok(());
@@ -214,7 +312,8 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
 // data are passed via environment or stdin, not interpolated into script.
 fn encoded_script() -> String {
     let source = STANDARD.encode(SCRIPT.as_bytes());
-    let wrapper = format!(r#"
+    let wrapper = format!(
+        r#"
 $ErrorActionPreference = 'Stop'
 try {{
     $env:PSModulePath = $PSHOME + '\Modules'
@@ -244,15 +343,24 @@ try {{
     if ($code -is [int] -and $code -ge 20 -and $code -le 30) {{ exit $code }}
     exit 20
 }}
-"#);
+"#
+    );
     // Compress only the embedded source wrapper, never user input. This
     // keeps the Windows command line well below its UTF-16 limit.
     use flate2::{write::GzEncoder, Compression};
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(wrapper.as_bytes()).expect("in-memory script compression");
+    gzip.write_all(wrapper.as_bytes())
+        .expect("in-memory script compression");
     let packed = STANDARD.encode(gzip.finish().expect("in-memory script compression"));
-    let loader = format!(r#"$m=[IO.MemoryStream]::new([Convert]::FromBase64String('{packed}'));$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);$r=[IO.StreamReader]::new($g);$s=$r.ReadToEnd();$r.Dispose();& ([ScriptBlock]::Create($s))"#);
-    STANDARD.encode(loader.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>())
+    let loader = format!(
+        r#"$m=[IO.MemoryStream]::new([Convert]::FromBase64String('{packed}'));$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);$r=[IO.StreamReader]::new($g);$s=$r.ReadToEnd();$r.Dispose();& ([ScriptBlock]::Create($s))"#
+    );
+    STANDARD.encode(
+        loader
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
@@ -263,30 +371,52 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
             .map_err(|_| denied())?;
         data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
         Some(pair)
-    } else { None };
+    } else {
+        None
+    };
     let config = doc.to_toml().map_err(|_| denied())?;
     let system = windows_mode::known_folder(&FOLDERID_System)?;
     let windows = system.parent().ok_or_else(denied)?;
-    let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let powershell = system
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
     let encoded = encoded_script();
-    if encoded.len() > 28000 { return Err(denied()); }
+    if encoded.len() > 28000 {
+        return Err(denied());
+    }
     let modules = powershell.parent().ok_or_else(denied)?.join("Modules");
     let mut command = Command::new(powershell);
-    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .current_dir(&system).env_clear()
-        .env("SystemRoot", windows).env("windir", windows).env("PATH", &system)
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .current_dir(&system)
+        .env_clear()
+        .env("SystemRoot", windows)
+        .env("windir", windows)
+        .env("PATH", &system)
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("ProgramFiles", root.parent().ok_or_else(denied)?)
         .env("THEIA_SETUP_ROOT", &root)
         .env("THEIA_SETUP_REPAIR", if repair { "1" } else { "0" })
         .env("PSModulePath", modules)
-        .env("TEMP", windows.join("Temp")).env("TMP", windows.join("Temp"))
-        .env("THEIA_SETUP_EXE", image).env("THEIA_SETUP_EXE_SHA", hex(image_hash))
+        .env("TEMP", windows.join("Temp"))
+        .env("TMP", windows.join("Temp"))
+        .env("THEIA_SETUP_EXE", image)
+        .env("THEIA_SETUP_EXE_SHA", hex(image_hash))
         .env("THEIA_SETUP_CONFIG_SHA", hex(hash(config.as_bytes())))
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(pair) = &pair {
-        command.env("THEIA_SETUP_SITE_SHA", hex(pair.manifest().geosite_sha256))
+        command
+            .env("THEIA_SETUP_SITE_SHA", hex(pair.manifest().geosite_sha256))
             .env("THEIA_SETUP_IP_SHA", hex(pair.manifest().geoip_sha256));
     }
     let mut child = command.spawn()?;
@@ -301,13 +431,17 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     })();
     let status = child.wait()?;
     if !status.success() {
-        let code = status.code().and_then(|code| u32::try_from(code).ok()).filter(|code| (20..=30).contains(code));
+        let code = status
+            .code()
+            .and_then(|code| u32::try_from(code).ok())
+            .filter(|code| (20..=30).contains(code));
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
     verify_installed(Some(image_hash)).map_err(|_| io::Error::other(InstallFailure(29)))?;
-    if windows_mode::recovery_pending()? ||
-        ServiceHandle::open_for_status()?.status()?.dwCurrentState != SERVICE_STOPPED {
+    if windows_mode::recovery_pending()?
+        || ServiceHandle::open_for_status()?.status()?.dwCurrentState != SERVICE_STOPPED
+    {
         return Err(denied());
     }
     // Remove only the pinned setup marker, never the machine recovery
@@ -317,7 +451,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let mut file = installation::protected(&marker, false)?;
         let mut bytes = Vec::new();
         (&mut file).take(65).read_to_end(&mut bytes)?;
-        if bytes != b"theia-f20-setup-v1" { return Err(denied()); }
+        if bytes != b"theia-f20-setup-v1" {
+            return Err(denied());
+        }
     }
     std::fs::remove_file(marker)?;
     installation::layout_at(&root).map_err(|_| denied())?;
@@ -336,16 +472,27 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     let mut file = installation::protected(&image, false)?;
     let mut bytes = Vec::new();
     (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE || image_hash.is_some_and(|expected| hash(&bytes) != expected) { return Err(denied()); }
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_IMAGE
+        || image_hash.is_some_and(|expected| hash(&bytes) != expected)
+    {
+        return Err(denied());
+    }
     let mut dll = installation::protected(&root.join("wintun.dll"), false)?;
     let mut manifest = installation::protected(&root.join("install.toml"), false)?;
     let mut text = String::new();
     (&mut manifest).take(4097).read_to_string(&mut text)?;
-    if text.len() > 4096 { return Err(denied()); }
+    if text.len() > 4096 {
+        return Err(denied());
+    }
     let manifest = installation::parse_manifest(&text)?;
     let mut dll_bytes = Vec::new();
-    (&mut dll).take(16 * 1024 * 1024 + 1).read_to_end(&mut dll_bytes)?;
-    if !(4096..=16 * 1024 * 1024).contains(&dll_bytes.len()) || hash(&dll_bytes) != manifest.0 { return Err(denied()); }
+    (&mut dll)
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut dll_bytes)?;
+    if !(4096..=16 * 1024 * 1024).contains(&dll_bytes.len()) || hash(&dll_bytes) != manifest.0 {
+        return Err(denied());
+    }
     let _ledger = installation::protected(&root.join("ledger"), true)?;
     let policy = root.join("anti-dpi.toml");
     let _policy = installation::protected(&policy, false)?;
@@ -353,9 +500,20 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     if let Some(data) = &doc.anti_dpi.geodata {
         let expected = root.join("geodata");
         let _dir = installation::protected(&expected, true)?;
-        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? { return Err(denied()); }
-        let _site = installation::protected(&expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))), false)?;
-        let _ip = installation::protected(&expected.join(format!("{}-geoip-lite.dat", hex(data.manifest.geoip_sha256))), false)?;
+        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+            return Err(denied());
+        }
+        let _site = installation::protected(
+            &expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))),
+            false,
+        )?;
+        let _ip = installation::protected(
+            &expected.join(format!(
+                "{}-geoip-lite.dat",
+                hex(data.manifest.geoip_sha256)
+            )),
+            false,
+        )?;
     }
     crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())?;
     ServiceHandle::open_for_status()?;
@@ -363,9 +521,12 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
 }
 fn open_panel() -> io::Result<()> {
     let (image, policy) = verify_installed(None)?;
-    Command::new(image).args(["anti-dpi", "tui", "--config"])
-        .arg(policy).current_dir(windows_mode::known_folder(&FOLDERID_System)?)
-        .creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    Command::new(image)
+        .args(["anti-dpi", "tui", "--config"])
+        .arg(policy)
+        .current_dir(windows_mode::known_folder(&FOLDERID_System)?)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()?;
     Ok(())
 }
 pub(crate) fn first_publication(path: &Path) -> bool {
@@ -387,27 +548,61 @@ pub(crate) fn launch_open() -> Result<String, String> {
 // Only exact private helper forms are accepted by main, before CLI/runtime
 // startup. No installer path, URL, shell code or destination is accepted.
 pub fn dispatch(args: &[String]) -> u32 {
-    let image = match std::env::current_exe() { Ok(p) => p, Err(_) => return EXIT_CHANGED };
-    let (_pin, bytes) = match read_pinned(&image, MAX_IMAGE) { Ok(v) => v, Err(_) => return EXIT_CHANGED };
+    let image = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return EXIT_CHANGED,
+    };
+    let (_pin, bytes) = match read_pinned(&image, MAX_IMAGE) {
+        Ok(v) => v,
+        Err(_) => return EXIT_CHANGED,
+    };
     let actual = hash(&bytes);
     match args {
-        [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) =>
-            if open_panel().is_ok() { 0 } else { EXIT_OPEN },
-        [verb, path, expected, exe] if (verb == "tun-setup" || verb == "tun-setup-repair") && digest(exe) == Some(actual) => {
+        [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) => {
+            if open_panel().is_ok() {
+                0
+            } else {
+                EXIT_OPEN
+            }
+        }
+        [verb, path, expected, exe]
+            if (verb == "tun-setup" || verb == "tun-setup-repair")
+                && digest(exe) == Some(actual) =>
+        {
             let repair = verb == "tun-setup-repair";
-            let Ok(path) = decode_path(path) else { return EXIT_CHANGED; };
-            let Ok((_policy_pin, policy)) = read_pinned(&path, MAX_CONFIG) else { return EXIT_CHANGED; };
-            if digest(expected) != Some(hash(&policy)) { return EXIT_CHANGED; }
-            let Ok(doc) = parse_policy(&policy) else { return EXIT_CHANGED; };
+            let Ok(path) = decode_path(path) else {
+                return EXIT_CHANGED;
+            };
+            let Ok((_policy_pin, policy)) = read_pinned(&path, MAX_CONFIG) else {
+                return EXIT_CHANGED;
+            };
+            if digest(expected) != Some(hash(&policy)) {
+                return EXIT_CHANGED;
+            }
+            let Ok(doc) = parse_policy(&policy) else {
+                return EXIT_CHANGED;
+            };
             // Exclusive lease prevents cooperating Proxy/TUN activation
             // until setup is fully published. Do not clear existing intent.
-            let Ok(_lease) = windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
-            if setup_allowed(repair).is_err() { return EXIT_CONFLICT; }
-            if let Err(error) = install(&image, actual, doc, repair) {
-                return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_INSTALL, |failure| failure.0);
+            let Ok(_lease) = windows_mode::ModeLease::machine() else {
+                return EXIT_CONFLICT;
+            };
+            if setup_allowed(repair).is_err() {
+                return EXIT_CONFLICT;
             }
-            if !matches!(windows_mode::recovery_pending(), Ok(false)) { return EXIT_CONFLICT; }
-            if !matches!(ServiceHandle::open_for_status().and_then(|s| s.status()), Ok(s) if s.dwCurrentState == SERVICE_STOPPED) { return EXIT_INSTALL; }
+            if let Err(error) = install(&image, actual, doc, repair) {
+                return error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<InstallFailure>())
+                    .map_or(EXIT_INSTALL, |failure| failure.0);
+            }
+            if !matches!(windows_mode::recovery_pending(), Ok(false)) {
+                return EXIT_CONFLICT;
+            }
+            if !matches!(ServiceHandle::open_for_status().and_then(|s| s.status()), Ok(s) if s.dwCurrentState == SERVICE_STOPPED)
+            {
+                return EXIT_INSTALL;
+            }
             // No implicit second elevated TUI. Keep setup separate from
             // publication, connection and the legacy explicit open action.
             0
@@ -423,7 +618,9 @@ mod tests {
     fn path_tokens_round_trip_without_shell_metacharacters() {
         let p = PathBuf::from(r"C:\Users\Имя & test\anti-dpi.toml");
         let token = encode_path(&p).unwrap();
-        assert!(token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert!(token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
         assert_eq!(decode_path(&token).unwrap(), p);
         assert!(decode_path("..").is_err());
         assert!(encode_path(Path::new("relative.toml")).is_err());
@@ -434,14 +631,22 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         struct Scratch(PathBuf);
         impl Drop for Scratch {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let root = Scratch(root);
         let path = root.0.join("anti-dpi.toml");
         let image = root.0.join("theia.exe");
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"reviewed image").unwrap();
-        let plan = Plan { path: path.clone(), policy: hash(b"reviewed"), image: image.clone(), image_hash: hash(b"reviewed image"), repair: false };
+        let plan = Plan {
+            path: path.clone(),
+            policy: hash(b"reviewed"),
+            image: image.clone(),
+            image_hash: hash(b"reviewed image"),
+            repair: false,
+        };
         let cancelled = plan.clone().launch_with(|_, args| {
             assert!(args.starts_with("anti-dpi tun-setup "));
             Err("UAC cancelled".into())
@@ -455,10 +660,15 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("ACL"));
         std::fs::write(&path, b"changed").unwrap();
-        assert!(plan.clone().launch_with(|_, _| panic!("changed policy elevated")).is_err());
+        assert!(plan
+            .clone()
+            .launch_with(|_, _| panic!("changed policy elevated"))
+            .is_err());
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"changed image").unwrap();
-        assert!(plan.launch_with(|_, _| panic!("changed image elevated")).is_err());
+        assert!(plan
+            .launch_with(|_, _| panic!("changed image elevated"))
+            .is_err());
     }
 
     #[test]
@@ -476,7 +686,10 @@ mod tests {
         // Execute only extracted pure verification logic and an explicitly
         // declined install. No Program Files, SCM, registry or network access.
         let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
-        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let powershell = system
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         let probe = r#"
 $ErrorActionPreference = 'Stop'
 $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
@@ -511,19 +724,30 @@ try {
 }
 "#;
         let mut child = Command::new(powershell)
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                probe,
+            ])
             .current_dir(&system)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         {
             let mut input = child.stdin.take().unwrap();
             writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes())).unwrap();
         }
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

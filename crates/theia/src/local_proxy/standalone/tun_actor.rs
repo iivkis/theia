@@ -321,7 +321,14 @@ impl DnsJob {
         if let Some(query) = query {
             self.task = Some(tokio::spawn(carrier_socket::scope(
                 Some(registrar.clone()),
-                prepare_virtual_dns(runtime.clone(), key, id.incarnation(), self.resolver, query, self.diagnostic.clone()),
+                prepare_virtual_dns(
+                    runtime.clone(),
+                    key,
+                    id.incarnation(),
+                    self.resolver,
+                    query,
+                    self.diagnostic.clone(),
+                ),
             )));
         }
         Ok(())
@@ -434,7 +441,9 @@ struct Actor<'a, R> {
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
         self.diagnostic_registry.retire();
-        if let Some(worker) = &self.diagnostic_worker { worker.abort(); }
+        if let Some(worker) = &self.diagnostic_worker {
+            worker.abort();
+        }
         self.runtime.revoke();
         if !self.retired {
             let _ = self.registrar.retire();
@@ -453,7 +462,9 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         let diagnostic;
         let kind = if key.destination.port() == 53 {
-            diagnostic = self.diagnostic_registry.claim(key, id.incarnation(), None)?;
+            diagnostic = self
+                .diagnostic_registry
+                .claim(key, id.incarnation(), None)?;
             let resolver = self.capture.resolver(key).ok_or_else(denied)?;
             self.stack.admit(id).map_err(stack_error)?;
             Kind::Dns(DnsJob {
@@ -471,8 +482,13 @@ impl<R: PacketRing> Actor<'_, R> {
                 return Err(denied());
             }
             let mut target = NativeTarget::resolve(self.store, key, id.incarnation())?;
-            let name = match &target.address { Address::Dns(name) => Some(name.as_str()), _ => None };
-            diagnostic = self.diagnostic_registry.claim(key, id.incarnation(), name)?;
+            let name = match &target.address {
+                Address::Dns(name) => Some(name.as_str()),
+                _ => None,
+            };
+            diagnostic = self
+                .diagnostic_registry
+                .claim(key, id.incarnation(), name)?;
             target.diagnostic = diagnostic.clone();
             match key.transport {
                 Transport::Tcp => {
@@ -535,16 +551,24 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     fn diagnostics(&mut self) {
-        if self.diagnostic_worker.as_ref().is_some_and(JoinHandle::is_finished) {
+        if self
+            .diagnostic_worker
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
             // A finished task has already dropped its application sockets.
             let _ = self.diagnostic_worker.take();
         }
         if let Ok(job) = self.diagnostic_rx.try_recv() {
             if self.diagnostic_worker.is_some() {
-                let _ = job.updates.send(DiagnosticUpdate::Done(Err("A TUN diagnostic job is already running".into())));
+                let _ = job.updates.send(DiagnosticUpdate::Done(Err(
+                    "A TUN diagnostic job is already running".into(),
+                )));
             } else {
                 self.diagnostic_worker = Some(tokio::spawn(tun_diagnostic::run_job(
-                    self.runtime.clone(), self.diagnostic_registry.clone(), job,
+                    self.runtime.clone(),
+                    self.diagnostic_registry.clone(),
+                    job,
                 )));
             }
         }
@@ -689,7 +713,8 @@ impl<R: PacketRing> Actor<'_, R> {
             let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
             if let Some(lease) = &job.diagnostic {
                 let actual = native_reply_meta(job.key, &packet)?;
-                if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err() {
+                if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err()
+                {
                     self.retire(flow).await?;
                     continue;
                 }
@@ -726,8 +751,13 @@ impl<R: PacketRing> Actor<'_, R> {
         self.diagnostic_registry.retire();
         let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
             worker.abort();
-            timeout(Duration::from_secs(2), worker).await.map(|_| ()).map_err(|_| ClientError::Timeout)
-        } else { Ok(()) };
+            timeout(Duration::from_secs(2), worker)
+                .await
+                .map(|_| ())
+                .map_err(|_| ClientError::Timeout)
+        } else {
+            Ok(())
+        };
         self.runtime.revoke();
         let revoked = self.registrar.retire().map_err(|_| denied());
         self.retired = revoked.is_ok();

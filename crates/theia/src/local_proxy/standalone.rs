@@ -194,7 +194,8 @@ impl Runtime {
         allow_modify: bool,
         family_v4: Option<bool>,
     ) -> Result<Target, ClientError> {
-        self.target_for(active, address, port, allow_modify, family_v4, false).await
+        self.target_for(active, address, port, allow_modify, family_v4, false)
+            .await
     }
 
     async fn target_for(
@@ -224,16 +225,15 @@ impl Runtime {
                     Decision::Modify if !allow_modify => return Err(denied()),
                     _ => {}
                 }
-                let result =
-                    self.resolve_pins(active, &name, diagnostic)
-                        .await
-                        .map_err(|error| match error {
-                            dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
-                            dns::DnsError::Tls => ClientError::Tls,
-                            dns::DnsError::Timeout => ClientError::Timeout,
-                            dns::DnsError::Limit => ClientError::Open(ErrorCode::ResourceLimit),
-                            _ => ClientError::Open(ErrorCode::DialFailed),
-                        })?;
+                let result = self.resolve_pins(active, &name, diagnostic).await.map_err(
+                    |error| match error {
+                        dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
+                        dns::DnsError::Tls => ClientError::Tls,
+                        dns::DnsError::Timeout => ClientError::Timeout,
+                        dns::DnsError::Limit => ClientError::Open(ErrorCode::ResourceLimit),
+                        _ => ClientError::Open(ErrorCode::DialFailed),
+                    },
+                )?;
                 if !(result.decision() == Decision::Pass
                     || (allow_modify && result.decision() == Decision::Modify))
                     || !result.current()
@@ -290,9 +290,13 @@ struct Target {
 impl Target {
     fn diagnostic_live(&self) -> bool {
         #[cfg(target_arch = "x86_64")]
-        { self.diagnostic.as_ref().is_none_or(|lease| lease.live()) }
+        {
+            self.diagnostic.as_ref().is_none_or(|lease| lease.live())
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        { true }
+        {
+            true
+        }
     }
     fn live(&self, runtime: &Runtime) -> bool {
         runtime.live()
@@ -922,7 +926,11 @@ async fn prepare_virtual_dns(
     let Some((name, family)) = wire::resolution_question(query) else {
         return Ok(result); // FORMERR/NOTIMP produced without any network operation.
     };
-    if result.diagnostic.as_ref().is_some_and(|lease| !lease.dns_name(&name)) {
+    if result
+        .diagnostic
+        .as_ref()
+        .is_some_and(|lease| !lease.dns_name(&name))
+    {
         return Err(denied());
     }
     if result.active.policy().classify_domain(&name) == Decision::Drop {

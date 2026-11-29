@@ -189,7 +189,10 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-pub(super) fn verified_client(service: &ServiceHandle, name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+pub(super) fn verified_client(
+    service: &ServiceHandle,
+    name: &str,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     let before = service.status()?;
     if before.dwCurrentState != SERVICE_RUNNING || before.dwProcessId == 0 {
         return Err(denied());

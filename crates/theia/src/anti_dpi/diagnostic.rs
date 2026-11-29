@@ -41,7 +41,10 @@ pub(crate) struct RunContext<'a> {
 
 /// Requested evidence path, independently of saved production ingress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum DiagnosticPath {
     #[default]
     StrategyProbe,
@@ -63,7 +66,10 @@ impl DiagnosticPath {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Protocol {
     TcpHttps,
     QuicV1,
@@ -72,7 +78,10 @@ pub enum Protocol {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum CellStatus {
     Available,
     Redirect,
@@ -88,7 +97,10 @@ pub enum CellStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Stage {
     NotRun,
     Passed,
@@ -96,8 +108,14 @@ pub enum Stage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(all(windows, target_arch = "x86_64"), serde(tag = "kind", content = "detail"))]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    serde(tag = "kind", content = "detail")
+)]
 pub enum Reason {
     None,
     MissingEndpointMetadata,
@@ -171,7 +189,11 @@ impl Column {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn port(self) -> u16 {
-        if self.protocol() == Protocol::Stun { 3478 } else { 443 }
+        if self.protocol() == Protocol::Stun {
+            3478
+        } else {
+            443
+        }
     }
 
     fn supported(self, endpoint: &EndpointMetadata) -> bool {
@@ -315,7 +337,12 @@ impl Plan {
         overlay_path: Option<&Path>,
         hosts: &[String],
     ) -> Result<Self, ConfigError> {
-        Self::prepare_for(config_path, overlay_path, hosts, DiagnosticPath::StrategyProbe)
+        Self::prepare_for(
+            config_path,
+            overlay_path,
+            hosts,
+            DiagnosticPath::StrategyProbe,
+        )
     }
 
     pub fn prepare_for(
@@ -421,28 +448,44 @@ impl Plan {
         })
     }
 
-    pub fn path(&self) -> DiagnosticPath { self.path }
+    pub fn path(&self) -> DiagnosticPath {
+        self.path
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    pub(crate) fn hosts(&self) -> &[String] { &self.hosts }
+    pub(crate) fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
-    pub(crate) fn policy_digest(&self) -> [u8; 32] { self.policy.digest() }
+    pub(crate) fn policy_digest(&self) -> [u8; 32] {
+        self.policy.digest()
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn native_preview(&self) -> String {
         let mut out = String::from("Через TUN · фактический L3 ingress (IPv4)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
         let mut count = 0;
         for column in columns() {
-            let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi { 0 } else { self.target_count(column) };
+            let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi {
+                0
+            } else {
+                self.target_count(column)
+            };
             count += n;
             let _ = writeln!(out, "{}: не более {n} целей", column.id());
         }
         let _ = writeln!(out, "\nНе более {count} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2 * dns::MAX_DNS_REQUESTS);
         if let Some(resolver) = &self.document.anti_dpi.resolver {
-            let _ = writeln!(out, "DNS: https://{}/dns-query · bootstrap {:?}", resolver.hostname, resolver.bootstrap);
+            let _ = writeln!(
+                out,
+                "DNS: https://{}/dns-query · bootstrap {:?}",
+                resolver.hostname, resolver.bootstrap
+            );
         }
-        for host in &self.hosts { let _ = writeln!(out, "{}", self.target_text(host)); }
+        for host in &self.hosts {
+            let _ = writeln!(out, "{}", self.target_text(host));
+        }
         let _ = writeln!(out, "SHA256 плана: {}", hex(self.digest));
         out
     }
@@ -465,7 +508,9 @@ impl Plan {
 
     /// Maximum number of runnable target probes, excluding DNS preparation.
     pub(crate) fn runnable_cells(&self) -> usize {
-        if self.path == DiagnosticPath::TunIngress { return 0; }
+        if self.path == DiagnosticPath::TunIngress {
+            return 0;
+        }
         self.endpoints
             .values()
             .map(|endpoint| {
@@ -522,10 +567,14 @@ impl Plan {
     }
 
     fn files_current(&self) -> bool {
-        self.saved.current() && self.overlay.as_ref().is_none_or(Saved::current)
-            && (self.path != DiagnosticPath::TunIngress || self.overlay.is_some()
-                || std::fs::symlink_metadata(self.saved.path.with_file_name("anti-dpi-domains.toml"))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+        self.saved.current()
+            && self.overlay.as_ref().is_none_or(Saved::current)
+            && (self.path != DiagnosticPath::TunIngress
+                || self.overlay.is_some()
+                || std::fs::symlink_metadata(
+                    self.saved.path.with_file_name("anti-dpi-domains.toml"),
+                )
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
     }
 
     pub fn preview(&self) -> String {
@@ -749,17 +798,21 @@ impl Plan {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn tun_cells(&self) -> Vec<(Column, CellResult)> {
-        self.hosts.iter().flat_map(|host| {
-            let endpoint = &self.endpoints[host];
-            let stun = self.document.anti_dpi.consent.direct_dpi_stun;
-            columns().into_iter()
-                .filter(move |column| column.planned(endpoint))
-                .map(move |column| {
-                    let mut cell = column.cell(host, endpoint, stun);
-                    cell.path = DiagnosticPath::TunIngress;
-                    (column, cell)
-                })
-        }).collect()
+        self.hosts
+            .iter()
+            .flat_map(|host| {
+                let endpoint = &self.endpoints[host];
+                let stun = self.document.anti_dpi.consent.direct_dpi_stun;
+                columns()
+                    .into_iter()
+                    .filter(move |column| column.planned(endpoint))
+                    .map(move |column| {
+                        let mut cell = column.cell(host, endpoint, stun);
+                        cell.path = DiagnosticPath::TunIngress;
+                        (column, cell)
+                    })
+            })
+            .collect()
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -783,7 +836,8 @@ impl Plan {
         for host in &self.hosts {
             let endpoint = &self.endpoints[host];
             let stun = self.document.anti_dpi.consent.direct_dpi_stun;
-            let row = columns().into_iter()
+            let row = columns()
+                .into_iter()
                 .filter(|column| column.planned(endpoint))
                 .map(|column| {
                     let mut cell = column.cell(host, endpoint, stun);
@@ -995,7 +1049,11 @@ pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation,
     }
 }
 
-pub(crate) fn apply_udp_observation(cell: &mut CellResult, observation: UdpObservation, modify: bool) {
+pub(crate) fn apply_udp_observation(
+    cell: &mut CellResult,
+    observation: UdpObservation,
+    modify: bool,
+) {
     // A STUN success is never an HTTP 200 or authenticated TLS peer.
     if cell.protocol == Protocol::Stun {
         cell.network = if observation.received {
@@ -1076,7 +1134,10 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
         }
         return cells;
     }
-    if columns.iter().all(|column| column.reason(endpoint, stun_allowed).is_some()) {
+    if columns
+        .iter()
+        .all(|column| column.reason(endpoint, stun_allowed).is_some())
+    {
         return cells;
     }
     let live = || state.live();
@@ -1326,7 +1387,12 @@ impl Report {
         for cell in &self.cells {
             let key = format!(
                 "{:?}\t{}\t{:?}\t{:?}\tstale={}\tpath={}",
-                cell.protocol, cell.strategy_id, cell.status, cell.reason, cell.stale, cell.path.id()
+                cell.protocol,
+                cell.strategy_id,
+                cell.status,
+                cell.reason,
+                cell.stale,
+                cell.path.id()
             );
             let entry = counts.entry(key).or_insert((0usize, 0u128));
             entry.0 += 1;
@@ -1461,21 +1527,42 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         struct Scratch(PathBuf);
         impl Drop for Scratch {
-            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
         let dir = Scratch(dir);
         let config = dir.0.join("anti-dpi.toml");
         let text = include_str!("../../../../examples/anti-dpi.toml");
-        std::fs::write(&config, format!("{text}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n")).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "{text}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n"
+            ),
+        )
+        .unwrap();
         let hosts = vec!["www.youtube.com".to_owned()];
         let probe = Plan::prepare(&config, None, &hosts).unwrap();
         let tun = Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress).unwrap();
         assert_ne!(probe.digest(), tun.digest());
         assert_eq!(tun.runnable_cells(), 0);
-        assert!(Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress).unwrap().run(probe.digest(), &AtomicBool::new(false)).await.is_err());
+        assert!(
+            Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress)
+                .unwrap()
+                .run(probe.digest(), &AtomicBool::new(false))
+                .await
+                .is_err()
+        );
         let pin = tun.digest();
         let report = tun.run(pin, &AtomicBool::new(false)).await.unwrap();
-        for id in ["tcp_header", "tcp_middle", "tcp_balanced", "quic_v1_initial_split", "quic_v2_initial_split", "stun_fingerprint"] {
+        for id in [
+            "tcp_header",
+            "tcp_middle",
+            "tcp_balanced",
+            "quic_v1_initial_split",
+            "quic_v2_initial_split",
+            "stun_fingerprint",
+        ] {
             let cell = report.cells.iter().find(|c| c.strategy_id == id).unwrap();
             assert_eq!(cell.path, DiagnosticPath::TunIngress);
             assert_eq!(cell.attempts, 0);

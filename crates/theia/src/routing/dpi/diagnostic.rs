@@ -314,7 +314,11 @@ pub(crate) async fn stun(
 /// The native diagnostic relay must transform the actual captured prefix,
 /// never the application-side TLS stream. Return None for a no-op.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn captured_tcp_transform(first: &[u8], name: &str, strategy: Strategy) -> Option<Vec<u8>> {
+pub(crate) fn captured_tcp_transform(
+    first: &[u8],
+    name: &str,
+    strategy: Strategy,
+) -> Option<Vec<u8>> {
     tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)
 }
 
@@ -328,12 +332,15 @@ pub(crate) async fn captured_stun_application(
     use super::udp::{probe_stun_observed, BindingStrategy};
     use crate::client::ClientError;
     let observed = probe_stun_observed(socket, BindingStrategy::Plain, live, |_| {})
-        .await.map_err(|error| match error {
+        .await
+        .map_err(|error| match error {
             ClientError::Open(_) => Failure::Denied,
             ClientError::Protocol => Failure::Protocol,
             _ => Failure::Network,
         })?;
-    if !live() { return Err(Failure::Denied); }
+    if !live() {
+        return Err(Failure::Denied);
+    }
     observed.map(|_| ()).ok_or(Failure::Network)
 }
 
@@ -356,8 +363,7 @@ async fn h3_head(
     let (transport, _key) = NativeConnection::start(session).map_err(|_| Failure::Tls)?;
     let _guard = transport.driver_guard();
     let mut builder = h3::client::builder();
-    builder
-        .max_field_section_size(u64::from(crate::transport_policy::MAX_HEADER_LIST_BYTES));
+    builder.max_field_section_size(u64::from(crate::transport_policy::MAX_HEADER_LIST_BYTES));
     let (mut driver, mut sender) = builder
         .build::<_, _, bytes::Bytes>(transport)
         .await
@@ -407,14 +413,25 @@ pub(crate) async fn captured_h3_application(
     live: &(dyn Fn() -> bool + Sync),
     on_verified: impl FnOnce(Option<Duration>) -> Result<(), Failure>,
 ) -> Result<Option<u16>, Failure> {
-    if !live() { return Err(Failure::Denied); }
-    let mut config = crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| Failure::Tls)?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    let mut config =
+        crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| Failure::Tls)?;
     verified_tls::configure_client(&mut config, b"h3");
     verified_tls::require_full_handshake(&mut config);
-    let server = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
+    let server =
+        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
     let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
-        socket, local, peer, Arc::new(config), server, version,
-    ).await.map_err(|error| match error {
+        socket,
+        local,
+        peer,
+        Arc::new(config),
+        server,
+        version,
+    )
+    .await
+    .map_err(|error| match error {
         crate::quic_core::handshake_udp::Error::Scope => Failure::Denied,
         crate::quic_core::handshake_udp::Error::Timeout => Failure::Timeout,
         crate::quic_core::handshake_udp::Error::Io(error) => udp_io(error),
@@ -484,7 +501,8 @@ pub(crate) async fn quic_https(
                 verified.store(true, Ordering::Release);
                 *rtt.lock().map_err(|_| Failure::Denied)? = sample;
                 Ok(())
-            }).await
+            })
+            .await
         };
         let forward = async {
             let mut first = true;
