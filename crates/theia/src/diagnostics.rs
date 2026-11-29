@@ -532,6 +532,27 @@ pub fn trace_status() -> String {
     result
 }
 
+/// Open only the actual logger directory, without a shell or elevation.
+pub(crate) fn open_log_directory() -> io::Result<()> {
+    let directory = LOGGER.get().and_then(Option::as_ref)
+        .map_or_else(log_directory, |logger| logger.directory.clone());
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
+        let windows = crate::windows_mode::known_folder(&FOLDERID_Windows)?;
+        std::process::Command::new(windows.join("explorer.exe"))
+            .arg(&directory).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Explicit local export of recent trace segments, no network and no
 /// configuration/ledger files. A separate new file is never overwritten.
 pub fn export_recent() -> io::Result<PathBuf> {

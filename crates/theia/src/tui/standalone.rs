@@ -59,20 +59,11 @@ fn status(cell: Option<&CellResult>) -> &'static str {
     }
 }
 
-const SECTIONS: &[&str] = &[
-    "Обзор",
-    "Подключение",
-    "Маршрутизация",
-    "Диагностика",
-    "Статистика",
-    "Настройки",
-];
-const OVERVIEW: usize = 0;
-const CONNECTION: usize = 1;
-const ROUTING: usize = 2;
-const DIAGNOSTICS: usize = 3;
-const STATISTICS: usize = 4;
-const SETTINGS: usize = 5;
+const SECTIONS: &[&str] = &["Подключение", "Сайты", "Диагностика", "Настройки"];
+const CONNECTION: usize = 0;
+const ROUTING: usize = 1;
+const DIAGNOSTICS: usize = 2;
+const SETTINGS: usize = 3;
 
 fn yes(value: bool) -> &'static str {
     if value {
@@ -1141,7 +1132,7 @@ impl Panel {
             exit_after_stop: false,
             leave_requested: false,
             notice: "Сетевые запросы только после подтверждения.".into(),
-            page: OVERVIEW,
+            page: CONNECTION,
             navigation: false,
             action: 0,
             draft,
@@ -1961,60 +1952,6 @@ impl Panel {
     fn actions(&self) -> Vec<ActionItem> {
         let item = |key, label| ActionItem { key, label };
         match self.page {
-            OVERVIEW => {
-                if let Ok(doc) = Document::read(&self.path) {
-                    let local = &doc.anti_dpi;
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    if self.selected_tun() && matches!(self.tun_state, TunState::Unavailable(_)) {
-                        return vec![
-                            item('p', "Подготовить TUN"),
-                            item('t', "Настройки"),
-                            item('d', "Открыть диагностику"),
-                        ];
-                    }
-                    if local.resolver.is_none() || !local.consent.direct_egress {
-                        vec![
-                            item(
-                                't',
-                                if local.resolver.is_none() {
-                                    "Выбрать защищённый DNS"
-                                } else {
-                                    "Разрешить выход в интернет"
-                                },
-                            ),
-                            item('d', "Открыть каталог сайтов"),
-                            item('w', "Добавить сайты для Anti-DPI"),
-                            item('p', "Состояние подключения"),
-                        ]
-                    } else if cfg!(windows) {
-                        vec![
-                            item('p', "Открыть подключение"),
-                            item('d', "Открыть диагностику"),
-                            item('w', "Добавить сайты для Anti-DPI"),
-                            item('t', "Изменить настройки"),
-                        ]
-                    } else {
-                        vec![
-                            item('d', "Открыть диагностику"),
-                            item('w', "Добавить сайты для Anti-DPI"),
-                            item('t', "Изменить настройки"),
-                            item('p', "Состояние подключения"),
-                        ]
-                    }
-                } else if std::fs::symlink_metadata(&self.path)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    vec![
-                        item('n', "Настроить Anti-DPI"),
-                        item('d', "Открыть каталог"),
-                    ]
-                } else {
-                    vec![
-                        item('t', "Проверить конфигурацию"),
-                        item('d', "Открыть каталог"),
-                    ]
-                }
-            }
             CONNECTION => {
                 let mut actions = if let Ok(doc) = Document::read(&self.path) {
                     let local = &doc.anti_dpi;
@@ -2052,6 +1989,7 @@ impl Panel {
                     vec![item('t', "Проверить конфигурацию")]
                 };
                 if self.owner_active() {
+                    actions.retain(|a| a.key != 'p');
                     actions.insert(0, item('p', "Отключить"));
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2112,14 +2050,14 @@ impl Panel {
             ROUTING => {
                 if let Ok(doc) = Document::read(&self.path) {
                     let mut items = vec![
-                        item('w', "Добавить сайты для Anti-DPI"),
-                        item('r', "Все правила · расширенный редактор"),
+                        item('w', "Добавить сайты"),
+                        item('r', "Расширенные правила"),
                     ];
                     if self.owner_active() {
                         items.push(item('a', "Применить изменения"));
                     }
                     if !Draft::simple_rule_indices(&doc).is_empty() {
-                        items.insert(1, item('m', "Изменить или удалить список сайтов"));
+                        items.insert(1, item('m', "Изменить выбранные сайты"));
                     }
                     items
                 } else if std::fs::symlink_metadata(&self.path)
@@ -2130,14 +2068,11 @@ impl Panel {
                     vec![item('t', "Проверить конфигурацию")]
                 }
             }
-            STATISTICS => vec![
-                item('p', "Открыть подключение"),
-                item('d', "Открыть диагностику"),
-            ],
             SETTINGS => {
                 let mut items = vec![
                     item('t', "Настроить DNS и разрешения"),
-                    item('l', "Журналы и диагностика ошибок"),
+                    item('l', "Экспорт журналов"),
+                    item('o', "Открыть папку журналов"),
                 ];
                 if self.owner_active() {
                     items.push(item('a', "Применить изменения"));
@@ -2495,7 +2430,7 @@ impl Panel {
                                         self.applied_revision = None;
                                         self.newly_saved = draft.first_run() || self.newly_saved;
                                         self.mark_stale();
-                                        self.open_page(OVERVIEW);
+                                        self.open_page(CONNECTION);
                                     }
                                     Err(error) => {
                                         let mut draft = *draft;
@@ -2758,7 +2693,7 @@ impl Panel {
                 self.page = if draft.adding_sites {
                     ROUTING
                 } else {
-                    OVERVIEW
+                    CONNECTION
                 };
                 self.draft = Some(draft);
                 return Ok(false);
@@ -2852,7 +2787,7 @@ impl Panel {
                 return Ok(false);
             }
         }
-        if code == KeyCode::F(2) || (code == KeyCode::Left && self.page != DIAGNOSTICS) {
+        if code == KeyCode::F(2) || (matches!(code, KeyCode::Left | KeyCode::Tab | KeyCode::BackTab) && self.page != DIAGNOSTICS) {
             self.navigation = true;
             return Ok(false);
         }
@@ -2879,7 +2814,7 @@ impl Panel {
             KeyCode::Tab | KeyCode::BackTab if self.page == DIAGNOSTICS => self.navigation = true,
             KeyCode::Char('n') if self.page != DIAGNOSTICS => self.create_config(),
             KeyCode::Char('t') if self.page != DIAGNOSTICS => {
-                let from_overview = self.page == OVERVIEW || self.page == CONNECTION;
+                let from_overview = self.page == CONNECTION;
                 self.page = SETTINGS;
                 self.open_settings();
                 if from_overview {
@@ -2893,6 +2828,10 @@ impl Panel {
                 }
             }
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
+            KeyCode::Char('o') if self.page == SETTINGS => {
+                self.notice = crate::diagnostics::open_log_directory()
+                    .map_or_else(|error| format!("Не удалось открыть папку журналов: {:?}", error.kind()), |_| "Папка журналов открыта.".into());
+            }
             KeyCode::Char('l') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.review = Some(Review::TraceExport);
                 self.review_scroll = 0;
@@ -2901,7 +2840,7 @@ impl Panel {
             KeyCode::Char('e') if self.page != DIAGNOSTICS => self.begin_review(Some(true)),
             KeyCode::Char('a') if self.page != DIAGNOSTICS => self.begin_review(Some(false)),
             KeyCode::Char('r') if self.page == ROUTING => self.open_routing(),
-            KeyCode::Char('w') if self.page == ROUTING || self.page == OVERVIEW => {
+            KeyCode::Char('w') if self.page == ROUTING => {
                 self.open_page(ROUTING);
                 self.add_sites();
             }
@@ -3245,7 +3184,7 @@ impl Panel {
                 TunState::Unavailable(issue) => setup_text(issue),
                 TunState::Disconnected => "TUN отключён",
                 TunState::Preparing => "Подготовка TUN",
-                TunState::Connected => "TUN подключён · Guard и захват подтверждены",
+                TunState::Connected => "Подключено",
                 TunState::Stopping => "Остановка TUN",
                 TunState::Recovery => "Требуется восстановление · сеть может быть заблокирована",
                 TunState::Unknown => "Состояние TUN не подтверждено",
@@ -3256,7 +3195,8 @@ impl Panel {
             if let Some(session) = &self.session {
                 return match session.control.status().phase {
                     Phase::Starting => "Подготовка подключения",
-                    Phase::Connected => "Собственная сессия · readback подтверждён",
+                    Phase::Connected if session.control.status().admitting => "Подключено",
+                    Phase::Connected => "Приём трафика остановлен",
                     Phase::Stopping => "Отключение / восстановление",
                     Phase::Stopped => "Отключено",
                     Phase::Failed => "Ошибка подключения",
@@ -3264,12 +3204,12 @@ impl Panel {
             }
             use crate::windows_system_proxy::{ObservedProxy, ProxyStatus};
             match self.os_observation {
-                Some(ObservedProxy::Direct) => "Собственная сессия отсутствует",
+                Some(ObservedProxy::Direct) => "Отключено",
                 Some(ObservedProxy::External) => {
                     "Windows: сторонние настройки прокси · Theia не подключена"
                 }
                 Some(ObservedProxy::Journal(ProxyStatus::PendingOwned)) => {
-                    "Журнал прокси · владелец не подтверждён"
+                    "Требуется проверка восстановления"
                 }
                 Some(ObservedProxy::Journal(ProxyStatus::PendingConflict)) => {
                     "Требуется восстановление · чужое изменение"
@@ -3296,45 +3236,48 @@ impl Panel {
                 .as_ref()
                 .is_some_and(|(p, _, _)| p.settings != p.original || p.fields.is_some())
         {
-            return "Файл: черновик не сохранён · рабочая политика не заменена".into();
+            return "Несохранённые изменения".into();
         }
         if matches!(&self.review, Some(Review::Save(_, _))) {
-            return "Файл: изменения ожидают подтверждения сохранения".into();
+            return "Подтвердите изменения".into();
         }
         let Some(document) = document else {
-            return "Файл: отсутствует или не прошёл проверку".into();
+            return "Настройки не готовы".into();
         };
-        #[cfg(windows)]
-        if let Some(session) = &self.session {
-            let state = session.control.status();
-            return format!(
-                "Файл: ревизия {} · Активная: {} · Приём трафика: {}",
-                document.anti_dpi.revision,
-                state.revision,
-                if state.admitting {
-                    "разрешён"
-                } else {
-                    "закрыт"
-                }
-            );
+        if document.anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
+            "Режим: TUN".into()
+        } else {
+            "Режим: системный прокси".into()
         }
-        format!(
-            "Файл: ревизия {} · {}",
-            document.anti_dpi.revision,
-            self.applied_revision.map_or_else(
-                || "Применение не подтверждено этой панелью".into(),
-                |rev| format!("Последнее подтверждение применения: rev {rev}")
-            )
-        )
     }
 
-    fn readiness_text(&self, document: &Document) -> String {
-        let local = &document.anti_dpi;
-        format!("Готовность к подключению\n[OK] Настройки прочитаны\n[{}] DNS: {}\n[{}] Выход в интернет: {}\n[{}] Подключение: {}\nAnti-DPI: {}.",
-            if local.resolver.is_some() { "OK" } else { "!" }, local.resolver.as_ref().map_or("выберите поставщика", |r| r.hostname.as_str()),
-            if local.consent.direct_egress { "OK" } else { "!" }, yes(local.consent.direct_egress),
-            if cfg!(windows) { "?" } else { "—" }, self.owner_text(),
-            if local.consent.direct_dpi { "разрешён" } else { "выключен" })
+    fn connection_text(&self, document: Option<&Document>) -> String {
+        use std::fmt::Write as _;
+        let mut text = self.owner_text().to_owned();
+        if let Some(doc) = document {
+            let local = &doc.anti_dpi;
+            let mode = if local.ingress_mode == crate::config::IngressMode::Tun { "TUN · весь компьютер (TCP/UDP)" } else { "Системный прокси · совместимые приложения" };
+            let sites: BTreeSet<_> = Draft::simple_rule_indices(doc).into_iter()
+                .flat_map(|i| local.rules[i].domains.iter()).collect();
+            let has_modify = local.rules.iter().any(|r| r.action == crate::routing::Action::DirectDpi);
+            let _ = write!(text, "\n\nРежим: {mode}\nDNS: {}\nСайтов в простых правилах: {}", local.resolver.as_ref().map_or("не выбран", |r| r.hostname.as_str()), sites.len());
+            if !has_modify || !local.consent.direct_dpi {
+                text.push_str("\nAnti-DPI не активен");
+            }
+            if !local.consent.direct_egress {
+                text.push_str("\nРазрешите выход в интернет в настройках.");
+            }
+        } else {
+            text.push_str("\n\nНастройте режим, сайты и DNS.");
+        }
+        #[cfg(windows)]
+        if let Some(session) = &self.session {
+            let status = session.control.status();
+            if status.admitting {
+                let _ = write!(text, "\nСоединений: {} · Ошибок: {}", status.active, status.errors);
+            }
+        }
+        text
     }
 
     fn draw_page(&self, frame: &mut Frame<'_>, area: Rect, document: Option<&Document>) {
@@ -3342,129 +3285,28 @@ impl Panel {
         let mut text = String::new();
         let local = document.map(|doc| &doc.anti_dpi);
         match self.page {
-            OVERVIEW => {
-                let _ = writeln!(
-                    text,
-                    "Anti-DPI: TCP, QUIC, STUN (отдельное согласие).\n{}",
-                    self.owner_text()
-                );
-                if let Some(local) = local {
-                    let _ = writeln!(text, "\nРежим: {}\nПравил: {} · По умолчанию: напрямую, если ни одно правило не совпало\nЗащищённый DNS: {}\nПрямой выход: {}\n\nСледующий шаг\n{}",
-                        if local.ingress_mode == crate::config::IngressMode::Tun { "TUN" } else { "Системный прокси" }, local.rules.len(), if local.resolver.is_some() { "настроен (сеть не проверена)" } else { "не настроен" },
-                        yes(local.consent.direct_egress), if local.resolver.is_none() || !local.consent.direct_egress {
-                            if local.resolver.is_none() { "Выберите защищённый DNS и разрешения." } else { "Разрешите выход в интернет в настройках, если хотите подключаться." }
-                    } else if self.owner_active() { "Прокси принадлежит этой панели. Откройте подключение для состояния или отключения." }
-                    else if cfg!(windows) { "Откройте подключение или проверьте сайты в диагностике." }
-                    else { "Откройте диагностику. Системный прокси MVP доступен только на Windows." });
-                } else {
-                    let _ = writeln!(text, "\nНастройте локальную конфигурацию. Без VPS, регистрации на сервере и импортируемых ключей.\nСоздание файла не запускает сеть или системный прокси.");
-                }
-            }
-            CONNECTION => {
-                let setup_message = {
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    {
-                        if self.selected_tun() {
-                            if let TunState::Unavailable(issue) = self.tun_state {
-                                let mut message = setup_text(issue).to_owned();
-                                if issue == SetupIssue::MissingInstallation {
-                                    let _ = writeln!(message, "\n\nTheia скачает и проверит Wintun. Windows запросит права администратора. Сеть не будет переключена до отдельного подключения.");
-                                } else if matches!(
-                                    issue,
-                                    SetupIssue::WrongPolicy | SetupIssue::Administrator
-                                ) {
-                                    let _ = writeln!(message, "\n\nПанель откроется в отдельном окне с защищённым профилем.");
-                                }
-                                Some(message)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    {
-                        None::<String>
-                    }
-                };
-                if let Some(message) = setup_message {
-                    // Render through the common panel and action layout.
-                    // A missing installation must not hide its setup button.
-                    text = message;
-                } else {
-                    if let Some(doc) = document {
-                        text = self.readiness_text(doc);
-                    } else {
-                        text =
-                            "Настройки не прочитаны. Сначала создайте или исправьте конфигурацию."
-                                .into();
-                    }
-                    if self.selected_tun() {
-                        let _ = writeln!(text, "\n\nTUN: системный TCP/UDP IPv4/IPv6. При аварии требуется восстановление; без подтверждения Guard не снимается.");
-                    } else {
-                        let _ = writeln!(text, "\n\nСистемный прокси работает только с приложениями, которые его используют. Это не VPN.");
-                    }
-                    #[cfg(windows)]
-                    if let Some(session) = &self.session {
-                        let status = session.control.status();
-                        let _ = writeln!(
-                            text,
-                            "Активная ревизия: {} · Приём: {}",
-                            status.revision,
-                            if status.admitting {
-                                "разрешён"
-                            } else {
-                                "закрыт"
-                            }
-                        );
-                    } else if !self.selected_tun() {
-                        let _ = writeln!(text, "При чужом владельце отключите его штатно.");
-                    }
-                    let _ = writeln!(
-                        text,
-                        "\nПодключение и восстановление требуют отдельного подтверждения."
-                    );
-                }
-            }
-            STATISTICS => {
-                let _ = writeln!(
-                    text,
-                    "Источник: счётчики собственной сессии, не диагностические пробы."
-                );
-                #[cfg(windows)]
-                if let Some(session) = &self.session {
-                    let status = session.control.status();
-                    let _ = writeln!(text, "\n{}\nАктивных соединений: {}\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}\n\nРазбивка по стратегиям не подтверждена.",
-                        self.owner_text(), status.active, status.accepted, status.errors, status.uploaded, status.downloaded);
-                } else {
-                    let _ = writeln!(
-                        text,
-                        "\nНет источника данных. Это не нулевые значения трафика."
-                    );
-                }
-                #[cfg(not(windows))]
-                let _ = writeln!(
-                    text,
-                    "\nНет источника данных. Это не нулевые значения трафика."
-                );
-                let _ = writeln!(
-                    text,
-                    "\nЯчеек диагностического отчёта: {} (отдельно)",
-                    self.results.len()
-                );
-            }
+            CONNECTION => text = self.connection_text(document),
             SETTINGS => {
                 if let Some(doc) = document {
                     let local = &doc.anti_dpi;
-                    let _ = writeln!(text, "DNS: {}\nВыход в интернет: {}\nРазрешение Anti-DPI: {}\nSTUN: {}\n\nПравила сайтов: {}. Меняются в разделе «Маршрутизация».\nСохранение и применение настроек — отдельные действия.", local.resolver.as_ref().map_or("не настроен", |r| r.hostname.as_str()), yes(local.consent.direct_egress), yes(local.consent.direct_dpi), yes(local.consent.direct_dpi_stun), local.rules.len());
+                    let _ = writeln!(text, "DNS: {}\nВыход в интернет: {}\nAnti-DPI: {}\nSTUN: {}\n\n{}", local.resolver.as_ref().map_or("не выбран", |r| r.hostname.as_str()), yes(local.consent.direct_egress), yes(local.consent.direct_dpi), yes(local.consent.direct_dpi_stun), crate::diagnostics::trace_status());
                 } else {
                     text = "Сохранённая конфигурация не прочитана. Ошибочный файл не перезаписывается автоматически.".into();
                 }
             }
             ROUTING => {
                 if let Some(local) = local {
-                    let _ = writeln!(text, "Выберите, какие сайты должны использовать Anti-DPI.\n\nСохранено правил: {} · Anti-DPI: {}\nНовое правило добавляется в конец списка; существующие правила сохраняют приоритет.\nПростые списки можно изменить или удалить здесь. Для порядка, групп и сложных правил есть расширенный редактор.\n\nСохранение не применяет настройки и не запускает сеть.", local.rules.len(), yes(local.consent.direct_dpi));
+                    let sites: BTreeSet<_> = document.into_iter().flat_map(|doc| Draft::simple_rule_indices(doc).into_iter().flat_map(move |i| doc.anti_dpi.rules[i].domains.iter())).collect();
+                    let _ = writeln!(text, "Сайты в сохранённых списках: {}\nAnti-DPI: {}", sites.len(), yes(local.consent.direct_dpi));
+                    for site in sites.iter().take(5) {
+                        let _ = writeln!(text, "✓ {}", site.strip_prefix("full:").unwrap_or(site));
+                    }
+                    if sites.len() > 5 {
+                        let _ = writeln!(text, "… ещё {}", sites.len() - 5);
+                    }
+                    if sites.is_empty() {
+                        text.push_str("Добавьте нужные сайты из каталога или введите адрес.");
+                    }
                 } else {
                     text = "Сначала создайте или откройте исправную конфигурацию. Правила пока недоступны.".into();
                 }
@@ -3582,7 +3424,7 @@ impl Panel {
         );
         frame.render_widget(
             Paragraph::new(
-                "Пробел — отметить сайт. Enter — вернуться к мастеру с выбранными сайтами.",
+                "Пробел — отметить · Enter — принять выбор",
             )
             .style(Style::default().fg(MUTED))
             .wrap(Wrap { trim: true }),
@@ -4304,7 +4146,7 @@ mod tests {
         capture("anti-dpi-overview", &mut panel);
         panel.open_page(CONNECTION);
         capture("anti-dpi-connection", &mut panel);
-        panel.open_page(STATISTICS);
+        // Legacy gallery filename retained for the combined connection screen.
         capture("anti-dpi-statistics", &mut panel);
         panel.open_page(SETTINGS);
         capture("anti-dpi-settings", &mut panel);
@@ -4539,7 +4381,8 @@ mod tests {
             .join(format!("theia-f20-panel-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
-        assert_eq!(panel.page, OVERVIEW);
+        assert_eq!(panel.page, CONNECTION);
+        assert_eq!(SECTIONS, ["Подключение", "Сайты", "Диагностика", "Настройки"]);
         assert!(panel.draft.is_some());
         panel.key(KeyCode::Esc).unwrap();
         panel.open_page(DIAGNOSTICS);
