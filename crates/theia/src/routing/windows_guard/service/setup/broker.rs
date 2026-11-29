@@ -6,7 +6,7 @@ use super::super::{self as service, UiState, SetupIssue, installation, pipe};
 use crate::anti_dpi::session::Binding;
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::{io, os::windows::io::AsRawHandle, path::Path, sync::{mpsc, Arc, Mutex}, thread, time::Duration};
+use std::{io, os::windows::io::AsRawHandle, path::Path, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}, thread, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, net::windows::named_pipe::{ClientOptions, ServerOptions, NamedPipeServer}, time::{sleep, timeout}};
 use windows_sys::Win32::{
     Foundation::{LocalFree, WAIT_OBJECT_0},
@@ -31,6 +31,7 @@ impl Mode {
 pub(crate) struct BrokerPlan {
     plan: Plan,
     mode: Mode,
+    document: Document,
 }
 impl BrokerPlan {
     pub(crate) fn prepare(path: &Path, issue: Option<SetupIssue>) -> io::Result<Self> {
@@ -38,13 +39,21 @@ impl BrokerPlan {
             Some(SetupIssue::MissingInstallation) => Mode::Install,
             Some(SetupIssue::IncompleteInstallation) => Mode::Repair,
             Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService) => return Err(denied()),
-            _ => Mode::Existing,
+            _ => {
+                let root = installation::root()?;
+                if std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { Mode::Install } else { Mode::Existing }
+            }
         };
         let plan = if mode == Mode::Repair { Plan::prepare_repair(path)? } else { Plan::prepare(path)? };
-        Ok(Self { plan, mode })
+        let (_, bytes) = read_pinned(&plan.path, MAX_CONFIG)?;
+        if hash(&bytes) != plan.policy { return Err(denied()); }
+        let document = parse_policy(&bytes)?;
+        if !document.anti_dpi.consent.direct_egress || document.anti_dpi.resolver.is_none() { return Err(denied()); }
+        Ok(Self { plan, mode, document })
     }
     pub(crate) fn installs(&self) -> bool { self.mode == Mode::Install }
     pub(crate) fn repairs(&self) -> bool { self.mode == Mode::Repair }
+    pub(crate) fn document(&self) -> &Document { &self.document }
 }
 
 #[derive(Clone)]
@@ -65,6 +74,7 @@ enum Request { Release([u8; 32]), Apply([u8; 32], [u8; 32]) }
 pub(crate) struct Broker {
     view: Arc<Mutex<BrokerView>>,
     requests: mpsc::SyncSender<Request>,
+    pending: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
 impl Broker {
@@ -72,24 +82,46 @@ impl Broker {
         let view = Arc::new(Mutex::new(BrokerView::default()));
         let target = view.clone();
         let (requests, receiver) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(false));
+        let in_flight = pending.clone();
         let thread = thread::Builder::new().name("theia-tun-ui-broker".into()).spawn(move || {
-            let result = parent(plan, &target, receiver);
+            let result = parent(plan, &target, receiver, &in_flight);
+            in_flight.store(false, Ordering::Release);
             if let Err(error) = result {
                 set_view(&target, UiState::Unknown, None, None, Some(error));
             }
         }).map_err(|_| "Не удалось запустить управление TUN.".to_owned())?;
-        Ok(Self { view, requests, thread })
+        Ok(Self { view, requests, pending, thread })
     }
     pub(crate) fn snapshot(&self) -> BrokerView {
-        self.view.lock().map(|view| view.clone()).unwrap_or_else(|_| BrokerView { state: UiState::Unknown, ..BrokerView::default() })
+        let mut view = self.view.lock().map(|view| view.clone()).unwrap_or_else(|_| BrokerView { state: UiState::Unknown, ..BrokerView::default() });
+        if self.pending.load(Ordering::Acquire) {
+            view.state = UiState::Preparing;
+            view.release = None;
+        }
+        view
     }
     pub(crate) fn finished(&self) -> bool { self.thread.is_finished() }
-    pub(crate) fn disconnect(&self, pin: [u8; 32]) -> Result<(), String> {
-        self.requests.try_send(Request::Release(pin)).map_err(|_| "Управление TUN занято или недоступно.".into())
+    fn request(&self, pin: [u8; 32], request: Request) -> Result<(), String> {
+        let state = self.snapshot();
+        if state.state != UiState::Connected || state.release != Some(pin)
+            || self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("Состояние TUN изменилось или операция уже выполняется.".into());
+        }
+        if self.requests.try_send(request).is_err() {
+            self.pending.store(false, Ordering::Release);
+            return Err("Управление TUN недоступно.".into());
+        }
+        Ok(())
     }
-    pub(crate) fn apply(&self, pin: [u8; 32], path: &Path) -> Result<(), String> {
+    pub(crate) fn disconnect(&self, pin: [u8; 32]) -> Result<(), String> {
+        self.request(pin, Request::Release(pin))
+    }
+    pub(crate) fn apply(&self, pin: [u8; 32], path: &Path, reviewed: &Document) -> Result<(), String> {
         let (_, bytes) = read_pinned(path, MAX_CONFIG).map_err(|_| "Не удалось проверить сохранённые настройки.".to_owned())?;
-        self.requests.try_send(Request::Apply(pin, hash(&bytes))).map_err(|_| "Управление TUN занято или недоступно.".into())
+        let expected = reviewed.to_toml().map_err(|_| "Настройки не прошли проверку.".to_owned())?;
+        if bytes != expected.as_bytes() { return Err("Сохранённый профиль изменился после подтверждения.".into()); }
+        self.request(pin, Request::Apply(pin, hash(&bytes)))
     }
 }
 fn set_view(view: &Mutex<BrokerView>, state: UiState, release: Option<[u8; 32]>, revision: Option<u64>, notice: Option<String>) {
@@ -154,7 +186,7 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         _ => Err(denied()),
     }
 }
-fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<Request>) -> Result<(), String> {
+fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<Request>, pending: &AtomicBool) -> Result<(), String> {
     let p = plan.plan;
     let (_source, bytes) = read_pinned(&p.path, MAX_CONFIG).map_err(|_| operation_error(10))?;
     let (_image, executable) = read_pinned(&p.image, MAX_IMAGE).map_err(|_| operation_error(10))?;
@@ -205,8 +237,9 @@ fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<R
             } else {
                 let (state, pin, revision) = parse_state(&response)?;
                 set_view(view, state, pin, revision, mutation.then(|| match state { UiState::Connected => "Изменения применены. TUN подключён.".into(), UiState::Disconnected => "TUN отключён.".into(), _ => "Результат операции требует проверки.".into() }));
-                if mutation && state == UiState::Disconnected { return Ok(None); }
+                if mutation && state == UiState::Disconnected { pending.store(false, Ordering::Release); return Ok(None); }
             }
+            if mutation { pending.store(false, Ordering::Release); }
             sleep(POLL).await;
         }
     });
@@ -312,10 +345,27 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 if code != 0 { return Err(code); }
             }
             let (_, policy) = verify_installed(None).map_err(|_| EXIT_INSTALL)?;
-            let installed = Document::read(&policy).map_err(|_| EXIT_INSTALL)?;
+            let (prior_bytes, installed) = {
+                use std::io::Read as _;
+                let mut pin = installation::protected(&policy, false).map_err(|_| EXIT_INSTALL)?;
+                let mut bytes = Vec::new();
+                (&mut pin).take(MAX_CONFIG + 1).read_to_end(&mut bytes).map_err(|_| EXIT_INSTALL)?;
+                if bytes.len() as u64 > MAX_CONFIG { return Err(EXIT_INSTALL); }
+                let doc = parse_policy(&bytes).map_err(|_| EXIT_INSTALL)?;
+                (bytes, doc)
+            };
             let normalized = protected_source(&doc, &installed, policy.parent().ok_or(EXIT_INSTALL)?).map_err(|_| 38u32)?;
-            if normalized != installed { return Err(38); }
             let state = service::ui_state(&policy).await;
+            if normalized != installed {
+                // A portable editor can update an already installed, stopped
+                // profile, but only within the same non-rollback lineage.
+                // Repair must never silently replace the original policy.
+                if mode != Mode::Existing || state != UiState::Disconnected
+                    || installed.accepts_replacement(&normalized).is_err()
+                    || normalized.prepare().is_err()
+                    || normalized.save(&policy, Some(&prior_bytes)).is_err()
+                { return Err(38); }
+            }
             if state == UiState::Disconnected {
                 start_installed(&policy).await.map_err(|_| 39u32)?;
             } else if state != UiState::Connected {
