@@ -8,9 +8,9 @@ use crate::{
     anti_dpi::session::Job as DiagnosticJob,
     routing::dpi::diagnostic::{self as probe, Failure, Observation, UdpObservation},
 };
+use routing::tun_ledger::{self, dns as virtual_dns, Family};
 use std::sync::{atomic::AtomicBool, Mutex};
 use tokio::net::TcpSocket;
-use routing::tun_ledger::{self, dns as virtual_dns, Family};
 
 use diagnostic::{CELL_BUDGET as CELL, JOB_BUDGET as JOB};
 
@@ -45,17 +45,24 @@ struct ComparisonGroup(Mutex<ComparisonState>);
 impl ComparisonGroup {
     fn current(&self) -> bool {
         self.0.lock().is_ok_and(|state| {
-            !state.stale && state.pin.as_ref().is_none_or(|pin| Instant::now() < pin.expires)
+            !state.stale
+                && state
+                    .pin
+                    .as_ref()
+                    .is_none_or(|pin| Instant::now() < pin.expires)
         })
     }
 
     fn observe(&self, candidate: ComparisonPin) -> Result<(), ClientError> {
         let mut state = self.0.lock().map_err(|_| denied())?;
         let now = Instant::now();
-        if state.stale || now >= candidate.expires
+        if state.stale
+            || now >= candidate.expires
             || state.pin.as_ref().is_some_and(|pin| {
-                pin.single_use || now >= pin.expires
-                    || pin.peer != candidate.peer || pin.scope != candidate.scope
+                pin.single_use
+                    || now >= pin.expires
+                    || pin.peer != candidate.peer
+                    || pin.scope != candidate.scope
             })
         {
             state.stale = true;
@@ -222,7 +229,11 @@ impl Registry {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Registration, ClientError> {
-        let family = if key.source.is_ipv4() { Family::V4 } else { Family::V6 };
+        let family = if key.source.is_ipv4() {
+            Family::V4
+        } else {
+            Family::V6
+        };
         let valid_kind = match column {
             Some(column) => {
                 key.destination.port() == column.port()
@@ -340,12 +351,16 @@ async fn exact_target(
         return Err(denied());
     }
     let pins = target.pins.as_ref().ok_or_else(denied)?;
-    reservation.group.as_ref().ok_or_else(denied)?.observe(ComparisonPin {
-        peer: target.peer,
-        scope: target.scope,
-        expires: pins.expires_at(),
-        single_use: pins.single_use(),
-    })?;
+    reservation
+        .group
+        .as_ref()
+        .ok_or_else(denied)?
+        .observe(ComparisonPin {
+            peer: target.peer,
+            scope: target.scope,
+            expires: pins.expires_at(),
+            single_use: pins.single_use(),
+        })?;
     target.diagnostic = Some(reservation.clone());
     if !target.live(runtime) {
         return Err(denied());
@@ -468,7 +483,9 @@ fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<
             } else {
                 BindingStrategy::Plain
             };
-            vec![dpi::udp::prepare_binding(first, strategy).ok_or_else(denied)?.into_owned()]
+            vec![dpi::udp::prepare_binding(first, strategy)
+                .ok_or_else(denied)?
+                .into_owned()]
         }
         _ => return Err(denied()),
     };
@@ -533,21 +550,35 @@ pub(super) async fn relay_udp(
         send_udp(&origin, part, None, &live, None).await?;
     }
     reservation.emitted(native.incarnation, &target, column.modifies())?;
-    let binding = stun.then_some((transactions, if column.modifies() {
-        BindingStrategy::Fingerprint
-    } else {
-        BindingStrategy::Plain
-    }));
+    let binding = stun.then_some((
+        transactions,
+        if column.modifies() {
+            BindingStrategy::Fingerprint
+        } else {
+            BindingStrategy::Plain
+        },
+    ));
     connected_udp_loop(
-        &runtime, &target, &flow, &origin, &native.address, column.port(), &mut sink,
-        &mut queued, action, ConnectedUdp::Diagnostic(binding),
-    ).await
+        &runtime,
+        &target,
+        &flow,
+        &origin,
+        &native.address,
+        column.port(),
+        &mut sink,
+        &mut queued,
+        action,
+        ConnectedUdp::Diagnostic(binding),
+    )
+    .await
 }
 
 fn dns_query(name: &str, family: Family) -> Result<Vec<u8>, Failure> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut id = [0; 2];
-    SystemRandom::new().fill(&mut id).map_err(|_| Failure::Protocol)?;
+    SystemRandom::new()
+        .fill(&mut id)
+        .map_err(|_| Failure::Protocol)?;
     virtual_dns::diagnostic_query(name, family, id).ok_or(Failure::Protocol)
 }
 
@@ -592,12 +623,15 @@ impl From<Failure> for AliasFailure {
 fn virtual_dns_result(query: &[u8], reply: &[u8]) -> Result<IpAddr, AliasFailure> {
     match virtual_dns::diagnostic_answer(query, reply) {
         Some(virtual_dns::DiagnosticAnswer::Address(ip)) => Ok(ip),
-        Some(virtual_dns::DiagnosticAnswer::NoAddress) =>
-            Err(AliasFailure::Dns(dns::DnsError::NoAddress)),
-        Some(virtual_dns::DiagnosticAnswer::Refused) =>
-            Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
-        Some(virtual_dns::DiagnosticAnswer::Unavailable) =>
-            Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)),
+        Some(virtual_dns::DiagnosticAnswer::NoAddress) => {
+            Err(AliasFailure::Dns(dns::DnsError::NoAddress))
+        }
+        Some(virtual_dns::DiagnosticAnswer::Refused) => {
+            Err(AliasFailure::Dns(dns::DnsError::PolicyDenied))
+        }
+        Some(virtual_dns::DiagnosticAnswer::Unavailable) => {
+            Err(AliasFailure::Dns(dns::DnsError::ResolverFailure))
+        }
         None => Err(AliasFailure::Dns(dns::DnsError::Malformed)),
     }
 }
@@ -732,7 +766,8 @@ async fn execute_cell(
             let socket = match family {
                 Family::V4 => TcpSocket::new_v4(),
                 Family::V6 => TcpSocket::new_v6(),
-            }.map_err(probe::udp_io)?;
+            }
+            .map_err(probe::udp_io)?;
             routing::windows_carrier::prepare_carrier_tcp(&socket).map_err(probe::udp_io)?;
             socket
                 .bind(SocketAddr::new(registry.source(family), 0))
@@ -977,24 +1012,40 @@ mod tests {
         let group = ComparisonGroup::default();
         assert!(group.observe(pin).is_ok());
         assert!(group.observe(pin).is_ok());
-        assert!(group.observe(ComparisonPin {
-            peer: "8.8.8.8:443".parse().unwrap(), ..pin
-        }).is_err());
+        assert!(group
+            .observe(ComparisonPin {
+                peer: "8.8.8.8:443".parse().unwrap(),
+                ..pin
+            })
+            .is_err());
         assert!(!group.current());
         assert!(group.observe(pin).is_err());
 
         let group = ComparisonGroup::default();
         assert!(group.observe(pin).is_ok());
-        assert!(group.observe(ComparisonPin {
-            scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 2), ..pin
-        }).is_err());
+        assert!(group
+            .observe(ComparisonPin {
+                scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 2),
+                ..pin
+            })
+            .is_err());
         assert!(!group.current());
 
         let group = ComparisonGroup::default();
-        assert!(group.observe(ComparisonPin { expires: Instant::now(), ..pin }).is_err());
+        assert!(group
+            .observe(ComparisonPin {
+                expires: Instant::now(),
+                ..pin
+            })
+            .is_err());
         assert!(!group.current());
         let group = ComparisonGroup::default();
-        assert!(group.observe(ComparisonPin { single_use: true, ..pin }).is_ok());
+        assert!(group
+            .observe(ComparisonPin {
+                single_use: true,
+                ..pin
+            })
+            .is_ok());
         assert!(group.observe(pin).is_err());
     }
 
@@ -1003,13 +1054,25 @@ mod tests {
         let query = dns_query("www.youtube.com", Family::V4).unwrap();
         let mut reply = query.clone();
         reply[2..12].copy_from_slice(&[0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)));
+        assert_eq!(
+            virtual_dns_result(&query, &reply),
+            Err(AliasFailure::Dns(dns::DnsError::PolicyDenied))
+        );
         reply[3] = 0x82;
-        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)));
+        assert_eq!(
+            virtual_dns_result(&query, &reply),
+            Err(AliasFailure::Dns(dns::DnsError::ResolverFailure))
+        );
         reply[3] = 0x80;
-        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::NoAddress)));
+        assert_eq!(
+            virtual_dns_result(&query, &reply),
+            Err(AliasFailure::Dns(dns::DnsError::NoAddress))
+        );
         reply[0] ^= 1;
-        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::Malformed)));
+        assert_eq!(
+            virtual_dns_result(&query, &reply),
+            Err(AliasFailure::Dns(dns::DnsError::Malformed))
+        );
     }
 
     #[test]
@@ -1065,9 +1128,18 @@ mod tests {
         let n = response.len();
         response[n - 4..].copy_from_slice(&[1, 1, 1, 1]);
         assert!(virtual_dns_result(&query, &response).ok().is_none());
-        assert_eq!(tun_ledger::alias_family("198.18.0.0".parse().unwrap()), None);
-        assert_eq!(tun_ledger::alias_family("198.18.16.0".parse().unwrap()), Some(Family::V4));
-        assert_eq!(tun_ledger::alias_family("198.18.16.1".parse().unwrap()), None);
+        assert_eq!(
+            tun_ledger::alias_family("198.18.0.0".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            tun_ledger::alias_family("198.18.16.0".parse().unwrap()),
+            Some(Family::V4)
+        );
+        assert_eq!(
+            tun_ledger::alias_family("198.18.16.1".parse().unwrap()),
+            None
+        );
     }
     #[test]
     fn ipv6_virtual_dns_and_reservation_keep_exact_family() {
@@ -1094,9 +1166,30 @@ mod tests {
         mixed.source = SocketAddr::new(registry.capture.source4, 42000);
         let cancel = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + CELL;
-        assert!(registry.reserve(mixed, "www.youtube.com", Some(Column::Tcp(None)), Some(group.clone()), cancel.clone(), deadline).is_err());
-        let registration = registry.reserve(tuple, "www.youtube.com", Some(Column::Tcp(None)), Some(group), cancel, deadline).unwrap();
-        assert!(registry.claim(tuple, 1, Some("www.youtube.com")).unwrap().is_some());
+        assert!(registry
+            .reserve(
+                mixed,
+                "www.youtube.com",
+                Some(Column::Tcp(None)),
+                Some(group.clone()),
+                cancel.clone(),
+                deadline
+            )
+            .is_err());
+        let registration = registry
+            .reserve(
+                tuple,
+                "www.youtube.com",
+                Some(Column::Tcp(None)),
+                Some(group),
+                cancel,
+                deadline,
+            )
+            .unwrap();
+        assert!(registry
+            .claim(tuple, 1, Some("www.youtube.com"))
+            .unwrap()
+            .is_some());
         assert!(registration.0.receipt().is_none());
     }
 
@@ -1118,9 +1211,22 @@ mod tests {
             let split = &parts[0];
             assert_ne!(split, &input);
             assert!(dpi::transform_quic_initial(split, name, version).is_none());
-            assert_eq!(udp_first(Column::Udp(None, protocol), &address, split).unwrap(), parts);
-            assert!(udp_first(Column::Udp(Some(UdpStrategy::Quic(version)), protocol), &address, split).is_err());
-            assert!(udp_first(Column::Udp(None, protocol), &Address::Dns("wrong.example".into()), split).is_err());
+            assert_eq!(
+                udp_first(Column::Udp(None, protocol), &address, split).unwrap(),
+                parts
+            );
+            assert!(udp_first(
+                Column::Udp(Some(UdpStrategy::Quic(version)), protocol),
+                &address,
+                split
+            )
+            .is_err());
+            assert!(udp_first(
+                Column::Udp(None, protocol),
+                &Address::Dns("wrong.example".into()),
+                split
+            )
+            .is_err());
         }
     }
 
@@ -1143,9 +1249,7 @@ mod tests {
             diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
                 let output = dpi::transform_tcp(payload, name, strategy).unwrap();
                 assert_ne!(output, payload);
-                assert!(
-                    dpi::transform_tcp(payload, "wrong.example.org", strategy).is_none()
-                );
+                assert!(dpi::transform_tcp(payload, "wrong.example.org", strategy).is_none());
                 tcp_outputs.push(output);
             });
         }

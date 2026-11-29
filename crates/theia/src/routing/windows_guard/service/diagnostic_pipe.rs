@@ -27,8 +27,8 @@ const NAME: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v2";
 const REQUEST_LIMIT: usize = 18 * 1024;
 const FRAME_LIMIT: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
-const JOB: Duration = crate::anti_dpi::diagnostic::JOB_BUDGET
-    .saturating_add(Duration::from_secs(5));
+const JOB: Duration =
+    crate::anti_dpi::diagnostic::JOB_BUDGET.saturating_add(Duration::from_secs(5));
 
 const CONFIRM_TTL: Duration = Duration::from_secs(120);
 
@@ -305,9 +305,17 @@ async fn serve_job<S: AsyncRead + AsyncWrite + Unpin>(
         // external network I/O and cannot enqueue a diagnostic job.
         *pending = Some(confirmation);
         return timeout(IO, out.write_all(response.as_bytes()))
-            .await.map_err(|_| io::ErrorKind::TimedOut)?;
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?;
     }
-    PendingConfirmation::consume(pending, DiagnosticTicket { binding, token: pin }, plan.digest())?;
+    PendingConfirmation::consume(
+        pending,
+        DiagnosticTicket {
+            binding,
+            token: pin,
+        },
+        plan.digest(),
+    )?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(cancel.clone());
     let (tx, rx) = mpsc::channel();
@@ -392,11 +400,15 @@ pub(crate) async fn preview_diagnostic(path: &Path, plan: &Plan) -> io::Result<D
     if request.len() >= REQUEST_LIMIT {
         return Err(denied());
     }
-    timeout(IO, client.write_all(request.as_bytes())).await
+    timeout(IO, client.write_all(request.as_bytes()))
+        .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
-    let token = timeout(IO, line(&mut client)).await
+    let token = timeout(IO, line(&mut client))
+        .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
-    let token = digest(&token).filter(|token| *token != [0; 32]).ok_or_else(denied)?;
+    let token = digest(&token)
+        .filter(|token| *token != [0; 32])
+        .ok_or_else(denied)?;
     if diagnostic_binding(path, plan).await? != binding {
         return Err(denied());
     }
@@ -512,7 +524,10 @@ mod tests {
         );
         assert_eq!(parse(&request).unwrap().0, Operation::Diagnose);
         assert_eq!(parse(&request).unwrap().1, binding);
-        assert_eq!(parse(&request.replace("diagnose", "preview")).unwrap().0, Operation::Preview);
+        assert_eq!(
+            parse(&request.replace("diagnose", "preview")).unwrap().0,
+            Operation::Preview
+        );
         assert!(parse(&request.replace("diagnose", "release")).is_none());
         assert!(parse(&request.replace("www.youtube.com", "all")).is_none());
         assert!(parse(&format!("{request} arbitrary-path")).is_none());
@@ -529,14 +544,21 @@ mod tests {
     }
     #[test]
     fn confirmation_is_single_use_bound_and_expires() {
-        let binding = Binding { instance: [1; 32], revision: 3, digest: [2; 32] };
+        let binding = Binding {
+            instance: [1; 32],
+            revision: 3,
+            digest: [2; 32],
+        };
         let plan = [4; 32];
         let entry = PendingConfirmation::issue(binding, plan).unwrap();
         let ticket = entry.ticket;
         let mut pending = Some(entry);
         assert!(PendingConfirmation::consume(&mut pending, ticket, [5; 32]).is_err());
         let wrong = DiagnosticTicket {
-            binding: Binding { revision: 4, ..binding },
+            binding: Binding {
+                revision: 4,
+                ..binding
+            },
             ..ticket
         };
         assert!(PendingConfirmation::consume(&mut pending, wrong, plan).is_err());
@@ -544,7 +566,10 @@ mod tests {
         assert!(PendingConfirmation::consume(&mut pending, ticket, plan).is_err());
         let entry = PendingConfirmation::issue(binding, plan).unwrap();
         let expired = entry.ticket;
-        let mut pending = Some(PendingConfirmation { expires: Instant::now(), ..entry });
+        let mut pending = Some(PendingConfirmation {
+            expires: Instant::now(),
+            ..entry
+        });
         assert!(PendingConfirmation::consume(&mut pending, expired, plan).is_err());
     }
 

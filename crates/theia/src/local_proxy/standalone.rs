@@ -964,7 +964,9 @@ async fn prepare_virtual_dns(
             if !permitted {
                 result.verdict = Verdict::Refused;
             } else if pins.current() {
-                result.verdict = if pins.addresses().iter()
+                result.verdict = if pins
+                    .addresses()
+                    .iter()
                     .any(|ip| ip.is_ipv4() == (family == Family::V4))
                 {
                     Verdict::Verified
@@ -1453,11 +1455,23 @@ async fn relay_udp(
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
     let (origin, _admission) = udp_origin(&target, &live).await?;
     send_udp(&origin, &first, None, &live, Some(&flow)).await?;
-    runtime.control.uploaded.fetch_add(first.len() as u64, Ordering::Relaxed);
+    runtime
+        .control
+        .uploaded
+        .fetch_add(first.len() as u64, Ordering::Relaxed);
     connected_udp_loop(
-        &runtime, &target, &flow, &origin, &address, port, &mut down, &mut queued,
-        PacketAction::Pass, ConnectedUdp::ProductionPass,
-    ).await
+        &runtime,
+        &target,
+        &flow,
+        &origin,
+        &address,
+        port,
+        &mut down,
+        &mut queued,
+        PacketAction::Pass,
+        ConnectedUdp::ProductionPass,
+    )
+    .await
 }
 
 enum ConnectedUdp {

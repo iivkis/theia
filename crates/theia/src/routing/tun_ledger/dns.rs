@@ -275,7 +275,9 @@ pub(crate) fn diagnostic_answer(query: &[u8], response: &[u8]) -> Option<Diagnos
         Family::V4 => IpAddr::V4(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
         Family::V6 => IpAddr::V6(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
     };
-    if super::alias_family(ip) != Some(family) || response != reply(query, &q, Rcode::Ok, Some(ip)).as_slice() {
+    if super::alias_family(ip) != Some(family)
+        || response != reply(query, &q, Rcode::Ok, Some(ip)).as_slice()
+    {
         return None;
     }
     Some(DiagnosticAnswer::Address(ip))

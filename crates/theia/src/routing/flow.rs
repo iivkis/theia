@@ -86,7 +86,11 @@ impl FlowTable {
     pub(crate) fn counts(&self) -> Option<[u16; 4]> {
         let state = self.state.lock().ok()?;
         let mut counts = [0u16; 4];
-        for entry in state.entries.values().filter(|entry| !entry.identity.diagnostic) {
+        for entry in state
+            .entries
+            .values()
+            .filter(|entry| !entry.identity.diagnostic)
+        {
             let index = match entry.committed {
                 None => 0,
                 Some(PacketAction::Pass) => 1,
@@ -581,25 +585,53 @@ mod tests {
             interface: 1,
         };
         let target = Address::Dns("example.org".into());
-        let diagnostic = table.begin_native_diagnostic(
-            engine.pin([1; 32]).unwrap(), key, target.clone(), PacketAction::Pass,
-        ).unwrap();
+        let diagnostic = table
+            .begin_native_diagnostic(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .unwrap();
         diagnostic.commit(PacketAction::Pass).unwrap();
         assert_eq!(table.counts(), Some([0, 0, 0, 0]));
-        assert!(table.begin_native_target_pinned(
-            engine.pin([1; 32]).unwrap(), key, target.clone(), PacketAction::Pass,
-        ).is_err());
-        let other = FlowKey { source: "192.0.2.1:1235".parse().unwrap(), ..key };
-        assert!(table.begin_native_target_pinned(
-            engine.pin([1; 32]).unwrap(), other, target.clone(), PacketAction::Pass,
-        ).is_err());
+        assert!(table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .is_err());
+        let other = FlowKey {
+            source: "192.0.2.1:1235".parse().unwrap(),
+            ..key
+        };
+        assert!(table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                other,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .is_err());
         drop(diagnostic);
-        let production = table.begin_native_target_pinned(
-            engine.pin([1; 32]).unwrap(), key, target.clone(), PacketAction::Pass,
-        ).unwrap();
-        assert!(table.begin_native_diagnostic(
-            engine.pin([1; 32]).unwrap(), key, target, PacketAction::Pass,
-        ).is_err());
+        let production = table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .unwrap();
+        assert!(table
+            .begin_native_diagnostic(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target,
+                PacketAction::Pass,
+            )
+            .is_err());
         production.commit(PacketAction::Pass).unwrap();
         assert_eq!(table.counts(), Some([0, 1, 0, 0]));
     }

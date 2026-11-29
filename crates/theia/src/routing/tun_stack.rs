@@ -798,13 +798,22 @@ pub mod flow_stack {
             check: impl FnOnce(Tuple, &[u8]),
         ) {
             let (src, dst): (IpAddr, IpAddr) = if ipv6 {
-                ("fd54:6865:6961:ffff::1".parse().unwrap(), "fd54:6865:6961::1".parse().unwrap())
+                (
+                    "fd54:6865:6961:ffff::1".parse().unwrap(),
+                    "fd54:6865:6961::1".parse().unwrap(),
+                )
             } else {
-                ("198.18.127.1".parse().unwrap(), "198.18.0.1".parse().unwrap())
+                (
+                    "198.18.127.1".parse().unwrap(),
+                    "198.18.0.1".parse().unwrap(),
+                )
             };
             let mut stack = FlowStack::new(
-                src.is_ipv4().then_some(src), src.is_ipv6().then_some(src), 13,
-            ).unwrap();
+                src.is_ipv4().then_some(src),
+                src.is_ipv6().then_some(src),
+                13,
+            )
+            .unwrap();
             let (mut iface, mut link, mut sockets) = peer(src, dst);
             let handle = match transport {
                 Transport::Tcp => {

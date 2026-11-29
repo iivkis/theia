@@ -124,8 +124,8 @@ pub(crate) async fn https_application(
     let mut config = verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
     verified_tls::configure_client(&mut config, b"http/1.1");
     verified_tls::require_full_handshake(&mut config);
-    let server = rustls::pki_types::ServerName::try_from(name.to_owned())
-        .map_err(|_| Failure::Tls)?;
+    let server =
+        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
     let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(server, GuardedIo::new(stream, live))
         .await
@@ -133,7 +133,12 @@ pub(crate) async fn https_application(
     if !live() {
         return Err(Failure::Denied);
     }
-    if stream.get_ref().1.alpn_protocol().is_some_and(|p| p != b"http/1.1") {
+    if stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .is_some_and(|p| p != b"http/1.1")
+    {
         return Err(Failure::Tls);
     }
     verified.store(true, Ordering::Release);
@@ -195,8 +200,8 @@ pub(crate) async fn https(
                 {
                     return Err(Failure::Unavailable);
                 }
-                let changed = super::transform_tcp(&first, name, strategy)
-                    .ok_or(Failure::Unavailable)?;
+                let changed =
+                    super::transform_tcp(&first, name, strategy).ok_or(Failure::Unavailable)?;
                 if !scoped() {
                     return Err(Failure::Denied);
                 }

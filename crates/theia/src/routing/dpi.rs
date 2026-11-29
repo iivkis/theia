@@ -156,23 +156,15 @@ impl UdpStrategy {
 }
 
 /// The same no-op rejection is required by production and diagnostics.
-pub(crate) fn transform_tcp(
-    first: &[u8],
-    name: &str,
-    strategy: Strategy,
-) -> Option<Vec<u8>> {
+pub(crate) fn transform_tcp(first: &[u8], name: &str, strategy: Strategy) -> Option<Vec<u8>> {
     tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)
 }
 
 /// Validate the exact QUIC version and Initial shape before transformation.
 /// A Direct control needs only the validated protocol, not a successful split.
-pub(crate) fn quic_initial(
-    first: &[u8],
-    version: crate::quic_core::wire::Version,
-) -> bool {
+pub(crate) fn quic_initial(first: &[u8], version: crate::quic_core::wire::Version) -> bool {
     crate::reality_quic_wire::long(first).is_some_and(|header| {
-        header.version == version.wire()
-            && header.kind == crate::reality_quic_wire::Kind::Initial
+        header.version == version.wire() && header.kind == crate::reality_quic_wire::Kind::Initial
     })
 }
 

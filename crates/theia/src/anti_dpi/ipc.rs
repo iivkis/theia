@@ -452,7 +452,8 @@ pub async fn diagnose_owned(
         return match confirmation {
             None => {
                 let ticket = service::preview_diagnostic(path, &plan)
-                    .await.map_err(|_| ManagementError::CandidateRejected)?;
+                    .await
+                    .map_err(|_| ManagementError::CandidateRejected)?;
                 Ok(format!(
                     "{}\nOwned TUN instance={} revision={}\nSingle-use confirmation (valid 120 s): {}",
                     plan.native_preview(),
@@ -463,7 +464,8 @@ pub async fn diagnose_owned(
             }
             Some(token) => {
                 let binding = service::diagnostic_binding(path, &plan)
-                    .await.map_err(|_| ManagementError::CandidateRejected)?;
+                    .await
+                    .map_err(|_| ManagementError::CandidateRejected)?;
                 let ticket = service::DiagnosticTicket { binding, token };
                 let cancel = AtomicBool::new(false);
                 let result = service::run_diagnostic(path, plan, ticket, &cancel, |_| {})
