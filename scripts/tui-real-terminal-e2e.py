@@ -711,7 +711,11 @@ def drive_anti_dpi_setup_review(binary, config):
 
     def snapshot():
         def read_values(key, names):
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            try:
+                handle = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                return None
+            with handle:
                 values = []
                 for name in names:
                     try:
