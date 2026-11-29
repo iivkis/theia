@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 -m compileall -q scripts tests
           python3 -m unittest discover -s tests/ci -p 'test_f14_*.py'
+          python3 -m unittest discover -s tests/ci -p 'test_f20_owner_peer.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
       - name: Test required CI DAG and native E2E contract
@@ -274,7 +275,7 @@ jobs:
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows'
         shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe"
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4

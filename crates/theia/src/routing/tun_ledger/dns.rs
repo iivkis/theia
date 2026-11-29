@@ -423,6 +423,63 @@ mod tests {
         assert!(answer_tcp(&frame, &mut store, |_, _| panic!(), || true).is_none());
     }
     #[test]
+    fn both_dns_transports_and_families_require_a_live_verified_lease() {
+        for kind in [1u16, 28] {
+            for tcp in [false, true] {
+                let dir = Fixture::new();
+                let mut store = Store::enroll(&dir.0, [6; 32]).unwrap();
+                let q = query(kind);
+                let mut frame = (q.len() as u16).to_be_bytes().to_vec();
+                frame.extend_from_slice(&q);
+                // Each cutoff retires the lease at a different boundary:
+                // before resolver, before publication, or after publication.
+                for (verdict, cutoff, rcode, count) in [
+                    (Verdict::Verified, 1, 2, 0),
+                    (Verdict::Verified, 2, 2, 1),
+                    (Verdict::Verified, 3, 2, 1),
+                    (Verdict::Refused, 4, 5, 1),
+                    (Verdict::Unavailable, 4, 2, 1),
+                    (Verdict::NoAddress, 2, 2, 1),
+                    (Verdict::NoAddress, 4, 0, 1),
+                ] {
+                    let reads = Cell::new(0);
+                    let resolves = Cell::new(0);
+                    let live = || {
+                        reads.set(reads.get() + 1);
+                        reads.get() < cutoff
+                    };
+                    let verify = |_: &str, family: Family| {
+                        assert_eq!(family, if kind == 1 { Family::V4 } else { Family::V6 });
+                        resolves.set(resolves.get() + 1);
+                        verdict
+                    };
+                    let out = if tcp {
+                        answer_tcp(&frame, &mut store, verify, live).unwrap()
+                    } else {
+                        answer(&q, &mut store, verify, live).unwrap()
+                    };
+                    let payload = if tcp {
+                        assert_eq!(usize::from(u16::from_be_bytes([out[0], out[1]])), out.len() - 2);
+                        &out[2..]
+                    } else {
+                        &out[..]
+                    };
+                    assert_eq!(&payload[..2], &[0x12, 0x34]);
+                    assert_eq!(payload[3] & 15, rcode);
+                    assert_eq!(&payload[6..8], &[0, 0]);
+                    assert_eq!(&payload[12..], &q[12..]);
+                    assert_eq!(resolves.get(), count);
+                }
+                // Even if a slot was durably reserved before cancellation,
+                // a later refused query must not obtain that address.
+                let out = answer(&q, &mut store, |_, _| Verdict::Refused, || true).unwrap();
+                assert_eq!(out[3] & 15, 5);
+                assert_eq!(&out[6..8], &[0, 0]);
+            }
+        }
+    }
+
+    #[test]
     fn malformed_unsupported_and_stale_fail_closed() {
         let dir = Fixture::new();
         let mut store = Store::enroll(&dir.0, [5; 32]).unwrap();

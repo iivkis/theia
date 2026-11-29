@@ -1,5 +1,5 @@
 # Mandatory disposable native installer E2E; never run on a developer PC.
-param([Parameter(Mandatory=$true)][string]$Image)
+param([Parameter(Mandatory=$true)][string]$Image, [Parameter(Mandatory=$true)][string]$Harness)
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires disposable hosted CI runner.' }
@@ -21,11 +21,13 @@ $config = Join-Path $work 'anti-dpi.toml'
 $marker = Join-Path $root 'setup-pending'
 $foreign = Join-Path $root 'foreign-fixture'
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-function Invoke-Helper([string]$Executable, [string]$Verb) {
+function Invoke-Helper([string]$Executable, [string]$Verb, [string]$ConfigDigest = '', [string]$ImageDigest = '') {
+    if (!$ConfigDigest) { $ConfigDigest = Hash $config }
+    if (!$ImageDigest) { $ImageDigest = Hash $Executable }
     $token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config)).TrimEnd('=').Replace('+','-').Replace('/','_')
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Executable
-    $start.Arguments = "anti-dpi $Verb $token $(Hash $config) $(Hash $Executable)"
+    $start.Arguments = "anti-dpi $Verb $token $ConfigDigest $ImageDigest"
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $proc = [Diagnostics.Process]::Start($start)
@@ -33,6 +35,46 @@ function Invoke-Helper([string]$Executable, [string]$Verb) {
         if (!$proc.WaitForExit(90000)) { $proc.Kill(); $proc.WaitForExit(); throw 'Native installer timed out.' }
         return $proc.ExitCode
     } finally { $proc.Dispose() }
+}
+# Read OS state independently of the embedded installer's finalizer.
+function Assert-AdminDacl([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [int[]]$Masks, [string]$Label) {
+    $present = [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent
+    if (($Descriptor.ControlFlags -band $present) -ne $present -or
+        $null -eq $Descriptor.DiscretionaryAcl -or $Descriptor.DiscretionaryAcl.Count -ne 2) {
+        throw "Unexpected DACL for $Label"
+    }
+    $principals = @()
+    foreach ($entry in $Descriptor.DiscretionaryAcl) {
+        if ($entry.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+            $entry.AceFlags -ne [Security.AccessControl.AceFlags]::None -or
+            $entry.AccessMask -notin $Masks) { throw "Unexpected ACE for $Label" }
+        $principals += $entry.SecurityIdentifier.Value
+    }
+    if (($principals | Sort-Object) -join ',' -cne 'S-1-5-18,S-1-5-32-544') {
+        throw "Unexpected ACL principals for $Label"
+    }
+}
+function Assert-InstalledSecurity {
+    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TheiaF20Owner'
+    if ((Get-ItemPropertyValue -LiteralPath $serviceKey -Name ServiceSidType) -ne 1) {
+        throw 'SCM service SID was not restored to unrestricted.'
+    }
+    $sdOutput = @(& $sc sdshow $service)
+    if ($LASTEXITCODE -ne 0) { throw 'SCM security descriptor readback failed.' }
+    $sddl = @($sdOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(O:|G:|D:)' })
+    if ($sddl.Count -ne 1) { throw 'Expected one native SCM security descriptor.' }
+    $serviceSd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl[0])
+    Assert-AdminDacl $serviceSd @(0x000f01ff) 'SCM service'
+    foreach ($name in @('', 'ledger', 'theia.exe', 'anti-dpi.toml', 'install.toml', 'wintun.dll', 'LICENSE-Wintun.txt')) {
+        $path = if ($name) { Join-Path $root $name } else { $root }
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected reparse point: $name" }
+        $acl = Get-Acl -LiteralPath $path
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if (!$acl.AreAccessRulesProtected -or $sd.Owner.Value -ne 'S-1-5-32-544' -or
+            $sd.Group.Value -ne 'S-1-5-32-544') { throw "Unexpected protected ownership: $name" }
+        Assert-AdminDacl $sd @(0x10000000, 0x001f01ff) $name
+    }
 }
 function Assert-Complete([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
@@ -42,20 +84,95 @@ function Assert-Complete([string]$Expected) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
+    if ($svc.PathName -cne ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service')) {
+        throw 'SCM executable binding differs from the installed image.'
+    }
+    Assert-InstalledSecurity
+    $dll = Join-Path $root 'wintun.dll'
+    if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') { throw 'Installed Wintun signature is invalid.' }
+    $manifest = [IO.File]::ReadAllText((Join-Path $root 'install.toml'))
+    if ($manifest -cnotmatch ('\Aversion = 1\r?\ndll_sha256 = "'+(Hash $dll)+'"\r?\nlineage = "[0-9a-f]{64}"\r?\n\z')) {
+        throw 'Manifest does not bind the installed Wintun image.'
+    }
     if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0 -or (Test-Path -LiteralPath $journal)) {
         throw 'Setup unexpectedly activated capture or created recovery intent.'
     }
 }
-function Write-PendingMarker {
+# The installed image is used for actual CLI -> SCM -> LocalSystem
+# publication and rejection paths, not a mock service or extracted functions.
+function Invoke-InstalledCli([string]$Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $root 'theia.exe'
+    $start.Arguments = $Arguments
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit(20000)) {
+            $proc.Kill()
+            $proc.WaitForExit()
+            throw 'Installed CLI timed out; leave uncertain machine state for disposal.'
+        }
+        $stdoutText = $stdout.GetAwaiter().GetResult()
+        [void]$stderr.GetAwaiter().GetResult()
+        return [pscustomobject]@{ Code = $proc.ExitCode; Output = $stdoutText }
+    } finally { $proc.Dispose() }
+}
+function Assert-NoCapture {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+    if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
+        throw 'Expected a stopped native owner.'
+    }
+    if ((Test-Path -LiteralPath $journal) -and
+        (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) {
+        throw 'Unexpected durable capture/recovery intent; do not remove it.'
+    }
+    if (@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -like 'Theia-*' }).Count -ne 0) {
+        throw 'Unexpected Theia adapter after non-capture operation.'
+    }
+}
+function OwnerTraceNames {
+    $logs = Join-Path $root 'logs'
+    if (Test-Path -LiteralPath $logs) {
+        Get-ChildItem -LiteralPath $logs -Filter 'theia-*.trace.log' -File | ForEach-Object { $_.Name }
+    }
+}
+function Assert-OwnerOperation([string[]]$Before, [string]$Action, [bool]$Success) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $resultEvent = if ($Success) { 'operation_completed' } else { 'operation_failed' }
+    do {
+        $logs = Join-Path $root 'logs'
+        foreach ($file in @(Get-ChildItem -LiteralPath $logs -Filter 'theia-*.trace.log' -File)) {
+            if ($file.Name -in $Before) { continue }
+            $lines = @(Get-Content -LiteralPath $file.FullName)
+            if (($lines -match ('component=tun_owner event=operation_started .* operation='+[regex]::Escape($Action)+'(?: |$)')) -and
+                ($lines -match ('component=tun_owner event='+$resultEvent+'(?: |$)'))) { return }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ($deadline.ElapsedMilliseconds -lt 5000)
+    throw "Missing native owner trace for $Action ($resultEvent)"
+}
+function Assert-NoInstallation {
+    if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $journal) -or
+        (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+        throw 'Rejected setup mutated the machine.'
+    }
+}
+function Write-PendingMarker([string]$Contents = 'theia-f20-setup-v1') {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
     try {
-        $bytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
+        $bytes = [Text.Encoding]::ASCII.GetBytes($Contents)
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
 }
+$ownerOperationAttempted = $false
 try {
     $Image = (Resolve-Path -LiteralPath $Image).Path
     Copy-Item -LiteralPath $Image -Destination $old
@@ -67,6 +184,19 @@ try {
     $policy = [IO.File]::ReadAllText($example).Replace('ingress_mode = "system_proxy"', 'ingress_mode = "tun"')
     [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
 
+    Write-Host 'Native installer E2E: stale approval and non-TUN policy rejected before publication'
+    $zero = '0' * 64
+    foreach ($case in @('policy', 'image')) {
+        $code = if ($case -eq 'policy') { Invoke-Helper $Image 'tun-setup' $zero } else { Invoke-Helper $Image 'tun-setup' '' $zero }
+        if ($code -ne 10) { throw "Invalid approval was not rejected: $case ($code)" }
+        Assert-NoInstallation
+    }
+    [IO.File]::WriteAllText($config, [IO.File]::ReadAllText($example), [Text.UTF8Encoding]::new($false))
+    $code = Invoke-Helper $Image 'tun-setup'
+    if ($code -ne 10) { throw "Non-TUN policy was not rejected: $code" }
+    Assert-NoInstallation
+    [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
+
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
     $code = Invoke-Helper $old 'tun-setup'
     if ($code -ne 0) { throw "Clean install failed: $code" }
@@ -74,6 +204,16 @@ try {
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
+
+    Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
+    Write-PendingMarker 'invalid-marker'
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 31 -or [IO.File]::ReadAllText($marker) -cne 'invalid-marker' -or
+        (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
+        throw "Invalid marker was not preserved: $code"
+    }
+    [IO.File]::Delete($marker)
+    Assert-Complete $old
 
     # Simulate the precise persisted state of an interrupted pre-activation
     # install: all objects owned, stopped SCM, empty ledger, pending marker.
@@ -101,12 +241,88 @@ try {
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Repair mutated original policy, lineage or driver.'
     }
-    # This check runs last because the helper opens a protected installed
-    # logs directory for a completed installation, unlike a pending setup.
+    # Completed-installation rejection checks run last: the helper opens
+    # protected installed logs for a completed installation, unlike pending setup.
     Write-Host 'Native installer E2E: completed installation cannot be repaired'
     $code = Invoke-Helper $old 'tun-setup-repair'
-    if ($code -eq 0) { throw 'Completed installation was silently replaced.' }
+    if ($code -ne 31) { throw "Completed installation did not reject repair: $code" }
     Assert-Complete $Image
+    Write-Host 'Native installer E2E: clean install over existing installation rejected'
+    $code = Invoke-Helper $Image 'tun-setup'
+    if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
+    Assert-Complete $Image
+
+    # Reuse the exact-SHA compiled test executable; no extra Cargo build.
+    $abi = @(& $Harness --ignored --exact installed_wintun_loads_native_abi_and_rejects_wrong_digest --nocapture)
+    if ($LASTEXITCODE -ne 0 -or ($abi -join "`n") -notmatch 'test installed_wintun_loads_native_abi_and_rejects_wrong_digest \.\.\. ok') {
+        throw 'Verified native Wintun ABI test failed or did not run.'
+    }
+
+    # The fixture has no resolver and no direct egress consent. Enrollment
+    # and Apply are real SCM operations but must not activate Wintun or WFP.
+    Assert-NoCapture
+    $installedPolicy = Join-Path $root 'anti-dpi.toml'
+    $arg = '--config "'+$installedPolicy+'"'
+    $preview = Invoke-InstalledCli ('anti-dpi enroll '+$arg)
+    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Confirm policy SHA256=([0-9a-f]{64})\s*$') {
+        throw 'Installed CLI did not expose a reviewed policy digest.'
+    }
+    $pin = $Matches[1]
+    # Even a rejected Connect could leave durable state if a regression
+    # violates its preconditions. Never tear down the installation after
+    # invoking a production owner operation on this disposable runner.
+    $ownerOperationAttempted = $true
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
+    if ($result.Code -eq 0) { throw 'Unenrolled policy connected.' }
+    Assert-OwnerOperation $before 'connect' $false
+    Assert-NoCapture
+    if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0) {
+        throw 'Rejected unreviewed connection created a ledger.'
+    }
+
+    Write-Host 'Native owner E2E: publish policy through real LocalSystem service'
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi enroll '+$arg+' --confirm '+$pin)
+    if ($result.Code -ne 0) { throw "Native enrollment failed: $($result.Code)" }
+    Assert-OwnerOperation $before 'enroll' $true
+    Assert-NoCapture
+    $ledgerFloor = Join-Path $root 'ledger\ledger-floor.toml'
+    $ledgerSlot = Join-Path $root 'ledger\ledger-0.toml'
+    $floors = @(Get-ChildItem -LiteralPath $root -Force -File | Where-Object { $_.Name -match '^\.anti-dpi-floor-[0-9a-f]{64}\.tun\.toml$' })
+    if ($floors.Count -ne 1 -or !(Test-Path -LiteralPath $ledgerFloor -PathType Leaf) -or
+        !(Test-Path -LiteralPath $ledgerSlot -PathType Leaf)) {
+        throw 'Native publication did not create its durable ledger and policy floor.'
+    }
+    $floorHash = Hash $floors[0].FullName
+    $ledgerHash = Hash $ledgerFloor
+    $slotHash = Hash $ledgerSlot
+
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi apply '+$arg+' --confirm '+$pin)
+    if ($result.Code -ne 0) { throw "Native apply failed: $($result.Code)" }
+    Assert-OwnerOperation $before 'apply' $true
+    Assert-NoCapture
+    $before = @(OwnerTraceNames)
+    $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
+    if ($result.Code -eq 0) { throw 'Owner connected without egress consent or resolver.' }
+    Assert-OwnerOperation $before 'connect' $false
+    Assert-NoCapture
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash) {
+        throw 'Apply or rejected Connect unexpectedly mutated the approved state.'
+    }
+    $result = Invoke-InstalledCli ('anti-dpi status '+$arg)
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'TUN disconnected; no recorded machine protection') {
+        throw 'CLI did not report the disconnected native owner.'
+    }
+    $result = Invoke-InstalledCli 'anti-dpi tun-recover'
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'No recorded TUN owner transaction') {
+        throw 'Recovery preview did not report the absent machine intent.'
+    }
+    $result = Invoke-InstalledCli ('anti-dpi tun-recover --confirm '+('0'*64))
+    if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
+    Assert-NoCapture
     Write-Host 'Native installer E2E passed.'
 } finally {
     # Protected logs contain only structured diagnostics. Copy on all outcomes
@@ -118,6 +334,9 @@ try {
                 Copy-Item -Destination $env:THEIA_TRACE_DIR -Force
         }
     }
+    # A publication or uncertain operation can leave durable state. Never
+    # remove that installation or its service outside production recovery.
+    if (!$ownerOperationAttempted -and !(Test-Path -LiteralPath $journal)) {
     # Preflight excluded foreign state; never start the service or remove the
     # machine recovery journal. Runner disposal handles unexpected leftovers.
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
@@ -149,6 +368,7 @@ try {
             [IO.Directory]::Delete($logs,$false)
         }
         [IO.Directory]::Delete($root,$false)
+    }
     }
     Remove-Item -LiteralPath $work -Recurse -Force
 }

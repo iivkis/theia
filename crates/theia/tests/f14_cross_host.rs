@@ -25,6 +25,45 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+// Reuse the already compiled Windows harness for the native installer job.
+// Loading the pinned real DLL resolves every production ABI symbol without
+// creating an adapter or changing the control-plane host's networking.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
+fn installed_wintun_loads_native_abi_and_rejects_wrong_digest() {
+    assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    let root = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("TheiaF20");
+    assert!(!root.join("setup-pending").exists());
+    let manifest = fs::read_to_string(root.join("install.toml")).unwrap();
+    let pin = manifest
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("dll_sha256 = \"")
+                .and_then(|value| value.strip_suffix('"'))
+        })
+        .unwrap();
+    assert_eq!(pin.len(), 64);
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let path = root.join("wintun.dll");
+    let mut wrong = digest;
+    wrong[0] ^= 1;
+    use theia::routing::wintun::Driver;
+    // SAFETY: mandatory installer harness verified the pinned official
+    // package signature and protected installation ACLs before invocation.
+    assert!(unsafe { Driver::load_verified(&path, wrong) }.is_err());
+    let driver = unsafe { Driver::load_verified(&path, digest) }.unwrap();
+    drop(driver);
+}
+
 struct Directory(PathBuf);
 
 impl Drop for Directory {

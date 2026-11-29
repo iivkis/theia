@@ -747,6 +747,94 @@ mod tests {
         }
     }
 
+    // Independent kernel readback: do not derive expected filter semantics
+    // from rule(), exact_filter(), or the production condition builder.
+    fn assert_native_filter_matrix(engine: &Engine, plan: &GuardPlan) {
+        let ale = [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        ];
+        let boot = [
+            FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+            FWPM_LAYER_INBOUND_TRANSPORT_V4,
+            FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
+            FWPM_LAYER_INBOUND_TRANSPORT_V6,
+        ];
+        for (index, key) in plan.filters.iter().enumerate() {
+            let mut raw = Allocated::<FWPM_FILTER0>::empty();
+            check(unsafe { FwpmFilterGetByKey0(engine.0, &guid(*key), &mut raw.0) }).unwrap();
+            let filter = raw.as_ref().unwrap();
+            let (layer, flags, sublayer, action, weight, count) = match index {
+                0..=7 => (
+                    ale[index / 2],
+                    FWPM_FILTER_FLAG_PERSISTENT,
+                    plan.sublayer_key(),
+                    FWP_ACTION_BLOCK,
+                    0x1000_0000_0000_0000,
+                    1,
+                ),
+                8..=15 => (
+                    boot[(index - 8) / 2],
+                    FWPM_FILTER_FLAG_BOOTTIME,
+                    FWPM_SUBLAYER_UNIVERSAL,
+                    FWP_ACTION_BLOCK,
+                    0x1000_0000_0000_0000,
+                    1,
+                ),
+                16..=23 => (
+                    ale[(index - 16) / 2],
+                    FWPM_FILTER_FLAG_PERSISTENT,
+                    plan.sublayer_key(),
+                    FWP_ACTION_PERMIT,
+                    0x9000_0000_0000_0000,
+                    2,
+                ),
+                _ => panic!("unexpected filter count"),
+            };
+            assert!(same(filter.layerKey, layer));
+            assert!(same(filter.subLayerKey, sublayer));
+            assert_eq!(filter.flags & !FWPM_FILTER_FLAG_DISABLED, flags);
+            if flags == FWPM_FILTER_FLAG_PERSISTENT {
+                assert_eq!(filter.flags, flags);
+            }
+            assert_eq!(filter.action.r#type, action);
+            assert_eq!(filter.weight.r#type, FWP_UINT64);
+            assert!(!filter.filterCondition.is_null());
+            assert_eq!(filter.numFilterConditions, count);
+            unsafe {
+                let actual = filter.weight.Anonymous.uint64;
+                assert!(!actual.is_null());
+                assert_eq!(*actual, weight);
+                let conditions =
+                    std::slice::from_raw_parts(filter.filterCondition, count as usize);
+                let protocol = conditions
+                    .iter()
+                    .find(|c| same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL))
+                    .unwrap();
+                assert_eq!(protocol.matchType, FWP_MATCH_EQUAL);
+                assert_eq!(protocol.conditionValue.r#type, FWP_UINT8);
+                assert_eq!(
+                    protocol.conditionValue.Anonymous.uint8,
+                    if index.is_multiple_of(2) { 6 } else { 17 }
+                );
+                if count == 2 {
+                    let loopback = conditions
+                        .iter()
+                        .find(|c| same(c.fieldKey, FWPM_CONDITION_FLAGS))
+                        .unwrap();
+                    assert_eq!(loopback.matchType, FWP_MATCH_FLAGS_ALL_SET);
+                    assert_eq!(loopback.conditionValue.r#type, FWP_UINT32);
+                    assert_eq!(
+                        loopback.conditionValue.Anonymous.uint32,
+                        FWP_CONDITION_FLAG_IS_LOOPBACK
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn native_machine_plan_readback_and_conflict_abort_without_installing() {
         let plan = GuardPlan::fresh().unwrap();
@@ -756,6 +844,32 @@ mod tests {
             assert_eq!(inspect(&engine, &plan).unwrap(), Observation::Absent);
             add(&engine, &plan).unwrap();
             assert_eq!(inspect(&engine, &plan).unwrap(), Observation::Exact);
+            assert_native_filter_matrix(&engine, &plan);
+            // An unrelated sublayer must survive removal of this exact
+            // plan. All mutations stay inside the abort-only transaction.
+            let foreign = GuardPlan::fresh().unwrap();
+            let security = Security::new().unwrap();
+            let mut title = name();
+            let sub = FWPM_SUBLAYER0 {
+                subLayerKey: foreign.sublayer_key(),
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: title.as_mut_ptr(),
+                    description: ptr::null_mut(),
+                },
+                weight: 0x1234,
+                ..Default::default()
+            };
+            check(unsafe { FwpmSubLayerAdd0(engine.0, &sub, security.0) }).unwrap();
+            remove(&engine, &plan).unwrap();
+            assert_eq!(inspect(&engine, &plan).unwrap(), Observation::Absent);
+            let mut untouched = Allocated::<FWPM_SUBLAYER0>::empty();
+            check(unsafe {
+                FwpmSubLayerGetByKey0(engine.0, &foreign.sublayer_key(), &mut untouched.0)
+            })
+            .unwrap();
+            assert_eq!(untouched.as_ref().unwrap().weight, 0x1234);
+            check(unsafe { FwpmSubLayerDeleteByKey0(engine.0, &foreign.sublayer_key()) }).unwrap();
+            add(&engine, &plan).unwrap();
             let mut other = plan.clone();
             other.marker = fresh(&SystemRandom::new()).unwrap();
             assert_eq!(inspect(&engine, &other).unwrap(), Observation::Conflict);

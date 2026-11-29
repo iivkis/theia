@@ -445,11 +445,7 @@ mod tests {
 
     #[test]
     fn production_recovery_sequence_stops_at_every_uncertain_step() {
-        let review = Review::CapturePresent {
-            capture: Some(CaptureIdentity { luid: 7, index: 8 }),
-            kind: DeviceKind::Installed,
-        };
-        let expected = [
+        let with_capture = [
             "verify",
             "cleanup",
             "absence",
@@ -458,20 +454,81 @@ mod tests {
             "release",
             "finish",
         ];
-        for i in 0..expected.len() {
-            let mut steps = Faults {
-                fail: Some(i),
-                ..Default::default()
-            };
-            assert!(execute(&mut steps, review).is_err());
-            assert_eq!(steps.calls, expected[..=i]);
-            if i < 5 {
-                assert!(!steps.calls.contains(&"release"));
+        let without_capture = [
+            "verify",
+            "absence",
+            "durable_release",
+            "absence",
+            "release",
+            "finish",
+        ];
+        let cases = [
+            (
+                Review::CapturePresent {
+                    capture: Some(CaptureIdentity { luid: 7, index: 8 }),
+                    kind: DeviceKind::Installed,
+                },
+                with_capture.as_slice(),
+            ),
+            (
+                Review::CapturePresent {
+                    capture: None,
+                    kind: DeviceKind::Installed,
+                },
+                with_capture.as_slice(),
+            ),
+            (
+                Review::CapturePresent {
+                    capture: None,
+                    kind: DeviceKind::Stub,
+                },
+                with_capture.as_slice(),
+            ),
+            (
+                Review::Ready {
+                    guard: Observation::Exact,
+                    phase: Phase::Pending,
+                },
+                without_capture.as_slice(),
+            ),
+            (
+                Review::Ready {
+                    guard: Observation::Absent,
+                    phase: Phase::Pending,
+                },
+                without_capture.as_slice(),
+            ),
+            (
+                Review::Ready {
+                    guard: Observation::Exact,
+                    phase: Phase::ReleaseAuthorized,
+                },
+                without_capture.as_slice(),
+            ),
+            (
+                Review::Ready {
+                    guard: Observation::Absent,
+                    phase: Phase::ReleaseAuthorized,
+                },
+                without_capture.as_slice(),
+            ),
+        ];
+        for (review, expected) in cases {
+            for i in 0..expected.len() {
+                let mut steps = Faults {
+                    fail: Some(i),
+                    ..Default::default()
+                };
+                assert!(execute(&mut steps, review).is_err(), "{review:?} at {i}");
+                assert_eq!(steps.calls, expected[..=i], "{review:?} at {i}");
+                if expected[i] != "finish" {
+                    assert!(!steps.calls.contains(&"finish"));
+                }
             }
+            let mut steps = Faults::default();
+            execute(&mut steps, review).unwrap();
+            assert_eq!(steps.calls, expected);
         }
-        let mut steps = Faults::default();
-        execute(&mut steps, review).unwrap();
-        assert_eq!(steps.calls, expected);
     }
 
     #[test]

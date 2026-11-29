@@ -699,11 +699,106 @@ def drive_dual_product(binary, server, client, cert, admission, fingerprint,
     assert time.monotonic() - scenario_started - replay_wait <= 50.0
 
 
+def drive_anti_dpi_setup_review(binary, config):
+    """Actual ConPTY input, offline setup review and saved ingress switch.
+    Never accept the elevation/connect review on the CI control-plane host.
+    """
+    assert os.name == "nt"
+    import winreg
+
+    config = Path(config)
+    root = Path(os.environ["ProgramFiles"]) / "TheiaF20"
+
+    def snapshot():
+        def read_values(key, names):
+            try:
+                handle = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                return None
+            with handle:
+                values = []
+                for name in names:
+                    try:
+                        values.append(winreg.QueryValueEx(handle, name))
+                    except FileNotFoundError:
+                        values.append(None)
+                return values
+
+        settings = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        return (
+            read_values(settings, ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL")),
+            read_values(settings + r"\Connections", ("DefaultConnectionSettings", "SavedLegacySettings")),
+        )
+
+    def assert_no_setup():
+        assert not root.exists(), "offline TUI review published a machine installation"
+        service = subprocess.run(
+            ["sc.exe", "query", "TheiaF20Owner"], capture_output=True, timeout=5
+        )
+        assert service.returncode == 1060, "offline TUI review created an SCM owner"
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\TheiaF20MachineGuardV1"
+            ) as handle:
+                try:
+                    winreg.QueryValueEx(handle, "RecoveryV1")
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise AssertionError("offline TUI review created recovery intent")
+        except FileNotFoundError:
+            pass
+
+    assert_no_setup()
+    before = snapshot()
+    original = config.read_bytes()
+    initial = tomllib.loads(original.decode("utf-8"))["anti_dpi"]
+    assert initial["ingress_mode"] == "tun"
+    tty = Terminal([binary, "anti-dpi", "tui", "--config", str(config)])
+    finished = False
+    try:
+        tty.wait("TUN не установлен")
+        tty.send("i")
+        tty.wait("Весь TCP/UDP IPv4/IPv6 компьютера")
+        tty.wait("официальный Wintun")
+        # Enter defaults to cancellation, not installation or UAC.
+        tty.send("\r")
+        tty.wait("TUN не установлен")
+        assert config.read_bytes() == original
+        assert_no_setup()
+        tty.send("i")
+        tty.wait("Весь TCP/UDP IPv4/IPv6 компьютера")
+        tty.send("\x1b")
+        tty.wait("TUN не установлен")
+        assert config.read_bytes() == original
+        assert_no_setup()
+
+        tty.send("g")
+        tty.wait("Настройки будут использованы при следующем подключении")
+        tty.send("y")
+        tty.wait("Настройки сохранены. Сеть не запускалась.")
+        saved = tomllib.loads(config.read_text(encoding="utf-8"))["anti_dpi"]
+        assert saved == dict(initial, ingress_mode="system_proxy", revision=initial["revision"] + 1)
+        tty.wait("Выбрать TUN")
+        tty.send("g")
+        tty.wait("Настройки будут использованы при следующем подключении")
+        tty.send("y")
+        tty.wait("TUN не установлен")
+        saved = tomllib.loads(config.read_text(encoding="utf-8"))["anti_dpi"]
+        assert saved == dict(initial, revision=initial["revision"] + 2)
+        assert_no_setup()
+        assert snapshot() == before, "offline ingress switch changed WinINet settings"
+        tty.send("q")
+        finished = True
+    finally:
+        tty.close(expect_success=finished)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--scenario", choices=("apply", "reject", "dirty", "readonly", "client", "client-proxy", "dual-product"), required=True)
+    parser.add_argument("--scenario", choices=("apply", "reject", "dirty", "readonly", "client", "client-proxy", "dual-product", "anti-dpi-setup-review"), required=True)
     parser.add_argument("--revision", type=int, required=True)
     parser.add_argument("--http-port", type=int)
     parser.add_argument("--socks-port", type=int)
@@ -717,6 +812,8 @@ def main():
         drive_dual_product(args.binary, args.config, args.client, args.cert,
                            args.admission, args.fingerprint, args.http_port,
                            args.socks_port, args.echo_port)
+    elif args.scenario == "anti-dpi-setup-review":
+        drive_anti_dpi_setup_review(args.binary, args.config)
     elif args.scenario == "client-proxy":
         assert all(port and 0 < port < 65536 for port in
                    (args.http_port, args.socks_port, args.echo_port))

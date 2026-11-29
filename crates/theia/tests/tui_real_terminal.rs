@@ -622,6 +622,39 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("REAL_TUI_PTY_E2E_OK: dual-product"));
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compiled_anti_dpi_conpty_setup_review_and_offline_ingress_switch() {
+    let base = std::env::temp_dir().join(format!(
+        "theia-f20-conpty-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&base).unwrap();
+    let _cleanup = TempDir(base.clone());
+    let path = base.join("anti-dpi.toml");
+    let source = include_str!("../../../examples/anti-dpi.toml")
+        .replace("system_proxy", "tun")
+        .replace("direct_egress = false", "direct_egress = true");
+    let source = format!(
+        "{source}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n"
+    );
+    let doc = theia::anti_dpi::Document::parse(&source).unwrap();
+    fs::write(&path, doc.to_toml().unwrap()).unwrap();
+    drive_terminal(
+        env!("CARGO_BIN_EXE_theia"),
+        "THEIA_CONTROL_PIPE",
+        &format!("f20conpty{}", std::process::id()),
+        &path,
+        "anti-dpi-setup-review",
+        1,
+    )
+    .await;
+}
+
 // Test-only cleanup: server Child must be dropped before directory.
 struct TempDir(std::path::PathBuf);
 impl Drop for TempDir {
