@@ -665,10 +665,8 @@ async fn relay_local_batch(
             if n > protocol::MAX_DATAGRAM {
                 continue;
             }
-            if waiting.take().is_some() {
-                if authority.production() {
-                    crate::traffic::udp_peer_reply();
-                }
+            if waiting.take().is_some() && authority.production() {
+                crate::traffic::udp_peer_reply();
             }
             live()?;
             if let Some(flow) = flow {
@@ -731,10 +729,8 @@ async fn relay_stun(
         .map_err(|_| LocalRelayError::Peer(ClientError::Timeout))?
         .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
     authority.emitted()?;
-    if packet.len() != first.len() {
-        if authority.production() {
-            crate::traffic::udp_stun_fingerprint();
-        }
+    if packet.len() != first.len() && authority.production() {
+        crate::traffic::udp_stun_fingerprint();
     }
     if let Some(traffic) = &traffic {
         traffic.upload(first.len());
@@ -763,10 +759,8 @@ async fn relay_stun(
             send_datagram(socket, &packet)
                 .await
                 .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
-            if packet.len() != data.len() {
-                if authority.production() {
-                    crate::traffic::udp_stun_fingerprint();
-                }
+            if packet.len() != data.len() && authority.production() {
+                crate::traffic::udp_stun_fingerprint();
             }
             if let Some(traffic) = &traffic {
                 traffic.upload(data.len());
@@ -793,10 +787,8 @@ async fn relay_stun(
             {
                 continue;
             }
-            if waiting.take().is_some() {
-                if authority.production() {
-                    crate::traffic::udp_peer_reply();
-                }
+            if waiting.take().is_some() && authority.production() {
+                crate::traffic::udp_peer_reply();
             }
             live()?;
             if let Some(flow) = flow {
