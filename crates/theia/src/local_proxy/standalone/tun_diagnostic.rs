@@ -542,13 +542,22 @@ pub(super) async fn relay_udp(
         registrar,
     };
     if let Column::Udp(Some(strategy), _) = column {
-        let Address::Dns(name) = &native.address else { return Err(denied()); };
+        let Address::Dns(name) = &native.address else {
+            return Err(denied());
+        };
         // Same first-flight and receive deadlines as production Modify.
         let check = || if live() { Ok(()) } else { Err(denied()) };
         let emitted = || reservation.emitted(native.incarnation, &target, true);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
         let down = forward_modified_udp(
-            &runtime, &target, &flow, None, &native.address, column.port(), &mut sink, rx,
+            &runtime,
+            &target,
+            &flow,
+            None,
+            &native.address,
+            column.port(),
+            &mut sink,
+            rx,
         );
         return tokio::select! {
             biased;

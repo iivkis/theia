@@ -1556,7 +1556,8 @@ async fn forward_modified_udp(
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), ClientError> {
     while let Some(data) = rx.recv().await {
-        sink.send(runtime, target, flow, delivery, address, port, &data).await?;
+        sink.send(runtime, target, flow, delivery, address, port, &data)
+            .await?;
     }
     Ok(())
 }
@@ -1598,7 +1599,14 @@ async fn modify_udp(
     let delivery = Arc::new(verified.fallback_policy());
     let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
     let down = forward_modified_udp(
-        &runtime, &target, &flow, Some(&delivery), &address, port, &mut sink, rx,
+        &runtime,
+        &target,
+        &flow,
+        Some(&delivery),
+        &address,
+        port,
+        &mut sink,
+        rx,
     );
     tokio::select! {
         biased;

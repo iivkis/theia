@@ -1330,7 +1330,9 @@ async fn modified_first_flight(
         check()?;
         emitted()?;
         tcp::read_server_hello(origin).await
-    }).await.map_err(|_| ClientError::Timeout)?
+    })
+    .await
+    .map_err(|_| ClientError::Timeout)?
 }
 
 struct TcpProductionEvidence<'a> {
@@ -1373,7 +1375,8 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
             }
             check()?;
             timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &alert, check))
-                .await.map_err(|_| ClientError::Timeout)??;
+                .await
+                .map_err(|_| ClientError::Timeout)??;
             return Err(ClientError::Tls);
         }
         Err(error) => {
@@ -1388,8 +1391,12 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     check()?;
-    timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &response, check))
-        .await.map_err(|_| ClientError::Timeout)??;
+    timeout(
+        FIRST_FLIGHT,
+        tcp::write_checked(&mut client, &response, check),
+    )
+    .await
+    .map_err(|_| ClientError::Timeout)??;
     let hello_elapsed = started.elapsed();
     if let Some(e) = &production {
         if flow.is_some() {
@@ -1398,15 +1405,24 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
         crate::traffic::dpi_first_response();
     }
     let (result, exchanged, peer_failure) = super::client_state::relay_direct_after_first(
-        client, origin, prefix_len, response.len(), flow, check, production.is_some(),
-    ).await;
+        client,
+        origin,
+        prefix_len,
+        response.len(),
+        flow,
+        check,
+        production.is_some(),
+    )
+    .await;
     if let Some(e) = &production {
         // A ServerHello alone is not application success.
         if peer_failure && check().is_ok() {
             e.engine.cache.failed(e.key, e.strategy, e.lease);
             crate::traffic::dpi_post_hello_failure();
         } else if exchanged && result.is_ok() && check().is_ok() {
-            e.engine.cache.succeeded(e.key, e.strategy, e.lease, hello_elapsed);
+            e.engine
+                .cache
+                .succeeded(e.key, e.strategy, e.lease, hello_elapsed);
         }
     }
     result
@@ -1422,7 +1438,17 @@ pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    relay_modified_stream(client, origin, prefix_len, wire, Some(flow), check, emitted, None).await
+    relay_modified_stream(
+        client,
+        origin,
+        prefix_len,
+        wire,
+        Some(flow),
+        check,
+        emitted,
+        None,
+    )
+    .await
 }
 
 impl Tunnel {
@@ -1533,9 +1559,16 @@ impl Tunnel {
             lease: &self.lease,
         };
         relay_modified_stream(
-            client, self.target, prefix.len(), transformed, flow, &check_scope, &|| Ok(()),
+            client,
+            self.target,
+            prefix.len(),
+            transformed,
+            flow,
+            &check_scope,
+            &|| Ok(()),
             Some(evidence),
-        ).await?;
+        )
+        .await?;
         Ok(RelayOutcome::Finished)
     }
 
@@ -1589,7 +1622,8 @@ mod native_admission_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (connected, accepted) = tokio::join!(
-            TcpStream::connect(listener.local_addr().unwrap()), listener.accept()
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
         );
         let origin = connected.unwrap();
         let (mut peer, _) = accepted.unwrap();
@@ -1597,9 +1631,19 @@ mod native_admission_tests {
         let wire = b"exact transformed bytes".to_vec();
         let emitted = AtomicUsize::new(0);
         let record = [21, 3, 3, 0, 2, 2, 40];
-        let mark = || { emitted.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let mark = || {
+            emitted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
         let relay = relay_modified_stream(
-            client, origin, wire.len(), wire.clone(), None, &|| Ok(()), &mark, None,
+            client,
+            origin,
+            wire.len(),
+            wire.clone(),
+            None,
+            &|| Ok(()),
+            &mark,
+            None,
         );
         let endpoint = async {
             let mut observed = vec![0; wire.len()];
@@ -1615,7 +1659,9 @@ mod native_admission_tests {
         };
         let (result, ()) = timeout(Duration::from_secs(3), async {
             tokio::join!(relay, endpoint)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(matches!(result, Err(ClientError::Tls)));
         assert_eq!(emitted.load(Ordering::SeqCst), 1);
     }

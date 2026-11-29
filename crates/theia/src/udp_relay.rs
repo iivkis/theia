@@ -460,7 +460,8 @@ impl RelayAuthority<'_> {
             Self::Verified(verified) => verified.check_live(),
             #[cfg(any(test, all(windows, target_arch = "x86_64")))]
             Self::Diagnostic { check, .. } => check(),
-        }.map_err(LocalRelayError::Application)
+        }
+        .map_err(LocalRelayError::Application)
     }
 
     fn production(self) -> bool {
@@ -476,8 +477,14 @@ impl RelayAuthority<'_> {
             Self::Plain => parts.len() >= 2 && parts.concat() == first,
             Self::Verified(verified) => verified.quic_batch(first).as_deref() == Some(parts),
             #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-            Self::Diagnostic { name, strategy: crate::routing::dpi::UdpStrategy::Quic(version), .. } =>
-                crate::routing::dpi::transform_quic_initial(first, name, version).as_deref() == Some(parts),
+            Self::Diagnostic {
+                name,
+                strategy: crate::routing::dpi::UdpStrategy::Quic(version),
+                ..
+            } => {
+                crate::routing::dpi::transform_quic_initial(first, name, version).as_deref()
+                    == Some(parts)
+            }
             #[cfg(any(test, all(windows, target_arch = "x86_64")))]
             Self::Diagnostic { .. } => false,
         }
@@ -508,24 +515,50 @@ pub(crate) async fn relay_diagnostic_modify(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    use crate::routing::dpi::{udp::{prepare_binding, BindingStrategy}, UdpStrategy};
-    let authority = RelayAuthority::Diagnostic { name, strategy, check, emitted };
+    use crate::routing::dpi::{
+        udp::{prepare_binding, BindingStrategy},
+        UdpStrategy,
+    };
+    let authority = RelayAuthority::Diagnostic {
+        name,
+        strategy,
+        check,
+        emitted,
+    };
     flow.check_pending()?;
     authority.check().map_err(LocalRelayError::into_client)?;
     let result = match strategy {
         UdpStrategy::Quic(version) => {
             let parts = crate::routing::dpi::transform_quic_initial(&first, name, version)
                 .ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
-            relay_local_batch(socket, Some(FIRST_RESPONSE), Some(first), Some(parts),
-                upload, download, Some(flow), authority).await
+            relay_local_batch(
+                socket,
+                Some(FIRST_RESPONSE),
+                Some(first),
+                Some(parts),
+                upload,
+                download,
+                Some(flow),
+                authority,
+            )
+            .await
         }
         UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
             if !prepare_binding(&first, BindingStrategy::Fingerprint)
-                .is_some_and(|bytes| bytes.as_ref() != first.as_slice()) {
+                .is_some_and(|bytes| bytes.as_ref() != first.as_slice())
+            {
                 return Err(ClientError::Open(ErrorCode::PolicyDenied));
             }
-            relay_stun(socket, BindingStrategy::Fingerprint, first, upload, download,
-                Some(flow), authority).await
+            relay_stun(
+                socket,
+                BindingStrategy::Fingerprint,
+                first,
+                upload,
+                download,
+                Some(flow),
+                authority,
+            )
+            .await
         }
         _ => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
     };
@@ -553,7 +586,9 @@ async fn relay_local_batch(
             PacketAction::Pass
         },
     );
-    let traffic = authority.production().then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
+    let traffic = authority
+        .production()
+        .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
     let activity = Activity::new();
     // For verified QUIC, start the receive deadline only after a successful
     // first application write. No server response is assumed authenticated.
@@ -593,8 +628,12 @@ async fn relay_local_batch(
         .await
         .map_err(|_| LocalRelayError::Peer(ClientError::Timeout))??;
         authority.emitted()?;
-        if let Some(traffic) = &traffic { traffic.upload(data.len()); }
-        if authority.production() { crate::traffic::udp_verified_local(); }
+        if let Some(traffic) = &traffic {
+            traffic.upload(data.len());
+        }
+        if authority.production() {
+            crate::traffic::udp_verified_local();
+        }
         activity.touch();
     }
     let send = async {
@@ -604,7 +643,9 @@ async fn relay_local_batch(
             send_datagram(socket, &data)
                 .await
                 .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
-            if let Some(traffic) = &traffic { traffic.upload(data.len()); }
+            if let Some(traffic) = &traffic {
+                traffic.upload(data.len());
+            }
             activity.touch();
         }
         Ok::<(), LocalRelayError>(())
@@ -625,7 +666,9 @@ async fn relay_local_batch(
                 continue;
             }
             if waiting.take().is_some() {
-                if authority.production() { crate::traffic::udp_peer_reply(); }
+                if authority.production() {
+                    crate::traffic::udp_peer_reply();
+                }
             }
             live()?;
             if let Some(flow) = flow {
@@ -636,8 +679,12 @@ async fn relay_local_batch(
                 })
                 .map_err(LocalRelayError::Application)?;
             }
-            if deliver_metered(&download, || buf[..n].to_vec(), authority.production()).map_err(LocalRelayError::Application)? {
-                if let Some(traffic) = &traffic { traffic.download(n); }
+            if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
+                .map_err(LocalRelayError::Application)?
+            {
+                if let Some(traffic) = &traffic {
+                    traffic.download(n);
+                }
                 activity.touch();
             }
         }
@@ -660,7 +707,9 @@ async fn relay_stun(
 ) -> Result<(), LocalRelayError> {
     let live = || authority.check();
     use crate::routing::dpi::udp::{prepare_binding, BindingTransactions};
-    let traffic = authority.production().then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
+    let traffic = authority
+        .production()
+        .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
     let activity = Activity::new();
     let requests = Mutex::new(BindingTransactions::default());
     if !requests
@@ -683,11 +732,17 @@ async fn relay_stun(
         .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
     authority.emitted()?;
     if packet.len() != first.len() {
-        if authority.production() { crate::traffic::udp_stun_fingerprint(); }
+        if authority.production() {
+            crate::traffic::udp_stun_fingerprint();
+        }
     }
-    if let Some(traffic) = &traffic { traffic.upload(first.len()); }
+    if let Some(traffic) = &traffic {
+        traffic.upload(first.len());
+    }
     activity.touch();
-    if authority.production() { crate::traffic::udp_stun_local(); }
+    if authority.production() {
+        crate::traffic::udp_stun_local();
+    }
     let send = async {
         while let Some(data) = upload.recv().await {
             if !requests
@@ -709,9 +764,13 @@ async fn relay_stun(
                 .await
                 .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
             if packet.len() != data.len() {
-                if authority.production() { crate::traffic::udp_stun_fingerprint(); }
+                if authority.production() {
+                    crate::traffic::udp_stun_fingerprint();
+                }
             }
-            if let Some(traffic) = &traffic { traffic.upload(data.len()); }
+            if let Some(traffic) = &traffic {
+                traffic.upload(data.len());
+            }
             activity.touch();
         }
         Ok::<(), LocalRelayError>(())
@@ -735,15 +794,21 @@ async fn relay_stun(
                 continue;
             }
             if waiting.take().is_some() {
-                if authority.production() { crate::traffic::udp_peer_reply(); }
+                if authority.production() {
+                    crate::traffic::udp_peer_reply();
+                }
             }
             live()?;
             if let Some(flow) = flow {
                 flow.commit(crate::routing::PacketAction::Modify)
                     .map_err(LocalRelayError::Application)?;
             }
-            if deliver_metered(&download, || buf[..n].to_vec(), authority.production()).map_err(LocalRelayError::Application)? {
-                if let Some(traffic) = &traffic { traffic.download(n); }
+            if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
+                .map_err(LocalRelayError::Application)?
+            {
+                if let Some(traffic) = &traffic {
+                    traffic.download(n);
+                }
                 activity.touch();
             }
         }
@@ -773,7 +838,9 @@ fn deliver_metered(
             Ok(true)
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
-            if production { crate::traffic::udp_queue_drop(); }
+            if production {
+                crate::traffic::udp_queue_drop();
+            }
             Ok(false)
         }
         Err(mpsc::error::TrySendError::Closed(_)) => Err(ClientError::Io),
@@ -1240,7 +1307,10 @@ mod tests {
             let (up, rx) = mpsc::channel(QUEUE);
             let (down, mut responses) = mpsc::channel(QUEUE);
             let emitted = AtomicUsize::new(0);
-            let mark = || { emitted.fetch_add(1, Ordering::SeqCst); Ok(()) };
+            let mark = || {
+                emitted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
             let authority = RelayAuthority::Diagnostic {
                 name,
                 strategy: dpi::UdpStrategy::Quic(version),
@@ -1250,8 +1320,14 @@ mod tests {
             assert!(authority.batch_valid(&first, &parts));
             assert!(!authority.batch_valid(&first, std::slice::from_ref(&first)));
             let relay = relay_local_batch(
-                &socket, Some(Duration::from_secs(2)), Some(first.clone()),
-                Some(parts.clone()), rx, down, None, authority,
+                &socket,
+                Some(Duration::from_secs(2)),
+                Some(first.clone()),
+                Some(parts.clone()),
+                rx,
+                down,
+                None,
+                authority,
             );
             let peer = async {
                 let mut buf = vec![0; protocol::MAX_DATAGRAM + 1];
@@ -1263,15 +1339,20 @@ mod tests {
                 // Independent wire inspection proves the actual emitted
                 // Initial still contains the original complete ClientHello.
                 let mut flight = wire::Flight::new(&wire::long(&parts[0]).unwrap()).unwrap();
-                assert!(matches!(flight.inspect(&parts[0]), wire::Inspection::Hello(bytes) if bytes == hello));
-                target.send_to(b"fixture-peer-response", socket.local_addr().unwrap()).await.unwrap();
+                assert!(
+                    matches!(flight.inspect(&parts[0]), wire::Inspection::Hello(bytes) if bytes == hello)
+                );
+                target
+                    .send_to(b"fixture-peer-response", socket.local_addr().unwrap())
+                    .await
+                    .unwrap();
                 assert_eq!(responses.recv().await.unwrap(), b"fixture-peer-response");
                 assert_eq!(emitted.load(Ordering::SeqCst), 1);
                 drop(up);
             };
-            let (result, ()) = timeout(Duration::from_secs(3), async {
-                tokio::join!(relay, peer)
-            }).await.unwrap();
+            let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(relay, peer) })
+                .await
+                .unwrap();
             assert!(result.is_ok());
             assert_eq!(emitted.load(Ordering::SeqCst), 1);
         }
@@ -1288,9 +1369,17 @@ mod tests {
         let mut first = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
         first.extend([7; 12]);
         let emitted = AtomicUsize::new(0);
-        let mark = || { emitted.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let mark = || {
+            emitted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
         let relay = relay_stun(
-            &socket, BindingStrategy::Fingerprint, first, rx, down, None,
+            &socket,
+            BindingStrategy::Fingerprint,
+            first,
+            rx,
+            down,
+            None,
             RelayAuthority::Diagnostic {
                 name: "example.org",
                 strategy: UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
@@ -1312,7 +1401,9 @@ mod tests {
             assert_eq!(emitted.load(Ordering::SeqCst), 1);
             drop(up);
         };
-        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(relay, peer) }).await.unwrap();
+        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(relay, peer) })
+            .await
+            .unwrap();
         assert!(result.is_ok());
         assert_eq!(emitted.load(Ordering::SeqCst), 1);
     }
