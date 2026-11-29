@@ -717,6 +717,7 @@ struct RepairEvidence {
     step: u32,
     category: u32,
     os: Option<u32>,
+    native_failure: Option<(u32, u32)>,
 }
 
 impl RepairEvidence {
@@ -724,6 +725,10 @@ impl RepairEvidence {
         match std::str::from_utf8(line).ok().and_then(setup_trace) {
             Some(SetupTrace::Phase(phase)) => {
                 self.phase = phase;
+                self.native_failure = None;
+            }
+            Some(SetupTrace::Native(phase, code)) if phase == self.phase && (1..=65535).contains(&code) => {
+                self.native_failure = Some((phase, code as u32));
             }
             Some(SetupTrace::RepairStep(step)) if self.phase == 37 => {
                 self.step = step;
@@ -742,6 +747,11 @@ impl RepairEvidence {
     }
 
     fn refine_exit(&self, code: u32) -> u32 {
+        if let Some((phase, native)) = self.native_failure {
+            if code == phase && (25..=28).contains(&phase) {
+                return 0x54000000 | (phase << 16) | native;
+            }
+        }
         if install_status(code).is_none_or(|(phase, _)| phase != 37)
             || !(1..=7).contains(&self.step)
             || matches!(code >> 24, 0x55 | 0x56)
@@ -1376,6 +1386,14 @@ mod tests {
         assert_eq!(evidence.refine_exit(37), 0x55030020);
         assert_eq!(evidence.refine_exit(25), 25);
         assert_eq!(evidence.refine_exit(0x56040007), 0x56040007);
+        evidence.observe(b"THEIA_SETUP_PHASE 27");
+        evidence.observe(b"THEIA_SETUP_NATIVE 27 5");
+        assert_eq!(evidence.refine_exit(27), 0x541b0005);
+        assert_eq!(evidence.refine_exit(28), 28);
+        evidence.observe(b"THEIA_SETUP_PHASE 28");
+        assert_eq!(evidence.refine_exit(27), 27);
+        evidence.observe(b"THEIA_SETUP_NATIVE 28 87");
+        assert_eq!(evidence.refine_exit(28), 0x541c0057);
     }
 
     #[test]
@@ -1472,6 +1490,12 @@ foreach ($sddl in @(
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
     if (Test-ProtectedDescriptor $descriptor) { throw "Unexpected ACL accepted: $sddl" }
 }
+$native = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-SetupNative'}, $true)
+if ($null -eq $native) { throw 'Missing native process runner.' }
+. ([ScriptBlock]::Create($native.Extent.Text))
+$cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+if ((Invoke-SetupNative $cmd '/d /c "echo fixture 1>&2 & exit /b 0"' 27) -ne 0) { throw 'Successful stderr command rejected.' }
+if ((Invoke-SetupNative $cmd '/d /c "echo fixture 1>&2 & exit /b 5"' 28) -ne 5) { throw 'Native error code was lost.' }
 $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ExactNames'}, $true)
 if ($null -eq $function) { throw 'Missing inventory verifier.' }
 . ([ScriptBlock]::Create($function.Extent.Text))
