@@ -285,7 +285,7 @@ fn run_operation(
         }
         Operation::Connect => {}
     }
-    let active = io_stage("tun_service", "activate_policy", || candidate.activate().map_err(|_| denied()))?;
+    let active = Arc::new(io_stage("tun_service", "activate_policy", || candidate.activate().map_err(|_| denied()))?);
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
         return Err(denied());
