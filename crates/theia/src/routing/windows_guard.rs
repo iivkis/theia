@@ -807,8 +807,7 @@ mod tests {
                 let actual = filter.weight.Anonymous.uint64;
                 assert!(!actual.is_null());
                 assert_eq!(*actual, weight);
-                let conditions =
-                    std::slice::from_raw_parts(filter.filterCondition, count as usize);
+                let conditions = std::slice::from_raw_parts(filter.filterCondition, count as usize);
                 let protocol = conditions
                     .iter()
                     .find(|c| same(c.fieldKey, FWPM_CONDITION_IP_PROTOCOL))

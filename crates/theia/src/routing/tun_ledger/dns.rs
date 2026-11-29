@@ -459,7 +459,10 @@ mod tests {
                         answer(&q, &mut store, verify, live).unwrap()
                     };
                     let payload = if tcp {
-                        assert_eq!(usize::from(u16::from_be_bytes([out[0], out[1]])), out.len() - 2);
+                        assert_eq!(
+                            usize::from(u16::from_be_bytes([out[0], out[1]])),
+                            out.len() - 2
+                        );
                         &out[2..]
                     } else {
                         &out[..]
