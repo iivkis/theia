@@ -605,7 +605,11 @@ fn swap_request(line: &[u8]) -> Option<(&str, [u8; 32], [u8; 32])> {
         return None;
     }
     let stage = fields.next()?;
-    if stage.len() != 32 || !stage.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if stage.len() != 32
+        || !stage
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     let old = digest(fields.next()?)?;
@@ -638,7 +642,8 @@ fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
             destination.as_ptr(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
-    } == 0 {
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -650,7 +655,10 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     }
     setup_allowed(true)?;
     let root = installation::root()?;
-    let stage = root.parent().ok_or_else(denied)?.join(format!("TheiaF20.setup-{stage}"));
+    let stage = root
+        .parent()
+        .ok_or_else(denied)?
+        .join(format!("TheiaF20.setup-{stage}"));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
     let ledger = root.join("ledger");
@@ -710,7 +718,10 @@ impl RepairEvidence {
         {
             return code;
         }
-        match self.os.or_else(|| install_status(code).and_then(|(_, os)| os)) {
+        match self
+            .os
+            .or_else(|| install_status(code).and_then(|(_, os)| os))
+        {
             Some(os) => 0x55000000 | (self.step << 16) | os,
             None => 0x56000000 | (self.step << 16) | (self.category & 0xffff),
         }
@@ -752,7 +763,10 @@ fn read_installer_output(
                                 Err(denied())
                             };
                             let code = result.err().map_or(0, |error| {
-                                error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
+                                error
+                                    .raw_os_error()
+                                    .filter(|code| (1..=65535).contains(code))
+                                    .unwrap_or(-1)
                             });
                             evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
                             crate::diag!(
@@ -1299,7 +1313,10 @@ mod tests {
         let new = "2".repeat(64);
         let stage = "a".repeat(32);
         let request = format!("THEIA_SETUP_SWAP {stage} {old} {new}");
-        assert_eq!(swap_request(request.as_bytes()), Some((stage.as_str(), [0x11; 32], [0x22; 32])));
+        assert_eq!(
+            swap_request(request.as_bytes()),
+            Some((stage.as_str(), [0x11; 32], [0x22; 32]))
+        );
         for invalid in [
             format!("THEIA_SETUP_SWAP ../{stage} {old} {new}"),
             format!("{request} extra"),
@@ -1309,7 +1326,9 @@ mod tests {
         }
         assert_eq!(install_status(0x55030020), Some((37, Some(32))));
         assert_eq!(install_status(0x56040007), Some((37, None)));
-        assert!(install_status_message(0x56040007).unwrap().contains("Этап 4"));
+        assert!(install_status_message(0x56040007)
+            .unwrap()
+            .contains("Этап 4"));
         assert_eq!(install_status(0x55080020), None);
         let mut evidence = RepairEvidence::default();
         evidence.observe(b"THEIA_SETUP_PHASE 37");
@@ -1340,7 +1359,11 @@ mod tests {
         std::fs::write(&old, b"old").unwrap();
         std::fs::write(&new, b"new").unwrap();
         std::fs::write(&backup, b"old").unwrap();
-        let locked = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&old).unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&old)
+            .unwrap();
         assert!(atomic_image_rename(&new, &old).is_err());
         assert_eq!(std::fs::read(&old).unwrap(), b"old");
         drop(locked);
@@ -1541,7 +1564,10 @@ throw $e
     #[test]
     fn native_loader_swap_request_uses_production_pipe_and_one_response() {
         let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
-        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let powershell = system
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         let fixture = r#"
 param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
     $DownloadWintun,$RepairOnly,$DeferFinalize,$NativeReplace,$ConfirmInstall,$Confirm)
@@ -1561,7 +1587,13 @@ $e.Data['TheiaSetupExit'] = 37
 throw $e
 "#;
         let mut child = Command::new(powershell)
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_script()])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                &encoded_script(),
+            ])
             .env("THEIA_SETUP_REPAIR", "1")
             .env_remove("THEIA_SETUP_SITE_SHA")
             .env_remove("THEIA_SETUP_IP_SHA")
@@ -1570,7 +1602,8 @@ throw $e
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let reader = std::thread::spawn(move || {
