@@ -31,9 +31,16 @@ fn main() {
             .into_iter()
             .map(std::ffi::OsString::from))
     {
-        if theia::routing::windows_guard::service::dispatch().is_err() {
+        diagnostics::init();
+        theia::diag!(Info, "tun_owner", "service_dispatch_started");
+        let result = theia::routing::windows_guard::service::dispatch();
+        if result.is_err() {
+            theia::diag!(Error, "tun_owner", "service_dispatch_failed");
+            diagnostics::flush();
             std::process::exit(2);
         }
+        theia::diag!(Info, "tun_owner", "service_dispatch_finished");
+        diagnostics::flush();
         return;
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
