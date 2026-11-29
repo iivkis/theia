@@ -215,14 +215,23 @@ impl ServiceHandle {
         let mut needed = 0;
         let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
         if unsafe { QueryServiceConfigW(self.0, config, size, &mut needed) } == 0 {
-            return Err(denied());
+            return Err(io::Error::last_os_error());
         }
         let config = unsafe { &*config };
-        if config.dwServiceType != SERVICE_WIN32_OWN_PROCESS
-            || config.dwStartType != SERVICE_DEMAND_START
-            || read_wide(&buffer, config.lpBinaryPathName)? != command(image)?
-            || read_wide(&buffer, config.lpServiceStartName)? != "LocalSystem"
-        {
+        let service_type = config.dwServiceType == SERVICE_WIN32_OWN_PROCESS;
+        let start = config.dwStartType == SERVICE_DEMAND_START;
+        let image_matches = read_wide(&buffer, config.lpBinaryPathName)? == command(image)?;
+        let account = read_wide(&buffer, config.lpServiceStartName)? == "LocalSystem";
+        if !(service_type && start && image_matches && account) {
+            crate::diag!(
+                Warn,
+                "tun_owner_installation",
+                "scm_config_mismatch",
+                "service_type" = crate::diagnostics::Value::Flag(service_type),
+                "start" = crate::diagnostics::Value::Flag(start),
+                "image" = crate::diagnostics::Value::Flag(image_matches),
+                "account" = crate::diagnostics::Value::Flag(account)
+            );
             return Err(denied());
         }
         let mut sid = SERVICE_SID_INFO {
@@ -236,9 +245,16 @@ impl ServiceHandle {
                 std::mem::size_of_val(&sid) as u32,
                 &mut needed,
             )
-        } == 0
-            || sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED
-        {
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if sid.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED {
+            crate::diag!(
+                Warn,
+                "tun_owner_installation",
+                "scm_sid_mismatch",
+                "sid_type" = crate::diagnostics::Value::Count(u64::from(sid.dwServiceSidType))
+            );
             return Err(denied());
         }
         let mut descriptor = vec![0usize; 8192];
@@ -246,7 +262,7 @@ impl ServiceHandle {
         let sd = descriptor.as_mut_ptr().cast();
         if unsafe { QueryServiceObjectSecurity(self.0, SECURITY_INFO, sd, bytes, &mut needed) } == 0
         {
-            return Err(denied());
+            return Err(io::Error::last_os_error());
         }
         let (mut owner, mut group): (PSID, PSID) = (ptr::null_mut(), ptr::null_mut());
         let mut acl: *mut ACL = ptr::null_mut();
@@ -254,9 +270,35 @@ impl ServiceHandle {
         if unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) } == 0
             || unsafe { GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted) } == 0
             || unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) } == 0
-            || present == 0
-            || !exact_admin_acl(sd, owner, group, acl, SERVICE_ALL_ACCESS)
         {
+            return Err(io::Error::last_os_error());
+        }
+        if present == 0 || !exact_admin_acl(sd, owner, group, acl, SERVICE_ALL_ACCESS) {
+            use windows_sys::Win32::Security::{
+                GetSecurityDescriptorControl, IsWellKnownSid, WinBuiltinAdministratorsSid,
+                SE_DACL_PROTECTED,
+            };
+            let mut control = 0;
+            let mut revision = 0;
+            let has_control = unsafe {
+                GetSecurityDescriptorControl(sd, &mut control, &mut revision)
+            } != 0;
+            crate::diag!(
+                Warn,
+                "tun_owner_installation",
+                "scm_acl_mismatch",
+                "owner_admin" = crate::diagnostics::Value::Flag(
+                    !owner.is_null() && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0
+                ),
+                "group_admin" = crate::diagnostics::Value::Flag(
+                    !group.is_null() && unsafe { IsWellKnownSid(group, WinBuiltinAdministratorsSid) } != 0
+                ),
+                "dacl_present" = crate::diagnostics::Value::Flag(present != 0 && !acl.is_null()),
+                "protected" = crate::diagnostics::Value::Flag(has_control && control & SE_DACL_PROTECTED != 0),
+                "ace_count" = crate::diagnostics::Value::Count(
+                    if acl.is_null() { 0 } else { u64::from(unsafe { (*acl).AceCount }) }
+                )
+            );
             return Err(denied());
         }
         Ok(())
