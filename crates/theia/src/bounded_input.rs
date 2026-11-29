@@ -122,6 +122,19 @@ pub(crate) fn read(
     Ok(contents)
 }
 
+/// Durable local state is private to the user outside the fixed machine
+/// installation, and protected by the exact admin/SYSTEM ACL inside it.
+pub(crate) fn read_state(path: &Path, limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+    if !explicit_file_path(path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(bytes) = crate::routing::windows_guard::service::read_machine_state(path, limit)? {
+        return Ok(bytes);
+    }
+    read(path, limit, true, true)
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn write_test_private(path: &Path, data: impl AsRef<[u8]>) {
     use std::io::Write;
