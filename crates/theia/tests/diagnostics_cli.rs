@@ -140,9 +140,17 @@ fn concurrent_cli_startup_shares_new_private_directory_without_stderr() {
     let traces = trace_files(&dir);
     assert_eq!(traces.len(), 12);
     assert_eq!(
-        fs::read_dir(&dir).unwrap().filter(|entry| {
-            entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".trace.lease")
-        }).count(),
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".trace.lease")
+            })
+            .count(),
         12
     );
     for path in traces {
@@ -164,14 +172,20 @@ fn cli_retention_keeps_recent_sessions_and_unrelated_files() {
     for _ in 0..theia::diagnostics::MAX_SESSIONS {
         let output = invoke(&dir, &["--version"], false);
         assert!(output.status.success());
-        assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let traces = trace_files(&dir);
     assert_eq!(traces.len(), theia::diagnostics::MAX_SESSIONS);
     assert!(!oldest.exists());
     assert_eq!(fs::read(dir.join("unrelated.txt")).unwrap(), b"keep");
     for trace in traces {
-        assert!(fs::read_to_string(trace).unwrap().contains("component=process event=completed"));
+        assert!(fs::read_to_string(trace)
+            .unwrap()
+            .contains("component=process event=completed"));
     }
     fs::remove_dir_all(dir).unwrap();
 }
