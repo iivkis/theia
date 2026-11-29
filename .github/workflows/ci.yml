@@ -72,7 +72,9 @@ jobs:
       - name: Test same-run BoringSSL bundle provenance and digest contract
         run: python3 -m unittest discover -s tests/ci -p 'test_ci_boringssl.py'
       - name: Test coverage evidence parser and threshold
-        run: python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
+        run: |
+          python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
+          python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
       - name: Require full native CI for every merge
         id: scope
         shell: bash
@@ -618,19 +620,10 @@ jobs:
         if: matrix.shard == 3
         shell: pwsh
         run: |
-          # The exact lockfile/feature graph must be fully available before
-          # choosing offline mode. Cold or incomplete caches use normal Cargo.
-          if ($env:RUNNER_OS -eq 'Windows') {
-            cargo metadata --offline --locked --all-features --format-version 1 --filter-platform x86_64-pc-windows-msvc 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-              $env:CARGO_NET_OFFLINE = 'true'
-              Write-Host 'Complete locked native dependency graph restored; skip registry refresh.'
-            } else {
-              Write-Host 'Native dependency cache incomplete; use normal locked Cargo.'
-            }
-          }
-          cargo llvm-cov test --workspace --all-features --locked --no-report --test tui_real_terminal -- compiled_dual_mode_tui_invitation_import_apply_and_rollback --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
-          if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Real startup replay guard and dual-mode TUI did not pass' }
+          # Resolve the actual locked test target offline first. A proven
+          # pre-build cache miss permits online resolution; never retry tests.
+          python scripts/ci-coverage-tui.py
+          if ($LASTEXITCODE -ne 0) { throw 'Real startup replay guard and dual-mode TUI did not pass' }
       - name: Instrument independent protocol and browser interoperability
         if: matrix.shard >= 4
         shell: pwsh

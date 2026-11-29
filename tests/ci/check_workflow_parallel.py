@@ -186,7 +186,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [1, 2, 3, 4, 5, 6]"
          "if: matrix.shard == 1\n        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast",
          "if: matrix.shard == 2\n        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast",
          "if: matrix.shard == 3",
-         "--no-report --test tui_real_terminal -- compiled_dual_mode_tui_invitation_import_apply_and_rollback --ignored --exact",
+         "python scripts/ci-coverage-tui.py",
          "THEIA_WINDOWS_PROXY_E2E_ALLOWED",
          "--no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact",
          "--no-report --test tui_real_terminal -- compiled_client_proxy_conpty_lifecycle --ignored --exact",
@@ -228,6 +228,12 @@ require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"'
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',
          "Production sources missing executable evidence", "max(combined[name].get(number, 0), hits)")
+coverage_tui = (ROOT / "scripts/ci-coverage-tui.py").read_text(encoding="utf-8")
+contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked"',
+         '"--no-report", "--test", "tui_real_terminal", "--"',
+         '"compiled_dual_mode_tui_invitation_import_apply_and_rollback"',
+         '"--ignored", "--exact", "--nocapture"',
+         'offline_resolution_miss(output)', 'and not ACTIVITY.search(output)')
 tui = (ROOT / "crates/theia/tests/tui_real_terminal.rs").read_text(encoding="utf-8")
 contains(tui, '#[ignore = "mandatory dedicated native coverage shard: real startup replay guard"]',
          "async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback()",
