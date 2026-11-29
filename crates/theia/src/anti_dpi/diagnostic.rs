@@ -482,7 +482,7 @@ impl Plan {
             return format!("Diagnostic preview (no network requests)\nPath: tun-ingress\nLive capture evidence is unavailable; no probes will run.\nConfirm exact plan with SHA256={}", hex(self.digest));
         }
         let mut result = format!(
-            "Diagnostic preview (no network requests)\nCatalogue: {VERSION}, SHA256={}\nPolicy revision: {}\nTargets ({}):\n",
+            "Diagnostic preview (no network requests)\nPath: strategy-probe\nCatalogue: {VERSION}, SHA256={}\nPolicy revision: {}\nTargets ({}):\n",
             hex(Catalog::builtin_digest()), self.policy.revision(), self.hosts.len(),
         );
         for host in &self.hosts {
@@ -1369,12 +1369,13 @@ mod tests {
         let dir = Scratch(dir);
         let config = dir.0.join("anti-dpi.toml");
         let text = include_str!("../../../../examples/anti-dpi.toml");
-        std::fs::write(&config, text).unwrap();
+        std::fs::write(&config, format!("{text}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n")).unwrap();
         let hosts = vec!["www.youtube.com".to_owned()];
         let probe = Plan::prepare(&config, None, &hosts).unwrap();
         let tun = Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress).unwrap();
         assert_ne!(probe.digest(), tun.digest());
         assert_eq!(tun.runnable_cells(), 0);
+        assert!(Plan::prepare_for(&config, None, &hosts, DiagnosticPath::TunIngress).unwrap().run(probe.digest(), &AtomicBool::new(false)).await.is_err());
         let pin = tun.digest();
         let report = tun.run(pin, &AtomicBool::new(false)).await.unwrap();
         for id in ["tcp_header", "tcp_middle", "tcp_balanced", "quic_v1_initial_split", "quic_v2_initial_split", "stun_fingerprint"] {

@@ -1160,7 +1160,7 @@ impl Panel {
                 for cell in self.results.values_mut() { cell.stale = true; }
             }
         }
-        self.report_only = self.report_only && !self.report_hosts.is_empty();
+        self.report_only = !self.report_hosts.is_empty();
         self.row = 0;
         self.offset = 0;
         self.filter.clear();
@@ -1368,7 +1368,10 @@ impl Panel {
                         self.results
                             .insert((cell.domain.clone(), cell.strategy_id), cell);
                     }
-                    self.notice = "Задание завершено. Доступность не доказывает обход DPI.".into();
+                    self.notice = match self.diagnostic_path {
+                        DiagnosticPath::StrategyProbe => "Проверка стратегии завершена. Доступность не доказывает обход DPI.",
+                        DiagnosticPath::TunIngress => "Проверка захвата недоступна. Сетевых запросов не было.",
+                    }.into();
                 }
                 Err(error) => self.notice = error,
             }
@@ -2424,16 +2427,16 @@ impl Panel {
                                 #[cfg(windows)]
                                 if plan.path() == DiagnosticPath::StrategyProbe {
                                     if let Some(session) = &self.session {
-                                    match Worker::start_owned(plan, &session.control) {
-                                        Ok(worker) => {
-                                            self.worker = Some(worker);
-                                            self.notice =
-                                                "Диагностика в собственной сессии; Esc отменяет."
-                                                    .into();
+                                        match Worker::start_owned(plan, &session.control) {
+                                            Ok(worker) => {
+                                                self.worker = Some(worker);
+                                                self.notice =
+                                                    "Диагностика в собственной сессии; Esc отменяет."
+                                                        .into();
+                                            }
+                                            Err(error) => self.notice = error,
                                         }
-                                        Err(error) => self.notice = error,
-                                    }
-                                    return Ok(false);
+                                        return Ok(false);
                                     }
                                 }
                                 self.worker = Some(Worker::start(plan)?);
@@ -4216,7 +4219,7 @@ mod tests {
         panel.key(KeyCode::Esc).unwrap();
         assert_eq!(panel.visible().len(), 6);
         panel.key(KeyCode::Char('v')).unwrap();
-        assert_eq!(panel.visible().len(), 60);
+        assert_eq!(panel.visible().len(), 61);
         panel.key(KeyCode::Char('v')).unwrap();
         assert_eq!(panel.visible().len(), 6);
         let (_send, updates) = mpsc::channel();
@@ -4287,7 +4290,7 @@ mod tests {
         panel.key(KeyCode::Esc).unwrap();
         panel.open_page(DIAGNOSTICS);
         panel.key(KeyCode::Char('s')).unwrap();
-        assert_eq!(panel.selected.len(), 60);
+        assert_eq!(panel.selected.len(), 61);
         assert!(panel.results.is_empty());
         assert!(panel.worker.is_none());
         assert!(!path.exists());
@@ -4424,7 +4427,7 @@ mod tests {
         panel.report_only = true;
         assert_eq!(panel.visible().len(), 1);
         panel.key(KeyCode::Char('v')).unwrap();
-        assert_eq!(panel.visible().len(), 60);
+        assert_eq!(panel.visible().len(), 61);
         panel.key(KeyCode::Char('v')).unwrap();
         assert_eq!(panel.visible()[0].hostname, host);
         assert!(panel.selected.is_empty());
