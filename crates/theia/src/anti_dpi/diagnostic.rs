@@ -107,6 +107,8 @@ pub enum Reason {
     NoTransformation,
     ProtectiveDenial,
     TunIngressUnavailable,
+    TunCaptureUnconfirmed,
+    TunPolicyMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,21 +132,21 @@ pub struct CellResult {
     pub stale: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Column {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Column {
     Tcp(Option<Strategy>),
     Udp(Option<UdpStrategy>, Protocol),
 }
 
 impl Column {
-    fn protocol(self) -> Protocol {
+    pub(crate) fn protocol(self) -> Protocol {
         match self {
             Self::Tcp(_) => Protocol::TcpHttps,
             Self::Udp(_, protocol) => protocol,
         }
     }
 
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Tcp(None) => "direct",
             Self::Tcp(Some(strategy)) => strategy.id(),
@@ -154,6 +156,14 @@ impl Column {
             Self::Udp(None, Protocol::Stun) => "stun_direct",
             Self::Udp(None, Protocol::TcpHttps) => unreachable!(),
         }
+    }
+
+    pub(crate) fn modifies(self) -> bool {
+        matches!(self, Self::Tcp(Some(_)) | Self::Udp(Some(_), _))
+    }
+
+    pub(crate) fn port(self) -> u16 {
+        if self.protocol() == Protocol::Stun { 3478 } else { 443 }
     }
 
     fn supported(self, endpoint: &EndpointMetadata) -> bool {
@@ -684,6 +694,49 @@ impl Plan {
         self.run_context(context, &mut progress).await
     }
 
+    /// Machine-owner-only validation. The reviewed plan is tied to the
+    /// exact active immutable document, not to an arbitrary hostname list.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn tun_authorized(
+        &self,
+        confirmation: [u8; 32],
+        active: &super::authority::Active,
+    ) -> bool {
+        self.path == DiagnosticPath::TunIngress
+            && self.digest == confirmation
+            && self.files_current()
+            && active.matches_path(&self.saved.path)
+            && active.policy().digest() == self.policy.digest()
+            && active.live()
+            && active.document().anti_dpi.ingress_mode == config::IngressMode::Tun
+            && active.document().anti_dpi.consent.direct_egress
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn tun_cells(&self) -> Vec<(Column, CellResult)> {
+        self.hosts.iter().flat_map(|host| {
+            let endpoint = &self.endpoints[host];
+            let stun = self.document.anti_dpi.consent.direct_dpi_stun;
+            columns().into_iter()
+                .filter(move |column| column.planned(endpoint))
+                .map(move |column| {
+                    let mut cell = column.cell(host, endpoint, stun);
+                    cell.path = DiagnosticPath::TunIngress;
+                    (column, cell)
+                })
+        }).collect()
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn tun_report(&self, cells: Vec<CellResult>) -> Report {
+        Report {
+            catalog_version: VERSION,
+            catalog_digest: Catalog::builtin_digest(),
+            plan_digest: self.digest,
+            cells,
+        }
+    }
+
     // Never relabel physical carrier probes as captured application traffic.
     // Until a bound native ingress executor exists this path performs zero I/O.
     fn unavailable_tun(
@@ -841,7 +894,7 @@ impl State<'_> {
     }
 }
 
-fn stopped(cell: &mut CellResult, reason: Reason) {
+pub(crate) fn stopped(cell: &mut CellResult, reason: Reason) {
     cell.reason = reason;
     cell.status = if reason == Reason::Cancelled {
         CellStatus::Cancelled
@@ -861,7 +914,7 @@ fn dns_failed(cell: &mut CellResult, error: DnsError) {
     };
 }
 
-fn apply_observation(cell: &mut CellResult, observation: Observation, modify: bool) {
+pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation, modify: bool) {
     cell.network = if observation.connected {
         Stage::Passed
     } else {
@@ -907,7 +960,7 @@ fn apply_observation(cell: &mut CellResult, observation: Observation, modify: bo
     }
 }
 
-fn apply_udp_observation(cell: &mut CellResult, observation: UdpObservation, modify: bool) {
+pub(crate) fn apply_udp_observation(cell: &mut CellResult, observation: UdpObservation, modify: bool) {
     // A STUN success is never an HTTP 200 or authenticated TLS peer.
     if cell.protocol == Protocol::Stun {
         cell.network = if observation.received {

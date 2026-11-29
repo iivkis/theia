@@ -104,6 +104,8 @@ fn reason(value: Reason) -> &'static str {
         Reason::NoTransformation => "Фактическая модификация не подтверждена",
         Reason::ProtectiveDenial => "Защитный отказ политики",
         Reason::TunIngressUnavailable => "Проверка реального захвата TUN недоступна; сетевые запросы не выполнялись",
+        Reason::TunCaptureUnconfirmed => "Ответ через собственный Wintun-поток не подтверждён",
+        Reason::TunPolicyMismatch => "Запрошенная стратегия не разрешена действующей политикой TUN",
     }
 }
 fn status_long(value: CellStatus) -> &'static str {

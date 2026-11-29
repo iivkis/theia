@@ -55,6 +55,7 @@ pub(crate) enum DiagnosticUpdate {
 pub(crate) struct Job {
     pub plan: Plan,
     pub confirmation: [u8; 32],
+    pub binding: Binding,
     pub cancel: Arc<AtomicBool>,
     pub updates: mpsc::Sender<DiagnosticUpdate>,
 }
@@ -197,6 +198,7 @@ impl Control {
             .try_send(Command::Diagnose(Job {
                 plan,
                 confirmation,
+                binding: self.status().binding,
                 cancel,
                 updates,
             }))
