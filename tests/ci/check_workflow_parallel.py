@@ -167,7 +167,9 @@ contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
          "scripts/ci-boringssl.py stage", "f14-cargo-events.jsonl",
          "$bins = @($testEvents | Where-Object", "if ($bins.Count -eq 0)",
          "$_.profile.test -eq $false", "$_.target.kind -contains 'bin'",
-         "save-if: false", "actions/upload-artifact@v4")
+         "save-if: false", "actions/upload-artifact@v4",
+         "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows'\n        shell: powershell",
+         'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe"')
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
          "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",

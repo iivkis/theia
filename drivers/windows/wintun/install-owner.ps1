@@ -124,6 +124,34 @@ function Assert-ExactNames([string]$Path, [string[]]$Names) {
         if ($actual -cnotcontains $name) { throw 'Unexpected installation entry.' }
     }
 }
+# Do not let Windows PowerShell convert native stderr into a terminating
+# NativeCommandError before the actual process exit code is observed.
+function Invoke-SetupNative([string]$Image, [string]$Arguments, [int]$Phase) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Image
+    $start.Arguments = $Arguments
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Native setup command timed out.'
+        }
+        # Consume but never publish arbitrary native output.
+        [void]$stdout.GetAwaiter().GetResult()
+        [void]$stderr.GetAwaiter().GetResult()
+        $code = $process.ExitCode
+        try { [Console]::WriteLine("THEIA_SETUP_NATIVE $Phase $code") } catch { }
+        return $code
+    } finally { $process.Dispose() }
+}
+
 function Assert-RepairService([string]$Binary) {
     $services = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='TheiaF20Owner'")
     if ($services.Count -ne 1) { throw 'Cannot identify the partially created service.' }
@@ -471,17 +499,7 @@ try {
     # Validate only after copying and verifying the exact executable/config.
     # Do not let PowerShell 5.1 reinterpret a diagnostic stderr warning
     # as a terminating configuration failure. Judge the actual exit code.
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $image
-    $start.Arguments = 'anti-dpi validate --config "'+$policy+'"'
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $validator = [Diagnostics.Process]::Start($start)
-    try {
-        $validator.WaitForExit()
-        $nativeExit = $validator.ExitCode
-    } finally { $validator.Dispose() }
-    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    $nativeExit = Invoke-SetupNative $image ('anti-dpi validate --config "'+$policy+'"') $phase
     if ($nativeExit -ne 0) { throw 'Invalid standalone configuration.' }
     $binary = '"'+$image+'" anti-dpi tun-owner-service'
     $phase = 26
@@ -496,15 +514,11 @@ try {
     $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
     $phase = 27
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
-    & $sc sidtype TheiaF20Owner unrestricted
-    $nativeExit = $LASTEXITCODE
-    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    $nativeExit = Invoke-SetupNative $sc 'sidtype TheiaF20Owner unrestricted' $phase
     if ($nativeExit -ne 0) { throw 'Service SID setup failed.' }
     $phase = 28
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
-    & $sc sdset TheiaF20Owner 'O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)'
-    $nativeExit = $LASTEXITCODE
-    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    $nativeExit = Invoke-SetupNative $sc 'sdset TheiaF20Owner O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)' $phase
     if ($nativeExit -ne 0) { throw 'Service ACL setup failed.' }
     $phase = 29
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }

@@ -1,0 +1,154 @@
+# Mandatory disposable native installer E2E; never run on a developer PC.
+param([Parameter(Mandatory=$true)][string]$Image)
+$ErrorActionPreference = 'Stop'
+if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires disposable hosted CI runner.' }
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Installer E2E requires real elevation.' }
+$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaF20'
+$bootstrap = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaF20Logs'
+$journal = 'HKLM:\SOFTWARE\TheiaF20MachineGuardV1'
+$sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+$service = 'TheiaF20Owner'
+if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $bootstrap) -or
+    (Test-Path -LiteralPath $journal) -or (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+    throw 'Refusing to touch pre-existing installation, recovery state or service.'
+}
+$work = Join-Path $env:RUNNER_TEMP ('theia-installer-'+[Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($work)
+$old = Join-Path $work 'previous.exe'
+$config = Join-Path $work 'anti-dpi.toml'
+$marker = Join-Path $root 'setup-pending'
+$foreign = Join-Path $root 'foreign-fixture'
+function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Invoke-Helper([string]$Executable, [string]$Verb) {
+    $token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config)).TrimEnd('=').Replace('+','-').Replace('/','_')
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi $Verb $token $(Hash $config) $(Hash $Executable)"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$proc.WaitForExit(90000)) { $proc.Kill(); $proc.WaitForExit(); throw 'Native installer timed out.' }
+        return $proc.ExitCode
+    } finally { $proc.Dispose() }
+}
+function Assert-Complete([string]$Expected) {
+    if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
+        throw 'Installer did not finalize the protected transaction.'
+    }
+    if ((Hash (Join-Path $root 'theia.exe')) -ne (Hash $Expected)) { throw 'Installed EXE differs from approved image.' }
+    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+    if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
+        $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
+    if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0 -or (Test-Path -LiteralPath $journal)) {
+        throw 'Setup unexpectedly activated capture or created recovery intent.'
+    }
+}
+function Write-PendingMarker {
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
+    try {
+        $bytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+}
+try {
+    $Image = (Resolve-Path -LiteralPath $Image).Path
+    Copy-Item -LiteralPath $Image -Destination $old
+    # Valid PE overlay: exercises a real different approved image hash,
+    # without building a second binary or installing a synthetic executable.
+    $stream = [IO.File]::Open($old, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+    try { $stream.WriteByte(0x54); $stream.Flush($true) } finally { $stream.Dispose() }
+    $example = Join-Path $PSScriptRoot '..\examples\anti-dpi.toml'
+    $policy = [IO.File]::ReadAllText($example).Replace('ingress_mode = "system_proxy"', 'ingress_mode = "tun"')
+    [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
+
+    Write-Host 'Native installer E2E: clean install with official pinned Wintun'
+    $code = Invoke-Helper $old 'tun-setup'
+    if ($code -ne 0) { throw "Clean install failed: $code" }
+    Assert-Complete $old
+    $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
+    $manifestHash = Hash (Join-Path $root 'install.toml')
+    $dllHash = Hash (Join-Path $root 'wintun.dll')
+
+    # Simulate the precise persisted state of an interrupted pre-activation
+    # install: all objects owned, stopped SCM, empty ledger, pending marker.
+    Write-PendingMarker
+    # Reproduce an interruption before sidtype succeeds. The existing
+    # stopped service remains ours; recovery must really restore its SID.
+    & $sc sidtype $service none | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare interrupted SCM SID fixture.' }
+    [IO.File]::WriteAllText($foreign, 'foreign')
+    Write-Host 'Native installer E2E: unknown inventory rejected without mutation'
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 31 -or !(Test-Path -LiteralPath $marker) -or
+        [IO.File]::ReadAllText($foreign) -cne 'foreign' -or
+        (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
+        throw "Foreign inventory did not fail closed: $code"
+    }
+    Remove-Item -LiteralPath $foreign
+
+    Write-Host 'Native installer E2E: repair with actual native EXE replacement'
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 0) { throw "Repair failed: $code" }
+    Assert-Complete $Image
+    if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
+        (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Repair mutated original policy, lineage or driver.'
+    }
+    # This check runs last because the helper opens a protected installed
+    # logs directory for a completed installation, unlike a pending setup.
+    Write-Host 'Native installer E2E: completed installation cannot be repaired'
+    $code = Invoke-Helper $old 'tun-setup-repair'
+    if ($code -eq 0) { throw 'Completed installation was silently replaced.' }
+    Assert-Complete $Image
+    Write-Host 'Native installer E2E passed.'
+} finally {
+    # Protected logs contain only structured diagnostics. Copy on all outcomes
+    # into the existing failure-artifact directory; no raw SCM or policy data.
+    foreach ($directory in @($bootstrap, (Join-Path $root 'logs'))) {
+        if ((Test-Path -LiteralPath $directory) -and $env:THEIA_TRACE_DIR) {
+            [void][IO.Directory]::CreateDirectory($env:THEIA_TRACE_DIR)
+            Get-ChildItem -LiteralPath $directory -Filter 'theia-*.trace.log*' -File |
+                Copy-Item -Destination $env:THEIA_TRACE_DIR -Force
+        }
+    }
+    # Preflight excluded foreign state; never start the service or remove the
+    # machine recovery journal. Runner disposal handles unexpected leftovers.
+    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+    if ($null -ne $svc) {
+        if ($svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
+            $svc.PathName -cne ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service')) {
+            throw 'Unexpected SCM state; leave for hosted runner disposal.'
+        }
+        & $sc delete $service | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not delete disposable service.' }
+    }
+    # No recursive deletion of Program Files, no removal of foreign entries.
+    if (Test-Path -LiteralPath $root) {
+        $item = Get-Item -LiteralPath $root -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected root reparse point.' }
+        foreach ($name in @('theia.exe','anti-dpi.toml','install.toml','wintun.dll','LICENSE-Wintun.txt','setup-pending','foreign-fixture')) {
+            $leaf = Join-Path $root $name
+            if (Test-Path -LiteralPath $leaf -PathType Leaf) { [IO.File]::Delete($leaf) }
+        }
+        $ledger = Join-Path $root 'ledger'
+        if (Test-Path -LiteralPath $ledger -PathType Container) { [IO.Directory]::Delete($ledger,$false) }
+        $logs = Join-Path $root 'logs'
+        if (Test-Path -LiteralPath $logs -PathType Container) {
+            # No recursive deletion, only files created by the trace writer.
+            $item = Get-Item -LiteralPath $logs -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected logs reparse point.' }
+            Get-ChildItem -LiteralPath $logs -File -Filter 'theia-*.trace.log*' |
+                ForEach-Object { [IO.File]::Delete($_.FullName) }
+            [IO.Directory]::Delete($logs,$false)
+        }
+        [IO.Directory]::Delete($root,$false)
+    }
+    Remove-Item -LiteralPath $work -Recurse -Force
+}
