@@ -10,7 +10,10 @@ fn main() {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         if args.first().is_some_and(|arg| arg == "anti-dpi")
             && args.get(1).is_some_and(|arg| {
-                arg == "tun-setup" || arg == "tun-setup-repair" || arg == "tun-setup-open"
+                arg == "tun-setup"
+                    || arg == "tun-setup-repair"
+                    || arg == "tun-setup-open"
+                    || arg == "tun-ui-session"
             })
         {
             let args = args
@@ -55,6 +58,11 @@ fn main() {
 }
 
 async fn run() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if !theia::routing::windows_guard::service::init_installed_diagnostics() {
+        diagnostics::init();
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
     diagnostics::init();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {

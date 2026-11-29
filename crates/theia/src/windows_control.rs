@@ -54,9 +54,14 @@ impl Drop for Descriptor {
 }
 
 pub fn current_user_sid() -> Result<String, ManagementError> {
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// A pinned process handle supplies the identity of the actual UI peer.
+pub(crate) fn process_user_sid(process: HANDLE) -> Result<String, ManagementError> {
     let mut handle: HANDLE = null_mut();
-    // SAFETY: valid pseudo-handle and writable out-pointer.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+    // SAFETY: caller provides a live process handle and writable out-pointer.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
         return Err(ManagementError::UnsafeEndpoint);
     }
     let token = Token(handle);

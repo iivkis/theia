@@ -37,6 +37,7 @@ pub(crate) async fn run_standalone_controlled(
     control: Arc<crate::anti_dpi::session::Control>,
     commands: tokio::sync::mpsc::Receiver<crate::anti_dpi::session::Command>,
     review: crate::windows_system_proxy::ApplyReview,
+    enroll: bool,
 ) -> Result<(), ClientError> {
     Box::pin(standalone::run_controlled(
         candidate,
@@ -44,6 +45,7 @@ pub(crate) async fn run_standalone_controlled(
         control,
         commands,
         Some(review),
+        Some(enroll),
     ))
     .await
 }

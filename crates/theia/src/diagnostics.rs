@@ -261,23 +261,19 @@ fn log_directory() -> PathBuf {
     if let Some(path) = env::var_os("THEIA_TRACE_DIR").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    #[cfg(windows)]
-    {
-        let base = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir);
-        base.join("Theia").join("logs")
-    }
-    #[cfg(not(windows))]
-    {
-        let base = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
-            })
-            .unwrap_or_else(env::temp_dir);
-        base.join("theia").join("logs")
-    }
+    // Portable builds keep diagnostics beside the running executable, never
+    // under the working directory or a hidden per-user application folder.
+    env::current_exe()
+        .ok()
+        .and_then(|image| adjacent_logs(&image))
+        .unwrap_or_default()
+}
+
+fn adjacent_logs(image: &Path) -> Option<PathBuf> {
+    image
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("logs"))
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -328,6 +324,9 @@ fn private_directory(path: &Path) -> io::Result<()> {
 
 fn open_logger() -> io::Result<Logger> {
     let directory = log_directory();
+    if directory.as_os_str().is_empty() {
+        return Err(io::Error::other("cannot locate executable log directory"));
+    }
     private_directory(&directory)?;
     let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
     open_logger_in(&directory, level)
@@ -533,10 +532,35 @@ pub fn trace_status() -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let result = format!("{status}\nКаталог: {display}");
+    let result =
+        format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let result = format!("{result}\nTUN: %ProgramFiles%\\TheiaF20Logs (доступ администратора).");
+    let result = format!("{result}\nСлужба TUN: logs рядом с установленным EXE. До завершения установки: %ProgramFiles%\\TheiaF20Logs (администратор).");
     result
+}
+
+/// Open only the actual logger directory, without a shell or elevation.
+pub(crate) fn open_log_directory() -> io::Result<()> {
+    let directory = LOGGER
+        .get()
+        .and_then(Option::as_ref)
+        .map_or_else(log_directory, |logger| logger.directory.clone());
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
+        let windows = crate::windows_mode::known_folder(&FOLDERID_Windows)?;
+        std::process::Command::new(windows.join("explorer.exe"))
+            .arg(&directory)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Explicit local export of recent trace segments, no network and no
@@ -570,13 +594,18 @@ pub(crate) fn export_message() -> String {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
-            Ok(path) => {
-                let display: String = path
-                    .to_string_lossy()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                format!("Системный журнал TUN сохранён:\n{display}")
+            Ok(paths) => {
+                let display = paths
+                    .iter()
+                    .map(|path| {
+                        path.to_string_lossy()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("Системные журналы TUN сохранены:\n{display}")
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 "Системных журналов TUN пока нет.".into()
@@ -809,6 +838,16 @@ mod tests {
         assert!(!text.contains("not-for-export"));
         assert!(dir.join("anti-dpi.toml").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_logs_are_beside_executable_not_working_directory() {
+        let dir = std::env::temp_dir().join("portable-theia");
+        assert_eq!(
+            adjacent_logs(&dir.join("theia.exe")),
+            Some(dir.join("logs"))
+        );
+        assert_eq!(adjacent_logs(Path::new("theia.exe")), None);
     }
 
     #[test]

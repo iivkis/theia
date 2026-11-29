@@ -1,0 +1,782 @@
+//! One UAC-authorized local UI session. The elevated helper never opens
+//! another TUI and never grants the user direct access to the machine pipe.
+//! Each side pins the kernel peer PID; the helper exposes only typed actions.
+use super::super::{self as service, installation, pipe, SetupIssue, UiState};
+use super::{
+    decode_path, denied, digest, dispatch_inner, encode_path, hash, hex, parse_policy, read_pinned,
+    spawn_elevated, verify_installed, Plan, Process, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL,
+    MAX_CONFIG, MAX_IMAGE,
+};
+use crate::anti_dpi::session::Binding;
+use crate::anti_dpi::{authority::Candidate, Document};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::{
+    io,
+    os::windows::io::AsRawHandle,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    time::{sleep, timeout},
+};
+use windows_sys::Win32::{
+    Foundation::{LocalFree, WAIT_OBJECT_0},
+    Security::{
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
+    },
+    Storage::FileSystem::SECURITY_IDENTIFICATION,
+    System::{
+        Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+        Threading::{
+            GetProcessId, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    },
+};
+
+const LIMIT: usize = 512;
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+const OP_WAIT: Duration = Duration::from_secs(240);
+const POLL: Duration = Duration::from_millis(750);
+const IO_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Install,
+    Repair,
+    Existing,
+}
+impl Mode {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Repair => "repair",
+            Self::Existing => "existing",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "install" => Some(Self::Install),
+            "repair" => Some(Self::Repair),
+            "existing" => Some(Self::Existing),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct BrokerPlan {
+    plan: Plan,
+    mode: Mode,
+    document: Document,
+}
+impl BrokerPlan {
+    pub(crate) fn prepare(path: &Path, issue: Option<SetupIssue>) -> io::Result<Self> {
+        let mode = match issue {
+            Some(SetupIssue::MissingInstallation) => Mode::Install,
+            Some(SetupIssue::IncompleteInstallation) => Mode::Repair,
+            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService) => {
+                return Err(denied())
+            }
+            _ => {
+                let root = installation::root()?;
+                if std::fs::symlink_metadata(root)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    Mode::Install
+                } else {
+                    Mode::Existing
+                }
+            }
+        };
+        let plan = if mode == Mode::Repair {
+            Plan::prepare_repair(path)?
+        } else {
+            Plan::prepare(path)?
+        };
+        let (_, bytes) = read_pinned(&plan.path, MAX_CONFIG)?;
+        if hash(&bytes) != plan.policy {
+            return Err(denied());
+        }
+        let document = parse_policy(&bytes)?;
+        if !document.anti_dpi.consent.direct_egress || document.anti_dpi.resolver.is_none() {
+            return Err(denied());
+        }
+        Ok(Self {
+            plan,
+            mode,
+            document,
+        })
+    }
+    pub(crate) fn installs(&self) -> bool {
+        self.mode == Mode::Install
+    }
+    pub(crate) fn repairs(&self) -> bool {
+        self.mode == Mode::Repair
+    }
+    pub(crate) fn document(&self) -> &Document {
+        &self.document
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BrokerView {
+    pub state: UiState,
+    pub release: Option<[u8; 32]>,
+    pub revision: Option<u64>,
+    pub notice: String,
+    pub generation: u64,
+}
+impl Default for BrokerView {
+    fn default() -> Self {
+        Self {
+            state: UiState::Preparing,
+            release: None,
+            revision: None,
+            notice: "Подключение TUN · подтверждение Windows…".into(),
+            generation: 0,
+        }
+    }
+}
+
+enum Request {
+    Release([u8; 32]),
+    Apply([u8; 32], [u8; 32]),
+    Recover([u8; 32]),
+}
+pub(crate) struct Broker {
+    view: Arc<Mutex<BrokerView>>,
+    requests: mpsc::SyncSender<Request>,
+    pending: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+impl Broker {
+    pub(crate) fn start(plan: BrokerPlan) -> Result<Self, String> {
+        let view = Arc::new(Mutex::new(BrokerView::default()));
+        let target = view.clone();
+        let (requests, receiver) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(false));
+        let in_flight = pending.clone();
+        let thread = thread::Builder::new()
+            .name("theia-tun-ui-broker".into())
+            .spawn(move || {
+                let result = parent(plan, &target, receiver, &in_flight);
+                in_flight.store(false, Ordering::Release);
+                if let Err(error) = result {
+                    set_view(&target, UiState::Unknown, None, None, Some(error));
+                }
+            })
+            .map_err(|_| "Не удалось запустить управление TUN.".to_owned())?;
+        Ok(Self {
+            view,
+            requests,
+            pending,
+            thread,
+        })
+    }
+    pub(crate) fn snapshot(&self) -> BrokerView {
+        let mut view = self
+            .view
+            .lock()
+            .map(|view| view.clone())
+            .unwrap_or_else(|_| BrokerView {
+                state: UiState::Unknown,
+                ..BrokerView::default()
+            });
+        if self.pending.load(Ordering::Acquire) {
+            view.state = UiState::Preparing;
+            view.release = None;
+        }
+        view
+    }
+    pub(crate) fn finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+    fn request(&self, pin: [u8; 32], request: Request) -> Result<(), String> {
+        let state = self.snapshot();
+        let required = if matches!(&request, Request::Recover(_)) {
+            UiState::Recovery
+        } else {
+            UiState::Connected
+        };
+        if state.state != required
+            || state.release != Some(pin)
+            || self
+                .pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err("Состояние TUN изменилось или операция уже выполняется.".into());
+        }
+        if self.requests.try_send(request).is_err() {
+            self.pending.store(false, Ordering::Release);
+            return Err("Управление TUN недоступно.".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn disconnect(&self, pin: [u8; 32]) -> Result<(), String> {
+        self.request(pin, Request::Release(pin))
+    }
+    pub(crate) fn recover(&self, pin: [u8; 32]) -> Result<(), String> {
+        self.request(pin, Request::Recover(pin))
+    }
+    pub(crate) fn apply(
+        &self,
+        pin: [u8; 32],
+        path: &Path,
+        reviewed: &Document,
+    ) -> Result<(), String> {
+        let (_, bytes) = read_pinned(path, MAX_CONFIG)
+            .map_err(|_| "Не удалось проверить сохранённые настройки.".to_owned())?;
+        let expected = reviewed
+            .to_toml()
+            .map_err(|_| "Настройки не прошли проверку.".to_owned())?;
+        if bytes != expected.as_bytes() {
+            return Err("Сохранённый профиль изменился после подтверждения.".into());
+        }
+        self.request(pin, Request::Apply(pin, hash(&bytes)))
+    }
+}
+fn set_view(
+    view: &Mutex<BrokerView>,
+    state: UiState,
+    release: Option<[u8; 32]>,
+    revision: Option<u64>,
+    notice: Option<String>,
+) {
+    if let Ok(mut view) = view.lock() {
+        view.state = state;
+        view.release = release;
+        view.revision = revision;
+        if let Some(notice) = notice {
+            view.notice = notice;
+            view.generation = view.generation.saturating_add(1);
+        }
+    }
+}
+fn name(nonce: [u8; 32]) -> String {
+    format!(r"\\.\pipe\theia-f20-ui-{}", hex(nonce))
+}
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+async fn read_line(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < LIMIT {
+        let b = stream.read_u8().await?;
+        if b == b'\n' {
+            return String::from_utf8(bytes).map_err(|_| denied());
+        }
+        if !(0x20..=0x7e).contains(&b) {
+            return Err(denied());
+        }
+        bytes.push(b);
+    }
+    Err(denied())
+}
+async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> io::Result<()> {
+    if line.len() >= LIMIT {
+        return Err(denied());
+    }
+    stream.write_all(line.as_bytes()).await?;
+    stream.write_all(b"\n").await?;
+    stream.flush().await
+}
+fn create_server(name: &str, sid: &str) -> io::Result<NamedPipeServer> {
+    // A SID returned by the operating system is numeric. No arbitrary SDDL.
+    if !sid.starts_with("S-1-")
+        || sid.len() > 184
+        || !sid[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return Err(denied());
+    }
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        return Err(denied());
+    }
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .reject_remote_clients(true);
+    let result = unsafe {
+        options.create_with_security_attributes_raw(
+            name,
+            (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
+        )
+    };
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+fn operation_error(code: u32) -> String {
+    match code {
+        10 => "Настройки или программа изменились после подтверждения.".into(),
+        11 => "Обнаружена другая сессия или требуется восстановление сети.".into(),
+        12 => "Не удалось подтвердить установленные компоненты.".into(),
+        38 => "Установленный профиль отличается от выбранного. Настройки не заменены.".into(),
+        39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
+        40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
+        41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
+        20..=37 => format!("{} Код: {code}.", super::install_failure_text(code)),
+        _ => "Результат операции TUN неизвестен. Подробности в журнале.".into(),
+    }
+}
+fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>)> {
+    let fields: Vec<_> = line.split(' ').collect();
+    match fields.as_slice() {
+        ["state", "connected", pin, rev] => Ok((
+            UiState::Connected,
+            Some(digest(pin).ok_or_else(denied)?),
+            Some(
+                rev.parse::<u64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(denied)?,
+            ),
+        )),
+        ["state", "disconnected"] => Ok((UiState::Disconnected, None, None)),
+        ["state", "preparing"] => Ok((UiState::Preparing, None, None)),
+        ["state", "stopping"] => Ok((UiState::Stopping, None, None)),
+        ["state", "recovery"] => Ok((UiState::Recovery, None, None)),
+        ["state", "recovery", pin] => Ok((
+            UiState::Recovery,
+            Some(digest(pin).ok_or_else(denied)?),
+            None,
+        )),
+        ["state", "unknown"] => Ok((UiState::Unknown, None, None)),
+        _ => Err(denied()),
+    }
+}
+fn parent(
+    plan: BrokerPlan,
+    view: &Mutex<BrokerView>,
+    receiver: mpsc::Receiver<Request>,
+    pending: &AtomicBool,
+) -> Result<(), String> {
+    let p = plan.plan;
+    let (_source, bytes) = read_pinned(&p.path, MAX_CONFIG).map_err(|_| operation_error(10))?;
+    let (_image, executable) = read_pinned(&p.image, MAX_IMAGE).map_err(|_| operation_error(10))?;
+    if hash(&bytes) != p.policy || hash(&executable) != p.image_hash {
+        return Err(operation_error(10));
+    }
+    let sid = crate::windows_control::current_user_sid().map_err(|_| operation_error(12))?;
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| operation_error(12))?;
+    let args = format!(
+        "anti-dpi tun-ui-session {} {} {} {} {} {} {}",
+        plan.mode.token(),
+        encode_path(&p.path).map_err(|_| operation_error(10))?,
+        hex(p.policy),
+        hex(p.image_hash),
+        hex(nonce),
+        std::process::id(),
+        sid
+    );
+    let helper = spawn_elevated(&p.image, &args)?;
+    let helper_pid = unsafe { GetProcessId(helper.0) };
+    if helper_pid == 0 {
+        return Err(operation_error(12));
+    }
+    let result = runtime().map_err(|_| operation_error(12))?.block_on(async {
+        let mut client = timeout(CONNECT_WAIT, async {
+            loop {
+                if unsafe { WaitForSingleObject(helper.0, 0) } == WAIT_OBJECT_0 {
+                    return Err(denied());
+                }
+                match ClientOptions::new()
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(name(nonce))
+                {
+                    Ok(client) => {
+                        let mut actual = 0;
+                        if unsafe {
+                            GetNamedPipeServerProcessId(client.as_raw_handle(), &mut actual)
+                        } == 0
+                            || actual != helper_pid
+                        {
+                            return Err(denied());
+                        }
+                        return Ok(client);
+                    }
+                    Err(_) => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| denied())??;
+        write_line(&mut client, "begin").await?;
+        let initial = timeout(OP_WAIT, read_line(&mut client))
+            .await
+            .map_err(|_| denied())??;
+        if let Some(code) = initial
+            .strip_prefix("error ")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            return Ok::<_, io::Error>(Some(operation_error(code)));
+        }
+        let (state, pin, revision) = parse_state(&initial)?;
+        set_view(
+            view,
+            state,
+            pin,
+            revision,
+            Some(if state == UiState::Connected {
+                "TUN подключён.".into()
+            } else {
+                "Состояние TUN требует проверки.".into()
+            }),
+        );
+        // Release source pin after initial setup, so the UI can edit its file.
+        drop(_source);
+        loop {
+            let (command, wait) = match receiver.try_recv() {
+                Ok(Request::Release(pin)) => (format!("release {}", hex(pin)), OP_WAIT),
+                Ok(Request::Apply(pin, policy)) => {
+                    (format!("apply {} {}", hex(pin), hex(policy)), OP_WAIT)
+                }
+                Ok(Request::Recover(pin)) => (format!("recover {}", hex(pin)), OP_WAIT),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                Err(mpsc::TryRecvError::Empty) => ("status".into(), IO_WAIT),
+            };
+            let mutation = command != "status";
+            if mutation {
+                set_view(
+                    view,
+                    UiState::Preparing,
+                    None,
+                    None,
+                    Some("Выполняется операция TUN…".into()),
+                );
+            }
+            timeout(IO_WAIT, write_line(&mut client, &command))
+                .await
+                .map_err(|_| denied())??;
+            let response = timeout(wait, read_line(&mut client))
+                .await
+                .map_err(|_| denied())??;
+            if let Some(code) = response
+                .strip_prefix("error ")
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                set_view(
+                    view,
+                    UiState::Unknown,
+                    None,
+                    None,
+                    Some(operation_error(code)),
+                );
+            } else {
+                let (state, pin, revision) = parse_state(&response)?;
+                set_view(
+                    view,
+                    state,
+                    pin,
+                    revision,
+                    mutation.then(|| match state {
+                        UiState::Connected => "Изменения применены. TUN подключён.".into(),
+                        UiState::Disconnected => "TUN отключён.".into(),
+                        _ => "Результат операции требует проверки.".into(),
+                    }),
+                );
+                if mutation && state == UiState::Disconnected {
+                    pending.store(false, Ordering::Release);
+                    return Ok(None);
+                }
+            }
+            if mutation {
+                pending.store(false, Ordering::Release);
+            }
+            sleep(POLL).await;
+        }
+    });
+    match result { Ok(Some(error)) => Err(error), Ok(None) => Ok(()), Err(_) => Err("Связь с управляющим процессом TUN потеряна. Состояние не подтверждено; проверьте журнал и восстановление сети.".into()) }
+}
+
+fn protected_source(source: &Document, installed: &Document, root: &Path) -> io::Result<Document> {
+    let mut normalized = source.clone();
+    if let Some(data) = &mut normalized.anti_dpi.geodata {
+        let prior = installed.anti_dpi.geodata.as_ref().ok_or_else(denied)?;
+        if data.manifest != prior.manifest {
+            return Err(denied());
+        }
+        data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
+    }
+    Ok(normalized)
+}
+async fn live_binding() -> io::Result<Binding> {
+    let handle = installation::ServiceHandle::open_for_status()?;
+    let status = pipe::query(&handle, "status").await?;
+    pipe::connected_binding(&status).ok_or_else(denied)
+}
+async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
+    match service::ui_state(policy).await {
+        UiState::Connected => {
+            if let Ok(binding) = live_binding().await {
+                if Some(binding) == owned {
+                    return format!(
+                        "state connected {} {}",
+                        hex(pipe::confirm(binding)),
+                        binding.revision
+                    );
+                }
+            }
+            "state unknown".into()
+        }
+        UiState::Disconnected => "state disconnected".into(),
+        UiState::Preparing => "state preparing".into(),
+        UiState::Stopping => "state stopping".into(),
+        UiState::Recovery => {
+            let pin = crate::routing::windows_guard::recovery::review_or_release(None)
+                .ok()
+                .and_then(|preview| service::recovery_confirmation(&preview));
+            pin.map_or_else(
+                || "state recovery".into(),
+                |pin| format!("state recovery {}", hex(pin)),
+            )
+        }
+        _ => "state unknown".into(),
+    }
+}
+async fn start_installed(path: &Path) -> io::Result<()> {
+    let candidate = Candidate::read(path).map_err(|_| denied())?;
+    let digest = candidate.digest();
+    let enroll = super::first_publication(path);
+    service::connect_reviewed(candidate, digest, enroll)
+        .await
+        .map(|_| ())
+}
+async fn apply_saved(
+    source: &Path,
+    policy: &Path,
+    pin: [u8; 32],
+    expected: [u8; 32],
+) -> io::Result<()> {
+    if std::fs::canonicalize(source)? == std::fs::canonicalize(policy)? {
+        return Err(denied());
+    }
+    let (_source_pin, bytes) = read_pinned(source, MAX_CONFIG)?;
+    if hash(&bytes) != expected {
+        return Err(denied());
+    }
+    let next = parse_policy(&bytes)?;
+    let (prior_bytes, prior) = {
+        let mut prior = installation::protected(policy, false)?;
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        (&mut prior).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CONFIG {
+            return Err(denied());
+        }
+        let doc = parse_policy(&bytes)?;
+        (bytes, doc)
+    };
+    let next = protected_source(&next, &prior, policy.parent().ok_or_else(denied)?)?;
+    prior.accepts_replacement(&next).map_err(|_| denied())?;
+    next.prepare().map_err(|_| denied())?;
+    if !next.anti_dpi.consent.direct_egress || next.anti_dpi.resolver.is_none() {
+        return Err(denied());
+    }
+    // Never release a different live generation. The old policy must be
+    // the exact installed configuration, not just a matching revision.
+    let old = Candidate::read(policy).map_err(|_| denied())?;
+    let service_handle = installation::ServiceHandle::open_for_status()?;
+    let status = pipe::query(&service_handle, "status").await?;
+    let binding = pipe::connected_binding(&status).ok_or_else(denied)?;
+    if binding.digest != old.digest() || pipe::confirm(binding) != pin {
+        return Err(denied());
+    }
+    drop(service_handle);
+    service::disconnect(Some(pin)).await?;
+    // The guarded writer takes the exclusive machine lease and checks bytes
+    // again. No configuration is replaced while a machine session is live.
+    next.save(policy, Some(&prior_bytes))
+        .map_err(|_| denied())?;
+    start_installed(policy).await
+}
+pub(super) fn dispatch(args: &[String]) -> u32 {
+    let [mode, source, expected, image_hash, nonce, pid, sid] = args else {
+        return EXIT_CHANGED;
+    };
+    let (Some(mode), Ok(source), Some(expected), Some(image_hash), Some(nonce), Ok(pid)) = (
+        Mode::parse(mode),
+        decode_path(source),
+        digest(expected),
+        digest(image_hash),
+        digest(nonce),
+        pid.parse::<u32>(),
+    ) else {
+        return EXIT_CHANGED;
+    };
+    if pid == 0 {
+        return EXIT_CHANGED;
+    }
+    let image = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => return EXIT_CHANGED,
+    };
+    let Ok((_image_pin, executable)) = read_pinned(&image, MAX_IMAGE) else {
+        return EXIT_CHANGED;
+    };
+    if hash(&executable) != image_hash {
+        return EXIT_CHANGED;
+    }
+    // Retain a kernel process handle for the entire session so a reused PID
+    // cannot inherit the authorization. A closed pipe ends the helper.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid) };
+    if handle.is_null() {
+        return EXIT_CHANGED;
+    }
+    let parent = Process(handle);
+    if !crate::windows_control::process_user_sid(parent.0).is_ok_and(|actual| actual == *sid) {
+        return EXIT_CHANGED;
+    }
+    let Ok(runtime) = runtime() else {
+        return EXIT_INSTALL;
+    };
+    runtime.block_on(async {
+        let Ok(mut server) = create_server(&name(nonce), sid) else { return EXIT_INSTALL; };
+        if !matches!(timeout(CONNECT_WAIT, server.connect()).await, Ok(Ok(()))) { return EXIT_CHANGED; }
+        let mut actual = 0;
+        if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
+        if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
+        let initial = async {
+            let (_, bytes) = read_pinned(&source, MAX_CONFIG).map_err(|_| EXIT_CHANGED)?;
+            if hash(&bytes) != expected { return Err(EXIT_CHANGED); }
+            let doc = parse_policy(&bytes).map_err(|_| EXIT_CHANGED)?;
+            if !doc.anti_dpi.consent.direct_egress || doc.anti_dpi.resolver.is_none() { return Err(EXIT_CHANGED); }
+            if mode != Mode::Existing {
+                let verb = if mode == Mode::Repair { "tun-setup-repair" } else { "tun-setup" };
+                let code = dispatch_inner(&[verb.into(), encode_path(&source).map_err(|_| EXIT_CHANGED)?, hex(expected), hex(image_hash)]);
+                if code != 0 { return Err(code); }
+            }
+            let (_, policy) = verify_installed(None).map_err(|_| EXIT_INSTALL)?;
+            let (prior_bytes, installed) = {
+                use std::io::Read as _;
+                let mut pin = installation::protected(&policy, false).map_err(|_| EXIT_INSTALL)?;
+                let mut bytes = Vec::new();
+                (&mut pin).take(MAX_CONFIG + 1).read_to_end(&mut bytes).map_err(|_| EXIT_INSTALL)?;
+                if bytes.len() as u64 > MAX_CONFIG { return Err(EXIT_INSTALL); }
+                let doc = parse_policy(&bytes).map_err(|_| EXIT_INSTALL)?;
+                (bytes, doc)
+            };
+            let normalized = protected_source(&doc, &installed, policy.parent().ok_or(EXIT_INSTALL)?).map_err(|_| 38u32)?;
+            let state = service::ui_state(&policy).await;
+            if state == UiState::Recovery {
+                return Ok((policy, None));
+            }
+            if normalized != installed {
+                // A portable editor can update an already installed, stopped
+                // profile, but only within the same non-rollback lineage.
+                // Repair must never silently replace the original policy.
+                if mode != Mode::Existing || state != UiState::Disconnected
+                    || installed.accepts_replacement(&normalized).is_err()
+                    || normalized.prepare().is_err()
+                    || normalized.save(&policy, Some(&prior_bytes)).is_err()
+                { return Err(38); }
+            }
+            if state == UiState::Disconnected {
+                start_installed(&policy).await.map_err(|_| 39u32)?;
+            } else if state != UiState::Connected {
+                return Err(EXIT_CONFLICT);
+            }
+            // Attaching is allowed only to the same reviewed installed policy.
+            let live = Candidate::read(&policy).map_err(|_| EXIT_INSTALL)?;
+            let handle = installation::ServiceHandle::open_for_status().map_err(|_| EXIT_INSTALL)?;
+            let binding = pipe::query(&handle, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).ok_or(39u32)?;
+            if binding.digest != live.digest() { return Err(38); }
+            Ok::<_, u32>((policy, Some(binding)))
+        }.await;
+        let (policy, binding) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
+        let mut owned = binding;
+        if write_line(&mut server, &state_line(&policy, owned).await).await.is_err() { return EXIT_CHANGED; }
+        loop {
+            if unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return 0; }
+            let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await { Ok(Ok(line)) => line, _ => return 0 };
+            let fields: Vec<_> = line.split(' ').collect();
+            let response = match fields.as_slice() {
+                ["status"] => state_line(&policy, owned).await,
+                ["release", pin] => match digest(pin) {
+                    Some(pin) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
+                        if service::disconnect(Some(pin)).await.is_ok() {
+                            owned = None;
+                            state_line(&policy, owned).await
+                        } else { "error 40".into() }
+                    }
+                    _ => "error 40".into(),
+                },
+                ["recover", pin] => match digest(pin) {
+                    Some(pin) if service::ui_state(&policy).await == UiState::Recovery => {
+                        if crate::routing::windows_guard::recovery::review_or_release(Some(pin)).is_ok() {
+                            owned = None;
+                            state_line(&policy, owned).await
+                        } else { "error 40".into() }
+                    }
+                    _ => "error 40".into(),
+                },
+                ["apply", pin, expected] => match (digest(pin), digest(expected)) {
+                    (Some(pin), Some(expected)) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
+                        if apply_saved(&source, &policy, pin, expected).await.is_ok() {
+                            // Only a new verified binding for the exact published
+                            // policy may replace the broker's previous authority.
+                            owned = match (Candidate::read(&policy), live_binding().await) {
+                                (Ok(candidate), Ok(binding)) if candidate.digest() == binding.digest => Some(binding),
+                                _ => None,
+                            };
+                            state_line(&policy, owned).await
+                        } else { "error 41".into() }
+                    }
+                    _ => "error 41".into(),
+                },
+                _ => return EXIT_CHANGED,
+            };
+            if write_line(&mut server, &response).await.is_err() { return 0; }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn broker_status_is_strict_and_never_promotes_unknown() {
+        assert_eq!(parse_state("state unknown").unwrap().0, UiState::Unknown);
+        assert!(parse_state("state connected bad 2").is_err());
+        assert!(parse_state(&format!("state connected {} 0", hex([1; 32]))).is_err());
+        let (state, pin, revision) =
+            parse_state(&format!("state connected {} 2", hex([1; 32]))).unwrap();
+        assert_eq!(
+            (state, pin, revision),
+            (UiState::Connected, Some([1; 32]), Some(2))
+        );
+        assert!(parse_state("state disconnected extra").is_err());
+    }
+}
