@@ -10,6 +10,7 @@ use crate::{
 };
 use std::sync::{atomic::AtomicBool, Mutex};
 use tokio::net::TcpSocket;
+use routing::tun_ledger::{self, dns as virtual_dns, Family};
 
 use diagnostic::{CELL_BUDGET as CELL, JOB_BUDGET as JOB};
 
@@ -198,6 +199,20 @@ impl Registry {
             slot: Mutex::new(None),
         }
     }
+    fn source(&self, family: Family) -> IpAddr {
+        match family {
+            Family::V4 => self.capture.source4,
+            Family::V6 => self.capture.source6,
+        }
+    }
+
+    fn resolver(&self, family: Family) -> IpAddr {
+        match family {
+            Family::V4 => self.capture.dns4,
+            Family::V6 => self.capture.dns6,
+        }
+    }
+
     fn reserve(
         &self,
         key: FlowKey,
@@ -207,6 +222,7 @@ impl Registry {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Registration, ClientError> {
+        let family = if key.source.is_ipv4() { Family::V4 } else { Family::V6 };
         let valid_kind = match column {
             Some(column) => {
                 key.destination.port() == column.port()
@@ -214,10 +230,10 @@ impl Registry {
                         (column, key.transport),
                         (Column::Tcp(_), Transport::Tcp) | (Column::Udp(_, _), Transport::Udp)
                     )
-                    && alias_v4(key.destination.ip())
+                    && tun_ledger::alias_family(key.destination.ip()) == Some(family)
             }
             None => {
-                key.destination == SocketAddr::new(self.capture.dns4, 53)
+                key.destination == SocketAddr::new(self.resolver(family), 53)
                     && key.transport == Transport::Udp
             }
         };
@@ -225,7 +241,7 @@ impl Registry {
             || column.is_some() != group.is_some()
             || group.as_ref().is_some_and(|group| !group.current())
             || key.interface != self.capture.interface
-            || key.source.ip() != self.capture.source4
+            || key.source.ip() != self.source(family)
             || key.source.port() == 0
             || key.source == key.destination
             || name.is_empty()
@@ -317,7 +333,7 @@ async fn exact_target(
     let mut target = tokio::select! {
         biased;
         _ = revoked(&live) => return Err(denied()),
-        result = runtime.target_for(&active, &native.address, column.port(), true, Some(true), true) => result?,
+        result = runtime.target_for(&active, &native.address, column.port(), true, Some(native.key.destination.is_ipv4()), true) => result?,
     };
     if target.decision != expected_decision(column) {
         reservation.mismatch();
@@ -544,46 +560,13 @@ pub(super) async fn relay_udp(
     }
 }
 
-fn alias_v4(ip: IpAddr) -> bool {
-    routing::tun_ledger::alias_family(ip) == Some(routing::tun_ledger::Family::V4)
-}
-fn dns_query(name: &str) -> Result<Vec<u8>, Failure> {
+fn dns_query(name: &str, family: Family) -> Result<Vec<u8>, Failure> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut query = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    SystemRandom::new()
-        .fill(&mut query[..2])
-        .map_err(|_| Failure::Protocol)?;
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(Failure::Protocol);
-        }
-        query.push(label.len() as u8);
-        query.extend_from_slice(label.as_bytes());
-    }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    if routing::tun_ledger::dns::resolution_question(&query)
-        != Some((name.to_owned(), routing::tun_ledger::Family::V4))
-    {
-        return Err(Failure::Protocol);
-    }
-    Ok(query)
+    let mut id = [0; 2];
+    SystemRandom::new().fill(&mut id).map_err(|_| Failure::Protocol)?;
+    virtual_dns::diagnostic_query(name, family, id).ok_or(Failure::Protocol)
 }
-fn dns_alias(query: &[u8], reply: &[u8]) -> Option<IpAddr> {
-    // Exact single-question A response from our virtual resolver. No
-    // external DNS parsing or guessed literal target is accepted.
-    if reply.len() != query.len() + 16
-        || reply.get(..2)? != query.get(..2)?
-        || reply.get(2..12)? != [0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]
-        || reply.get(12..query.len())? != query.get(12..)?
-        || reply.get(query.len()..query.len() + 12)? != [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]
-    {
-        return None;
-    }
-    let ip = IpAddr::V4(std::net::Ipv4Addr::from(
-        <[u8; 4]>::try_from(reply.get(query.len() + 12..)?).ok()?,
-    ));
-    alias_v4(ip).then_some(ip)
-}
+
 fn exclusive_udp(source: IpAddr) -> Result<UdpSocket, Failure> {
     if carrier_socket::active() {
         return Err(Failure::Denied);
@@ -623,35 +606,26 @@ impl From<Failure> for AliasFailure {
 }
 
 fn virtual_dns_result(query: &[u8], reply: &[u8]) -> Result<IpAddr, AliasFailure> {
-    if let Some(ip) = dns_alias(query, reply) {
-        return Ok(ip);
+    match virtual_dns::diagnostic_answer(query, reply) {
+        Some(virtual_dns::DiagnosticAnswer::Address(ip)) => Ok(ip),
+        Some(virtual_dns::DiagnosticAnswer::Refused) =>
+            Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
+        Some(virtual_dns::DiagnosticAnswer::Unavailable) =>
+            Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)),
+        None => Err(AliasFailure::Dns(dns::DnsError::Malformed)),
     }
-    // A real virtual resolver can refuse an allowed query without an answer.
-    // Accept only an exact transaction/question and the defined wire shape.
-    if reply.len() == query.len()
-        && reply.get(..2) == query.get(..2)
-        && reply.get(4..12).is_some_and(|bytes| bytes == [0, 1, 0, 0, 0, 0, 0, 0])
-        && reply.get(12..) == query.get(12..)
-        && reply.get(2) == Some(&0x81)
-    {
-        match reply.get(3) {
-            Some(0x85) => return Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
-            Some(0x82) => return Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)),
-            _ => {}
-        }
-    }
-    Err(AliasFailure::Dns(dns::DnsError::Malformed))
 }
 
 async fn resolve_alias(
     registry: &Registry,
     name: &str,
+    family: Family,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<IpAddr, AliasFailure> {
-    let socket = exclusive_udp(registry.capture.source4)?;
+    let socket = exclusive_udp(registry.source(family))?;
     let local = socket.local_addr().map_err(probe::udp_io)?;
-    let peer = SocketAddr::new(registry.capture.dns4, 53);
+    let peer = SocketAddr::new(registry.resolver(family), 53);
     let registration = registry
         .reserve(
             key(registry, local, peer, Transport::Udp),
@@ -663,7 +637,7 @@ async fn resolve_alias(
         )
         .map_err(|_| Failure::Denied)?;
     socket.connect(peer).await.map_err(probe::udp_io)?;
-    let query = dns_query(name)?;
+    let query = dns_query(name, family)?;
     if socket.send(&query).await.map_err(probe::udp_io)? != query.len() {
         return Err(Failure::Network.into());
     }
@@ -729,11 +703,24 @@ async fn execute_cell(
     cell: &mut CellResult,
     cancel: Arc<AtomicBool>,
     group: &Arc<ComparisonGroup>,
+    group_family: &mut Option<Family>,
     deadline: Instant,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Failure> {
     let name = cell.domain.clone();
-    let alias = match resolve_alias(registry, &name, cancel.clone(), deadline).await {
+    // Select the family before any target application flow. Only an
+    // exact SERVFAIL from the captured virtual resolver permits trying
+    // AAAA; a protective refusal, cancellation or missing proof does not.
+    let first_family = group_family.unwrap_or(Family::V4);
+    let mut resolved = resolve_alias(registry, &name, first_family, cancel.clone(), deadline).await;
+    if group_family.is_none()
+        && first_family == Family::V4
+        && matches!(resolved, Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)))
+        && live()
+    {
+        resolved = resolve_alias(registry, &name, Family::V6, cancel.clone(), deadline).await;
+    }
+    let alias = match resolved {
         Ok(alias) => alias,
         Err(AliasFailure::Dns(error)) => {
             diagnostic::dns_failed(cell, error);
@@ -747,14 +734,22 @@ async fn execute_cell(
     if !live() {
         return Err(Failure::Denied);
     }
+    let family = tun_ledger::alias_family(alias).ok_or(Failure::Protocol)?;
+    if group_family.is_some_and(|old| old != family) {
+        return Err(Failure::Denied);
+    }
+    *group_family = Some(family);
     let peer = SocketAddr::new(alias, column.port());
     let verified = AtomicBool::new(false);
     match column {
         Column::Tcp(_) => {
-            let socket = TcpSocket::new_v4().map_err(probe::udp_io)?;
+            let socket = match family {
+                Family::V4 => TcpSocket::new_v4(),
+                Family::V6 => TcpSocket::new_v6(),
+            }.map_err(probe::udp_io)?;
             routing::windows_carrier::prepare_carrier_tcp(&socket).map_err(probe::udp_io)?;
             socket
-                .bind(SocketAddr::new(registry.capture.source4, 0))
+                .bind(SocketAddr::new(registry.source(family), 0))
                 .map_err(probe::udp_io)?;
             let local = socket.local_addr().map_err(probe::udp_io)?;
             let registration = registry
@@ -797,7 +792,7 @@ async fn execute_cell(
             }
         }
         Column::Udp(_, protocol) => {
-            let socket = exclusive_udp(registry.capture.source4)?;
+            let socket = exclusive_udp(registry.source(family))?;
             let local = socket.local_addr().map_err(probe::udp_io)?;
             let registration = registry
                 .reserve(
@@ -881,6 +876,7 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
     let mut cells: Vec<CellResult> = Vec::new();
     let mut group = Arc::new(ComparisonGroup::default());
     let mut group_key = None;
+    let mut group_family = None;
     let mut group_start = 0;
     for (column, mut cell) in job.plan.tun_cells() {
         let key = (cell.domain.clone(), column.protocol());
@@ -892,6 +888,7 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
             }
             group = Arc::new(ComparisonGroup::default());
             group_key = Some(key);
+            group_family = None;
             group_start = cells.len();
         }
         if !context() || !group.current() {
@@ -922,7 +919,7 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
                 biased;
                 _ = revoked(&context_live) => Err(Failure::Denied),
                 _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout),
-                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),&group,deadline,&live) => result,
+                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),&group,&mut group_family,deadline,&live) => result,
             };
             let mismatch = registry.policy_mismatch();
             let emission = registry.emission();
@@ -1017,7 +1014,7 @@ mod tests {
 
     #[test]
     fn virtual_dns_failures_require_exact_question_and_transaction() {
-        let query = dns_query("www.youtube.com").unwrap();
+        let query = dns_query("www.youtube.com", Family::V4).unwrap();
         let mut reply = query.clone();
         reply[2..12].copy_from_slice(&[0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)));
@@ -1066,24 +1063,55 @@ mod tests {
     }
     #[test]
     fn virtual_dns_response_requires_exact_transaction_question_and_alias_pool() {
-        let query = dns_query("www.youtube.com").unwrap();
+        let query = dns_query("www.youtube.com", Family::V4).unwrap();
         let mut response = query.clone();
         response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
         response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 198, 18, 0, 1]);
         assert_eq!(
-            dns_alias(&query, &response),
+            virtual_dns_result(&query, &response).ok(),
             Some("198.18.0.1".parse().unwrap())
         );
         response[0] ^= 1;
-        assert!(dns_alias(&query, &response).is_none());
+        assert!(virtual_dns_result(&query, &response).ok().is_none());
         response[0] ^= 1;
         let n = response.len();
         response[n - 4..].copy_from_slice(&[1, 1, 1, 1]);
-        assert!(dns_alias(&query, &response).is_none());
-        assert!(!alias_v4("198.18.0.0".parse().unwrap()));
-        assert!(alias_v4("198.18.16.0".parse().unwrap()));
-        assert!(!alias_v4("198.18.16.1".parse().unwrap()));
+        assert!(virtual_dns_result(&query, &response).ok().is_none());
+        assert_eq!(tun_ledger::alias_family("198.18.0.0".parse().unwrap()), None);
+        assert_eq!(tun_ledger::alias_family("198.18.16.0".parse().unwrap()), Some(Family::V4));
+        assert_eq!(tun_ledger::alias_family("198.18.16.1".parse().unwrap()), None);
     }
+    #[test]
+    fn ipv6_virtual_dns_and_reservation_keep_exact_family() {
+        let query = dns_query("www.youtube.com", Family::V6).unwrap();
+        assert_eq!(&query[query.len() - 4..], &[0, 28, 0, 1]);
+        let alias: std::net::Ipv6Addr = "fd54:6865:6961::1".parse().unwrap();
+        let mut reply = query.clone();
+        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 0, 0, 16]);
+        reply.extend_from_slice(&alias.octets());
+        assert_eq!(virtual_dns_result(&query, &reply), Ok(IpAddr::V6(alias)));
+        let last = reply.len() - 1;
+        reply[last] = 0;
+        assert!(virtual_dns_result(&query, &reply).is_err());
+        let registry = registry();
+        let group = Arc::new(ComparisonGroup::default());
+        let tuple = key(
+            &registry,
+            SocketAddr::new(registry.capture.source6, 42000),
+            SocketAddr::new(alias.into(), 443),
+            Transport::Tcp,
+        );
+        let mut mixed = tuple;
+        mixed.source = SocketAddr::new(registry.capture.source4, 42000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + CELL;
+        assert!(registry.reserve(mixed, "www.youtube.com", Some(Column::Tcp(None)), Some(group.clone()), cancel.clone(), deadline).is_err());
+        let registration = registry.reserve(tuple, "www.youtube.com", Some(Column::Tcp(None)), Some(group), cancel, deadline).unwrap();
+        assert!(registry.claim(tuple, 1, Some("www.youtube.com")).unwrap().is_some());
+        assert!(registration.0.receipt().is_none());
+    }
+
     #[test]
     fn quic_direct_accepts_complete_initial_without_further_transform() {
         use crate::{quic_core::wire::Version, reality_quic_wire as wire};

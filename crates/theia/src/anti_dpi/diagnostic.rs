@@ -463,7 +463,7 @@ impl Plan {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn native_preview(&self) -> String {
-        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
+        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4, либо IPv6 при недоступности IPv4 DNS; одно семейство на группу)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
         let mut count = 0;
         for column in columns() {
             let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi {
@@ -474,7 +474,7 @@ impl Plan {
             count += n;
             let _ = writeln!(out, "{}: не более {n} целей", column.id());
         }
-        let _ = writeln!(out, "\nНе более {count} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2 * dns::MAX_DNS_REQUESTS);
+        let _ = writeln!(out, "\nНе более {} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2, count * 3 * dns::MAX_DNS_REQUESTS);
         if let Some(resolver) = &self.document.anti_dpi.resolver {
             let _ = writeln!(
                 out,
