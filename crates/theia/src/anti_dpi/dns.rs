@@ -310,6 +310,11 @@ impl Pins {
     pub(crate) fn current(&self) -> bool {
         Instant::now() < self.expires
     }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.expires
+    }
 }
 
 fn combine(

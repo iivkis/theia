@@ -23,13 +23,60 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const NAME: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v1";
+const NAME: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v2";
 const REQUEST_LIMIT: usize = 18 * 1024;
 const FRAME_LIMIT: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
-const JOB: Duration = Duration::from_secs(605);
+const JOB: Duration = crate::anti_dpi::diagnostic::JOB_BUDGET
+    .saturating_add(Duration::from_secs(5));
 
-pub(crate) fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
+const CONFIRM_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiagnosticTicket {
+    pub(crate) binding: Binding,
+    pub(crate) token: [u8; 32],
+}
+
+struct PendingConfirmation {
+    ticket: DiagnosticTicket,
+    plan: [u8; 32],
+    expires: Instant,
+}
+
+impl PendingConfirmation {
+    fn issue(binding: Binding, plan: [u8; 32]) -> io::Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut token = [0; 32];
+        SystemRandom::new().fill(&mut token).map_err(|_| denied())?;
+        if token == [0; 32] {
+            return Err(denied());
+        }
+        Ok(Self {
+            ticket: DiagnosticTicket { binding, token },
+            plan,
+            expires: Instant::now() + CONFIRM_TTL,
+        })
+    }
+
+    fn consume(
+        pending: &mut Option<Self>,
+        ticket: DiagnosticTicket,
+        plan: [u8; 32],
+    ) -> io::Result<()> {
+        if !pending.as_ref().is_some_and(|entry| {
+            entry.ticket == ticket && entry.plan == plan && Instant::now() < entry.expires
+        }) {
+            return Err(denied());
+        }
+        // Consume before queueing any operation. A rejected or cancelled
+        // job also requires a fresh preview and explicit confirmation.
+        *pending = None;
+        Ok(())
+    }
+}
+
+fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"theia/f20/native-diagnostic/v1\0");
@@ -39,11 +86,19 @@ pub(crate) fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
     hash.update(plan);
     hash.finalize().into()
 }
-fn parse(line: &str) -> Option<(Binding, [u8; 32], Vec<String>)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Preview,
+    Diagnose,
+}
+
+fn parse(line: &str) -> Option<(Operation, Binding, [u8; 32], Vec<String>)> {
     let mut fields = line.split(' ');
-    if fields.next()? != "diagnose" {
-        return None;
-    }
+    let operation = match fields.next()? {
+        "preview" => Operation::Preview,
+        "diagnose" => Operation::Diagnose,
+        _ => return None,
+    };
     let binding = pipe::parse_binding(fields.next()?, fields.next()?, fields.next()?)?;
     let pin = digest(fields.next()?)?;
     let hosts = fields
@@ -65,7 +120,7 @@ fn parse(line: &str) -> Option<(Binding, [u8; 32], Vec<String>)> {
     {
         return None;
     }
-    Some((binding, pin, hosts))
+    Some((operation, binding, pin, hosts))
 }
 async fn line(input: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
     let mut bytes = Vec::new();
@@ -211,12 +266,13 @@ async fn serve_job<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     control: &Control,
     path: &Path,
+    pending: &mut Option<PendingConfirmation>,
 ) -> io::Result<()> {
     let (mut input, mut out) = tokio::io::split(stream);
     let request = timeout(IO, line(&mut input))
         .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
-    let (binding, pin, hosts) = parse(&request).ok_or_else(denied)?;
+    let (operation, binding, pin, hosts) = parse(&request).ok_or_else(denied)?;
     if !control.matches(binding) {
         return Err(denied());
     }
@@ -236,12 +292,22 @@ async fn serve_job<S: AsyncRead + AsyncWrite + Unpin>(
         DiagnosticPath::TunIngress,
     )
     .map_err(|_| denied())?;
-    if plan.policy_digest() != binding.digest
-        || binding_digest(binding, plan.digest()) != pin
-        || !control.matches(binding)
-    {
+    if plan.policy_digest() != binding.digest || !control.matches(binding) {
         return Err(denied());
     }
+    if operation == Operation::Preview {
+        if binding_digest(binding, plan.digest()) != pin {
+            return Err(denied());
+        }
+        let confirmation = PendingConfirmation::issue(binding, plan.digest())?;
+        let response = format!("{}\n", hex(confirmation.ticket.token));
+        // At most one outstanding preview per owner. The preview has no
+        // external network I/O and cannot enqueue a diagnostic job.
+        *pending = Some(confirmation);
+        return timeout(IO, out.write_all(response.as_bytes()))
+            .await.map_err(|_| io::ErrorKind::TimedOut)?;
+    }
+    PendingConfirmation::consume(pending, DiagnosticTicket { binding, token: pin }, plan.digest())?;
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel = Cancel(cancel.clone());
     let (tx, rx) = mpsc::channel();
@@ -277,6 +343,7 @@ pub(super) struct Server {
     current: NamedPipeServer,
     control: Arc<Control>,
     path: PathBuf,
+    pending: Option<PendingConfirmation>,
 }
 impl Server {
     pub(super) fn bind(control: Arc<Control>, path: PathBuf) -> io::Result<Self> {
@@ -284,6 +351,7 @@ impl Server {
             current: pipe::create_named(NAME, true)?,
             control,
             path,
+            pending: None,
         })
     }
     pub(super) async fn serve(mut self) -> io::Result<()> {
@@ -291,7 +359,7 @@ impl Server {
             self.current.connect().await?;
             let fresh = pipe::create_named(NAME, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
-            let _ = serve_job(stream, &self.control, &self.path).await;
+            let _ = serve_job(stream, &self.control, &self.path, &mut self.pending).await;
         }
     }
 }
@@ -309,6 +377,32 @@ pub(crate) async fn diagnostic_binding(path: &Path, plan: &Plan) -> io::Result<B
     }
     Ok(binding)
 }
+pub(crate) async fn preview_diagnostic(path: &Path, plan: &Plan) -> io::Result<DiagnosticTicket> {
+    let binding = diagnostic_binding(path, plan).await?;
+    let service = installation::ServiceHandle::open_for_status()?;
+    let mut client = pipe::verified_client(&service, NAME)?;
+    let request = format!(
+        "preview {} {} {} {} {}\n",
+        hex(binding.instance),
+        binding.revision,
+        hex(binding.digest),
+        hex(binding_digest(binding, plan.digest())),
+        plan.hosts().join(",")
+    );
+    if request.len() >= REQUEST_LIMIT {
+        return Err(denied());
+    }
+    timeout(IO, client.write_all(request.as_bytes())).await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    let token = timeout(IO, line(&mut client)).await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    let token = digest(&token).filter(|token| *token != [0; 32]).ok_or_else(denied)?;
+    if diagnostic_binding(path, plan).await? != binding {
+        return Err(denied());
+    }
+    Ok(DiagnosticTicket { binding, token })
+}
+
 fn same_cell(a: &CellResult, b: &CellResult) -> bool {
     a.domain == b.domain
         && a.protocol == b.protocol
@@ -319,17 +413,18 @@ fn same_cell(a: &CellResult, b: &CellResult) -> bool {
 async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     plan: &Plan,
-    binding: Binding,
+    ticket: DiagnosticTicket,
     cancel: &AtomicBool,
     mut progress: impl FnMut(Vec<CellResult>),
 ) -> io::Result<Report> {
+    let binding = ticket.binding;
     let (mut input, mut out) = tokio::io::split(stream);
     let request = format!(
         "diagnose {} {} {} {} {}\n",
         hex(binding.instance),
         binding.revision,
         hex(binding.digest),
-        hex(binding_digest(binding, plan.digest())),
+        hex(ticket.token),
         plan.hosts().join(",")
     );
     if request.len() >= REQUEST_LIMIT {
@@ -386,16 +481,16 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) async fn run_diagnostic(
     path: &Path,
     plan: Plan,
-    binding: Binding,
+    ticket: DiagnosticTicket,
     cancel: &AtomicBool,
     progress: impl FnMut(Vec<CellResult>),
 ) -> io::Result<Report> {
-    if cancel.load(Ordering::Acquire) || diagnostic_binding(path, &plan).await? != binding {
+    if cancel.load(Ordering::Acquire) || diagnostic_binding(path, &plan).await? != ticket.binding {
         return Err(denied());
     }
     let service = installation::ServiceHandle::open_for_status()?;
     let client = pipe::verified_client(&service, NAME)?;
-    receive(client, &plan, binding, cancel, progress).await
+    receive(client, &plan, ticket, cancel, progress).await
 }
 
 #[cfg(test)]
@@ -415,7 +510,9 @@ mod tests {
             hex(binding.digest),
             hex(pin)
         );
-        assert_eq!(parse(&request).unwrap().0, binding);
+        assert_eq!(parse(&request).unwrap().0, Operation::Diagnose);
+        assert_eq!(parse(&request).unwrap().1, binding);
+        assert_eq!(parse(&request.replace("diagnose", "preview")).unwrap().0, Operation::Preview);
         assert!(parse(&request.replace("diagnose", "release")).is_none());
         assert!(parse(&request.replace("www.youtube.com", "all")).is_none());
         assert!(parse(&format!("{request} arbitrary-path")).is_none());
@@ -430,6 +527,27 @@ mod tests {
             )
         );
     }
+    #[test]
+    fn confirmation_is_single_use_bound_and_expires() {
+        let binding = Binding { instance: [1; 32], revision: 3, digest: [2; 32] };
+        let plan = [4; 32];
+        let entry = PendingConfirmation::issue(binding, plan).unwrap();
+        let ticket = entry.ticket;
+        let mut pending = Some(entry);
+        assert!(PendingConfirmation::consume(&mut pending, ticket, [5; 32]).is_err());
+        let wrong = DiagnosticTicket {
+            binding: Binding { revision: 4, ..binding },
+            ..ticket
+        };
+        assert!(PendingConfirmation::consume(&mut pending, wrong, plan).is_err());
+        assert!(PendingConfirmation::consume(&mut pending, ticket, plan).is_ok());
+        assert!(PendingConfirmation::consume(&mut pending, ticket, plan).is_err());
+        let entry = PendingConfirmation::issue(binding, plan).unwrap();
+        let expired = entry.ticket;
+        let mut pending = Some(PendingConfirmation { expires: Instant::now(), ..entry });
+        assert!(PendingConfirmation::consume(&mut pending, expired, plan).is_err());
+    }
+
     #[tokio::test]
     async fn framed_report_roundtrips_typed_results_without_network() {
         let cell = CellResult {

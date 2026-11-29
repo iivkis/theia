@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-const CELL_BUDGET: Duration = Duration::from_secs(6);
-const JOB_BUDGET: Duration = Duration::from_secs(600);
+pub(crate) const CELL_BUDGET: Duration = Duration::from_secs(6);
+pub(crate) const JOB_BUDGET: Duration = Duration::from_secs(600);
 const CONCURRENCY: usize = 4;
 
 /// Borrowed, exact runtime context; owned jobs must provide the shared budget.
@@ -187,7 +187,6 @@ impl Column {
         matches!(self, Self::Tcp(Some(_)) | Self::Udp(Some(_), _))
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn port(self) -> u16 {
         if self.protocol() == Protocol::Stun {
             3478
@@ -464,7 +463,7 @@ impl Plan {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn native_preview(&self) -> String {
-        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
+        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4, либо IPv6 при подтверждённом отсутствии A-адреса; одно семейство на группу)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
         let mut count = 0;
         for column in columns() {
             let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi {
@@ -475,7 +474,7 @@ impl Plan {
             count += n;
             let _ = writeln!(out, "{}: не более {n} целей", column.id());
         }
-        let _ = writeln!(out, "\nНе более {count} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2 * dns::MAX_DNS_REQUESTS);
+        let _ = writeln!(out, "\nНе более {} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2, count * 3 * dns::MAX_DNS_REQUESTS);
         if let Some(resolver) = &self.document.anti_dpi.resolver {
             let _ = writeln!(
                 out,
@@ -993,7 +992,7 @@ pub(crate) fn stopped(cell: &mut CellResult, reason: Reason) {
     cell.stale = reason == Reason::ContextChanged;
 }
 
-fn dns_failed(cell: &mut CellResult, error: DnsError) {
+pub(crate) fn dns_failed(cell: &mut CellResult, error: DnsError) {
     cell.reason = Reason::Dns(error);
     cell.status = match error {
         DnsError::PolicyDenied => CellStatus::PolicyDenied,
@@ -1001,6 +1000,19 @@ fn dns_failed(cell: &mut CellResult, error: DnsError) {
         DnsError::Cancelled => CellStatus::Cancelled,
         _ => CellStatus::DnsError,
     };
+}
+
+/// Common failure semantics for isolated and captured observations.
+/// Missing capture evidence is handled separately by the native executor.
+pub(crate) fn failure_status(error: Failure) -> (CellStatus, Reason) {
+    match error {
+        Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
+        Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
+        Failure::Network => (CellStatus::Unavailable, Reason::Network),
+        Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
+        Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
+        Failure::Unavailable => (CellStatus::NotChecked, Reason::NoTransformation),
+    }
 }
 
 pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation, modify: bool) {
@@ -1037,14 +1049,7 @@ pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation,
             } else {
                 Stage::NotRun
             };
-            (cell.status, cell.reason) = match error {
-                Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
-                Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
-                Failure::Network => (CellStatus::Unavailable, Reason::Network),
-                Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
-                Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
-                Failure::Unavailable => unreachable!(),
-            };
+            (cell.status, cell.reason) = failure_status(error);
         }
     }
 }
@@ -1073,14 +1078,7 @@ pub(crate) fn apply_udp_observation(
             }
             Err(error) => {
                 cell.application = Stage::Failed;
-                (cell.status, cell.reason) = match error {
-                    Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
-                    Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
-                    Failure::Network => (CellStatus::Unavailable, Reason::Network),
-                    Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
-                    Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
-                    Failure::Unavailable => unreachable!(),
-                };
+                (cell.status, cell.reason) = failure_status(error);
             }
         }
     } else {
@@ -1204,11 +1202,7 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
             stopped(cell, Reason::ProtectiveDenial);
             continue;
         }
-        let port = if column.protocol() == Protocol::Stun {
-            3478
-        } else {
-            443
-        };
+        let port = column.port();
         let peer = SocketAddr::new(pins.addresses()[0], port);
         let Some(scope) = network_scope::observe(peer) else {
             stopped(cell, Reason::ContextChanged);

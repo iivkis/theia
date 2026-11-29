@@ -10,9 +10,9 @@ use crate::{
 };
 use std::sync::{atomic::AtomicBool, Mutex};
 use tokio::net::TcpSocket;
+use routing::tun_ledger::{self, dns as virtual_dns, Family};
 
-const CELL: Duration = Duration::from_secs(6);
-const JOB: Duration = Duration::from_secs(600);
+use diagnostic::{CELL_BUDGET as CELL, JOB_BUDGET as JOB};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Receipt {
@@ -20,6 +20,52 @@ struct Receipt {
     source: IpAddr,
     decision: Decision,
     modified: bool,
+}
+
+/// A comparison never changes physical endpoint, source, network generation
+/// or the original DNS lease. A fresh per-flow DNS resolution must agree
+/// with the group's original pin; it cannot silently replace it.
+#[derive(Clone, Copy)]
+struct ComparisonPin {
+    peer: SocketAddr,
+    scope: network_scope::Scope,
+    expires: Instant,
+    single_use: bool,
+}
+
+#[derive(Default)]
+struct ComparisonState {
+    pin: Option<ComparisonPin>,
+    stale: bool,
+}
+
+#[derive(Default)]
+struct ComparisonGroup(Mutex<ComparisonState>);
+
+impl ComparisonGroup {
+    fn current(&self) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            !state.stale && state.pin.as_ref().is_none_or(|pin| Instant::now() < pin.expires)
+        })
+    }
+
+    fn observe(&self, candidate: ComparisonPin) -> Result<(), ClientError> {
+        let mut state = self.0.lock().map_err(|_| denied())?;
+        let now = Instant::now();
+        if state.stale || now >= candidate.expires
+            || state.pin.as_ref().is_some_and(|pin| {
+                pin.single_use || now >= pin.expires
+                    || pin.peer != candidate.peer || pin.scope != candidate.scope
+            })
+        {
+            state.stale = true;
+            return Err(denied());
+        }
+        if state.pin.is_none() {
+            state.pin = Some(candidate);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +80,7 @@ pub(super) struct Reservation {
     key: FlowKey,
     name: String,
     column: Option<Column>,
+    group: Option<Arc<ComparisonGroup>>,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     retired: AtomicBool,
@@ -44,6 +91,7 @@ impl Reservation {
         !self.cancel.load(Ordering::Acquire)
             && !self.retired.load(Ordering::Acquire)
             && Instant::now() < self.deadline
+            && self.group.as_ref().is_none_or(|group| group.current())
     }
     fn claim(&self, incarnation: u64, name: Option<&str>) -> Result<(), ClientError> {
         if !self.live()
@@ -113,6 +161,12 @@ impl Reservation {
             .then_some(state.emitted)
             .flatten()
     }
+    // A verified send is evidence of an attempted transformation, not of
+    // reverse delivery or a successful application exchange.
+    fn emission(&self) -> Option<Receipt> {
+        self.evidence.lock().ok()?.emitted
+    }
+
     fn dns_delivered(&self) -> bool {
         self.live()
             && self.column.is_none()
@@ -145,14 +199,30 @@ impl Registry {
             slot: Mutex::new(None),
         }
     }
+    fn source(&self, family: Family) -> IpAddr {
+        match family {
+            Family::V4 => self.capture.source4,
+            Family::V6 => self.capture.source6,
+        }
+    }
+
+    fn resolver(&self, family: Family) -> IpAddr {
+        match family {
+            Family::V4 => self.capture.dns4,
+            Family::V6 => self.capture.dns6,
+        }
+    }
+
     fn reserve(
         &self,
         key: FlowKey,
         name: &str,
         column: Option<Column>,
+        group: Option<Arc<ComparisonGroup>>,
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Registration, ClientError> {
+        let family = if key.source.is_ipv4() { Family::V4 } else { Family::V6 };
         let valid_kind = match column {
             Some(column) => {
                 key.destination.port() == column.port()
@@ -160,16 +230,18 @@ impl Registry {
                         (column, key.transport),
                         (Column::Tcp(_), Transport::Tcp) | (Column::Udp(_, _), Transport::Udp)
                     )
-                    && alias_v4(key.destination.ip())
+                    && tun_ledger::alias_family(key.destination.ip()) == Some(family)
             }
             None => {
-                key.destination == SocketAddr::new(self.capture.dns4, 53)
+                key.destination == SocketAddr::new(self.resolver(family), 53)
                     && key.transport == Transport::Udp
             }
         };
         if !valid_kind
+            || column.is_some() != group.is_some()
+            || group.as_ref().is_some_and(|group| !group.current())
             || key.interface != self.capture.interface
-            || key.source.ip() != self.capture.source4
+            || key.source.ip() != self.source(family)
             || key.source.port() == 0
             || key.source == key.destination
             || name.is_empty()
@@ -186,6 +258,7 @@ impl Registry {
             key,
             name: name.to_owned(),
             column,
+            group,
             cancel,
             deadline,
             retired: AtomicBool::new(false),
@@ -213,6 +286,10 @@ impl Registry {
             .lock()
             .is_ok_and(|slot| slot.as_ref().is_some_and(|r| r.policy_mismatch()))
     }
+    fn emission(&self) -> Option<Receipt> {
+        self.slot.lock().ok()?.as_ref()?.emission()
+    }
+
     pub(super) fn retire(&self) {
         if let Ok(slot) = self.slot.lock() {
             if let Some(reservation) = slot.as_ref() {
@@ -256,12 +333,19 @@ async fn exact_target(
     let mut target = tokio::select! {
         biased;
         _ = revoked(&live) => return Err(denied()),
-        result = runtime.target_for(&active, &native.address, column.port(), true, Some(true), true) => result?,
+        result = runtime.target_for(&active, &native.address, column.port(), true, Some(native.key.destination.is_ipv4()), true) => result?,
     };
     if target.decision != expected_decision(column) {
         reservation.mismatch();
         return Err(denied());
     }
+    let pins = target.pins.as_ref().ok_or_else(denied)?;
+    reservation.group.as_ref().ok_or_else(denied)?.observe(ComparisonPin {
+        peer: target.peer,
+        scope: target.scope,
+        expires: pins.expires_at(),
+        single_use: pins.single_use(),
+    })?;
     target.diagnostic = Some(reservation.clone());
     if !target.live(runtime) {
         return Err(denied());
@@ -308,7 +392,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
     } else {
         PacketAction::Pass
     };
-    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(
+    let flow = Arc::new(runtime.flows.begin_native_diagnostic(
         pin,
         native.key,
         native.address.clone(),
@@ -333,7 +417,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
             if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
             let wire = match strategy {
-                Some(strategy) => probe::captured_tcp_transform(&prefix, &reservation.name, strategy)
+                Some(strategy) => dpi::transform_tcp(&prefix, &reservation.name, strategy)
                     .ok_or_else(denied)?,
                 None => prefix,
             };
@@ -341,8 +425,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             origin.write_all(&wire).await.map_err(|_| ClientError::Io)?;
             reservation.emitted(native.incarnation, &target, strategy.is_some())?;
             let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
-            tokio::io::copy_bidirectional(&mut app, &mut origin).await.map_err(|_| ClientError::Io)?;
-            Ok(())
+            copy_native_tcp(&mut app, &mut origin, &live).await
         } => result,
     };
     life.drained = result.is_ok();
@@ -366,28 +449,28 @@ fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<
     let Address::Dns(name) = address else {
         return Err(denied());
     };
-    // Pure shared validators; do not publish production observer counters.
-    let modified =
-        match expected {
-            UdpStrategy::Quic(version) => {
-                if !crate::reality_quic_wire::long(first)
-                    .is_some_and(|header| header.version == version.wire())
-                {
+    // Direct validates the actual protocol and name without demanding
+    // transformability. Modify alone is subject to no-op rejection.
+    let parts = match expected {
+        UdpStrategy::Quic(version) => {
+            if requested.is_some() {
+                dpi::transform_quic_initial(first, name, version).ok_or_else(denied)?
+            } else {
+                if !dpi::matches_quic_initial(first, name, version) {
                     return Err(denied());
                 }
-                routing::packet_modify::quic_initial_transform(first, name).ok_or_else(denied)?
+                vec![first.to_vec()]
             }
-            UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => vec![
-                dpi::udp::prepare_binding(first, BindingStrategy::Fingerprint)
-                    .ok_or_else(denied)?
-                    .into_owned(),
-            ],
-            _ => return Err(denied()),
-        };
-    let parts = if requested.is_some() {
-        modified
-    } else {
-        vec![first.to_vec()]
+        }
+        UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
+            let strategy = if requested.is_some() {
+                BindingStrategy::Fingerprint
+            } else {
+                BindingStrategy::Plain
+            };
+            vec![dpi::udp::prepare_binding(first, strategy).ok_or_else(denied)?.into_owned()]
+        }
+        _ => return Err(denied()),
     };
     if parts.is_empty()
         || parts.len() > 3
@@ -419,7 +502,7 @@ pub(super) async fn relay_udp(
     } else {
         PacketAction::Pass
     };
-    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(
+    let flow = Arc::new(runtime.flows.begin_native_diagnostic(
         pin,
         native.key,
         native.address.clone(),
@@ -437,13 +520,7 @@ pub(super) async fn relay_udp(
     if stun && !transactions.admit(&first) {
         return Err(denied());
     }
-    let (origin, _admission) = tokio::select! {
-        biased;
-        _ = revoked(&live) => return Err(denied()),
-        result = timeout(CELL, carrier_socket::dial_udp(target.scope.bind_address(), target.peer,
-            true, |local| target.scope.matches_local(local))) =>
-            result.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Io)?,
-    };
+    let (origin, _admission) = udp_origin(&target, &live).await?;
     let registrar = carrier_socket::capture_registrar().ok_or_else(denied)?;
     let mut sink = UdpDown::Tun {
         key: native.key,
@@ -456,76 +533,24 @@ pub(super) async fn relay_udp(
         send_udp(&origin, part, None, &live, None).await?;
     }
     reservation.emitted(native.incarnation, &target, column.modifies())?;
-    let mut buffer = vec![0; crate::protocol::MAX_DATAGRAM + 1];
-    loop {
-        tokio::select! {
-            biased;
-            _ = revoked(&live) => return Err(denied()),
-            outgoing = queued.recv() => {
-                let Some(data) = outgoing else { return Ok(()); };
-                if stun {
-                    if !transactions.admit(&data) { return Err(denied()); }
-                    let strategy = if column.modifies() { BindingStrategy::Fingerprint } else { BindingStrategy::Plain };
-                    let wire = dpi::udp::prepare_binding(&data, strategy).ok_or_else(denied)?;
-                    send_udp(&origin, &wire, None, &live, None).await?;
-                } else {
-                    send_udp(&origin, &data, None, &live, None).await?;
-                }
-            }
-            received = origin.recv(&mut buffer) => {
-                let count = received.map_err(|_| ClientError::Io)?;
-                if count > crate::protocol::MAX_DATAGRAM { continue; }
-                if stun && !transactions.accept(&buffer[..count]) { continue; }
-                sink.send(&runtime, &target, &flow, None, &native.address, column.port(), &buffer[..count]).await?;
-            }
-        }
-    }
+    let binding = stun.then_some((transactions, if column.modifies() {
+        BindingStrategy::Fingerprint
+    } else {
+        BindingStrategy::Plain
+    }));
+    connected_udp_loop(
+        &runtime, &target, &flow, &origin, &native.address, column.port(), &mut sink,
+        &mut queued, action, ConnectedUdp::Diagnostic(binding),
+    ).await
 }
 
-fn alias_v4(ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip else {
-        return false;
-    };
-    let offset = u32::from(ip).checked_sub(u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0)));
-    offset.is_some_and(|n| n != 0 && n <= routing::tun_ledger::LAB_CAPACITY_PER_FAMILY as u32)
-}
-fn dns_query(name: &str) -> Result<Vec<u8>, Failure> {
+fn dns_query(name: &str, family: Family) -> Result<Vec<u8>, Failure> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut query = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    SystemRandom::new()
-        .fill(&mut query[..2])
-        .map_err(|_| Failure::Protocol)?;
-    for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(Failure::Protocol);
-        }
-        query.push(label.len() as u8);
-        query.extend_from_slice(label.as_bytes());
-    }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    if routing::tun_ledger::dns::resolution_question(&query)
-        != Some((name.to_owned(), routing::tun_ledger::Family::V4))
-    {
-        return Err(Failure::Protocol);
-    }
-    Ok(query)
+    let mut id = [0; 2];
+    SystemRandom::new().fill(&mut id).map_err(|_| Failure::Protocol)?;
+    virtual_dns::diagnostic_query(name, family, id).ok_or(Failure::Protocol)
 }
-fn dns_alias(query: &[u8], reply: &[u8]) -> Option<IpAddr> {
-    // Exact single-question A response from our virtual resolver. No
-    // external DNS parsing or guessed literal target is accepted.
-    if reply.len() != query.len() + 16
-        || reply.get(..2)? != query.get(..2)?
-        || reply.get(2..12)? != [0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]
-        || reply.get(12..query.len())? != query.get(12..)?
-        || reply.get(query.len()..query.len() + 12)? != [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]
-    {
-        return None;
-    }
-    let ip = IpAddr::V4(std::net::Ipv4Addr::from(
-        <[u8; 4]>::try_from(reply.get(query.len() + 12..)?).ok()?,
-    ));
-    alias_v4(ip).then_some(ip)
-}
+
 fn exclusive_udp(source: IpAddr) -> Result<UdpSocket, Failure> {
     if carrier_socket::active() {
         return Err(Failure::Denied);
@@ -545,35 +570,69 @@ fn key(
         interface: registry.capture.interface,
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum AliasFailure {
+    Dns(dns::DnsError),
+    CaptureUnconfirmed,
+}
+
+impl From<Failure> for AliasFailure {
+    fn from(error: Failure) -> Self {
+        Self::Dns(match error {
+            Failure::Denied => dns::DnsError::PolicyDenied,
+            Failure::Timeout => dns::DnsError::Timeout,
+            Failure::Network => dns::DnsError::Transport,
+            Failure::Tls => dns::DnsError::Tls,
+            Failure::Protocol => dns::DnsError::Malformed,
+            Failure::Unavailable => dns::DnsError::ResolverFailure,
+        })
+    }
+}
+
+fn virtual_dns_result(query: &[u8], reply: &[u8]) -> Result<IpAddr, AliasFailure> {
+    match virtual_dns::diagnostic_answer(query, reply) {
+        Some(virtual_dns::DiagnosticAnswer::Address(ip)) => Ok(ip),
+        Some(virtual_dns::DiagnosticAnswer::NoAddress) =>
+            Err(AliasFailure::Dns(dns::DnsError::NoAddress)),
+        Some(virtual_dns::DiagnosticAnswer::Refused) =>
+            Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
+        Some(virtual_dns::DiagnosticAnswer::Unavailable) =>
+            Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)),
+        None => Err(AliasFailure::Dns(dns::DnsError::Malformed)),
+    }
+}
+
 async fn resolve_alias(
     registry: &Registry,
     name: &str,
+    family: Family,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-) -> Result<IpAddr, Failure> {
-    let socket = exclusive_udp(registry.capture.source4)?;
+) -> Result<IpAddr, AliasFailure> {
+    let socket = exclusive_udp(registry.source(family))?;
     let local = socket.local_addr().map_err(probe::udp_io)?;
-    let peer = SocketAddr::new(registry.capture.dns4, 53);
+    let peer = SocketAddr::new(registry.resolver(family), 53);
     let registration = registry
         .reserve(
             key(registry, local, peer, Transport::Udp),
             name,
+            None,
             None,
             cancel,
             deadline,
         )
         .map_err(|_| Failure::Denied)?;
     socket.connect(peer).await.map_err(probe::udp_io)?;
-    let query = dns_query(name)?;
+    let query = dns_query(name, family)?;
     if socket.send(&query).await.map_err(probe::udp_io)? != query.len() {
-        return Err(Failure::Network);
+        return Err(Failure::Network.into());
     }
     let mut response = [0; 512];
     let n = socket.recv(&mut response).await.map_err(probe::udp_io)?;
     if !registration.0.dns_delivered() {
-        return Err(Failure::Denied);
+        return Err(AliasFailure::CaptureUnconfirmed);
     }
-    dns_alias(&query, &response[..n]).ok_or(Failure::Protocol)
+    virtual_dns_result(&query, &response[..n])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,10 +646,6 @@ async fn tcp_application(
     connected: &AtomicBool,
     verified: &AtomicBool,
 ) -> Result<u16, Failure> {
-    let mut config = crate::net::tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
-    crate::net::tls::configure_client(&mut config, b"http/1.1");
-    let server =
-        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
     if !live() {
         return Err(Failure::Denied);
     }
@@ -601,34 +656,23 @@ async fn tcp_application(
         return Err(Failure::Denied);
     }
     connected.store(true, Ordering::Release);
-    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(server, GuardedIo::new(stream, live))
-        .await
-        .map_err(|e| probe::handshake_failure(&e))?;
-    if stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .is_some_and(|p| p != b"http/1.1")
-        || !live()
-    {
-        return Err(Failure::Tls);
-    }
-    verified.store(true, Ordering::Release);
-    let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(probe::udp_io)?;
-    probe::head_status(&mut stream).await
+    probe::https_application(stream, name, roots, live, verified).await
 }
-fn no_receipt(cell: &mut CellResult, reservation: &Reservation) {
+fn captured_failure(cell: &mut CellResult, emission: Receipt, failure: Failure) {
+    // Never mark an application or inbound network stage as passed without
+    // the ring receipt. The outbound write can still be reported truthfully.
+    (cell.status, cell.reason) = diagnostic::failure_status(failure);
+    apply_receipt(cell, emission);
+}
+
+fn no_receipt(cell: &mut CellResult, reservation: &Reservation, failure: Option<Failure>) {
     if reservation.policy_mismatch() {
         cell.status = CellStatus::PolicyDenied;
         cell.reason = Reason::TunPolicyMismatch;
+    } else if let (Some(emission), Some(failure)) = (reservation.emission(), failure) {
+        captured_failure(cell, emission, failure);
     } else {
-        cell.status = CellStatus::NotChecked;
-        cell.reason = Reason::TunCaptureUnconfirmed;
+        diagnostic::stopped(cell, Reason::TunCaptureUnconfirmed);
     }
 }
 fn apply_receipt(cell: &mut CellResult, receipt: Receipt) {
@@ -637,28 +681,61 @@ fn apply_receipt(cell: &mut CellResult, receipt: Receipt) {
     cell.policy_action = Some(receipt.decision);
     cell.actual_modification = Some(receipt.modified);
 }
+#[allow(clippy::too_many_arguments)]
 async fn execute_cell(
     runtime: &Arc<Runtime>,
     registry: &Registry,
     column: Column,
     cell: &mut CellResult,
     cancel: Arc<AtomicBool>,
+    group: &Arc<ComparisonGroup>,
+    group_family: &mut Option<Family>,
     deadline: Instant,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Failure> {
     let name = cell.domain.clone();
-    let alias = resolve_alias(registry, &name, cancel.clone(), deadline).await?;
+    // Select the family before any target application flow. Only an
+    // exact NOERROR/NODATA from the captured virtual resolver permits
+    // trying AAAA; refusal, SERVFAIL, cancellation or missing proof do not.
+    let first_family = group_family.unwrap_or(Family::V4);
+    let mut resolved = resolve_alias(registry, &name, first_family, cancel.clone(), deadline).await;
+    if group_family.is_none()
+        && first_family == Family::V4
+        && matches!(&resolved, Err(AliasFailure::Dns(dns::DnsError::NoAddress)))
+        && live()
+    {
+        resolved = resolve_alias(registry, &name, Family::V6, cancel.clone(), deadline).await;
+    }
+    let alias = match resolved {
+        Ok(alias) => alias,
+        Err(AliasFailure::Dns(error)) => {
+            diagnostic::dns_failed(cell, error);
+            return Ok(());
+        }
+        Err(AliasFailure::CaptureUnconfirmed) => {
+            diagnostic::stopped(cell, Reason::TunCaptureUnconfirmed);
+            return Ok(());
+        }
+    };
     if !live() {
         return Err(Failure::Denied);
     }
+    let family = tun_ledger::alias_family(alias).ok_or(Failure::Protocol)?;
+    if group_family.is_some_and(|old| old != family) {
+        return Err(Failure::Denied);
+    }
+    *group_family = Some(family);
     let peer = SocketAddr::new(alias, column.port());
     let verified = AtomicBool::new(false);
     match column {
         Column::Tcp(_) => {
-            let socket = TcpSocket::new_v4().map_err(probe::udp_io)?;
+            let socket = match family {
+                Family::V4 => TcpSocket::new_v4(),
+                Family::V6 => TcpSocket::new_v6(),
+            }.map_err(probe::udp_io)?;
             routing::windows_carrier::prepare_carrier_tcp(&socket).map_err(probe::udp_io)?;
             socket
-                .bind(SocketAddr::new(registry.capture.source4, 0))
+                .bind(SocketAddr::new(registry.source(family), 0))
                 .map_err(probe::udp_io)?;
             let local = socket.local_addr().map_err(probe::udp_io)?;
             let registration = registry
@@ -666,6 +743,7 @@ async fn execute_cell(
                     key(registry, local, peer, Transport::Tcp),
                     &name,
                     Some(column),
+                    Some(group.clone()),
                     cancel,
                     deadline,
                 )
@@ -696,17 +774,18 @@ async fn execute_cell(
                 );
                 apply_receipt(cell, receipt);
             } else {
-                no_receipt(cell, &registration.0);
+                no_receipt(cell, &registration.0, result.err());
             }
         }
         Column::Udp(_, protocol) => {
-            let socket = exclusive_udp(registry.capture.source4)?;
+            let socket = exclusive_udp(registry.source(family))?;
             let local = socket.local_addr().map_err(probe::udp_io)?;
             let registration = registry
                 .reserve(
                     key(registry, local, peer, Transport::Udp),
                     &name,
                     Some(column),
+                    Some(group.clone()),
                     cancel,
                     deadline,
                 )
@@ -754,7 +833,7 @@ async fn execute_cell(
                 );
                 apply_receipt(cell, receipt);
             } else {
-                no_receipt(cell, &registration.0);
+                no_receipt(cell, &registration.0, result.err());
             }
         }
     }
@@ -780,9 +859,25 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
         return;
     }
     let job_deadline = Instant::now() + JOB;
-    let mut cells = Vec::new();
+    let mut cells: Vec<CellResult> = Vec::new();
+    let mut group = Arc::new(ComparisonGroup::default());
+    let mut group_key = None;
+    let mut group_family = None;
+    let mut group_start = 0;
     for (column, mut cell) in job.plan.tun_cells() {
-        if !context() {
+        let key = (cell.domain.clone(), column.protocol());
+        if group_key.as_ref() != Some(&key) {
+            if !group.current() {
+                for cell in &mut cells[group_start..] {
+                    cell.stale = true;
+                }
+            }
+            group = Arc::new(ComparisonGroup::default());
+            group_key = Some(key);
+            group_family = None;
+            group_start = cells.len();
+        }
+        if !context() || !group.current() {
             diagnostic::stopped(&mut cell, Reason::ContextChanged);
         } else if job.cancel.load(Ordering::Acquire) {
             diagnostic::stopped(&mut cell, Reason::Cancelled);
@@ -804,26 +899,31 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
             }
             let start = Instant::now();
             let deadline = (start + CELL).min(job_deadline);
-            let live =
-                || context() && !job.cancel.load(Ordering::Acquire) && Instant::now() < deadline;
+            let context_live = || context() && !job.cancel.load(Ordering::Acquire);
+            let live = || context_live() && Instant::now() < deadline;
             let result = tokio::select! {
                 biased;
-                _ = revoked(&live) => Err(Failure::Denied),
+                _ = revoked(&context_live) => Err(Failure::Denied),
                 _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout),
-                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),deadline,&live) => result,
+                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),&group,&mut group_family,deadline,&live) => result,
             };
             let mismatch = registry.policy_mismatch();
+            let emission = registry.emission();
             registry.retire();
-            if !context() {
+            if !context() || !group.current() {
                 diagnostic::stopped(&mut cell, Reason::ContextChanged);
             } else if job.cancel.load(Ordering::Acquire) {
                 diagnostic::stopped(&mut cell, Reason::Cancelled);
             } else if Instant::now() >= job_deadline {
                 diagnostic::stopped(&mut cell, Reason::Budget);
-            } else if result.is_err() {
+            } else if let Err(error) = result {
                 if mismatch && cell.attempts != 0 {
                     cell.status = CellStatus::PolicyDenied;
                     cell.reason = Reason::TunPolicyMismatch;
+                } else if let Some(emission) = emission.filter(|_| cell.attempts != 0) {
+                    captured_failure(&mut cell, emission, error);
+                } else if cell.attempts == 0 && error == Failure::Timeout {
+                    diagnostic::dns_failed(&mut cell, dns::DnsError::Timeout);
                 } else {
                     diagnostic::stopped(&mut cell, Reason::TunCaptureUnconfirmed);
                 }
@@ -838,6 +938,11 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
             return;
         }
         cells.push(cell);
+    }
+    if !group.current() {
+        for cell in &mut cells[group_start..] {
+            cell.stale = true;
+        }
     }
     if !context() {
         for cell in &mut cells {
@@ -862,6 +967,52 @@ mod tests {
         })
     }
     #[test]
+    fn comparison_never_switches_peer_scope_or_expired_pin() {
+        let pin = ComparisonPin {
+            peer: "1.1.1.1:443".parse().unwrap(),
+            scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 1),
+            expires: Instant::now() + CELL,
+            single_use: false,
+        };
+        let group = ComparisonGroup::default();
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(ComparisonPin {
+            peer: "8.8.8.8:443".parse().unwrap(), ..pin
+        }).is_err());
+        assert!(!group.current());
+        assert!(group.observe(pin).is_err());
+
+        let group = ComparisonGroup::default();
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(ComparisonPin {
+            scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 2), ..pin
+        }).is_err());
+        assert!(!group.current());
+
+        let group = ComparisonGroup::default();
+        assert!(group.observe(ComparisonPin { expires: Instant::now(), ..pin }).is_err());
+        assert!(!group.current());
+        let group = ComparisonGroup::default();
+        assert!(group.observe(ComparisonPin { single_use: true, ..pin }).is_ok());
+        assert!(group.observe(pin).is_err());
+    }
+
+    #[test]
+    fn virtual_dns_failures_require_exact_question_and_transaction() {
+        let query = dns_query("www.youtube.com", Family::V4).unwrap();
+        let mut reply = query.clone();
+        reply[2..12].copy_from_slice(&[0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)));
+        reply[3] = 0x82;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)));
+        reply[3] = 0x80;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::NoAddress)));
+        reply[0] ^= 1;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::Malformed)));
+    }
+
+    #[test]
     fn exact_tuple_claim_is_one_shot_and_dns_requires_actual_ring_delivery() {
         let registry = registry();
         let tuple = key(
@@ -875,6 +1026,7 @@ mod tests {
             .reserve(
                 tuple,
                 "www.youtube.com",
+                None,
                 None,
                 cancel.clone(),
                 Instant::now() + CELL,
@@ -899,23 +1051,87 @@ mod tests {
     }
     #[test]
     fn virtual_dns_response_requires_exact_transaction_question_and_alias_pool() {
-        let query = dns_query("www.youtube.com").unwrap();
+        let query = dns_query("www.youtube.com", Family::V4).unwrap();
         let mut response = query.clone();
         response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
         response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 198, 18, 0, 1]);
         assert_eq!(
-            dns_alias(&query, &response),
+            virtual_dns_result(&query, &response).ok(),
             Some("198.18.0.1".parse().unwrap())
         );
         response[0] ^= 1;
-        assert!(dns_alias(&query, &response).is_none());
+        assert!(virtual_dns_result(&query, &response).ok().is_none());
         response[0] ^= 1;
         let n = response.len();
         response[n - 4..].copy_from_slice(&[1, 1, 1, 1]);
-        assert!(dns_alias(&query, &response).is_none());
+        assert!(virtual_dns_result(&query, &response).ok().is_none());
+        assert_eq!(tun_ledger::alias_family("198.18.0.0".parse().unwrap()), None);
+        assert_eq!(tun_ledger::alias_family("198.18.16.0".parse().unwrap()), Some(Family::V4));
+        assert_eq!(tun_ledger::alias_family("198.18.16.1".parse().unwrap()), None);
     }
     #[test]
+    fn ipv6_virtual_dns_and_reservation_keep_exact_family() {
+        let query = dns_query("www.youtube.com", Family::V6).unwrap();
+        assert_eq!(&query[query.len() - 4..], &[0, 28, 0, 1]);
+        let alias: std::net::Ipv6Addr = "fd54:6865:6961::1".parse().unwrap();
+        let mut reply = query.clone();
+        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 0, 0, 16]);
+        reply.extend_from_slice(&alias.octets());
+        assert_eq!(virtual_dns_result(&query, &reply), Ok(IpAddr::V6(alias)));
+        let last = reply.len() - 1;
+        reply[last] = 0;
+        assert!(virtual_dns_result(&query, &reply).is_err());
+        let registry = registry();
+        let group = Arc::new(ComparisonGroup::default());
+        let tuple = key(
+            &registry,
+            SocketAddr::new(registry.capture.source6, 42000),
+            SocketAddr::new(alias.into(), 443),
+            Transport::Tcp,
+        );
+        let mut mixed = tuple;
+        mixed.source = SocketAddr::new(registry.capture.source4, 42000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + CELL;
+        assert!(registry.reserve(mixed, "www.youtube.com", Some(Column::Tcp(None)), Some(group.clone()), cancel.clone(), deadline).is_err());
+        let registration = registry.reserve(tuple, "www.youtube.com", Some(Column::Tcp(None)), Some(group), cancel, deadline).unwrap();
+        assert!(registry.claim(tuple, 1, Some("www.youtube.com")).unwrap().is_some());
+        assert!(registration.0.receipt().is_none());
+    }
+
+    #[test]
+    fn quic_direct_accepts_complete_initial_without_further_transform() {
+        use crate::{quic_core::wire::Version, reality_quic_wire as wire};
+        let name = "example.org";
+        let address = Address::Dns(name.into());
+        for (version, protocol) in [
+            (Version::V1, diagnostic::Protocol::QuicV1),
+            (Version::V2, diagnostic::Protocol::QuicV2),
+        ] {
+            let hello = dpi::packet_test_quic_hello(name);
+            let input = wire::test_initial(version.wire(), &hello);
+            // Existing packet regression independently verifies the split
+            // preserves packet length, identity and the complete transcript.
+            let parts = dpi::transform_quic_initial(&input, name, version).unwrap();
+            assert_eq!(parts.len(), 1);
+            let split = &parts[0];
+            assert_ne!(split, &input);
+            assert!(dpi::transform_quic_initial(split, name, version).is_none());
+            assert_eq!(udp_first(Column::Udp(None, protocol), &address, split).unwrap(), parts);
+            assert!(udp_first(Column::Udp(Some(UdpStrategy::Quic(version)), protocol), &address, split).is_err());
+            assert!(udp_first(Column::Udp(None, protocol), &Address::Dns("wrong.example".into()), split).is_err());
+        }
+    }
+
+    #[test]
     fn six_strategy_payloads_cross_shared_l3_stack_and_transform_exactly() {
+        for ipv6 in [false, true] {
+            six_strategy_roundtrips(ipv6);
+        }
+    }
+
+    fn six_strategy_roundtrips(ipv6: bool) {
         use crate::routing::tun_stack::flow_stack::{tests::diagnostic_roundtrip, Transport as L3};
         use crate::{quic_core::wire::Version, reality_quic_wire as wire};
         use dpi::udp::BindingStrategy;
@@ -924,11 +1140,11 @@ mod tests {
         let hello = dpi::packet_test_hello(name);
         let mut tcp_outputs = Vec::new();
         for strategy in dpi::Strategy::ALL {
-            diagnostic_roundtrip(L3::Tcp, 443, &hello, |_, payload| {
-                let output = probe::captured_tcp_transform(payload, name, strategy).unwrap();
+            diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
+                let output = dpi::transform_tcp(payload, name, strategy).unwrap();
                 assert_ne!(output, payload);
                 assert!(
-                    probe::captured_tcp_transform(payload, "wrong.example.org", strategy).is_none()
+                    dpi::transform_tcp(payload, "wrong.example.org", strategy).is_none()
                 );
                 tcp_outputs.push(output);
             });
@@ -942,7 +1158,7 @@ mod tests {
         ] {
             let initial = wire::test_initial(version.wire(), &dpi::packet_test_quic_hello(name));
             let column = Column::Udp(Some(UdpStrategy::Quic(version)), protocol);
-            diagnostic_roundtrip(L3::Udp, 443, &initial, |_, payload| {
+            diagnostic_roundtrip(ipv6, L3::Udp, 443, &initial, |_, payload| {
                 let output = udp_first(column, &address, payload).unwrap();
                 assert!(output.len() > 1 || output[0].as_slice() != payload);
                 let control = udp_first(Column::Udp(None, protocol), &address, payload).unwrap();
@@ -961,7 +1177,7 @@ mod tests {
             Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
             diagnostic::Protocol::Stun,
         );
-        diagnostic_roundtrip(L3::Udp, 3478, &request, |_, payload| {
+        diagnostic_roundtrip(ipv6, L3::Udp, 3478, &request, |_, payload| {
             let output = udp_first(column, &address, payload).unwrap();
             assert_eq!(output.len(), 1);
             assert_eq!(output[0].len(), payload.len() + 8);
@@ -1020,6 +1236,7 @@ mod tests {
                     tuple,
                     "www.youtube.com",
                     Some(column),
+                    Some(Arc::new(ComparisonGroup::default())),
                     Arc::new(AtomicBool::new(false)),
                     Instant::now() + CELL,
                 )

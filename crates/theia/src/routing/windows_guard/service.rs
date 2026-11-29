@@ -454,7 +454,7 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
 }
 
 pub(crate) use diagnostic_pipe::{
-    binding_digest as diagnostic_confirmation, diagnostic_binding, run_diagnostic,
+    diagnostic_binding, preview_diagnostic, run_diagnostic, DiagnosticTicket,
 };
 
 pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {

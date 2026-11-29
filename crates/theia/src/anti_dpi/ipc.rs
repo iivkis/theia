@@ -449,21 +449,24 @@ pub async fn diagnose_owned(
     {
         use crate::routing::windows_guard::service;
         let plan = owned_plan_for(path, hosts, super::diagnostic::DiagnosticPath::TunIngress)?;
-        let binding = service::diagnostic_binding(path, &plan)
-            .await
-            .map_err(|_| ManagementError::CandidateRejected)?;
-        let pin = service::diagnostic_confirmation(binding, plan.digest());
         return match confirmation {
-            None => Ok(format!(
-                "{}\nOwned TUN instance={} revision={}\nConfirm owned plan SHA256={}",
-                plan.native_preview(),
-                hex(binding.instance),
-                binding.revision,
-                hex(pin)
-            )),
-            Some(value) if value == pin => {
+            None => {
+                let ticket = service::preview_diagnostic(path, &plan)
+                    .await.map_err(|_| ManagementError::CandidateRejected)?;
+                Ok(format!(
+                    "{}\nOwned TUN instance={} revision={}\nSingle-use confirmation (valid 120 s): {}",
+                    plan.native_preview(),
+                    hex(ticket.binding.instance),
+                    ticket.binding.revision,
+                    hex(ticket.token)
+                ))
+            }
+            Some(token) => {
+                let binding = service::diagnostic_binding(path, &plan)
+                    .await.map_err(|_| ManagementError::CandidateRejected)?;
+                let ticket = service::DiagnosticTicket { binding, token };
                 let cancel = AtomicBool::new(false);
-                let result = service::run_diagnostic(path, plan, binding, &cancel, |_| {})
+                let result = service::run_diagnostic(path, plan, ticket, &cancel, |_| {})
                     .await
                     .map_err(|_| ManagementError::CandidateRejected)?;
                 Ok(if anonymous {
@@ -472,7 +475,6 @@ pub async fn diagnose_owned(
                     result.render()
                 })
             }
-            Some(_) => Err(ManagementError::CandidateRejected),
         };
     }
     let observed = query(path).await?;

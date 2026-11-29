@@ -818,7 +818,7 @@ impl Worker {
     fn start_tun(
         path: PathBuf,
         plan: Plan,
-        binding: crate::anti_dpi::session::Binding,
+        binding: tun_service::DiagnosticTicket,
     ) -> Result<Self, TuiError> {
         let total = plan.planned_cells();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -865,7 +865,7 @@ impl Drop for Worker {
 enum Review {
     Diagnostic(Plan),
     #[cfg(all(windows, target_arch = "x86_64"))]
-    TunDiagnostic(Plan, crate::anti_dpi::session::Binding),
+    TunDiagnostic(Plan, tun_service::DiagnosticTicket),
     Policy(Candidate, bool),
     Save(Box<Draft>, Document),
     DiscardRouting,
@@ -946,7 +946,7 @@ enum TunResult {
     Action(Result<String, String>, Option<u64>),
     ReleasePreview(Result<[u8; 32], String>),
     RecoveryPreview(Result<String, String>),
-    DiagnosticPreview(Result<(Box<Plan>, crate::anti_dpi::session::Binding), String>),
+    DiagnosticPreview(Result<(Box<Plan>, tun_service::DiagnosticTicket), String>),
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_worker<T: Send + 'static>(
@@ -2352,7 +2352,7 @@ impl Panel {
                     let path = self.path.clone();
                     self.start_tun(move || {
                         TunResult::DiagnosticPreview(
-                            tun_call(tun_service::diagnostic_binding(&path, &plan))
+                            tun_call(tun_service::preview_diagnostic(&path, &plan))
                                 .map(|binding| (Box::new(plan), binding)),
                         )
                     });
@@ -3919,7 +3919,7 @@ impl Panel {
             let (title, text, label) = match review {
                 Review::Diagnostic(plan) => ("Подтверждение диагностики", plan.ui_preview(self.owner_active()), "Запустить проверку"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunDiagnostic(plan, binding) => ("Проверить через TUN", format!("{}\nРевизия подключённой политики: {}.\nEsc — отменить.", plan.native_preview(), binding.revision), "Запустить проверку"),
+                Review::TunDiagnostic(plan, binding) => ("Проверить через TUN", format!("{}\nРевизия подключённой политики: {}. Подтверждение действует 2 мин.\nEsc — отменить.", plan.native_preview(), binding.binding.revision), "Запустить проверку"),
                 Review::Policy(candidate, enroll) => ("Применение локальной политики", format!("{}\n\n{}\nСеть и настройки ОС не меняются этой операцией.\nСтарые разрешения потоков отзываются при публикации.",
                     if *enroll { "Первичная регистрация локальной ревизии (не регистрация на сервере)." } else { "Применить сохранённую ревизию." },
                     policy_text(candidate.document())), "Применить"),

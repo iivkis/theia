@@ -65,6 +65,9 @@ impl TcpFramer {
 pub enum Verdict {
     // All real answers checked by the current policy, including requested family.
     Verified,
+    // Protected resolution succeeded and policy allowed every real answer,
+    // but no answer exists in the requested address family.
+    NoAddress,
     Refused,
     Unavailable,
 }
@@ -218,6 +221,66 @@ fn reply(bytes: &[u8], q: &Query<'_>, rcode: Rcode, address: Option<IpAddr>) -> 
     out
 }
 
+/// Build the same canonical single-question request accepted by the
+/// virtual resolver. The owner supplies a fresh transaction identifier.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn diagnostic_query(name: &str, family: Family, id: [u8; 2]) -> Option<Vec<u8>> {
+    let mut bytes = vec![id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        bytes.push(label.len() as u8);
+        bytes.extend_from_slice(label.as_bytes());
+    }
+    let kind = match family {
+        Family::V4 => 1u16,
+        Family::V6 => 28u16,
+    };
+    bytes.push(0);
+    bytes.extend_from_slice(&kind.to_be_bytes());
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    (resolution_question(&bytes) == Some((name.to_owned(), family))).then_some(bytes)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) enum DiagnosticAnswer {
+    Address(IpAddr),
+    NoAddress,
+    Refused,
+    Unavailable,
+}
+
+/// The native application accepts only the exact reply emitted by this
+/// resolver for its request, including family, transaction, TTL and shape.
+/// A valid mapping slot still requires a separate actual ring receipt.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn diagnostic_answer(query: &[u8], response: &[u8]) -> Option<DiagnosticAnswer> {
+    let q = parse(query)?;
+    let family = q.family?;
+    if q.edns || q.dnssec {
+        return None;
+    }
+    if response == reply(query, &q, Rcode::Ok, None).as_slice() {
+        return Some(DiagnosticAnswer::NoAddress);
+    }
+    if response == reply(query, &q, Rcode::Refused, None).as_slice() {
+        return Some(DiagnosticAnswer::Refused);
+    }
+    if response == reply(query, &q, Rcode::Servfail, None).as_slice() {
+        return Some(DiagnosticAnswer::Unavailable);
+    }
+    let data = response.get(query.len().checked_add(12)?..)?;
+    let ip = match family {
+        Family::V4 => IpAddr::V4(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
+        Family::V6 => IpAddr::V6(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
+    };
+    if super::alias_family(ip) != Some(family) || response != reply(query, &q, Rcode::Ok, Some(ip)).as_slice() {
+        return None;
+    }
+    Some(DiagnosticAnswer::Address(ip))
+}
+
 /// One bounded UDP datagram. The verifier is trusted owner code, not an
 /// application-supplied assertion. Recheck the lease around durable publication;
 /// a failed publication or stale lease never emits a synthetic address.
@@ -243,6 +306,8 @@ pub fn answer(
         return Some(reply(bytes, &q, Rcode::Servfail, None));
     }
     let (rcode, ip) = match verify(&q.name, family) {
+        Verdict::NoAddress if live() => (Rcode::Ok, None),
+        Verdict::NoAddress => (Rcode::Servfail, None),
         Verdict::Refused => (Rcode::Refused, None),
         Verdict::Unavailable => (Rcode::Servfail, None),
         Verdict::Verified if live() => match store.allocate(family, &q.name) {
