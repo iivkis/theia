@@ -199,7 +199,24 @@ try {
 
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
     $code = Invoke-Helper $old 'tun-setup'
-    if ($code -ne 0) { throw "Clean install failed: $code" }
+    if ($code -ne 0) {
+        # A nonzero embedded helper exit remains a failure. Independently
+        # observe the pending package and SCM before disposal, without
+        # calling repair, starting the service or removing its marker.
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
+            try {
+                Assert-InstalledSecurity
+                Write-Host 'Pending native security readback: independent checks passed.'
+            } catch {
+                Write-Host "Pending native security readback failed: $($_.Exception.Message)"
+            }
+            $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+            if ($null -ne $svc) {
+                Write-Host "Pending SCM readback: stopped=$($svc.State -eq 'Stopped'), own_process=$($svc.ServiceType -eq 'Own Process'), system=$($svc.StartName -eq 'LocalSystem'), demand=$($svc.StartMode -eq 'Manual'), image_matches=$($svc.PathName -ceq ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service'))"
+            }
+        }
+        throw "Clean install failed: $code"
+    }
     Assert-Complete $old
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
