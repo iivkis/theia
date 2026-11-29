@@ -78,6 +78,10 @@ try {
     # Simulate the precise persisted state of an interrupted pre-activation
     # install: all objects owned, stopped SCM, empty ledger, pending marker.
     Write-PendingMarker
+    # Reproduce an interruption before sidtype succeeds. The existing
+    # stopped service remains ours; recovery must really restore its SID.
+    & $sc sidtype $service none | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare interrupted SCM SID fixture.' }
     [IO.File]::WriteAllText($foreign, 'foreign')
     Write-Host 'Native installer E2E: unknown inventory rejected without mutation'
     $code = Invoke-Helper $Image 'tun-setup-repair'
