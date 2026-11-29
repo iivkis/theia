@@ -68,6 +68,8 @@ pub(super) fn digest(s: &str) -> Option<[u8; 32]> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Connect,
+    ConnectReviewed,
+    ConnectNew,
     Enroll,
     Apply,
 }
@@ -77,6 +79,8 @@ fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
         [action, expected] => {
             let action = match action.as_str() {
                 "connect" => Operation::Connect,
+                "connect-reviewed" => Operation::ConnectReviewed,
+                "connect-new" => Operation::ConnectNew,
                 "enroll" => Operation::Enroll,
                 "apply" => Operation::Apply,
                 _ => return Err(denied()),
@@ -172,6 +176,8 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         };
         let label = match action {
             Operation::Connect => "connect",
+            Operation::ConnectReviewed => "connect-reviewed",
+            Operation::ConnectNew => "connect-new",
             Operation::Enroll => "enroll",
             Operation::Apply => "apply",
         };
@@ -303,6 +309,31 @@ fn run_operation(
             let _store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
             candidate.apply(expected).map_err(|_| denied())?;
             return Ok(());
+        }
+        Operation::ConnectReviewed | Operation::ConnectNew => {
+            // The one reviewed Connect authorizes publication of exactly
+            // this saved digest. Never recreate a missing ledger/floor for
+            // an existing lineage; new enrollment must positively prove
+            // no previous ledger and no policy floor under machine lease.
+            let settings = &candidate.document().anti_dpi;
+            if !settings.consent.direct_egress || settings.resolver.is_none() || STOP.load(Ordering::Acquire) {
+                return Err(denied());
+            }
+            let _mode = crate::windows_mode::ModeLease::machine()?;
+            let journal = super::journal::MachineJournal::acquire()?;
+            if journal.read()?.is_some() {
+                return Err(denied());
+            }
+            if action == Operation::ConnectNew {
+                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path()).map_err(|_| denied())? {
+                    return Err(denied());
+                }
+                let _store = io_stage("tun_service", "enroll_ledger", || Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
+                io_stage("tun_service", "enroll_policy", || candidate.enroll(expected).map_err(|_| denied()))?;
+            } else {
+                let _store = io_stage("tun_service", "verify_ledger", || Store::open(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
+                io_stage("tun_service", "apply_policy", || candidate.apply(expected).map_err(|_| denied()))?;
+            }
         }
         Operation::Connect => {}
     }
@@ -480,6 +511,15 @@ fn startable_service() -> io::Result<ServiceHandle> {
 }
 
 pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
+    connect_operation(candidate, expected, "connect").await
+}
+
+/// TUI-only composition of explicitly reviewed publication and connection.
+pub(crate) async fn connect_reviewed(candidate: Candidate, expected: [u8; 32], enroll: bool) -> io::Result<String> {
+    connect_operation(candidate, expected, if enroll { "connect-new" } else { "connect-reviewed" }).await
+}
+
+async fn connect_operation(candidate: Candidate, expected: [u8; 32], operation: &'static str) -> io::Result<String> {
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -492,7 +532,7 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
     let service = startable_service()?;
     let state = service.status()?;
     if state.dwCurrentState == SERVICE_STOPPED {
-        service.start("connect", expected)?;
+        service.start(operation, expected)?;
     } else if state.dwCurrentState != SERVICE_RUNNING
         && state.dwCurrentState != SERVICE_START_PENDING
     {

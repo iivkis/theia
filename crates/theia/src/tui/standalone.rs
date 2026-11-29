@@ -872,7 +872,7 @@ enum Review {
     Export(String, PathBuf),
     TraceExport,
     #[cfg(all(windows, target_arch = "x86_64"))]
-    TunConnect(Candidate),
+    TunConnect(Candidate, bool),
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunSetup(tun_service::setup::Plan),
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -882,7 +882,7 @@ enum Review {
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunRecover([u8; 32], String),
     #[cfg(windows)]
-    Connect(Candidate, crate::windows_system_proxy::ApplyReview),
+    Connect(Candidate, crate::windows_system_proxy::ApplyReview, bool),
     #[cfg(windows)]
     Recover(crate::windows_system_proxy::RecoveryReview),
     #[cfg(windows)]
@@ -900,6 +900,7 @@ impl OwnedSession {
     fn start(
         candidate: Candidate,
         review: crate::windows_system_proxy::ApplyReview,
+        enroll: bool,
     ) -> Result<Self, String> {
         let digest = candidate.digest();
         let (control, commands) = Control::channel().map_err(|error| error.to_string())?;
@@ -913,6 +914,13 @@ impl OwnedSession {
                     .enable_all()
                     .build()
                     .map_err(|_| "Не удалось создать runtime".to_owned())?;
+                // The user explicitly reviewed this saved configuration and
+                // the OS scope. Enrollment remains restricted to a new file.
+                if enroll {
+                    candidate.enroll(digest)
+                } else {
+                    candidate.apply(digest)
+                }.map_err(|error| error.to_string())?;
                 runtime
                     .block_on(crate::local_proxy::run_standalone_controlled(
                         candidate, digest, owner, commands, review,
@@ -1953,19 +1961,6 @@ impl Panel {
                             item('w', "Добавить сайты для Anti-DPI"),
                             item('p', "Состояние подключения"),
                         ]
-                    } else if self.newly_saved {
-                        vec![
-                            item('e', "Применить новую конфигурацию"),
-                            item('t', "Изменить настройки"),
-                            item('d', "Открыть диагностику"),
-                        ]
-                    } else if self.applied_revision != Some(local.revision) {
-                        vec![
-                            item('a', "Применить сохранённые правила"),
-                            item('e', "Первое применение (только новый файл)"),
-                            item('t', "Изменить настройки"),
-                            item('d', "Открыть диагностику"),
-                        ]
                     } else if cfg!(windows) {
                         vec![
                             item('p', "Открыть подключение"),
@@ -2009,13 +2004,10 @@ impl Panel {
                         },
                     )];
                     if local.resolver.is_some() && local.consent.direct_egress {
-                        if self.newly_saved {
-                            items.insert(0, item('e', "Первое применение настроек"));
-                        } else if self.applied_revision != Some(local.revision) {
-                            items.insert(0, item('a', "Подтвердить применение настроек"));
-                            items.push(item('e', "Первое применение (только новый файл)"));
-                        } else if cfg!(windows) && !self.owner_active() {
-                            items.insert(0, item('p', "Проверить и подключить"));
+                        if cfg!(windows) && !self.owner_active() {
+                            items.insert(0, item('p', "Подключить"));
+                        } else if self.owner_active() && self.applied_revision != Some(local.revision) {
+                            items.insert(0, item('a', "Применить изменения"));
                         }
                     }
                     items
@@ -2094,8 +2086,10 @@ impl Panel {
                     let mut items = vec![
                         item('w', "Добавить сайты для Anti-DPI"),
                         item('r', "Все правила · расширенный редактор"),
-                        item('a', "Применить сохранённые правила"),
                     ];
+                    if self.owner_active() {
+                        items.push(item('a', "Применить изменения"));
+                    }
                     if !Draft::simple_rule_indices(&doc).is_empty() {
                         items.insert(1, item('m', "Изменить или удалить список сайтов"));
                     }
@@ -2112,12 +2106,16 @@ impl Panel {
                 item('p', "Открыть подключение"),
                 item('d', "Открыть диагностику"),
             ],
-            SETTINGS => vec![
-                item('t', "Настроить DNS и разрешения"),
-                item('a', "Применить сохранённую политику"),
-                item('e', "Первично зарегистрировать локальную политику"),
-                item('l', "Журналы и диагностика ошибок"),
-            ],
+            SETTINGS => {
+                let mut items = vec![
+                    item('t', "Настроить DNS и разрешения"),
+                    item('l', "Журналы и диагностика ошибок"),
+                ];
+                if self.owner_active() {
+                    items.push(item('a', "Применить изменения"));
+                }
+                items
+            },
             _ => Vec::new(),
         }
     }
@@ -2624,12 +2622,13 @@ impl Panel {
                                 });
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
-                            Review::TunConnect(candidate) => {
+                            Review::TunConnect(candidate, enroll) => {
                                 let digest = candidate.digest();
+                                let revision = candidate.document().anti_dpi.revision;
                                 self.start_tun(move || {
                                     TunResult::Action(
-                                        tun_call(tun_service::connect(candidate, digest)),
-                                        None,
+                                        tun_call(tun_service::connect_reviewed(candidate, digest, enroll)),
+                                        Some(revision),
                                     )
                                 });
                             }
@@ -2655,8 +2654,8 @@ impl Panel {
                                 });
                             }
                             #[cfg(windows)]
-                            Review::Connect(candidate, review) => {
-                                match OwnedSession::start(candidate, review) {
+                            Review::Connect(candidate, review, enroll) => {
+                                match OwnedSession::start(candidate, review, enroll) {
                                     Ok(session) => {
                                         self.session = Some(session);
                                         self.notice = "Подготовка listeners и WinINet…".into();
@@ -2889,7 +2888,7 @@ impl Panel {
                     Ok(plan) => self.review = Some(Review::TunSetup(plan)),
                     Err(_) => {
                         self.notice =
-                            "Сохраните точную исходную конфигурацию TUN и повторите восстановление."
+                            "Не удалось подготовить восстановление. Подробности в папке logs рядом с программой."
                                 .into()
                     }
                 }
@@ -2974,7 +2973,10 @@ impl Panel {
                             TunResult::ReleasePreview(tun_call(tun_service::release_preview()))
                         }),
                         TunState::Disconnected => match Candidate::read(&self.path) {
-                            Ok(candidate) => self.review = Some(Review::TunConnect(candidate)),
+                            Ok(candidate) => {
+                                let enroll = tun_service::setup::first_publication(&self.path);
+                                self.review = Some(Review::TunConnect(candidate, enroll));
+                            }
                             Err(error) => self.notice = error.to_string(),
                         },
                         TunState::Unavailable(issue) => self.notice = setup_text(issue).into(),
@@ -3006,7 +3008,7 @@ impl Panel {
                                     .http_listen
                                     .parse::<std::net::SocketAddr>();
                                 match bind.ok().and_then(|bind| crate::windows_system_proxy::review_apply(bind).ok()) {
-                                Some(review) => self.review = Some(Review::Connect(candidate, review)),
+                                Some(review) => self.review = Some(Review::Connect(candidate, review, self.newly_saved)),
                                 None => self.notice = "Не удалось получить безопасный снимок WinINet: возможен другой владелец, журнал восстановления или неподходящий listener. Не перезаписываем настройки.".into(),
                             }
                             }
@@ -3300,11 +3302,9 @@ impl Panel {
 
     fn readiness_text(&self, document: &Document) -> String {
         let local = &document.anti_dpi;
-        let applied = self.applied_revision == Some(local.revision);
-        format!("Готовность к подключению\n[OK] Настройки прочитаны\n[{}] DNS: {}\n[{}] Выход в интернет: {}\n[{}] Применение правил: {}\n[{}] Подключение: {}\nAnti-DPI: {}.",
+        format!("Готовность к подключению\n[OK] Настройки прочитаны\n[{}] DNS: {}\n[{}] Выход в интернет: {}\n[{}] Подключение: {}\nAnti-DPI: {}.",
             if local.resolver.is_some() { "OK" } else { "!" }, local.resolver.as_ref().map_or("выберите поставщика", |r| r.hostname.as_str()),
             if local.consent.direct_egress { "OK" } else { "!" }, yes(local.consent.direct_egress),
-            if applied { "OK" } else { "!" }, if applied { "подтверждено этой панелью" } else { "нужно подтвердить" },
             if cfg!(windows) { "?" } else { "—" }, self.owner_text(),
             if local.consent.direct_dpi { "разрешён" } else { "выключен" })
     }
@@ -3325,9 +3325,7 @@ impl Panel {
                         if local.ingress_mode == crate::config::IngressMode::Tun { "TUN" } else { "Системный прокси" }, local.rules.len(), if local.resolver.is_some() { "настроен (сеть не проверена)" } else { "не настроен" },
                         yes(local.consent.direct_egress), if local.resolver.is_none() || !local.consent.direct_egress {
                             if local.resolver.is_none() { "Выберите защищённый DNS и разрешения." } else { "Разрешите выход в интернет в настройках, если хотите подключаться." }
-                    } else if self.newly_saved { "Примените новую конфигурацию. Это ещё не подключение." }
-                    else if self.applied_revision != Some(local.revision) { "Подтвердите применение сохранённых правил." }
-                    else if self.owner_active() { "Прокси принадлежит этой панели. Откройте подключение для состояния или отключения." }
+                    } else if self.owner_active() { "Прокси принадлежит этой панели. Откройте подключение для состояния или отключения." }
                     else if cfg!(windows) { "Откройте подключение или проверьте сайты в диагностике." }
                     else { "Откройте диагностику. Системный прокси MVP доступен только на Windows." });
                 } else {
@@ -3968,19 +3966,19 @@ impl Panel {
                 Review::TraceExport => ("Журналы Theia", format!("{}\n\nЭкспортировать последние записи в отдельные локальные файлы (до 16 MiB на каталог). Системные журналы TUN включаются при наличии прав. Конфигурация и журнал восстановления не включаются. Ничего не отправляется.", crate::diagnostics::trace_status()), "Экспортировать"),
                 Review::Export(_, path) => ("Обезличенный экспорт", format!("Сохранить агрегированный отчёт в:\n{}\n\nБез доменов, IP, секретов и идентификаторов. Существующий файл не перезаписывается.", path.display()), "Экспортировать"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunSetup(plan) if plan.is_repair() => ("Восстановить установку TUN", "Повторно проверить официальный пакет и точную исходную конфигурацию. Будет восстановлена только собственная незавершённая установка. Windows запросит права администратора; сеть не изменится.".into(), "Восстановить"),
+                Review::TunSetup(plan) if plan.is_repair() => ("Восстановить установку TUN", "Восстановить собственную незавершённую установку, сохранив установленный профиль. Theia проверит официальный Wintun и при необходимости заменит старый EXE текущей сборкой. Windows запросит права администратора; сеть не изменится.".into(), "Восстановить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetup(_) => ("Установить TUN", "Theia скачает официальный Wintun 0.14.1, проверит SHA-256 и подпись, установит защищённую службу. Windows запросит права администратора. Служба останется остановленной.".into(), "Установить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetupOpen => ("Открыть панель TUN", "Windows запросит права администратора. Будет открыт установленный профиль; сеть не изменится.".into(), "Открыть"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunConnect(candidate) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 этого компьютера проходит через TUN. Нужна защищённая служба Windows. При сбое Guard может блокировать сеть до восстановления.\n\n{}", policy_text(candidate.document())), "Подключить"),
+                Review::TunConnect(candidate, enroll) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 этого компьютера проходит через TUN. При сбое сеть может оставаться заблокированной до восстановления.\n{}\n\n{}", if *enroll { "Первое подключение: зарегистрировать и применить эту политику." } else { "Применить сохранённую политику и подключиться." }, policy_text(candidate.document())), "Подключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunDisconnect(_) => ("Отключить TUN", "Остановить потоки, восстановить принадлежащие Theia маршруты и DNS, снять Guard. После отключения сеть больше не защищена Theia.".into(), "Отключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunRecover(_, preview) => ("Восстановить TUN", preview.clone(), "Восстановить"),
                 #[cfg(windows)]
-                Review::Connect(candidate, review) => ("Подключение", format!("{}\n{}\n\nПрокси WinINet будет изменён только при совпадении проверенного снимка.\nПри отказе Modify трафик блокируется. Публичный IP виден получателям.\n{}", review.description(), "Системный прокси, не TUN и не полный перехват UDP.", policy_text(candidate.document())), "Подключить"),
+                Review::Connect(candidate, review, enroll) => ("Подключение", format!("{}\n{}\n\n{}\nПрокси WinINet будет изменён только при совпадении проверенного снимка.\nПри отказе Modify трафик блокируется. Публичный IP виден получателям.\n{}", review.description(), "Системный прокси, не TUN и не полный перехват UDP.", if *enroll { "Первое подключение: зарегистрировать и применить эту политику." } else { "Применить сохранённую политику и подключиться." }, policy_text(candidate.document())), "Подключить"),
                 #[cfg(windows)]
                 Review::Recover(_) => ("Восстановление системного прокси", "Восстановить только точный проверенный журнал и снимок Windows. Чужой владелец или изменённые настройки не будут перезаписаны.".into(), "Восстановить"),
                 #[cfg(windows)]
