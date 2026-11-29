@@ -344,7 +344,9 @@ fn operation_error(code: u32) -> String {
         39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
         40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
         41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
-        20..=37 => format!("{} Код: {code}.", super::install_failure_text(code)),
+        code if super::install_status(code).is_some() => {
+            super::install_status_message(code).unwrap_or_default()
+        }
         _ => "Результат операции TUN неизвестен. Подробности в журнале.".into(),
     }
 }
