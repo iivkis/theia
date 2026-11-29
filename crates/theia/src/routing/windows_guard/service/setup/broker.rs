@@ -3,13 +3,15 @@
 //! Each side pins the kernel peer PID; the helper exposes only typed actions.
 use super::{digest, hex, hash, decode_path, encode_path, read_pinned, parse_policy, spawn_elevated, dispatch_inner, verify_installed, denied, Plan, Process, MAX_CONFIG, MAX_IMAGE, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL};
 use super::super::{self as service, UiState, SetupIssue, installation, pipe};
+use crate::anti_dpi::session::Binding;
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::{io, os::windows::io::AsRawHandle, path::{Path, PathBuf}, sync::{mpsc, Arc, Mutex}, thread, time::Duration};
+use std::{io, os::windows::io::AsRawHandle, path::Path, sync::{mpsc, Arc, Mutex}, thread, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, net::windows::named_pipe::{ClientOptions, ServerOptions, NamedPipeServer}, time::{sleep, timeout}};
 use windows_sys::Win32::{
     Foundation::{LocalFree, WAIT_OBJECT_0},
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
+    Storage::FileSystem::SECURITY_IDENTIFICATION,
     System::{Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId}, Threading::{GetProcessId, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION}},
 };
 
@@ -168,7 +170,7 @@ fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<R
         let mut client = timeout(CONNECT_WAIT, async {
             loop {
                 if unsafe { WaitForSingleObject(helper.0, 0) } == WAIT_OBJECT_0 { return Err(denied()); }
-                match ClientOptions::new().open(&name(nonce)) {
+                match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name(nonce)) {
                     Ok(client) => {
                         let mut actual = 0;
                         if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut actual) } == 0 || actual != helper_pid { return Err(denied()); }
@@ -202,7 +204,8 @@ fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<R
                 set_view(view, UiState::Unknown, None, None, Some(operation_error(code)));
             } else {
                 let (state, pin, revision) = parse_state(&response)?;
-                set_view(view, state, pin, revision, mutation.then(|| if state == UiState::Connected { "Изменения применены. TUN подключён.".into() } else { "TUN отключён.".into() }));
+                set_view(view, state, pin, revision, mutation.then(|| match state { UiState::Connected => "Изменения применены. TUN подключён.".into(), UiState::Disconnected => "TUN отключён.".into(), _ => "Результат операции требует проверки.".into() }));
+                if mutation && state == UiState::Disconnected { return Ok(None); }
             }
             sleep(POLL).await;
         }
@@ -219,14 +222,17 @@ fn protected_source(source: &Document, installed: &Document, root: &Path) -> io:
     }
     Ok(normalized)
 }
-async fn state_line(policy: &Path) -> String {
+async fn live_binding() -> io::Result<Binding> {
+    let handle = installation::ServiceHandle::open_for_status()?;
+    let status = pipe::query(&handle, "status").await?;
+    pipe::connected_binding(&status).ok_or_else(denied)
+}
+async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
     match service::ui_state(policy).await {
         UiState::Connected => {
-            if let Ok(handle) = installation::ServiceHandle::open_for_status() {
-                if let Ok(status) = pipe::query(&handle, "status").await {
-                    if let Some(binding) = pipe::connected_binding(&status) {
-                        return format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision);
-                    }
+            if let Ok(binding) = live_binding().await {
+                if Some(binding) == owned {
+                    return format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision);
                 }
             }
             "state unknown".into()
@@ -245,6 +251,7 @@ async fn start_installed(path: &Path) -> io::Result<()> {
     service::connect_reviewed(candidate, digest, enroll).await.map(|_| ())
 }
 async fn apply_saved(source: &Path, policy: &Path, pin: [u8; 32], expected: [u8; 32]) -> io::Result<()> {
+    if std::fs::canonicalize(source)? == std::fs::canonicalize(policy)? { return Err(denied()); }
     let (_source_pin, bytes) = read_pinned(source, MAX_CONFIG)?;
     if hash(&bytes) != expected { return Err(denied()); }
     let next = parse_policy(&bytes)?;
@@ -319,22 +326,38 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             let handle = installation::ServiceHandle::open_for_status().map_err(|_| EXIT_INSTALL)?;
             let binding = pipe::query(&handle, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).ok_or(39u32)?;
             if binding.digest != live.digest() { return Err(38); }
-            Ok::<_, u32>(policy)
+            Ok::<_, u32>((policy, binding))
         }.await;
-        let policy = match initial { Ok(policy) => policy, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
-        if write_line(&mut server, &state_line(&policy).await).await.is_err() { return EXIT_CHANGED; }
+        let (policy, binding) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
+        let mut owned = Some(binding);
+        if write_line(&mut server, &state_line(&policy, owned).await).await.is_err() { return EXIT_CHANGED; }
         loop {
             if unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return 0; }
             let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await { Ok(Ok(line)) => line, _ => return 0 };
             let fields: Vec<_> = line.split(' ').collect();
             let response = match fields.as_slice() {
-                ["status"] => state_line(&policy).await,
+                ["status"] => state_line(&policy, owned).await,
                 ["release", pin] => match digest(pin) {
-                    Some(pin) if service::disconnect(Some(pin)).await.is_ok() => state_line(&policy).await,
+                    Some(pin) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
+                        if service::disconnect(Some(pin)).await.is_ok() {
+                            owned = None;
+                            state_line(&policy, owned).await
+                        } else { "error 40".into() }
+                    }
                     _ => "error 40".into(),
                 },
                 ["apply", pin, expected] => match (digest(pin), digest(expected)) {
-                    (Some(pin), Some(expected)) if apply_saved(&source, &policy, pin, expected).await.is_ok() => state_line(&policy).await,
+                    (Some(pin), Some(expected)) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
+                        if apply_saved(&source, &policy, pin, expected).await.is_ok() {
+                            // Only a new verified binding for the exact published
+                            // policy may replace the broker's previous authority.
+                            owned = match (Candidate::read(&policy), live_binding().await) {
+                                (Ok(candidate), Ok(binding)) if candidate.digest() == binding.digest => Some(binding),
+                                _ => None,
+                            };
+                            state_line(&policy, owned).await
+                        } else { "error 41".into() }
+                    }
                     _ => "error 41".into(),
                 },
                 _ => return EXIT_CHANGED,
