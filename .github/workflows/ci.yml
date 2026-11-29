@@ -575,6 +575,16 @@ jobs:
           cache-targets: true
           cache-workspace-crates: false
           save-if: ${{ matrix.shard == 1 }}
+      # Swatinem deliberately discards the sparse registry index. Preserve
+      # only public registry metadata separately; no sources, credentials,
+      # executable artifacts or profile counters. The lockfile pins packages.
+      - name: Restore exact locked Windows coverage registry index
+        if: runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3)
+        id: coverage-index
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -668,6 +678,12 @@ jobs:
           path: coverage.json
           if-no-files-found: error
           retention-days: 7
+      - name: Save public registry index from trusted coverage dependency producer
+        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
       - name: Preserve raw LLVM evidence when coverage collection fails
         if: failure()
         uses: actions/upload-artifact@v4
