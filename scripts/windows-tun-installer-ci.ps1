@@ -176,7 +176,8 @@ function Write-PendingMarker([string]$Contents = 'theia-f20-setup-v1') {
         $file.Flush($true)
     } finally { $file.Dispose() }
 }
-$ownerOperationAttempted = $false
+$primaryError = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 try {
     $Image = (Resolve-Path -LiteralPath $Image).Path
     Copy-Item -LiteralPath $Image -Destination $old
@@ -294,10 +295,8 @@ try {
         throw 'Installed CLI did not expose a reviewed policy digest.'
     }
     $pin = $Matches[1]
-    # Even a rejected Connect could leave durable state if a regression
-    # violates its preconditions. Never tear down the installation after
-    # invoking a production owner operation on this disposable runner.
-    $ownerOperationAttempted = $true
+    # Even a rejected Connect could leave durable state. The disposable
+    # runner owns installation disposal, never the test's finally block.
     $before = @(OwnerTraceNames)
     $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
     if ($result.Code -eq 0) { throw 'Unenrolled policy connected.' }
@@ -350,51 +349,47 @@ try {
     if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
     Assert-NoCapture
     Write-Host 'Native installer E2E passed.'
+} catch {
+    $primaryError = $_
+    # Report the original assertion before any best-effort artifact operation.
+    Write-Host "Native installer E2E failed: $($_.Exception.Message)"
+    Write-Host $_.ScriptStackTrace
 } finally {
-    # Protected logs contain only structured diagnostics. Copy on all outcomes
-    # into the existing failure-artifact directory; no raw SCM or policy data.
+    # Never rewrite source ACLs or copy their security metadata. Read only
+    # regular trace segments, into a newly created CI-owned output file.
     foreach ($directory in @($bootstrap, (Join-Path $root 'logs'))) {
-        if ((Test-Path -LiteralPath $directory) -and $env:THEIA_TRACE_DIR) {
+        try {
+            if (!(Test-Path -LiteralPath $directory) -or !$env:THEIA_TRACE_DIR) { continue }
+            $item = Get-Item -LiteralPath $directory -Force
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unexpected trace directory.'
+            }
             [void][IO.Directory]::CreateDirectory($env:THEIA_TRACE_DIR)
-            Get-ChildItem -LiteralPath $directory -Filter 'theia-*.trace.log*' -File |
-                Copy-Item -Destination $env:THEIA_TRACE_DIR -Force
-        }
+            foreach ($file in @(Get-ChildItem -LiteralPath $directory -File)) {
+                if ($file.Name -cnotmatch '^theia-[0-9]+-[0-9]+\.trace\.log(?:\.1)?$') { continue }
+                try {
+                    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected trace reparse point.' }
+                    $source = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    try {
+                        if ($source.Length -gt 25MB) { throw 'Unexpected trace size.' }
+                        $prefix = if ($directory -eq $bootstrap) { 'bootstrap-' } else { 'installed-' }
+                        $destination = Join-Path $env:THEIA_TRACE_DIR ($prefix+$file.Name)
+                        $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                        try { $source.CopyTo($output) } finally { $output.Dispose() }
+                    } finally { $source.Dispose() }
+                } catch {
+                    $cleanupErrors.Add("Trace export $($file.Name): $($_.Exception.Message)")
+                }
+            }
+        } catch { $cleanupErrors.Add("Trace directory export: $($_.Exception.Message)") }
     }
-    # A publication or uncertain operation can leave durable state. Never
-    # remove that installation or its service outside production recovery.
-    if (!$ownerOperationAttempted -and !(Test-Path -LiteralPath $journal)) {
-    # Preflight excluded foreign state; never start the service or remove the
-    # machine recovery journal. Runner disposal handles unexpected leftovers.
-    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
-    if ($null -ne $svc) {
-        if ($svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
-            $svc.PathName -cne ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service')) {
-            throw 'Unexpected SCM state; leave for hosted runner disposal.'
-        }
-        & $sc delete $service | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Could not delete disposable service.' }
+    # This job already requires a pristine disposable GitHub-hosted runner.
+    # Do not delete the installed owner, recovery state, protected log/lease
+    # files or a possibly live service. Runner disposal owns that lifecycle.
+    try { Remove-Item -LiteralPath $work -Recurse -Force } catch {
+        $cleanupErrors.Add("Fixture cleanup: $($_.Exception.Message)")
     }
-    # No recursive deletion of Program Files, no removal of foreign entries.
-    if (Test-Path -LiteralPath $root) {
-        $item = Get-Item -LiteralPath $root -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected root reparse point.' }
-        foreach ($name in @('theia.exe','anti-dpi.toml','install.toml','wintun.dll','LICENSE-Wintun.txt','setup-pending','foreign-fixture')) {
-            $leaf = Join-Path $root $name
-            if (Test-Path -LiteralPath $leaf -PathType Leaf) { [IO.File]::Delete($leaf) }
-        }
-        $ledger = Join-Path $root 'ledger'
-        if (Test-Path -LiteralPath $ledger -PathType Container) { [IO.Directory]::Delete($ledger,$false) }
-        $logs = Join-Path $root 'logs'
-        if (Test-Path -LiteralPath $logs -PathType Container) {
-            # No recursive deletion, only files created by the trace writer.
-            $item = Get-Item -LiteralPath $logs -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected logs reparse point.' }
-            Get-ChildItem -LiteralPath $logs -File -Filter 'theia-*.trace.log*' |
-                ForEach-Object { [IO.File]::Delete($_.FullName) }
-            [IO.Directory]::Delete($logs,$false)
-        }
-        [IO.Directory]::Delete($root,$false)
-    }
-    }
-    Remove-Item -LiteralPath $work -Recurse -Force
 }
+foreach ($failure in $cleanupErrors) { Write-Warning $failure }
+if ($null -ne $primaryError) { throw $primaryError }
+if ($cleanupErrors.Count -ne 0) { throw 'Native installer artifact export or fixture cleanup failed.' }
