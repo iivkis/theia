@@ -45,12 +45,10 @@ pub(crate) async fn head_status(input: &mut (impl AsyncRead + Unpin)) -> Result<
     for _ in 0..5 {
         let mut bytes = Vec::new();
         loop {
-            let byte = input.read_u8().await.map_err(|error| {
-                match error.kind() {
-                    std::io::ErrorKind::PermissionDenied => Failure::Denied,
-                    std::io::ErrorKind::TimedOut => Failure::Timeout,
-                    _ => Failure::Protocol,
-                }
+            let byte = input.read_u8().await.map_err(|error| match error.kind() {
+                std::io::ErrorKind::PermissionDenied => Failure::Denied,
+                std::io::ErrorKind::TimedOut => Failure::Timeout,
+                _ => Failure::Protocol,
             })?;
             if bytes.len() == 8192 {
                 return Err(Failure::Protocol);

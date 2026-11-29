@@ -33,36 +33,35 @@ struct ComparisonPin {
 }
 
 #[derive(Default)]
-struct ComparisonGroup {
-    pin: Mutex<Option<ComparisonPin>>,
-    stale: AtomicBool,
+struct ComparisonState {
+    pin: Option<ComparisonPin>,
+    stale: bool,
 }
+
+#[derive(Default)]
+struct ComparisonGroup(Mutex<ComparisonState>);
 
 impl ComparisonGroup {
     fn current(&self) -> bool {
-        !self.stale.load(Ordering::Acquire)
-            && self.pin.lock().is_ok_and(|pin| {
-                pin.as_ref().is_none_or(|pin| Instant::now() < pin.expires)
-            })
+        self.0.lock().is_ok_and(|state| {
+            !state.stale && state.pin.as_ref().is_none_or(|pin| Instant::now() < pin.expires)
+        })
     }
 
     fn observe(&self, candidate: ComparisonPin) -> Result<(), ClientError> {
-        if self.stale.load(Ordering::Acquire) {
-            return Err(denied());
-        }
-        let mut slot = self.pin.lock().map_err(|_| denied())?;
+        let mut state = self.0.lock().map_err(|_| denied())?;
         let now = Instant::now();
-        if now >= candidate.expires
-            || slot.as_ref().is_some_and(|pin| {
+        if state.stale || now >= candidate.expires
+            || state.pin.as_ref().is_some_and(|pin| {
                 pin.single_use || now >= pin.expires
                     || pin.peer != candidate.peer || pin.scope != candidate.scope
             })
         {
-            self.stale.store(true, Ordering::Release);
+            state.stale = true;
             return Err(denied());
         }
-        if slot.is_none() {
-            *slot = Some(candidate);
+        if state.pin.is_none() {
+            state.pin = Some(candidate);
         }
         Ok(())
     }
@@ -161,6 +160,12 @@ impl Reservation {
             .then_some(state.emitted)
             .flatten()
     }
+    // A verified send is evidence of an attempted transformation, not of
+    // reverse delivery or a successful application exchange.
+    fn emission(&self) -> Option<Receipt> {
+        self.evidence.lock().ok()?.emitted
+    }
+
     fn dns_delivered(&self) -> bool {
         self.live()
             && self.column.is_none()
@@ -265,6 +270,10 @@ impl Registry {
             .lock()
             .is_ok_and(|slot| slot.as_ref().is_some_and(|r| r.policy_mismatch()))
     }
+    fn emission(&self) -> Option<Receipt> {
+        self.slot.lock().ok()?.as_ref()?.emission()
+    }
+
     pub(super) fn retire(&self) {
         if let Ok(slot) = self.slot.lock() {
             if let Some(reservation) = slot.as_ref() {
@@ -689,13 +698,21 @@ async fn tcp_application(
     connected.store(true, Ordering::Release);
     probe::https_application(stream, name, roots, live, verified).await
 }
-fn no_receipt(cell: &mut CellResult, reservation: &Reservation) {
+fn captured_failure(cell: &mut CellResult, emission: Receipt, failure: Failure) {
+    // Never mark an application or inbound network stage as passed without
+    // the ring receipt. The outbound write can still be reported truthfully.
+    (cell.status, cell.reason) = diagnostic::failure_status(failure);
+    apply_receipt(cell, emission);
+}
+
+fn no_receipt(cell: &mut CellResult, reservation: &Reservation, failure: Option<Failure>) {
     if reservation.policy_mismatch() {
         cell.status = CellStatus::PolicyDenied;
         cell.reason = Reason::TunPolicyMismatch;
+    } else if let (Some(emission), Some(failure)) = (reservation.emission(), failure) {
+        captured_failure(cell, emission, failure);
     } else {
-        cell.status = CellStatus::NotChecked;
-        cell.reason = Reason::TunCaptureUnconfirmed;
+        diagnostic::stopped(cell, Reason::TunCaptureUnconfirmed);
     }
 }
 fn apply_receipt(cell: &mut CellResult, receipt: Receipt) {
@@ -776,7 +793,7 @@ async fn execute_cell(
                 );
                 apply_receipt(cell, receipt);
             } else {
-                no_receipt(cell, &registration.0);
+                no_receipt(cell, &registration.0, result.err());
             }
         }
         Column::Udp(_, protocol) => {
@@ -835,7 +852,7 @@ async fn execute_cell(
                 );
                 apply_receipt(cell, receipt);
             } else {
-                no_receipt(cell, &registration.0);
+                no_receipt(cell, &registration.0, result.err());
             }
         }
     }
@@ -908,6 +925,7 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
                 result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),&group,deadline,&live) => result,
             };
             let mismatch = registry.policy_mismatch();
+            let emission = registry.emission();
             registry.retire();
             if !context() || !group.current() {
                 diagnostic::stopped(&mut cell, Reason::ContextChanged);
@@ -919,6 +937,8 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
                 if mismatch && cell.attempts != 0 {
                     cell.status = CellStatus::PolicyDenied;
                     cell.reason = Reason::TunPolicyMismatch;
+                } else if let Some(emission) = emission.filter(|_| cell.attempts != 0) {
+                    captured_failure(&mut cell, emission, error);
                 } else if cell.attempts == 0 && error == Failure::Timeout {
                     diagnostic::dns_failed(&mut cell, dns::DnsError::Timeout);
                 } else {
@@ -1064,6 +1084,30 @@ mod tests {
         assert!(alias_v4("198.18.16.0".parse().unwrap()));
         assert!(!alias_v4("198.18.16.1".parse().unwrap()));
     }
+    #[test]
+    fn quic_direct_accepts_complete_initial_without_further_transform() {
+        use crate::{quic_core::wire::Version, reality_quic_wire as wire};
+        let name = "example.org";
+        let address = Address::Dns(name.into());
+        for (version, protocol) in [
+            (Version::V1, diagnostic::Protocol::QuicV1),
+            (Version::V2, diagnostic::Protocol::QuicV2),
+        ] {
+            let hello = dpi::packet_test_quic_hello(name);
+            let input = wire::test_initial(version.wire(), &hello);
+            // Existing packet regression independently verifies the split
+            // preserves packet length, identity and the complete transcript.
+            let parts = dpi::transform_quic_initial(&input, name, version).unwrap();
+            assert_eq!(parts.len(), 1);
+            let split = &parts[0];
+            assert_ne!(split, &input);
+            assert!(dpi::transform_quic_initial(split, name, version).is_none());
+            assert_eq!(udp_first(Column::Udp(None, protocol), &address, split).unwrap(), parts);
+            assert!(udp_first(Column::Udp(Some(UdpStrategy::Quic(version)), protocol), &address, split).is_err());
+            assert!(udp_first(Column::Udp(None, protocol), &Address::Dns("wrong.example".into()), split).is_err());
+        }
+    }
+
     #[test]
     fn six_strategy_payloads_cross_shared_l3_stack_and_transform_exactly() {
         use crate::routing::tun_stack::flow_stack::{tests::diagnostic_roundtrip, Transport as L3};

@@ -1002,6 +1002,19 @@ pub(crate) fn dns_failed(cell: &mut CellResult, error: DnsError) {
     };
 }
 
+/// Common failure semantics for isolated and captured observations.
+/// Missing capture evidence is handled separately by the native executor.
+pub(crate) fn failure_status(error: Failure) -> (CellStatus, Reason) {
+    match error {
+        Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
+        Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
+        Failure::Network => (CellStatus::Unavailable, Reason::Network),
+        Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
+        Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
+        Failure::Unavailable => (CellStatus::NotChecked, Reason::NoTransformation),
+    }
+}
+
 pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation, modify: bool) {
     cell.network = if observation.connected {
         Stage::Passed
@@ -1036,14 +1049,7 @@ pub(crate) fn apply_observation(cell: &mut CellResult, observation: Observation,
             } else {
                 Stage::NotRun
             };
-            (cell.status, cell.reason) = match error {
-                Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
-                Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
-                Failure::Network => (CellStatus::Unavailable, Reason::Network),
-                Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
-                Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
-                Failure::Unavailable => unreachable!(),
-            };
+            (cell.status, cell.reason) = failure_status(error);
         }
     }
 }
@@ -1072,14 +1078,7 @@ pub(crate) fn apply_udp_observation(
             }
             Err(error) => {
                 cell.application = Stage::Failed;
-                (cell.status, cell.reason) = match error {
-                    Failure::Denied => (CellStatus::PolicyDenied, Reason::ProtectiveDenial),
-                    Failure::Timeout => (CellStatus::Unavailable, Reason::Timeout),
-                    Failure::Network => (CellStatus::Unavailable, Reason::Network),
-                    Failure::Tls => (CellStatus::SecurityError, Reason::Tls),
-                    Failure::Protocol => (CellStatus::Unavailable, Reason::Protocol),
-                    Failure::Unavailable => unreachable!(),
-                };
+                (cell.status, cell.reason) = failure_status(error);
             }
         }
     } else {
