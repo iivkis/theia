@@ -1541,6 +1541,26 @@ async fn connected_udp_loop(
     }
 }
 
+/// The same bounded reverse-delivery adapter for both selected Modify
+/// paths. Production carries its additional evidence-backed delivery pin;
+/// diagnostic flow liveness already includes its one-shot reservation.
+#[allow(clippy::too_many_arguments)]
+async fn forward_modified_udp(
+    runtime: &Arc<Runtime>,
+    target: &Arc<Target>,
+    flow: &Arc<FlowLease>,
+    delivery: Option<&Arc<dpi::FallbackPolicy>>,
+    address: &Address,
+    port: u16,
+    sink: &mut UdpDown,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), ClientError> {
+    while let Some(data) = rx.recv().await {
+        sink.send(runtime, target, flow, delivery, address, port, &data).await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn modify_udp(
     runtime: Arc<Runtime>,
@@ -1576,22 +1596,10 @@ async fn modify_udp(
         } => result?.ok_or_else(denied)?,
     };
     let delivery = Arc::new(verified.fallback_policy());
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
-    let down = async {
-        while let Some(data) = rx.recv().await {
-            sink.send(
-                &runtime,
-                &target,
-                &flow,
-                Some(&delivery),
-                &address,
-                port,
-                &data,
-            )
-            .await?;
-        }
-        Ok(())
-    };
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
+    let down = forward_modified_udp(
+        &runtime, &target, &flow, Some(&delivery), &address, port, &mut sink, rx,
+    );
     tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),

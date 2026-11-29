@@ -1333,36 +1333,96 @@ async fn modified_first_flight(
     }).await.map_err(|_| ClientError::Timeout)?
 }
 
-/// Exact diagnostic strategy uses the same bounded first flight and
-/// guarded bidirectional pump, but no production cache or traffic meter.
-/// No fallback is available once the flow is committed.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
+struct TcpProductionEvidence<'a> {
+    engine: &'a Engine,
+    key: &'a Key,
+    strategy: Strategy,
+    lease: &'a Lease,
+}
+
+/// One committed TCP Modify relay. Both callers use the same bounded
+/// first-flight exchange, genuine alert/ServerHello forwarding, flow
+/// commitment, half-close, watchdog and post-handshake I/O. Only production
+/// can touch production evidence and counters.
+#[allow(clippy::too_many_arguments)]
+async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
     mut client: T,
     mut origin: TcpStream,
-    prefix: Vec<u8>,
+    prefix_len: usize,
+    wire: Vec<u8>,
+    flow: Option<&super::flow::FlowLease>,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    production: Option<TcpProductionEvidence<'_>>,
+) -> Result<(), ClientError> {
+    check()?;
+    if let Some(flow) = flow {
+        flow.commit(super::PacketAction::Modify)?;
+    }
+    // From the first attempted payload write, any failure is terminal.
+    let started = std::time::Instant::now();
+    let result = modified_first_flight(&mut origin, &wire, check, emitted).await;
+    check()?;
+    let response = match result {
+        Ok(tcp::ServerFlight::Hello(response)) => response,
+        Ok(tcp::ServerFlight::Alert(alert)) => {
+            if let Some(e) = &production {
+                e.engine.cache.failed(e.key, e.strategy, e.lease);
+                crate::traffic::dpi_first_failure();
+                crate::traffic::dpi_tls_alert();
+            }
+            check()?;
+            timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &alert, check))
+                .await.map_err(|_| ClientError::Timeout)??;
+            return Err(ClientError::Tls);
+        }
+        Err(error) => {
+            if let Some(e) = &production {
+                e.engine.cache.failed(e.key, e.strategy, e.lease);
+                crate::traffic::dpi_first_failure();
+                if matches!(error, ClientError::Timeout) {
+                    crate::traffic::dpi_timeout();
+                }
+            }
+            return Err(error);
+        }
+    };
+    check()?;
+    timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &response, check))
+        .await.map_err(|_| ClientError::Timeout)??;
+    let hello_elapsed = started.elapsed();
+    if let Some(e) = &production {
+        if flow.is_some() {
+            e.engine.cache.touch_tcp(e.key, e.lease);
+        }
+        crate::traffic::dpi_first_response();
+    }
+    let (result, exchanged, peer_failure) = super::client_state::relay_direct_after_first(
+        client, origin, prefix_len, response.len(), flow, check, production.is_some(),
+    ).await;
+    if let Some(e) = &production {
+        // A ServerHello alone is not application success.
+        if peer_failure && check().is_ok() {
+            e.engine.cache.failed(e.key, e.strategy, e.lease);
+            crate::traffic::dpi_post_hello_failure();
+        } else if exchanged && result.is_ok() && check().is_ok() {
+            e.engine.cache.succeeded(e.key, e.strategy, e.lease, hello_elapsed);
+        }
+    }
+    result
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
+    client: T,
+    origin: TcpStream,
+    prefix_len: usize,
     wire: Vec<u8>,
     flow: &super::flow::FlowLease,
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    check()?;
-    flow.commit(super::PacketAction::Modify)?;
-    let result = modified_first_flight(&mut origin, &wire, check, emitted).await;
-    check()?;
-    let response = match result? {
-        tcp::ServerFlight::Hello(response) => response,
-        tcp::ServerFlight::Alert(alert) => {
-            timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &alert, check))
-                .await.map_err(|_| ClientError::Timeout)??;
-            return Err(ClientError::Tls);
-        }
-    };
-    timeout(FIRST_FLIGHT, tcp::write_checked(&mut client, &response, check))
-        .await.map_err(|_| ClientError::Timeout)??;
-    super::client_state::relay_direct_after_first(
-        client, origin, prefix.len(), response.len(), Some(flow), check, false,
-    ).await.0
+    relay_modified_stream(client, origin, prefix_len, wire, Some(flow), check, emitted, None).await
 }
 
 impl Tunnel {
@@ -1411,8 +1471,8 @@ impl Tunnel {
     }
 
     pub(crate) async fn relay_prefix<T: AsyncRead + AsyncWrite + Unpin>(
-        mut self,
-        mut client: T,
+        self,
+        client: T,
         prefix: Vec<u8>,
         ready: bool,
         flow: Option<&super::flow::FlowLease>,
@@ -1466,79 +1526,16 @@ impl Tunnel {
             return Ok(RelayOutcome::Fallback { client, prefix });
         }
         self.engine.check_key_policy(&self.key)?;
-        if let Some(flow) = flow {
-            flow.commit(super::PacketAction::Modify)?;
-        }
-        // From the first attempted write onward, even a partial write or
-        // timeout is terminal for this stream. Never replay it over the VPS.
-        let started = std::time::Instant::now();
-        let response = modified_first_flight(&mut self.target, &transformed, &check_scope, &|| Ok(())).await;
-        check_scope()?;
-        let response = match response {
-            Ok(tcp::ServerFlight::Hello(response)) => response,
-            Ok(tcp::ServerFlight::Alert(alert)) => {
-                self.engine
-                    .cache
-                    .failed(&self.key, self.strategy, &self.lease);
-                crate::traffic::dpi_first_failure();
-                crate::traffic::dpi_tls_alert();
-                // Forward the genuine alert; do not retry or manufacture a
-                // replacement response on a different connection.
-                check_scope()?;
-                timeout(
-                    FIRST_FLIGHT,
-                    tcp::write_checked(&mut client, &alert, &check_scope),
-                )
-                .await
-                .map_err(|_| ClientError::Timeout)??;
-                return Err(ClientError::Tls);
-            }
-            Err(error) => {
-                self.engine
-                    .cache
-                    .failed(&self.key, self.strategy, &self.lease);
-                crate::traffic::dpi_first_failure();
-                if matches!(error, ClientError::Timeout) {
-                    crate::traffic::dpi_timeout();
-                }
-                return Err(error);
-            }
+        let evidence = TcpProductionEvidence {
+            engine,
+            key,
+            strategy: self.strategy,
+            lease: &self.lease,
         };
-        check_scope()?;
-        timeout(
-            FIRST_FLIGHT,
-            tcp::write_checked(&mut client, &response, &check_scope),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout)??;
-        let hello_elapsed = started.elapsed();
-        if flow.is_some() {
-            self.engine.cache.touch_tcp(&self.key, &self.lease);
-        }
-        crate::traffic::dpi_first_response();
-        let (result, exchanged, peer_failure) = super::client_state::relay_direct_after_first(
-            client,
-            self.target,
-            prefix.len(),
-            response.len(),
-            flow,
-            &check_scope,
-            true,
-        )
-        .await;
-        // A ServerHello alone is insufficient evidence of usable application
-        // traffic. Do not penalize a clean early application disconnect.
-        if peer_failure && check_scope().is_ok() {
-            self.engine
-                .cache
-                .failed(&self.key, self.strategy, &self.lease);
-            crate::traffic::dpi_post_hello_failure();
-        } else if exchanged && result.is_ok() && check_scope().is_ok() {
-            self.engine
-                .cache
-                .succeeded(&self.key, self.strategy, &self.lease, hello_elapsed);
-        }
-        result?;
+        relay_modified_stream(
+            client, self.target, prefix.len(), transformed, flow, &check_scope, &|| Ok(()),
+            Some(evidence),
+        ).await?;
         Ok(RelayOutcome::Finished)
     }
 
@@ -1585,6 +1582,42 @@ mod native_admission_tests {
         fn retire(&self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn committed_modify_core_reports_emission_and_forwards_real_alert_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (connected, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()), listener.accept()
+        );
+        let origin = connected.unwrap();
+        let (mut peer, _) = accepted.unwrap();
+        let (client, mut app) = tokio::io::duplex(128);
+        let wire = b"exact transformed bytes".to_vec();
+        let emitted = AtomicUsize::new(0);
+        let record = [21, 3, 3, 0, 2, 2, 40];
+        let mark = || { emitted.fetch_add(1, Ordering::SeqCst); Ok(()) };
+        let relay = relay_modified_stream(
+            client, origin, wire.len(), wire.clone(), None, &|| Ok(()), &mark, None,
+        );
+        let endpoint = async {
+            let mut observed = vec![0; wire.len()];
+            peer.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, wire);
+            peer.write_all(&record).await.unwrap();
+            let mut response = [0; 7];
+            app.read_exact(&mut response).await.unwrap();
+            assert_eq!(response, record);
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(relay, endpoint)
+        }).await.unwrap();
+        assert!(matches!(result, Err(ClientError::Tls)));
+        assert_eq!(emitted.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

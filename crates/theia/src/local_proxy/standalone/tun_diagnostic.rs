@@ -436,7 +436,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
                     .ok_or_else(denied)?;
                 let check = || if live() { Ok(()) } else { Err(denied()) };
                 let emitted = || reservation.emitted(native.incarnation, &target, true);
-                return dpi::relay_diagnostic_modify(stream, origin, prefix, wire, &flow, &check, &emitted).await;
+                return dpi::relay_diagnostic_modify(stream, origin, prefix.len(), wire, &flow, &check, &emitted).await;
             }
             let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
             origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;
@@ -546,13 +546,10 @@ pub(super) async fn relay_udp(
         // Same first-flight and receive deadlines as production Modify.
         let check = || if live() { Ok(()) } else { Err(denied()) };
         let emitted = || reservation.emitted(native.incarnation, &target, true);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
-        let down = async {
-            while let Some(data) = rx.recv().await {
-                sink.send(&runtime, &target, &flow, None, &native.address, column.port(), &data).await?;
-            }
-            Ok(())
-        };
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
+        let down = forward_modified_udp(
+            &runtime, &target, &flow, None, &native.address, column.port(), &mut sink, rx,
+        );
         return tokio::select! {
             biased;
             _ = revoked(&live) => Err(denied()),
