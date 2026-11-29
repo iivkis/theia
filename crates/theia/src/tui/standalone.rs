@@ -2670,7 +2670,9 @@ impl Panel {
                                                     self.tun_state = TunState::Preparing;
                                                     self.notice = "Настройки сохранены. Переподключение TUN…".into();
                                                 }
-                                                Err(error) => self.notice = format!("Настройки сохранены, но не применены: {error}"),
+                                                Err(error) => {
+                                                    self.notice = format!("Настройки сохранены, но не применены: {error}");
+                                                }
                                             }
                                         }
                                         #[cfg(windows)]
@@ -2687,7 +2689,9 @@ impl Panel {
                                                     self.apply_reply = Some(reply);
                                                     self.notice = "Настройки сохранены. Применение изменений…".into();
                                                 }
-                                                Err(error) => self.notice = format!("Настройки сохранены, но не применены: {error}."),
+                                                Err(error) => {
+                                                    self.notice = format!("Настройки сохранены, но не применены: {error}.");
+                                                }
                                             }
                                         }
                                     }
