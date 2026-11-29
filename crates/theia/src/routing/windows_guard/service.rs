@@ -358,7 +358,9 @@ fn run_operation(
                 return Err(denied());
             }
             if action == Operation::ConnectNew {
-                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path()).map_err(|_| denied())? {
+                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path()).map_err(|_| denied())?
+                    || std::fs::read_dir(&installed.ledger)?.next().is_some()
+                {
                     return Err(denied());
                 }
                 let _store = io_stage("tun_service", "enroll_ledger", || Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
@@ -750,6 +752,9 @@ mod tests {
             operation(&["connect".into(), pin.clone()]).unwrap(),
             Some((Operation::Connect, [7; 32]))
         );
+        assert_eq!(operation(&["connect-reviewed".into(), pin.clone()]).unwrap(), Some((Operation::ConnectReviewed, [7; 32])));
+        assert_eq!(operation(&["connect-new".into(), pin.clone()]).unwrap(), Some((Operation::ConnectNew, [7; 32])));
+        assert!(operation(&["connect-new".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["connect".into(), pin.clone(), "C:\\foreign".into()]).is_err());
         assert!(operation(&["connect".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["release".into(), pin]).is_err());

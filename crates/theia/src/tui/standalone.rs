@@ -982,7 +982,7 @@ fn setup_text(issue: SetupIssue) -> &'static str {
         SetupIssue::WrongPolicy => "Откройте защищённую панель TUN.",
         SetupIssue::Administrator => "Откройте защищённую панель TUN с подтверждением UAC.",
         SetupIssue::MissingService => {
-            "Служба TheiaF20Owner отсутствует. Требуется восстановить установку."
+            "Служба TheiaF20Owner отсутствует. Установка повреждена; подробности в журналах."
         }
         SetupIssue::InvalidInstallation => {
             "Защищённая установка TUN не подтверждена. Проверьте конфигурацию службы."
@@ -2066,16 +2066,11 @@ impl Panel {
                     if self.selected_tun() {
                         if let TunState::Unavailable(issue) = self.tun_state {
                             actions.retain(|a| !matches!(a.key, 'p' | 'a' | 'e'));
-                            if issue == SetupIssue::MissingInstallation {
-                                actions.insert(0, item('i', "Установить TUN"));
-                            } else {
-                                actions.insert(0, item('r', "Восстановить установку TUN"));
-                                if matches!(
-                                    issue,
-                                    SetupIssue::WrongPolicy | SetupIssue::Administrator
-                                ) {
-                                    actions.insert(0, item('i', "Открыть панель TUN"));
-                                }
+                            match issue {
+                                SetupIssue::MissingInstallation => actions.insert(0, item('i', "Установить TUN")),
+                                SetupIssue::IncompleteInstallation => actions.insert(0, item('r', "Восстановить установку TUN")),
+                                SetupIssue::WrongPolicy | SetupIssue::Administrator => actions.insert(0, item('i', "Открыть панель TUN")),
+                                SetupIssue::MissingService | SetupIssue::InvalidInstallation => {}
                             }
                         }
                     }
@@ -2915,7 +2910,7 @@ impl Panel {
             KeyCode::Char('r')
                 if self.page == CONNECTION
                     && self.selected_tun()
-                    && matches!(self.tun_state, TunState::Unavailable(issue) if issue != SetupIssue::MissingInstallation) =>
+                    && matches!(self.tun_state, TunState::Unavailable(SetupIssue::IncompleteInstallation)) =>
             {
                 match tun_service::setup::Plan::prepare_repair(&self.path) {
                     Ok(plan) => self.review = Some(Review::TunSetup(plan)),
@@ -4787,7 +4782,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Установить TUN"));
+        panel.tun_state = TunState::Unavailable(SetupIssue::IncompleteInstallation);
+        assert!(panel.actions().iter().any(|a| a.key == 'r'));
         panel.tun_state = TunState::Unavailable(SetupIssue::WrongPolicy);
+        assert!(!panel.actions().iter().any(|a| a.key == 'r'));
         panel.key(KeyCode::Char('i')).unwrap();
         assert!(matches!(panel.review, Some(Review::TunSetupOpen)));
         panel.key(KeyCode::Esc).unwrap();
