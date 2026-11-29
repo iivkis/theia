@@ -717,6 +717,83 @@ impl RepairEvidence {
     }
 }
 
+fn read_installer_output(
+    mut stdout: impl Read,
+    input_receiver: std::sync::mpsc::Receiver<impl Write>,
+    mut swap: impl FnMut(&str, [u8; 32], [u8; 32]) -> io::Result<()>,
+) -> RepairEvidence {
+    let mut evidence = RepairEvidence::default();
+    let mut swap_attempted = false;
+    let mut chunk = [0u8; 4096];
+    let mut line = Vec::with_capacity(256);
+    let mut oversized = false;
+    loop {
+        let count = match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => {
+                crate::diag!(Warn, "tun_setup", "installer_trace_read_failed");
+                break;
+            }
+        };
+        for &byte in &chunk[..count] {
+            if byte == b'\n' {
+                if !oversized && line.starts_with(b"THEIA_SETUP_SWAP") {
+                    if !swap_attempted {
+                        swap_attempted = true;
+                        if let Ok(mut input) = input_receiver.recv() {
+                            // Initial script and data writes must have
+                            // completed before any mutation is allowed.
+                            let result = if evidence.phase == 37 && evidence.step == 3 {
+                                swap_request(&line)
+                                    .ok_or_else(denied)
+                                    .and_then(|(stage, old, new)| swap(stage, old, new))
+                            } else {
+                                Err(denied())
+                            };
+                            let code = result.err().map_or(0, |error| {
+                                error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
+                            });
+                            evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
+                            crate::diag!(
+                                Info,
+                                "tun_setup",
+                                "native_image_swap",
+                                "os_code" = Value::Count(u64::from(code as u32))
+                            );
+                            let _ = writeln!(input, "THEIA_SETUP_SWAP_RESULT {code}");
+                            let _ = input.flush();
+                        }
+                        // The response closes stdin; duplicate requests
+                        // cannot authorize another mutation and read EOF.
+                    }
+                } else if !oversized {
+                    evidence.observe(&line);
+                    record_setup_trace(&line);
+                } else if line.starts_with(b"THEIA_SETUP_SWAP") && !swap_attempted {
+                    swap_attempted = true;
+                    // Reject oversized requests and close stdin, never
+                    // leave the child waiting for an ignored request.
+                    if let Ok(input) = input_receiver.recv() {
+                        drop(input);
+                    }
+                }
+                line.clear();
+                oversized = false;
+            } else if line.len() < 256 {
+                line.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
+    }
+    if !oversized {
+        evidence.observe(&line);
+        record_setup_trace(&line);
+    }
+    evidence
+}
+
 fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
@@ -825,77 +902,12 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     // hands ownership to the reader only after all initial inputs were sent.
     let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
-        let mut stdout = stdout;
-        let mut evidence = RepairEvidence::default();
-        let mut swap_attempted = false;
-        let mut chunk = [0u8; 4096];
-        let mut line = Vec::with_capacity(256);
-        let mut oversized = false;
-        loop {
-            let count = match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(_) => {
-                    crate::diag!(Warn, "tun_setup", "installer_trace_read_failed");
-                    break;
-                }
-            };
-            for &byte in &chunk[..count] {
-                if byte == b'\n' {
-                    if !oversized && line.starts_with(b"THEIA_SETUP_SWAP") {
-                        if !swap_attempted {
-                            swap_attempted = true;
-                            if let Ok(mut input) = input_receiver.recv() {
-                                // Initial script and data writes must have
-                                // completed before any mutation is allowed.
-                                let result = if repair && evidence.phase == 37 && evidence.step == 3 {
-                                    swap_request(&line)
-                                        .ok_or_else(denied)
-                                        .and_then(|(stage, old, new)| native_swap(stage, old, new, image_hash))
-                                } else {
-                                    Err(denied())
-                                };
-                                let code = result.err().map_or(0, |error| {
-                                    error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
-                                });
-                                evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
-                                crate::diag!(
-                                    Info,
-                                    "tun_setup",
-                                    "native_image_swap",
-                                    "os_code" = Value::Count(u64::from(code as u32))
-                                );
-                                let _ = writeln!(input, "THEIA_SETUP_SWAP_RESULT {code}");
-                                let _ = input.flush();
-                            }
-                            // The response closes stdin; duplicate requests
-                            // cannot authorize another mutation and read EOF.
-                        }
-                    } else if !oversized {
-                        evidence.observe(&line);
-                        record_setup_trace(&line);
-                    } else if line.starts_with(b"THEIA_SETUP_SWAP") && !swap_attempted {
-                        swap_attempted = true;
-                        // Reject oversized requests and close stdin, never
-                        // leave the child waiting for an ignored request.
-                        if let Ok(input) = input_receiver.recv() {
-                            drop(input);
-                        }
-                    }
-                    line.clear();
-                    oversized = false;
-                } else if line.len() < 256 {
-                    line.push(byte);
-                } else {
-                    oversized = true;
-                }
+        read_installer_output(stdout, input_receiver, |stage, old, new| {
+            if !repair {
+                return Err(denied());
             }
-        }
-        if !oversized {
-            evidence.observe(&line);
-            record_setup_trace(&line);
-        }
-        evidence
+            native_swap(stage, old, new, image_hash)
+        })
     });
     let written = (|| -> io::Result<()> {
         let mut input = child.stdin.take().ok_or_else(denied)?;
@@ -1524,6 +1536,64 @@ throw $e
             }
             assert_eq!(events, expected);
         }
+    }
+
+    #[test]
+    fn native_loader_swap_request_uses_production_pipe_and_one_response() {
+        let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
+        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let fixture = r#"
+param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
+    $DownloadWintun,$RepairOnly,$DeferFinalize,$NativeReplace,$ConfirmInstall,$Confirm)
+if (!$NativeReplace -or !$RepairOnly) { throw 'Incorrect swap flags' }
+[Console]::WriteLine('THEIA_SETUP_PHASE 37')
+[Console]::WriteLine('THEIA_SETUP_REPAIR_STEP 3')
+$stage = 'a' * 32
+$old = '1' * 64
+$new = '2' * 64
+[Console]::WriteLine("THEIA_SETUP_SWAP $stage $old $new")
+if ([Console]::In.ReadLine() -cne 'THEIA_SETUP_SWAP_RESULT 32') { throw 'Missing swap response' }
+[Console]::WriteLine("THEIA_SETUP_SWAP $stage $old $new")
+if ($null -ne [Console]::In.ReadLine()) { throw 'Duplicate request was answered' }
+[Console]::WriteLine('THEIA_SETUP_ERROR 37 7 -2147024864 42')
+$e = [Exception]::new('fixture')
+$e.Data['TheiaSetupExit'] = 37
+throw $e
+"#;
+        let mut child = Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_script()])
+            .env("THEIA_SETUP_REPAIR", "1")
+            .env_remove("THEIA_SETUP_SITE_SHA")
+            .env_remove("THEIA_SETUP_IP_SHA")
+            .current_dir(&system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut calls = 0;
+            let evidence = read_installer_output(stdout, receiver, |stage, old, new| {
+                calls += 1;
+                assert_eq!(stage, "a".repeat(32));
+                assert_eq!(old, [0x11; 32]);
+                assert_eq!(new, [0x22; 32]);
+                Err(io::Error::from_raw_os_error(32))
+            });
+            assert_eq!(calls, 1);
+            evidence
+        });
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
+        writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
+        sender.send(input).unwrap();
+        drop(sender);
+        let code = child.wait().unwrap().code().unwrap() as u32;
+        let evidence = reader.join().unwrap();
+        assert_eq!(code, 37);
+        assert_eq!(evidence.refine_exit(code), 0x55030020);
     }
 
     #[test]
