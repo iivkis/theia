@@ -36,7 +36,7 @@ use windows_sys::Win32::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         Services::SERVICE_STOPPED,
         Threading::{
-            GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
+            GetExitCodeProcess, GetProcessId, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
         },
     },
     UI::Shell::{
@@ -270,8 +270,10 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let code = io::Error::last_os_error().raw_os_error();
+        crate::diag!(Warn, "tun_setup", "uac_failed", "os_code" = Value::Count(u64::from(code.unwrap_or(0) as u32)));
         return Err(
-            if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            if code == Some(ERROR_CANCELLED as i32) {
                 "Запрос UAC отменён. Операция не запускалась.".into()
             } else {
                 "Не удалось получить права администратора.".into()
@@ -283,6 +285,9 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         return Err("Запуск установки не подтверждён.".into());
     }
     let process = Process(handle);
+    // SAFETY: process handle is owned until this scope exits.
+    let helper_pid = unsafe { GetProcessId(process.0) };
+    crate::diag!(Info, "tun_setup", "helper_spawned", "child_pid" = Value::Count(u64::from(helper_pid)));
     // The TUI already runs this on its management worker. Keep the operation
     // pending until the elevated helper exits, rather than permitting a
     // second operation while the first still owns the setup lease.
@@ -487,6 +492,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     }
     crate::diag!(Info, "tun_setup", "installer_spawn", "repair" = Value::Flag(repair));
     let mut child = command.spawn()?;
+    crate::diag!(Info, "tun_setup", "installer_spawned", "child_pid" = Value::Count(u64::from(child.id())));
     let stdout = child.stdout.take().ok_or_else(denied)?;
     // Drain concurrently with the input pipe, with bounded memory. Process
     // complete lines as they arrive so a later installer crash keeps evidence.

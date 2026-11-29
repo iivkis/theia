@@ -870,6 +870,7 @@ enum Review {
     Save(Box<Draft>, Document),
     DiscardRouting,
     Export(String, PathBuf),
+    TraceExport,
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunConnect(Candidate),
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2070,6 +2071,7 @@ impl Panel {
                     }
                 }
                 actions.push(item('d', "Проверить сайты без подключения"));
+                actions.push(item('l', "Журналы и диагностика ошибок"));
                 let recovery = {
                     #[cfg(all(windows, target_arch = "x86_64"))]
                     {
@@ -2112,6 +2114,7 @@ impl Panel {
                 item('t', "Настроить DNS и разрешения"),
                 item('a', "Применить сохранённую политику"),
                 item('e', "Первично зарегистрировать локальную политику"),
+                item('l', "Журналы и диагностика ошибок"),
             ],
             _ => Vec::new(),
         }
@@ -2378,6 +2381,11 @@ impl Panel {
         if self.help {
             if matches!(code, KeyCode::Esc | KeyCode::F(1)) {
                 self.help = false;
+            } else if code == KeyCode::F(8) {
+                self.help = false;
+                self.review = Some(Review::TraceExport);
+                self.review_scroll = 0;
+                self.confirm_selected = false;
             }
             return Ok(false);
         }
@@ -2468,6 +2476,9 @@ impl Panel {
                                 self.navigation = false;
                                 self.action = 0;
                                 self.notice = "Черновик маршрутизации отменён.".into();
+                            }
+                            Review::TraceExport => {
+                                self.notice = crate::diagnostics::export_message().replace('\n', " · ");
                             }
                             Review::Export(summary, path) => {
                                 use std::io::Write as _;
@@ -2847,6 +2858,11 @@ impl Panel {
                 }
             }
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
+            KeyCode::Char('l') if matches!(self.page, CONNECTION | SETTINGS) => {
+                self.review = Some(Review::TraceExport);
+                self.review_scroll = 0;
+                self.confirm_selected = false;
+            }
             KeyCode::Char('e') if self.page != DIAGNOSTICS => self.begin_review(Some(true)),
             KeyCode::Char('a') if self.page != DIAGNOSTICS => self.begin_review(Some(false)),
             KeyCode::Char('r') if self.page == ROUTING => self.open_routing(),
@@ -3913,7 +3929,7 @@ impl Panel {
         let footer: String;
         if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
-                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nНастройки и правила сохраняются отдельно от применения.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.", true);
+                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nНастройки и правила сохраняются отдельно от применения.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — журналы Theia.", true);
             footer = "Esc закрыть · F1 справка".into();
         } else if let Some(review) = &self.review {
             let (title, text, label) = match review {
@@ -3935,6 +3951,7 @@ impl Panel {
                     ("Проверьте настройки перед сохранением", format!("{}\n\n{change}{}\n\n{}", if draft.first_run() { "Создать новый файл без перезаписи." } else { "Сохранить изменения, не применяя их." }, plain_summary(next), policy_text(next)), "Сохранить")
                 },
                 Review::DiscardRouting => ("Отменить черновик?", "Несохранённые изменения маршрутизации будут потеряны. Рабочая политика не меняется.".into(), "Отменить изменения"),
+                Review::TraceExport => ("Журналы Theia", format!("{}\n\nЭкспортировать последние записи текущего каталога в отдельный локальный файл (до 16 MiB). Конфигурация и журнал восстановления не включаются. Ничего не отправляется.", crate::diagnostics::trace_status()), "Экспортировать"),
                 Review::Export(_, path) => ("Обезличенный экспорт", format!("Сохранить агрегированный отчёт в:\n{}\n\nБез доменов, IP, секретов и идентификаторов. Существующий файл не перезаписывается.", path.display()), "Экспортировать"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetup(plan) if plan.is_repair() => ("Восстановить установку TUN", "Повторно проверить официальный пакет и точную исходную конфигурацию. Будет восстановлена только собственная незавершённая установка. Windows запросит права администратора; сеть не изменится.".into(), "Восстановить"),
