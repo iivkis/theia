@@ -41,6 +41,7 @@ pub(crate) struct RunContext<'a> {
 
 /// Requested evidence path, independently of saved production ingress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub enum DiagnosticPath {
     #[default]
     StrategyProbe,
@@ -62,6 +63,7 @@ impl DiagnosticPath {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Protocol {
     TcpHttps,
     QuicV1,
@@ -70,6 +72,7 @@ pub enum Protocol {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub enum CellStatus {
     Available,
     Redirect,
@@ -85,6 +88,7 @@ pub enum CellStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Stage {
     NotRun,
     Passed,
@@ -92,6 +96,7 @@ pub enum Stage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Reason {
     None,
     MissingEndpointMetadata,
@@ -112,9 +117,11 @@ pub enum Reason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub struct CellResult {
     pub domain: String,
     pub protocol: Protocol,
+    #[cfg_attr(all(windows, target_arch = "x86_64"), serde(deserialize_with = "wire_strategy"))]
     pub strategy_id: &'static str,
     pub path: DiagnosticPath,
     pub status: CellStatus,
@@ -124,12 +131,30 @@ pub struct CellResult {
     pub reason: Reason,
     pub actual_modification: Option<bool>,
     pub http_status: Option<u16>,
+    #[cfg_attr(all(windows, target_arch = "x86_64"), serde(with = "wire_duration"))]
     pub duration_ms: u128,
     pub attempts: u8,
     pub endpoint: Option<SocketAddr>,
     pub source: Option<IpAddr>,
     pub policy_action: Option<Decision>,
     pub stale: bool,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn wire_strategy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(d)?;
+    columns().into_iter().map(Column::id).find(|id| *id == value)
+        .ok_or_else(|| serde::de::Error::custom("unknown diagnostic strategy"))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod wire_duration {
+    pub(super) fn serialize<S: serde::Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(u64::try_from(*value).map_err(serde::ser::Error::custom)?)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        <u64 as serde::Deserialize>::deserialize(d).map(u128::from)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,6 +442,30 @@ impl Plan {
 
     pub fn path(&self) -> DiagnosticPath { self.path }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn hosts(&self) -> &[String] { &self.hosts }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn policy_digest(&self) -> [u8; 32] { self.policy.digest() }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn native_preview(&self) -> String {
+        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
+        let mut count = 0;
+        for column in columns() {
+            let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi { 0 } else { self.target_count(column) };
+            count += n;
+            let _ = writeln!(out, "{}: не более {n} целей", column.id());
+        }
+        let _ = writeln!(out, "\nНе более {count} виртуальных DNS-запросов, {} защищённых DNS-запросов и {count} потоков; 6 с на ячейку, 10 мин на задание, последовательно.", count * 2 * dns::MAX_DNS_REQUESTS);
+        if let Some(resolver) = &self.document.anti_dpi.resolver {
+            let _ = writeln!(out, "DNS: https://{}/dns-query · bootstrap {:?}", resolver.hostname, resolver.bootstrap);
+        }
+        for host in &self.hosts { let _ = writeln!(out, "{}", self.target_text(host)); }
+        let _ = writeln!(out, "SHA256 плана: {}", hex(self.digest));
+        out
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -493,6 +542,9 @@ impl Plan {
 
     fn files_current(&self) -> bool {
         self.saved.current() && self.overlay.as_ref().is_none_or(Saved::current)
+            && (self.path != DiagnosticPath::TunIngress || self.overlay.is_some()
+                || std::fs::symlink_metadata(self.saved.path.with_file_name("anti-dpi-domains.toml"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
     }
 
     pub fn preview(&self) -> String {

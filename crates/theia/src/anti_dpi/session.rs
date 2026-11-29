@@ -187,18 +187,25 @@ impl Control {
         cancel: Arc<AtomicBool>,
         updates: mpsc::Sender<DiagnosticUpdate>,
     ) -> Result<(), ConfigError> {
-        if !self.ready() {
-            return Err(super::invalid(
-                "diagnostic.owner",
-                "owned proxy is not connected",
-            ));
+        self.diagnose_bound(self.status().binding, plan, cancel, updates)
+    }
+
+    pub(crate) fn diagnose_bound(
+        &self,
+        binding: Binding,
+        plan: Plan,
+        cancel: Arc<AtomicBool>,
+        updates: mpsc::Sender<DiagnosticUpdate>,
+    ) -> Result<(), ConfigError> {
+        if !self.matches(binding) {
+            return Err(super::invalid("diagnostic.owner", "owner is not connected or changed"));
         }
         let confirmation = plan.digest();
         self.commands
             .try_send(Command::Diagnose(Job {
                 plan,
                 confirmation,
-                binding: self.status().binding,
+                binding,
                 cancel,
                 updates,
             }))

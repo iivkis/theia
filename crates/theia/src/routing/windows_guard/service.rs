@@ -3,6 +3,7 @@
 //! No arbitrary path, route, socket, executable or filter IPC.
 mod installation;
 mod pipe;
+mod diagnostic_pipe;
 pub mod setup;
 use super::{denied, owner::MachineOwner};
 use crate::{
@@ -258,11 +259,14 @@ fn run_operation(
         .build()?;
     runtime.block_on(async {
         let server = pipe::Server::bind(control.clone())?;
+        let diagnostics = diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml"))?;
         let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();
         tokio::pin!(serving);
+        let diagnostic_serving = diagnostics.serve();
+        tokio::pin!(diagnostic_serving);
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         let mut running = false;
         let mut stopping = false;
@@ -270,6 +274,11 @@ fn run_operation(
             tokio::select! {
                 biased;
                 result = &mut work => return result.map_err(|_| denied()),
+                result = &mut diagnostic_serving => {
+                    control.disconnect();
+                    let _ = result;
+                    return Err(denied());
+                }
                 result = &mut serving => {
                     control.disconnect();
                     let _ = result;
@@ -435,6 +444,8 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     }
     Err(io::ErrorKind::TimedOut.into())
 }
+
+pub(crate) use diagnostic_pipe::{diagnostic_binding, run_diagnostic};
 
 pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {
     let service = ServiceHandle::open_for_status()?;
