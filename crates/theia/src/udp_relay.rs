@@ -1227,6 +1227,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostic_quic_versions_use_shared_committed_datagram_relay() {
+        use crate::{quic_core::wire::Version, reality_quic_wire as wire, routing::dpi};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for version in [Version::V1, Version::V2] {
+            let name = "example.org";
+            let hello = dpi::packet_test_quic_hello(name);
+            let first = wire::test_initial(version.wire(), &hello);
+            let parts = dpi::transform_quic_initial(&first, name, version).unwrap();
+            let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = connect(target.local_addr().unwrap()).await.unwrap();
+            let (up, rx) = mpsc::channel(QUEUE);
+            let (down, mut responses) = mpsc::channel(QUEUE);
+            let emitted = AtomicUsize::new(0);
+            let mark = || { emitted.fetch_add(1, Ordering::SeqCst); Ok(()) };
+            let authority = RelayAuthority::Diagnostic {
+                name,
+                strategy: dpi::UdpStrategy::Quic(version),
+                check: &|| Ok(()),
+                emitted: &mark,
+            };
+            assert!(authority.batch_valid(&first, &parts));
+            assert!(!authority.batch_valid(&first, std::slice::from_ref(&first)));
+            let relay = relay_local_batch(
+                &socket, Some(Duration::from_secs(2)), Some(first.clone()),
+                Some(parts.clone()), rx, down, None, authority,
+            );
+            let peer = async {
+                let mut buf = vec![0; protocol::MAX_DATAGRAM + 1];
+                for expected in &parts {
+                    let (n, _) = target.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], expected.as_slice());
+                    assert_ne!(&buf[..n], first.as_slice());
+                }
+                // Independent wire inspection proves the actual emitted
+                // Initial still contains the original complete ClientHello.
+                let mut flight = wire::Flight::new(&wire::long(&parts[0]).unwrap()).unwrap();
+                assert!(matches!(flight.inspect(&parts[0]), wire::Inspection::Hello(bytes) if bytes == hello));
+                target.send_to(b"fixture-peer-response", socket.local_addr().unwrap()).await.unwrap();
+                assert_eq!(responses.recv().await.unwrap(), b"fixture-peer-response");
+                assert_eq!(emitted.load(Ordering::SeqCst), 1);
+                drop(up);
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(relay, peer)
+            }).await.unwrap();
+            assert!(result.is_ok());
+            assert_eq!(emitted.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn diagnostic_stun_uses_shared_relay_and_single_emission_hook() {
         use crate::routing::dpi::{udp::BindingStrategy, UdpStrategy};
         use std::sync::atomic::{AtomicUsize, Ordering};
