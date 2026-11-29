@@ -146,11 +146,6 @@ try {
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
 
-    Write-Host 'Native installer E2E: clean install over existing installation rejected'
-    $code = Invoke-Helper $Image 'tun-setup'
-    if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
-    Assert-Complete $old
-
     Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
     Write-PendingMarker 'invalid-marker'
     $code = Invoke-Helper $Image 'tun-setup-repair'
@@ -187,12 +182,17 @@ try {
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Repair mutated original policy, lineage or driver.'
     }
-    # This check runs last because the helper opens a protected installed
-    # logs directory for a completed installation, unlike a pending setup.
+    # Completed-installation rejection checks run last: the helper opens
+    # protected installed logs for a completed installation, unlike pending setup.
     Write-Host 'Native installer E2E: completed installation cannot be repaired'
     $code = Invoke-Helper $old 'tun-setup-repair'
     if ($code -ne 31) { throw "Completed installation did not reject repair: $code" }
     Assert-Complete $Image
+    Write-Host 'Native installer E2E: clean install over existing installation rejected'
+    $code = Invoke-Helper $Image 'tun-setup'
+    if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
+    Assert-Complete $Image
+
     Write-Host 'Native installer E2E passed.'
 } finally {
     # Protected logs contain only structured diagnostics. Copy on all outcomes
