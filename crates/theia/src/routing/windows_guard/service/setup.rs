@@ -744,7 +744,10 @@ try {
     #[test]
     fn native_loader_consumes_private_script_then_config_and_preserves_exit_code() {
         let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
-        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let powershell = system
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         // Exercise the actual production loader, with a harmless script
         // standing in for installation. No filesystem/network/SCM mutation.
         let fixture = r#"
@@ -758,7 +761,13 @@ $e.Data['TheiaSetupExit'] = 27
 throw $e
 "#;
         let mut child = Command::new(powershell)
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_script()])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                &encoded_script(),
+            ])
             .env("THEIA_SETUP_EXE", "literal test value")
             .env("THEIA_SETUP_REPAIR", "1")
             .env_remove("THEIA_SETUP_SITE_SHA")
@@ -768,7 +777,8 @@ throw $e
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         {
             let mut input = child.stdin.take().unwrap();
             writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
