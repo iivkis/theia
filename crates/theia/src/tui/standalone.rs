@@ -4850,6 +4850,41 @@ mod tests {
     }
 
     #[test]
+    fn site_picker_preserves_complex_rules_and_only_changes_explicit_sites() {
+        let mut doc = Document::parse(include_str!("../../../../examples/anti-dpi.toml")).unwrap();
+        let complex = crate::routing::Rule {
+            name: "blocked".into(), action: crate::routing::Action::Blocked,
+            domains: vec!["full:blocked.example.org".into()], ips: Vec::new(), applications: Vec::new(),
+        };
+        let first = crate::routing::Rule {
+            name: "sites".into(), action: crate::routing::Action::DirectDpi,
+            domains: vec!["full:example.org".into(), "full:example.net".into()], ips: Vec::new(), applications: Vec::new(),
+        };
+        doc.anti_dpi.rules = vec![complex.clone(), first];
+        let mut draft = Draft::new(doc.clone(), Some(doc.to_toml().unwrap().into_bytes()));
+        draft.sites = Some(SitePicker::new(&doc));
+        assert_eq!(draft.next_document().unwrap(), doc);
+        let picker = draft.sites.as_mut().unwrap();
+        picker.selected.remove("example.org");
+        picker.selected.insert("new.example.org".into());
+        let next = draft.next_document().unwrap();
+        assert_eq!(next.anti_dpi.rules[0], complex);
+        assert_eq!(next.anti_dpi.rules[1].domains, ["full:example.net"]);
+        assert_eq!(next.anti_dpi.rules[2].domains, ["full:new.example.org"]);
+        assert_eq!(next.anti_dpi.revision, doc.anti_dpi.revision + 1);
+        assert_eq!(next.anti_dpi.consent, doc.anti_dpi.consent);
+    }
+
+    #[test]
+    fn connection_action_never_claims_unknown_is_connected() {
+        assert_eq!(ConnectionView::Ready.primary().unwrap().key, 'p');
+        assert_eq!(ConnectionView::Connected.primary().unwrap().label, "Отключить");
+        assert!(ConnectionView::Unknown.primary().is_none());
+        assert!(ConnectionView::Preparing.primary().is_none());
+        assert_eq!(ConnectionView::Recovery.primary().unwrap().key, 'v');
+    }
+
+    #[test]
     fn four_sections_render_at_common_terminal_sizes_without_network() {
         let path = std::env::temp_dir().join(format!("theia-f20-four-sections-{}", std::process::id())).join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
