@@ -9,7 +9,7 @@ use super::{denied, owner::MachineOwner};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},
     config::IngressMode,
-    diagnostics::{self, Value},
+    diagnostics::{self, io_stage, Value},
     routing::{
         carrier_socket::windows_route_binding,
         tun_ledger::store::Store,
@@ -253,7 +253,7 @@ fn run_operation(
     expected: [u8; 32],
     handle: SERVICE_STATUS_HANDLE,
 ) -> io::Result<()> {
-    let candidate = installed.candidate()?;
+    let candidate = io_stage("tun_service", "read_installed_candidate", || installed.candidate())?;
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -285,7 +285,7 @@ fn run_operation(
         }
         Operation::Connect => {}
     }
-    let active = Arc::new(candidate.activate().map_err(|_| denied())?);
+    let active = io_stage("tun_service", "activate_policy", || candidate.activate().map_err(|_| denied()))?;
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
         return Err(denied());
@@ -304,19 +304,19 @@ fn run_operation(
         }
         index = Some(actual);
     }
-    let physical = PhysicalInterface::pin(index.ok_or_else(denied)?)?;
+    let physical = io_stage("tun_service", "pin_physical_interface", || PhysicalInterface::pin(index.ok_or_else(denied)?))?;
     // Refuse existing foreign VPN/forwarding scopes before native mutation.
-    physical.verify()?;
-    let store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
-    let driver = unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256)? };
+    io_stage("tun_service", "verify_physical_scope", || physical.verify())?;
+    let store = io_stage("tun_service", "open_ledger", || Store::open(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
+    let driver = io_stage("tun_service", "load_wintun", || unsafe { Driver::load_verified(&installed.dll, installed.dll_sha256) })?;
     let (control, commands) = Control::channel().map_err(|_| denied())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let server = pipe::Server::bind(control.clone())?;
-        let diagnostics = diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml"))?;
-        let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
+        let server = io_stage("tun_service", "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
+        let diagnostics = io_stage("tun_service", "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
+        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls) })?;
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();
@@ -329,15 +329,19 @@ fn run_operation(
         loop {
             tokio::select! {
                 biased;
-                result = &mut work => return result.map_err(|_| denied()),
+                result = &mut work => {
+                    if result.is_err() { crate::diag!(Error, "tun_service", "runtime_failed"); }
+                    else { crate::diag!(Info, "tun_service", "runtime_finished"); }
+                    return result.map_err(|_| denied());
+                },
                 result = &mut diagnostic_serving => {
                     control.disconnect();
-                    let _ = result;
+                    crate::diag!(Error, "tun_service", "diagnostic_pipe_stopped", "failed" = Value::Flag(result.is_err()));
                     return Err(denied());
                 }
                 result = &mut serving => {
                     control.disconnect();
-                    let _ = result;
+                    crate::diag!(Error, "tun_service", "control_pipe_stopped", "failed" = Value::Flag(result.is_err()));
                     return Err(denied());
                 }
                 _ = interval.tick() => {
@@ -347,6 +351,7 @@ fn run_operation(
                     } else if control.status().admitting && !running {
                         report(handle, SERVICE_RUNNING, false)?;
                         running = true;
+                        crate::diag!(Info, "tun_service", "admission_ready");
                     }
                 }
             }

@@ -105,6 +105,34 @@ pub(crate) fn init_protected(directory: Option<&Path>) {
     });
 }
 
+/// Log native operation boundaries without formatting errors or their inputs.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn io_stage<T>(component: &'static str, stage: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let id = next_id();
+    let start = Instant::now();
+    emit(Level::Info, component, "stage_started", &[("stage", Value::Label(stage)), ("operation", Value::Count(id))], file!(), line!());
+    let result = work();
+    let elapsed = start.elapsed().as_millis() as u64;
+    match &result {
+        Ok(_) => emit(Level::Info, component, "stage_completed", &[("stage", Value::Label(stage)), ("operation", Value::Count(id)), ("duration_ms", Value::Count(elapsed))], file!(), line!()),
+        Err(error) => {
+            let category = match error.kind() {
+                io::ErrorKind::PermissionDenied => "permission_denied",
+                io::ErrorKind::NotFound => "not_found",
+                io::ErrorKind::AlreadyExists => "already_exists",
+                io::ErrorKind::InvalidInput => "invalid_input",
+                io::ErrorKind::InvalidData => "invalid_data",
+                io::ErrorKind::TimedOut => "timed_out",
+                io::ErrorKind::Unsupported => "unsupported",
+                io::ErrorKind::WouldBlock => "would_block",
+                _ => "other",
+            };
+            emit(Level::Error, component, "stage_failed", &[("stage", Value::Label(stage)), ("operation", Value::Count(id)), ("duration_ms", Value::Count(elapsed)), ("category", Value::Label(category)), ("os_code", Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)))], file!(), line!());
+        }
+    }
+    result
+}
+
 /// Operation IDs correlate events inside one process without exposing peers.
 pub fn next_id() -> u64 {
     OPERATIONS.fetch_add(1, Ordering::Relaxed)
