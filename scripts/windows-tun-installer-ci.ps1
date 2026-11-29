@@ -1,5 +1,5 @@
 # Mandatory disposable native installer E2E; never run on a developer PC.
-param([Parameter(Mandatory=$true)][string]$Image)
+param([Parameter(Mandatory=$true)][string]$Image, [Parameter(Mandatory=$true)][string]$Harness)
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires disposable hosted CI runner.' }
@@ -251,6 +251,12 @@ try {
     $code = Invoke-Helper $Image 'tun-setup'
     if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
     Assert-Complete $Image
+
+    # Reuse the exact-SHA compiled test executable; no extra Cargo build.
+    $abi = @(& $Harness --ignored --exact installed_wintun_loads_native_abi_and_rejects_wrong_digest --nocapture)
+    if ($LASTEXITCODE -ne 0 -or ($abi -join "`n") -notmatch 'test installed_wintun_loads_native_abi_and_rejects_wrong_digest \.\.\. ok') {
+        throw 'Verified native Wintun ABI test failed or did not run.'
+    }
 
     # The fixture has no resolver and no direct egress consent. Enrollment
     # and Apply are real SCM operations but must not activate Wintun or WFP.
