@@ -204,7 +204,7 @@ impl Plan {
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
-            code @ 20..=30 => Err(format!("{} Код: {code}. Журнал установки: %ProgramFiles%\\TheiaF20Logs (администратор).", install_failure_text(code))),
+            code @ 20..=37 => Err(format!("{} Код: {code}. Журнал: logs рядом с программой. Системные подробности доступны в экспорте журналов.", install_failure_text(code))),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
@@ -221,7 +221,14 @@ fn install_failure_text(code: u32) -> &'static str {
         27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
         28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
         29 => "Не удалось подтвердить завершение установки. Проверьте состояние и повторите восстановление.",
-        30 => "Восстановление остановлено: установка не идентифицирована, есть чужие файлы, служба или журнал восстановления. См. этап в журнале; не удаляйте системные файлы вручную.",
+        30 => "Состояние установки изменилось после подтверждения. Повторите проверку.",
+        31 => "Незавершённая установка не подтверждена: маркер, ACL или состав файлов не совпадает.",
+        32 => "Установленный профиль не совпал с проверенной копией. Настройки не заменены.",
+        33 => "Обнаружен незавершённый сетевой сеанс. Сначала выполните восстановление сети TUN.",
+        34 => "Обнаружено состояние DNS ledger предыдущей активации. Требуется восстановление; оно не сброшено.",
+        35 => "Установленный драйвер, лицензия или manifest не совпадает с проверенным пакетом.",
+        36 => "Существующая служба TUN не соответствует ожидаемой остановленной службе. Она не изменена.",
+        37 => "Не удалось атомарно обновить EXE незавершённой установки. Закройте старый экземпляр и повторите восстановление.",
         _ => "Результат установки не подтверждён.",
     }
 }
@@ -339,18 +346,18 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
 
 fn setup_allowed(repair: bool) -> io::Result<()> {
     if windows_mode::recovery_pending()? {
-        return Err(denied());
+        return Err(io::Error::other(InstallFailure(33)));
     }
     let root = installation::root()?;
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !repair => {}
         Ok(_) if repair => {
-            let _directory = installation::protected(&root, true)?;
-            let mut marker = installation::protected(&root.join("setup-pending"), false)?;
+            let _directory = installation::protected(&root, true).map_err(|_| io::Error::other(InstallFailure(31)))?;
+            let mut marker = installation::protected(&root.join("setup-pending"), false).map_err(|_| io::Error::other(InstallFailure(31)))?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
             if bytes != b"theia-f20-setup-v1" {
-                return Err(denied());
+                return Err(io::Error::other(InstallFailure(31)));
             }
             // The installer independently compares every component and
             // verifies any existing service before touching its metadata.
@@ -394,7 +401,7 @@ try {
     exit 0
 } catch {
     $code = $_.Exception.Data['TheiaSetupExit']
-    if ($code -is [int] -and $code -ge 20 -and $code -le 30) { exit $code }
+    if ($code -is [int] -and $code -ge 20 -and $code -le 37) { exit $code }
     exit 20
 }
 "#;
@@ -422,7 +429,7 @@ fn setup_trace(line: &str) -> Option<SetupTrace> {
     let mut fields = line.split_ascii_whitespace();
     let tag = fields.next()?;
     let phase: u32 = fields.next()?.parse().ok()?;
-    if !(20..=30).contains(&phase) {
+    if !(20..=37).contains(&phase) {
         return None;
     }
     let event = match tag {
@@ -630,7 +637,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let code = status
             .code()
             .and_then(|code| u32::try_from(code).ok())
-            .filter(|code| (20..=30).contains(code));
+            .filter(|code| (20..=37).contains(code));
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
@@ -731,6 +738,7 @@ pub(crate) fn first_publication(path: &Path) -> bool {
     installation::setup_policy(path).is_ok()
         && matches!(windows_mode::recovery_pending(), Ok(false))
         && crate::anti_dpi::authority::tun_floor_absent(path).unwrap_or(false)
+        && installation::root().and_then(|root| std::fs::read_dir(root.join("ledger"))).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 pub(crate) fn launch_open() -> Result<String, String> {
@@ -808,9 +816,9 @@ fn dispatch_inner(args: &[String]) -> u32 {
             let Ok(_lease) = windows_mode::ModeLease::machine() else {
                 return EXIT_CONFLICT;
             };
-            if setup_allowed(repair).is_err() {
+            if let Err(error) = setup_allowed(repair) {
                 crate::diag!(Warn, "tun_setup", "setup_conflict");
-                return EXIT_CONFLICT;
+                return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_CONFLICT, |failure| failure.0);
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
             let doc = if repair {
@@ -940,7 +948,7 @@ mod tests {
         );
         for line in [
             "secret=example",
-            "THEIA_SETUP_PHASE 31",
+            "THEIA_SETUP_PHASE 38",
             "THEIA_SETUP_PHASE 25 secret",
             "THEIA_SETUP_ERROR 25 7 path 317",
             "THEIA_SETUP_NATIVE 25 0 secret",
@@ -951,8 +959,8 @@ mod tests {
 
     #[test]
     fn installer_failure_codes_are_distinct() {
-        let messages: std::collections::BTreeSet<_> = (20..=30).map(install_failure_text).collect();
-        assert_eq!(messages.len(), 11);
+        let messages: std::collections::BTreeSet<_> = (20..=37).map(install_failure_text).collect();
+        assert_eq!(messages.len(), 18);
         assert!(install_failure_text(21).contains("wintun.net"));
         assert!(install_failure_text(22).contains("Контрольная сумма"));
         assert!(install_failure_text(24).contains("Подпись"));

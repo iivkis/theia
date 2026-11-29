@@ -263,10 +263,11 @@ fn log_directory() -> PathBuf {
     }
     // Portable builds keep diagnostics beside the running executable, never
     // under the working directory or a hidden per-user application folder.
-    env::current_exe()
-        .ok()
-        .and_then(|image| image.parent().map(|parent| parent.join("logs")))
-        .unwrap_or_default()
+    env::current_exe().ok().and_then(|image| adjacent_logs(&image)).unwrap_or_default()
+}
+
+fn adjacent_logs(image: &Path) -> Option<PathBuf> {
+    image.parent().filter(|parent| !parent.as_os_str().is_empty()).map(|parent| parent.join("logs"))
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -527,7 +528,7 @@ pub fn trace_status() -> String {
         .collect();
     let result = format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let result = format!("{result}\nTUN: %ProgramFiles%\\TheiaF20Logs (доступ администратора).");
+    let result = format!("{result}\nСлужба TUN: logs рядом с установленным EXE. До завершения установки: %ProgramFiles%\\TheiaF20Logs (администратор).");
     result
 }
 
@@ -562,13 +563,9 @@ pub(crate) fn export_message() -> String {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
-            Ok(path) => {
-                let display: String = path
-                    .to_string_lossy()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                format!("Системный журнал TUN сохранён:\n{display}")
+            Ok(paths) => {
+                let display = paths.iter().map(|path| path.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>()).collect::<Vec<_>>().join("\n");
+                format!("Системные журналы TUN сохранены:\n{display}")
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 "Системных журналов TUN пока нет.".into()
@@ -801,6 +798,13 @@ mod tests {
         assert!(!text.contains("not-for-export"));
         assert!(dir.join("anti-dpi.toml").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_logs_are_beside_executable_not_working_directory() {
+        let dir = std::env::temp_dir().join("portable-theia");
+        assert_eq!(adjacent_logs(&dir.join("theia.exe")), Some(dir.join("logs")));
+        assert_eq!(adjacent_logs(Path::new("theia.exe")), None);
     }
 
     #[test]

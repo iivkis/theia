@@ -204,8 +204,9 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let _ = report(handle, SERVICE_STOPPED, failed);
 }
 
-// A separate protected sibling keeps diagnostic files out of the installation
-// inventory and recovery ledger. No environment-controlled directory is used.
+// Before installation there is no protected executable directory; keep
+// bootstrap diagnostics separate from the pending inventory. Once installed,
+// the machine logger lives beside the installed executable as well.
 fn protected_trace_directory() -> io::Result<PathBuf> {
     let root = installation::root()?;
     let parent = root.parent().ok_or_else(denied)?;
@@ -218,7 +219,13 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
             return Err(denied());
         }
     }
-    let path = parent.join("TheiaF20Logs");
+    let path = if installation::layout_at(&root).is_ok() {
+        let _root = installation::protected(&root, true)?;
+        let _image = installation::protected(&root.join("theia.exe"), false)?;
+        root.join("logs")
+    } else {
+        parent.join("TheiaF20Logs")
+    };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
     let attrs = SECURITY_ATTRIBUTES {
@@ -239,16 +246,42 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
 
 /// Read only the fixed, verified machine trace directory. Export never
 /// requests elevation, creates an installation, or uses caller paths.
-pub(crate) fn export_machine_trace() -> io::Result<PathBuf> {
+pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
     let root = installation::root()?;
-    let directory = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
-    // Retain the verified directory handle for the duration of the export.
-    let _pin = installation::protected(&directory, true)?;
-    diagnostics::export_from(&directory)
+    let bootstrap = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
+    let mut exports = Vec::new();
+    let mut last_error = None;
+    for directory in [root.join("logs"), bootstrap] {
+        // Retain the verified directory handle for the duration of the export.
+        match installation::protected(&directory, true).and_then(|_pin| {
+            diagnostics::export_from(&directory)
+        }) {
+            Ok(path) => exports.push(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if exports.is_empty() {
+        return Err(last_error.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
+    }
+    Ok(exports)
 }
 
 pub fn init_diagnostics() {
     diagnostics::init_protected(protected_trace_directory().ok().as_deref());
+}
+
+/// The installed executable must not create an unverified log directory
+/// with its interactive token. Use the same fixed machine location as SCM.
+pub fn init_installed_diagnostics() -> bool {
+    let installed = installation::root().and_then(|root| std::fs::canonicalize(root.join("theia.exe")));
+    let actual = std::env::current_exe().and_then(std::fs::canonicalize);
+    if matches!((actual, installed), (Ok(actual), Ok(installed)) if actual == installed) {
+        init_diagnostics();
+        true
+    } else {
+        false
+    }
 }
 
 pub fn dispatch() -> io::Result<()> {
