@@ -445,7 +445,7 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     Err(io::ErrorKind::TimedOut.into())
 }
 
-pub(crate) use diagnostic_pipe::{diagnostic_binding, run_diagnostic};
+pub(crate) use diagnostic_pipe::{binding_digest as diagnostic_confirmation, diagnostic_binding, run_diagnostic};
 
 pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {
     let service = ServiceHandle::open_for_status()?;

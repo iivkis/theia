@@ -14,11 +14,11 @@ pub(super) fn packet_quic_hello(message: &[u8], expected: &str) -> bool {
     tls::hello_metadata(message).is_some_and(|(name, h3)| h3 && name == expected)
 }
 #[cfg(test)]
-pub(super) fn packet_test_hello(name: &str) -> Vec<u8> {
+pub(crate) fn packet_test_hello(name: &str) -> Vec<u8> {
     tls::fixture(name)
 }
 #[cfg(test)]
-pub(super) fn packet_test_quic_hello(name: &str) -> Vec<u8> {
+pub(crate) fn packet_test_quic_hello(name: &str) -> Vec<u8> {
     let mut record = tls::fixture(name);
     // Fixture has no session ID, one cipher and one compression method.
     // Append ALPN h3 and update the extension/handshake/record lengths.

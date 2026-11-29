@@ -97,6 +97,7 @@ pub enum Stage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(all(windows, target_arch = "x86_64"), serde(tag = "kind", content = "detail"))]
 pub enum Reason {
     None,
     MissingEndpointMetadata,
@@ -117,11 +118,9 @@ pub enum Reason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(all(windows, target_arch = "x86_64"), derive(serde::Serialize, serde::Deserialize))]
 pub struct CellResult {
     pub domain: String,
     pub protocol: Protocol,
-    #[cfg_attr(all(windows, target_arch = "x86_64"), serde(deserialize_with = "wire_strategy"))]
     pub strategy_id: &'static str,
     pub path: DiagnosticPath,
     pub status: CellStatus,
@@ -131,30 +130,12 @@ pub struct CellResult {
     pub reason: Reason,
     pub actual_modification: Option<bool>,
     pub http_status: Option<u16>,
-    #[cfg_attr(all(windows, target_arch = "x86_64"), serde(with = "wire_duration"))]
     pub duration_ms: u128,
     pub attempts: u8,
     pub endpoint: Option<SocketAddr>,
     pub source: Option<IpAddr>,
     pub policy_action: Option<Decision>,
     pub stale: bool,
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn wire_strategy<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
-    let value = <String as serde::Deserialize>::deserialize(d)?;
-    columns().into_iter().map(Column::id).find(|id| *id == value)
-        .ok_or_else(|| serde::de::Error::custom("unknown diagnostic strategy"))
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod wire_duration {
-    pub(super) fn serialize<S: serde::Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u64(u64::try_from(*value).map_err(serde::ser::Error::custom)?)
-    }
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
-        <u64 as serde::Deserialize>::deserialize(d).map(u128::from)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

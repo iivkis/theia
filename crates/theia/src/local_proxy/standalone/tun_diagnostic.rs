@@ -234,8 +234,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
     let target = exact_target(&runtime, &native, column, reservation).await?;
     let pin = diagnostic_pin(&runtime, &target, column)?;
     let action = if column.modifies() { PacketAction::Modify } else { PacketAction::Pass };
-    let flow = Arc::new(runtime.begin_flow(pin, Protocol::Tcp, native.address.clone(),
-        column.port(), action, Some(native.key))?);
+    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(pin, native.key, native.address.clone(), action)?);
     let live = || target.live(&runtime) && flow.check_live(action).is_ok();
     let (origin, _admission) = tcp(&runtime, &target).await?;
     let mut life = publish_tcp_permit(ready, &runtime, &target, &flow, native.key,
@@ -266,28 +265,28 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
 fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
     use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
     let Column::Udp(requested, protocol) = column else { return Err(denied()); };
-    let mut observer = dpi::udp::Observer::default();
-    let actual = super::super::egress::udp_strategy(address, column.port(),
-        &observer.outgoing(first), first, true).ok_or_else(denied)?;
     let expected = match protocol {
         diagnostic::Protocol::QuicV1 => UdpStrategy::Quic(Version::V1),
         diagnostic::Protocol::QuicV2 => UdpStrategy::Quic(Version::V2),
         diagnostic::Protocol::Stun => UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
         _ => return Err(denied()),
     };
-    if actual != expected || requested.is_some_and(|value| value != expected) {
-        return Err(denied());
-    }
+    if requested.is_some_and(|value| value != expected) { return Err(denied()); }
     let Address::Dns(name) = address else { return Err(denied()); };
-    let parts = match requested {
-        None => vec![first.to_vec()],
-        Some(UdpStrategy::Quic(_)) => routing::packet_modify::quic_initial_transform(first, name)
-            .ok_or_else(denied)?,
-        Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)) =>
+    // Pure shared validators; do not publish production observer counters.
+    let modified = match expected {
+        UdpStrategy::Quic(version) => {
+            if !crate::reality_quic_wire::long(first).is_some_and(|header| header.version == version.wire()) {
+                return Err(denied());
+            }
+            routing::packet_modify::quic_initial_transform(first, name).ok_or_else(denied)?
+        }
+        UdpStrategy::StunBinding(BindingStrategy::Fingerprint) =>
             vec![dpi::udp::prepare_binding(first, BindingStrategy::Fingerprint)
                 .ok_or_else(denied)?.into_owned()],
         _ => return Err(denied()),
     };
+    let parts = if requested.is_some() { modified } else { vec![first.to_vec()] };
     if parts.is_empty() || parts.len() > 3
         || parts.iter().any(|part| part.is_empty() || part.len() > crate::protocol::MAX_DATAGRAM)
         || (column.modifies() && parts.len() == 1 && parts[0].as_slice() == first)
@@ -305,8 +304,7 @@ pub(super) async fn relay_udp(
     let target = exact_target(&runtime, &native, column, reservation).await?;
     let pin = diagnostic_pin(&runtime, &target, column)?;
     let action = if column.modifies() { PacketAction::Modify } else { PacketAction::Pass };
-    let flow = Arc::new(runtime.begin_flow(pin, Protocol::Udp, native.address.clone(),
-        column.port(), action, Some(native.key))?);
+    let flow = Arc::new(FlowTable::standalone().begin_native_target_pinned(pin, native.key, native.address.clone(), action)?);
     let live = || target.live(&runtime) && flow.check_live(action).is_ok();
     let first = tokio::select! {
         biased;
@@ -410,6 +408,7 @@ async fn resolve_alias(
     dns_alias(&query, &response[..n]).ok_or(Failure::Protocol)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tcp_application(
     socket: TcpSocket, peer: SocketAddr, local: SocketAddr, name: &str,
     roots: &rustls::RootCertStore, live: &(dyn Fn() -> bool + Sync),
@@ -617,6 +616,50 @@ mod tests {
         response[n-4..].copy_from_slice(&[1,1,1,1]);
         assert!(dns_alias(&query,&response).is_none());
     }
+    #[test]
+    fn six_strategy_payloads_cross_shared_l3_stack_and_transform_exactly() {
+        use crate::routing::tun_stack::flow_stack::{tests::diagnostic_roundtrip,Transport as L3};
+        use crate::{quic_core::wire::Version,reality_quic_wire as wire};
+        use dpi::udp::BindingStrategy;
+        let name = "example.org";
+        let address = Address::Dns(name.into());
+        let hello = dpi::packet_test_hello(name);
+        let mut tcp_outputs = Vec::new();
+        for strategy in dpi::Strategy::ALL {
+            diagnostic_roundtrip(L3::Tcp,443,&hello,|_,payload| {
+                let output = probe::captured_tcp_transform(payload,name,strategy).unwrap();
+                assert_ne!(output,payload);
+                assert!(probe::captured_tcp_transform(payload,"wrong.example.org",strategy).is_none());
+                tcp_outputs.push(output);
+            });
+        }
+        assert_ne!(tcp_outputs[0],tcp_outputs[1]);
+        assert_ne!(tcp_outputs[1],tcp_outputs[2]);
+        assert_ne!(tcp_outputs[0],tcp_outputs[2]);
+        for (version,protocol) in [(Version::V1,diagnostic::Protocol::QuicV1),(Version::V2,diagnostic::Protocol::QuicV2)] {
+            let initial = wire::test_initial(version.wire(),&dpi::packet_test_quic_hello(name));
+            let column = Column::Udp(Some(UdpStrategy::Quic(version)),protocol);
+            diagnostic_roundtrip(L3::Udp,443,&initial,|_,payload| {
+                let output = udp_first(column,&address,payload).unwrap();
+                assert!(output.len() > 1 || output[0].as_slice() != payload);
+                let control = udp_first(Column::Udp(None,protocol),&address,payload).unwrap();
+                assert_eq!(control,vec![payload.to_vec()]);
+                let wrong = if version == Version::V1 { diagnostic::Protocol::QuicV2 } else { diagnostic::Protocol::QuicV1 };
+                assert!(udp_first(Column::Udp(None,wrong),&address,payload).is_err());
+            });
+        }
+        let mut request = vec![0,1,0,0,0x21,0x12,0xa4,0x42];
+        request.extend([1;12]);
+        let column = Column::Udp(Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),diagnostic::Protocol::Stun);
+        diagnostic_roundtrip(L3::Udp,3478,&request,|_,payload| {
+            let output = udp_first(column,&address,payload).unwrap();
+            assert_eq!(output.len(),1);
+            assert_eq!(output[0].len(),payload.len()+8);
+            assert_eq!(dpi::udp::plain_binding(&output[0]),dpi::udp::plain_binding(payload));
+            assert_eq!(udp_first(Column::Udp(None,diagnostic::Protocol::Stun),&address,payload).unwrap(),vec![payload.to_vec()]);
+        });
+    }
+
     #[test]
     fn all_six_strategies_require_exact_native_transport_and_no_preclaimed_receipt() {
         use crate::quic_core::wire::Version;
