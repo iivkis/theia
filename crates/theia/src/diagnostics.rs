@@ -84,6 +84,21 @@ pub fn init() {
     let _ = LOGGER.get_or_init(start_logger);
 }
 
+// The elevated owner/helper must never follow a user-controlled trace path.
+// The caller creates and verifies the administrator-only directory first.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn init_protected(directory: Option<&Path>) {
+    let _ = LOGGER.get_or_init(|| {
+        match directory.map(|path| open_logger_in(path, Level::Info)) {
+            Some(Ok(logger)) => Some(logger),
+            _ => {
+                eprintln!("theia: protected trace unavailable; diagnostics are incomplete");
+                None
+            }
+        }
+    });
+}
+
 /// Operation IDs correlate events inside one process without exposing peers.
 pub fn next_id() -> u64 {
     OPERATIONS.fetch_add(1, Ordering::Relaxed)
@@ -238,6 +253,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
 fn open_logger() -> io::Result<Logger> {
     let directory = log_directory();
     private_directory(&directory)?;
+    let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
+    open_logger_in(&directory, level)
+}
+
+fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -278,7 +298,6 @@ fn open_logger() -> io::Result<Logger> {
                 }
             }
         })?;
-    let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
     Ok(Logger {
         level,
         sender,

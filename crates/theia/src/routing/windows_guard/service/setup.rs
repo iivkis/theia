@@ -174,7 +174,7 @@ impl Plan {
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
-            code @ 20..=30 => Err(format!("{} Код: {code}. Журнал: %LOCALAPPDATA%\\Theia\\logs.", install_failure_text(code))),
+            code @ 20..=30 => Err(format!("{} Код: {code}. Журнал установки: %ProgramFiles%\\TheiaF20Logs (администратор).", install_failure_text(code))),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
@@ -470,6 +470,12 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // The validator inherits only this verified protected trace path.
+    // If it is unavailable, do not fall back to a user-writable directory.
+    match super::protected_trace_directory() {
+        Ok(path) => { command.env("THEIA_TRACE_DIR", path); }
+        Err(_) => { command.env("THEIA_TRACE_OFF", "1"); }
+    }
     if let Some(pair) = &pair {
         command
             .env("THEIA_SETUP_SITE_SHA", hex(pair.manifest().geosite_sha256))
@@ -650,7 +656,7 @@ pub(crate) fn launch_open() -> Result<String, String> {
 // Only exact private helper forms are accepted by main, before CLI/runtime
 // startup. No installer path, URL, shell code or destination is accepted.
 pub fn dispatch(args: &[String]) -> u32 {
-    diagnostics::init();
+    super::init_diagnostics();
     let started = std::time::Instant::now();
     crate::diag!(Info, "tun_setup", "elevated_helper_started",
         "repair" = Value::Flag(args.first().is_some_and(|verb| verb == "tun-setup-repair")));
