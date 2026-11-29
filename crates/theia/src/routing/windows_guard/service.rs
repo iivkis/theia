@@ -516,14 +516,17 @@ fn run_operation(
 /// canonical Program Files directory is known even before installation.
 pub(crate) fn machine_state_parent(path: &std::path::Path) -> io::Result<Option<std::fs::File>> {
     let root = installation::root()?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let actual = std::fs::canonicalize(parent)?;
-    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?
-        .join("TheiaF20");
+    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?.join("TheiaF20");
     let ledger = expected.join("ledger");
     let same = |a: &std::path::Path, b: &std::path::Path| {
-        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
     };
     if !same(&actual, &expected) && !same(&actual, &ledger) {
         return Ok(None);
@@ -540,13 +543,16 @@ pub(crate) fn read_machine_state(
     limit: u64,
 ) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
     use std::io::Read;
-    let Some(_parent) = machine_state_parent(path)? else { return Ok(None) };
+    let Some(_parent) = machine_state_parent(path)? else {
+        return Ok(None);
+    };
     let file = installation::protected(&std::path::absolute(path)?, false)?;
     if file.metadata()?.len() > limit {
         return Err(denied());
     }
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    file.take(limit.checked_add(1).ok_or_else(denied)?).read_to_end(&mut bytes)?;
+    file.take(limit.checked_add(1).ok_or_else(denied)?)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(denied());
     }

@@ -762,8 +762,9 @@ impl WriteFailure {
 
 pub(crate) fn editor_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Some(mut bytes) = crate::routing::windows_guard::service::read_machine_state(path, MAX_BYTES as u64)
-        .map_err(|_| ConfigError::new("config", "unsafe protected machine state"))?
+    if let Some(mut bytes) =
+        crate::routing::windows_guard::service::read_machine_state(path, MAX_BYTES as u64)
+            .map_err(|_| ConfigError::new("config", "unsafe protected machine state"))?
     {
         return Ok(std::mem::take(&mut *bytes));
     }
@@ -806,14 +807,15 @@ pub(crate) fn editor_lock(path: &Path) -> Result<fs::File, ConfigError> {
         options.mode(0o600);
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let _machine_parent = crate::routing::windows_guard::service::machine_state_parent(&path)
-        .map_err(|_| error())?;
+    let _machine_parent =
+        crate::routing::windows_guard::service::machine_state_parent(&path).map_err(|_| error())?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     let file = if _machine_parent.is_some() {
         crate::routing::windows_guard::service::machine_file(&path, true)
     } else {
         options.open(&path)
-    }.map_err(|_| error())?;
+    }
+    .map_err(|_| error())?;
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let file = options.open(path).map_err(|_| error())?;
     let meta = file.metadata().map_err(|_| error())?;
