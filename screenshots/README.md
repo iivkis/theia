@@ -1,6 +1,6 @@
 # Theia TUI visual review
 
-Source: 764458986ad5a43b44188e7778515ebfc4fbe224
+Source: 50aed475f624f1117578c97a073fe99699267e9b
 
 Linux · 120×40 · actual production renderer cells. State fixtures and unavailable actions are not runtime success.
 
@@ -113,6 +113,10 @@ Review layout, hierarchy, readability, labels, empty/error states and navigation
 ## anti-dpi-setup-modify
 
 ![anti-dpi-setup-modify](anti-dpi-setup-modify.png)
+
+## anti-dpi-sites-picker
+
+![anti-dpi-sites-picker](anti-dpi-sites-picker.png)
 
 ## anti-dpi-statistics
 
@@ -585,6 +589,10 @@ Review layout, hierarchy, readability, labels, empty/error states and navigation
 ## state-anti-dpi-diagnostic-report
 
 ![state-anti-dpi-diagnostic-report](state-anti-dpi-diagnostic-report.png)
+
+## state-anti-dpi-diagnostic-summary
+
+![state-anti-dpi-diagnostic-summary](state-anti-dpi-diagnostic-summary.png)
 
 ## state-anti-dpi-export-confirm
 

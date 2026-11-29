@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_sha": "764458986ad5a43b44188e7778515ebfc4fbe224",
+  "source_sha": "50aed475f624f1117578c97a073fe99699267e9b",
   "platform": "linux",
   "columns": 120,
   "rows": 40,
@@ -12,169 +12,175 @@
     {
       "scenario": "anti-dpi-catalog",
       "file": "anti-dpi-catalog.png",
-      "sha256": "9b8b963035e5f5444148444948797301db1a273f8f03220c2129485c9e8bf80f",
+      "sha256": "dc14bf2f363f5ff82231e1b2e332b6c710c49cd35061e2e7dc561d7cff62ac62",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-connection",
       "file": "anti-dpi-connection.png",
-      "sha256": "5a083d37ff323ff8cb764f25f0e684c940e1ffdda12f84e824f1e31a4adf43b6",
+      "sha256": "c11fd2e34b278f28b9e5b80255fd08c664b51342ea0ff0d379db60059aa80b3a",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-diagnostic-actions",
       "file": "anti-dpi-diagnostic-actions.png",
-      "sha256": "dd4bfc3c2ae5f3951837c7e146af32b5f9a00c2709a186ff9ffe2056fe400af0",
+      "sha256": "142dc0160fcd812f9f949e99388e628bac9e2fc29da6857e8a39657088f98e9a",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-diagnostic-consent",
       "file": "anti-dpi-diagnostic-consent.png",
-      "sha256": "db2d073e8023ad290fc236c06cbc3950fd2c71830ca9c987b5e2472e0f7c8170",
+      "sha256": "a9a0faf55ba361bb4300de6dcd13a12aa1ccc9197f3e0452d1284ba49cfdf701",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-first-run-preview",
       "file": "anti-dpi-first-run-preview.png",
-      "sha256": "8ecb1217137823290870cfaf6c7ad5be091299f48f7fef3ee51be14289898be9",
+      "sha256": "86ab7a96e2875b3c369e4e70bac721e784cf5a608b3d349116e4237e4591e304",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-first-run",
       "file": "anti-dpi-first-run.png",
-      "sha256": "168efafb695903f391b0ebe8296ff26b8381ecaf5f3b417b1cf4b0beb9f7b6aa",
+      "sha256": "7dddf018766076a0d1fe67452880d71a2aa3011a067d09596134836d6d86f405",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-geodata",
       "file": "anti-dpi-geodata.png",
-      "sha256": "d3c50f3953382e601619cc7c7692137fda6a20ffde425e490c23eb61dd75b09c",
+      "sha256": "06c244b45358ec2133644a5f1fdb2e440ad365c8035a97348615fd6bc2013497",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-overview",
       "file": "anti-dpi-overview.png",
-      "sha256": "c8ae3322982846117ef6731a068ca2734448b258a268e2d4397cffe573430d9c",
+      "sha256": "c11fd2e34b278f28b9e5b80255fd08c664b51342ea0ff0d379db60059aa80b3a",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-delete-preview",
       "file": "anti-dpi-routing-delete-preview.png",
-      "sha256": "457d9034accb82e58dfc3b820298bdcdad48170e1ff1e67d562624d5b5bd7442",
+      "sha256": "a622ff17dddddc7babe0f74492331b1f27a9ff7d66d96abc1f9f5e2becdba909",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-edit-list",
       "file": "anti-dpi-routing-edit-list.png",
-      "sha256": "e75d5b5d27c9ccb7baa0110beb1b2da580ec55594764fb0cf63719ef0c902cd2",
+      "sha256": "80e16bdb0fbbfedec0d2d560f379f1587f2ab5a425c6b1a0d2a3e8866119b0ae",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-edit-sites",
       "file": "anti-dpi-routing-edit-sites.png",
-      "sha256": "da6dacede2049168c1c9aa3c6f1dfe3a1e99270f3aa3781b69bcdc7f84236d77",
+      "sha256": "ae8a592c18f4d5d87e26626ed227e550353b58242d5b8f75d9e2d4c2a42fbef6",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-editor",
       "file": "anti-dpi-routing-editor.png",
-      "sha256": "1382d35af6bd8c9bfb27482ee4845260492dab2db9d0e8fbbe1c347e2c00e919",
+      "sha256": "fbb7df3da2ea710ad812894733cabd0550c429cf8af894abdb6e27d946f62533",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-sites-preview",
       "file": "anti-dpi-routing-sites-preview.png",
-      "sha256": "96a132af0fbde73439ce75ef28c553f44c70f00ac89d726469afd6291228f64c",
+      "sha256": "d473b18afd407a2c5d51b286125ada861f4048ef40c53df5636baa396dfb6d49",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing-sites",
       "file": "anti-dpi-routing-sites.png",
-      "sha256": "747bdacad70fb50ba8b2612cce62280543af78004e4664b0dcc95e546c6518bd",
+      "sha256": "453e43df5a2fde88a00c9b4e755b4eeac6bd439887ced9dcb7285e33a8a30dba",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-routing",
       "file": "anti-dpi-routing.png",
-      "sha256": "c71e8b9d41662eeb1e634f05d2e3b17044e11835dcf5eeb9b567d2dddfc3fef7",
+      "sha256": "1c9eb5fb00e5263c1a75047c2018663eba84cde91f0bc37e46522cb7f6065600",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-settings-dns",
       "file": "anti-dpi-settings-dns.png",
-      "sha256": "33a7b41c9e29ceb4717c231d3b7a558fe7d2369070c56272c75db2b29a344413",
+      "sha256": "09960078431f99cfb1da905cc884cf00558da0ad97cf8ecaee000c6bf9f96198",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-settings-editor",
       "file": "anti-dpi-settings-editor.png",
-      "sha256": "139011cb5a5cb2bbdaff4a7da664cf60d9e484e88cd59ee7c54e1542b385ef18",
+      "sha256": "07449385d68734aee2e7df282ecf40b62dc880fa22fc43fca6d5cdc2af9d96e9",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-settings-guided",
       "file": "anti-dpi-settings-guided.png",
-      "sha256": "6c327de8342a4db4c4572d62d715904f979cb46479a678ffa6e281b2efc377a8",
+      "sha256": "ed7e9c268dcbefd83d64894a12b46264ff690e0f82498984f21cf3c411aeca2f",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-settings-permissions",
       "file": "anti-dpi-settings-permissions.png",
-      "sha256": "1b579a2d70b25dd6b79106f45abe442897fa48c65cfe81349d64b356fa154ce7",
+      "sha256": "e0dff0b9aedd343e69b5e0bc175db29851da22e52515be4898a832a321d10546",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-settings",
       "file": "anti-dpi-settings.png",
-      "sha256": "67f543594a87d23efd56416c49a9e88acbc982eb3e366e25144c37eeeb9e43a7",
+      "sha256": "268dc9835f98c0d822447f00da728c6d28552e599187eda3000db40d7d758c6c",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-catalog",
       "file": "anti-dpi-setup-catalog.png",
-      "sha256": "912f02ae4238bb4237fdc06c2146519c4dccad5fafd15e2c46db9c397ad49acc",
+      "sha256": "132d3ba4795c3af499838ae655c5d92b78353ff661f7b316bc6200de437ea222",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-custom-dns",
       "file": "anti-dpi-setup-custom-dns.png",
-      "sha256": "6bdff021ca269b25f6a00045e8dc3583bfa4eb635754982d366075a5d230b21a",
+      "sha256": "79d81af38e449085edfd711513d42e4ad8d126193d54118436b40d4977c052f7",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-direct",
       "file": "anti-dpi-setup-direct.png",
-      "sha256": "9b697a4808a9c17b44200426feba46010fcbff6621ae3c4b744416e23595d154",
+      "sha256": "de33aa0a76d647644542b1f315314b7352e0a0dff06cffdcb4723da792fc41bb",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-dns",
       "file": "anti-dpi-setup-dns.png",
-      "sha256": "6c7fbe6e41b17056d6889293803a7725ab276d4ea1566250e4524511c6c924ad",
+      "sha256": "9be4c8e75cdddecea8ac8a4d39f3df99c9b64f7cf2baab85c918f9dee24f89b2",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-domains",
       "file": "anti-dpi-setup-domains.png",
-      "sha256": "9eab84beabdd2d20292a42a81c1cdd083e92ba9bbfc057bbc606f175ad4ec496",
+      "sha256": "169694a98ae80f4c5105012014944acdf033233a1a9315bff8c13b9ae2373374",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-manual",
       "file": "anti-dpi-setup-manual.png",
-      "sha256": "51e60791c490df906cdd0b58a9c12e848eae9289796456c2e4188025eba2b0ac",
+      "sha256": "7dddf018766076a0d1fe67452880d71a2aa3011a067d09596134836d6d86f405",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-setup-modify",
       "file": "anti-dpi-setup-modify.png",
-      "sha256": "bffd23e78e5372d8660cb48b0566e043c90a6aa710a2b1fd4e7e919a5e9f8fbb",
+      "sha256": "d711fc97b651505561d5fb0a11aff55ce2d402d7b18c342dbdb5231316c17956",
+      "state_fixture": false
+    },
+    {
+      "scenario": "anti-dpi-sites-picker",
+      "file": "anti-dpi-sites-picker.png",
+      "sha256": "0237eaf9f94f3cd4eede459ebc1f44b503cf60ed4c027a21c153010bf01c5711",
       "state_fixture": false
     },
     {
       "scenario": "anti-dpi-statistics",
       "file": "anti-dpi-statistics.png",
-      "sha256": "d4e8791a36045b7f53cdb07a138b9f39716a11d5b28c8f443efda9bce77be7ae",
+      "sha256": "c11fd2e34b278f28b9e5b80255fd08c664b51342ea0ff0d379db60059aa80b3a",
       "state_fixture": false
     },
     {
@@ -204,7 +210,7 @@
     {
       "scenario": "client-action-new-profile",
       "file": "client-action-new-profile.png",
-      "sha256": "3e7570fa9af0f209451f19b2815150ed47e56b6764d2c2ef463d14cec8458741",
+      "sha256": "6d416d7bc55dd6f1cf0136e434f3a01c3c04997eb0efb1814b9b41cbf34b9bfd",
       "state_fixture": false
     },
     {
@@ -360,7 +366,7 @@
     {
       "scenario": "client-page-routing",
       "file": "client-page-routing.png",
-      "sha256": "42ea9c373fde423f34d656ef220b4bdf21e7237e66df2b80b10b9f29f0669f26",
+      "sha256": "e944b9fa426b53c763f4140b81d7d6c78b626f6a413fde70e3ee6c8bb57588fd",
       "state_fixture": false
     },
     {
@@ -426,19 +432,19 @@
     {
       "scenario": "client-routing-expired",
       "file": "client-routing-expired.png",
-      "sha256": "cfdc35bb7c08438b96368f61243fb2e19921f7a813906dba8d2b7ef935f126e6",
+      "sha256": "d2b450f7a0c113d8e2f4d4afef349f963194d616c64bec6c2dbaa7618385a678",
       "state_fixture": false
     },
     {
       "scenario": "client-routing-fresh",
       "file": "client-routing-fresh.png",
-      "sha256": "eac94b1a9b2fbfd7863a052b4a949571a1c8093809074b179996c514e788e817",
+      "sha256": "c15004e836ec348ec30f059ddfc139580d4298c45793cdf23498b146a299a778",
       "state_fixture": false
     },
     {
       "scenario": "client-routing-unconfirmed",
       "file": "client-routing-unconfirmed.png",
-      "sha256": "b327ae5dfbd419ddf87f50ca7f3dfbdb1e04dd4d9d69a4747f4ea011c4011215",
+      "sha256": "b23f8912ed33a5d8b98372a1859a33dbf47f5bd79ec997429b92344b5bab3756",
       "state_fixture": false
     },
     {
@@ -468,7 +474,7 @@
     {
       "scenario": "help",
       "file": "help.png",
-      "sha256": "e62c0628ddcfd2ce226c32a81eb0160ac4e5643cadcb4e728eebf0971d3b0b23",
+      "sha256": "bf71bd14fcbca888da0180e7809a81837cc7f6016b9abec7262e438e7c350771",
       "state_fixture": false
     },
     {
@@ -726,7 +732,7 @@
     {
       "scenario": "server-reality-status-technical",
       "file": "server-reality-status-technical.png",
-      "sha256": "65d5b759d2b7cb3dd2565e26919f6f1c82ebf92cea7ac29d3d58485bba3576e3",
+      "sha256": "727c050300dff1a0a3c2fe132c4b44e51f553a101c64f802776522d67d02b71a",
       "state_fixture": false
     },
     {
@@ -852,43 +858,49 @@
     {
       "scenario": "state-anti-dpi-diagnostic-cancelled",
       "file": "state-anti-dpi-diagnostic-cancelled.png",
-      "sha256": "e3b3b232efc12807312c351407d5c6d6079e3fe4de4e9d535eb97bca4a01570c",
+      "sha256": "ac897801f5cb833dd1343d856d2908eac8ffdd5cf8e5c93cc61453be825a48c9",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-diagnostic-cell",
       "file": "state-anti-dpi-diagnostic-cell.png",
-      "sha256": "ae644a51bda7f4c2d4ea72a202f2d0d390dd0426235ce5279acf9de780c6e64e",
+      "sha256": "05e9bfe933bc26a9e5e8d5ade5454fc9cc1969dfe9f7bc954ae41f80e0360f2d",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-diagnostic-progress",
       "file": "state-anti-dpi-diagnostic-progress.png",
-      "sha256": "10f04092076bf1db2380483aedf17e35ff2707f4120a03b3491dd5b1f80c6811",
+      "sha256": "49efb0565bc6315c3cbc228c227a974ea2ea8d0c40f786929c9525654e090001",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-diagnostic-quic",
       "file": "state-anti-dpi-diagnostic-quic.png",
-      "sha256": "26c965d92aaa9138bd5120c42fd88c87ee1a3f0d825a0537188e8ca96baa466e",
+      "sha256": "3f4f0a92ec49da31021627f034633721426d107690950ca03276703539e62c7f",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-diagnostic-report",
       "file": "state-anti-dpi-diagnostic-report.png",
-      "sha256": "6d4a1ef54ac2b98208d6d5fb2c10cfd1f655c5ce01271712edc8e0b5eade4752",
+      "sha256": "bba821cf14a34568bef50101f90778f6aad8d1184855bc3efa7ff2d66f73ba36",
+      "state_fixture": true
+    },
+    {
+      "scenario": "state-anti-dpi-diagnostic-summary",
+      "file": "state-anti-dpi-diagnostic-summary.png",
+      "sha256": "82dec446fd9d62ce292351d3179d6fbb0eff18dd3c582ba5e7ff01cc352b1552",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-export-confirm",
       "file": "state-anti-dpi-export-confirm.png",
-      "sha256": "bc58397d3e3316f6f95e21467e530fe5af26a4945602312b92bb0215a173d1be",
+      "sha256": "2a62a539bf475077a22fd2b5cd609f95909c234ff5b095370ff1c8ea6aa6265c",
       "state_fixture": true
     },
     {
       "scenario": "state-anti-dpi-report-actions",
       "file": "state-anti-dpi-report-actions.png",
-      "sha256": "48d28c8c09efa966ec5834f12b26222f64327de963bf942d99f5680fada368f7",
+      "sha256": "b92284d2316730811f1792ff8b9938e8c2ec3ce2c785ea93e9def42fac7644fb",
       "state_fixture": true
     },
     {
@@ -1188,7 +1200,7 @@
     {
       "scenario": "state-reality-step6-save-inspection",
       "file": "state-reality-step6-save-inspection.png",
-      "sha256": "f81127ead45081b727e11ce5cdcef6a37e48ca4e1c8c289afd30cb884e355941",
+      "sha256": "04e893d63a9e164efee1cc20b78039c095a8a66f52df6f847914e01ea3ffcb21",
       "state_fixture": true
     },
     {
