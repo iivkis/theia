@@ -811,6 +811,24 @@ impl Worker {
         })
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn start_tun(path: PathBuf, plan: Plan, binding: crate::anti_dpi::session::Binding) -> Result<Self, TuiError> {
+        let total = plan.planned_cells();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (send, updates) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("theia-f20-tun-diagnostic".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let result = tun_call(tun_service::run_diagnostic(&path, plan, binding, &flag, |cells| {
+                    let _ = send.send(Update::Cells(cells));
+                }));
+                let _ = send.send(Update::Done(result));
+            }).map_err(|_| TuiError::Io)?;
+        Ok(Self { cancel, updates, thread: Some(thread), total })
+    }
+
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -827,6 +845,8 @@ impl Drop for Worker {
 
 enum Review {
     Diagnostic(Plan),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    TunDiagnostic(Plan, crate::anti_dpi::session::Binding),
     Policy(Candidate, bool),
     Save(Box<Draft>, Document),
     DiscardRouting,
@@ -905,6 +925,7 @@ enum TunResult {
     Action(Result<String, String>, Option<u64>),
     ReleasePreview(Result<[u8; 32], String>),
     RecoveryPreview(Result<String, String>),
+    DiagnosticPreview(Result<(Plan, crate::anti_dpi::session::Binding), String>),
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_worker<T: Send + 'static>(
@@ -1234,6 +1255,14 @@ impl Panel {
                     }
                     Err(error) => self.notice = error,
                 },
+                TunResult::DiagnosticPreview(result) => match result {
+                    Ok((plan, binding)) => {
+                        self.review = Some(Review::TunDiagnostic(plan, binding));
+                        self.review_scroll = 0;
+                        self.confirm_selected = false;
+                    }
+                    Err(error) => self.notice = error,
+                },
                 TunResult::RecoveryPreview(result) => match result {
                     Ok(preview) => {
                         if let Some(pin) = tun_service::recovery_confirmation(&preview) {
@@ -1257,6 +1286,12 @@ impl Panel {
                 Err(mpsc::TryRecvError::Empty) => None,
             });
         if let Some(status) = status {
+            if self.tun_state == TunState::Connected && status != TunState::Connected {
+                self.mark_stale();
+                if self.diagnostic_path == DiagnosticPath::TunIngress {
+                    if let Some(worker) = &self.worker { worker.cancel(); }
+                }
+            }
             self.tun_state = status;
             self.tun_status_task = None;
         }
@@ -1372,7 +1407,9 @@ impl Panel {
                     }
                     self.notice = match self.diagnostic_path {
                         DiagnosticPath::StrategyProbe => "Проверка стратегии завершена. Доступность не доказывает обход DPI.",
-                        DiagnosticPath::TunIngress => "Проверка захвата недоступна. Сетевых запросов не было.",
+                        DiagnosticPath::TunIngress if self.results.values().all(|cell| cell.actual_modification.is_none()) =>
+                            "Нет подтверждённых результатов захвата. Смотрите причины в ячейках.",
+                        DiagnosticPath::TunIngress => "Проверка через TUN завершена. Доступность не доказывает обход DPI.",
                     }.into();
                 }
                 Err(error) => self.notice = error,
@@ -2232,6 +2269,22 @@ impl Panel {
                     .overlay_bytes
                     .as_ref()
                     .map(|_| self.overlay_path.as_path());
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if self.diagnostic_path == DiagnosticPath::TunIngress {
+                    if self.tun_state != TunState::Connected {
+                        self.notice = "Сначала подключите TUN в разделе подключения.".into();
+                        return;
+                    }
+                    let plan = match Plan::prepare_for(&self.path, overlay, &hosts, self.diagnostic_path) {
+                        Ok(plan) => plan,
+                        Err(error) => { self.notice = error.to_string(); return; }
+                    };
+                    let path = self.path.clone();
+                    self.start_tun(move || TunResult::DiagnosticPreview(
+                        tun_call(tun_service::diagnostic_binding(&path, &plan)).map(|binding| (plan, binding))
+                    ));
+                    return;
+                }
                 match Plan::prepare_for(&self.path, overlay, &hosts, self.diagnostic_path) {
                     Ok(plan) => self.review = Some(Review::Diagnostic(plan)),
                     Err(error) => self.notice = error.to_string(),
@@ -2412,6 +2465,23 @@ impl Panel {
                                 }
                                 self.notice = result.map_or_else(|e| e.to_string(),
                                 |_| "Локальная политика применена; сеть и системный прокси не изменены.".into());
+                            }
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            Review::TunDiagnostic(plan, binding) => {
+                                if self.diagnostic_path != DiagnosticPath::TunIngress || self.tun_state != TunState::Connected {
+                                    self.notice = "Состояние TUN изменилось. Повторите подтверждение.".into();
+                                    return Ok(false);
+                                }
+                                let worker = Worker::start_tun(self.path.clone(), plan, binding)?;
+                                self.results.clear();
+                                self.report_hosts = self.selected.clone();
+                                self.report_only = true;
+                                self.filter.clear();
+                                self.row = 0;
+                                self.offset = 0;
+                                self.report_context = ReportContext::read(&self.path, self.overlay_bytes.clone());
+                                self.worker = Some(worker);
+                                self.notice = "Проверка через TUN · Esc отменяет задание.".into();
                             }
                             Review::Diagnostic(plan) => {
                                 if plan.path() != self.diagnostic_path {
@@ -3717,11 +3787,13 @@ impl Panel {
         let footer: String;
         if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
-                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nНастройки и правила сохраняются отдельно от применения.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.", true);
+                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nНастройки и правила сохраняются отдельно от применения.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.", true);
             footer = "Esc закрыть · F1 справка".into();
         } else if let Some(review) = &self.review {
             let (title, text, label) = match review {
                 Review::Diagnostic(plan) => ("Подтверждение диагностики", plan.ui_preview(self.owner_active()), "Запустить проверку"),
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                Review::TunDiagnostic(plan, binding) => ("Проверить через TUN", format!("{}\nРевизия подключённой политики: {}.\nEsc — отменить.", plan.native_preview(), binding.revision), "Запустить проверку"),
                 Review::Policy(candidate, enroll) => ("Применение локальной политики", format!("{}\n\n{}\nСеть и настройки ОС не меняются этой операцией.\nСтарые разрешения потоков отзываются при публикации.",
                     if *enroll { "Первичная регистрация локальной ревизии (не регистрация на сервере)." } else { "Применить сохранённую ревизию." },
                     policy_text(candidate.document())), "Применить"),

@@ -524,7 +524,13 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
     let job_deadline = Instant::now() + JOB;
     let mut cells = Vec::new();
     for (column, mut cell) in job.plan.tun_cells() {
-        if cell.reason == Reason::None {
+        if !context() {
+            diagnostic::stopped(&mut cell, Reason::ContextChanged);
+        } else if job.cancel.load(Ordering::Acquire) {
+            diagnostic::stopped(&mut cell, Reason::Cancelled);
+        } else if Instant::now() >= job_deadline {
+            diagnostic::stopped(&mut cell, Reason::Budget);
+        } else if cell.reason == Reason::None {
             if column.modifies() && !active.document().anti_dpi.consent.direct_dpi {
                 cell.status = CellStatus::PolicyDenied;
                 cell.reason = Reason::ProtectiveDenial;

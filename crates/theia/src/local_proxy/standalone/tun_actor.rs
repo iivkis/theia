@@ -536,7 +536,8 @@ impl<R: PacketRing> Actor<'_, R> {
 
     fn diagnostics(&mut self) {
         if self.diagnostic_worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.diagnostic_worker.take();
+            // A finished task has already dropped its application sockets.
+            let _ = self.diagnostic_worker.take();
         }
         if let Ok(job) = self.diagnostic_rx.try_recv() {
             if self.diagnostic_worker.is_some() {

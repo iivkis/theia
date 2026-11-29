@@ -396,6 +396,7 @@ async fn h3_head(
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn captured_h3_application(
     socket: tokio::net::UdpSocket,
     local: SocketAddr,
