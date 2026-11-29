@@ -73,6 +73,13 @@ fn index(ip: IpAddr) -> Option<(Family, usize)> {
     }
 }
 
+/// The same address/slot invariant is used by allocation and captured
+/// diagnostic DNS validation. A valid slot is not proof of allocation.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn alias_family(ip: IpAddr) -> Option<Family> {
+    index(ip).map(|(family, _)| family)
+}
+
 /// Entire candidate prefixes are reserved; unused slots and network
 /// addresses must never fall through to a real literal-IP dial.
 fn reserved(ip: IpAddr) -> bool {

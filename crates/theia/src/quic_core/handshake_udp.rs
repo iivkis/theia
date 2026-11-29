@@ -1117,6 +1117,56 @@ pub(crate) async fn connect_diagnostic_socket(
     if !super::loopback_pair(local, peer) || socket.peer_addr().map_err(Error::Io)? != peer {
         return Err(Error::Scope);
     }
+    connect_exact_diagnostic(
+        socket,
+        peer,
+        tls,
+        name,
+        version,
+        super::scope::NetworkScope::loopback(),
+    )
+    .await
+}
+
+/// A captured application socket is distinct from a physical carrier.
+/// Do not open an admission lease, migrate, or negotiate another version.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) async fn connect_captured_diagnostic_socket(
+    socket: UdpSocket,
+    local: SocketAddr,
+    peer: SocketAddr,
+    tls: Arc<ClientConfig>,
+    name: ServerName<'static>,
+    version: Version,
+) -> Result<LabSession, Error> {
+    use crate::routing::wintun::capture::{SOURCE4, SOURCE6};
+    if crate::routing::carrier_socket::active()
+        || socket.local_addr().map_err(Error::Io)? != local
+        || socket.peer_addr().map_err(Error::Io)? != peer
+        || ![
+            std::net::IpAddr::from(SOURCE4),
+            std::net::IpAddr::from(SOURCE6),
+        ]
+        .contains(&local.ip())
+        || peer.port() != 443
+        || crate::routing::windows_carrier::verify_carrier_socket(&socket).is_err()
+    {
+        return Err(Error::Scope);
+    }
+    let scope = super::scope::NetworkScope::pinned([local.ip(); 2], [peer.ip(); 2])
+        .filter(|scope| scope.permits(local, peer))
+        .ok_or(Error::Scope)?;
+    connect_exact_diagnostic(socket, peer, tls, name, version, scope).await
+}
+
+async fn connect_exact_diagnostic(
+    socket: UdpSocket,
+    peer: SocketAddr,
+    tls: Arc<ClientConfig>,
+    name: ServerName<'static>,
+    version: Version,
+    scope: super::scope::NetworkScope,
+) -> Result<LabSession, Error> {
     let cid = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     let original = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     if cid == original || cid == [0; CID_LEN] || original == [0; CID_LEN] {
@@ -1134,12 +1184,7 @@ pub(crate) async fn connect_diagnostic_socket(
         restarted: false,
     };
     establish_inner(
-        SessionIo::direct_carrier(
-            socket,
-            super::scope::NetworkScope::loopback(),
-            Default::default(),
-            Some(peer),
-        ),
+        SessionIo::direct_carrier(socket, scope, Default::default(), Some(peer)),
         peer,
         route,
         Config::Client { tls, name },

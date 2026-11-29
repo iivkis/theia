@@ -15,8 +15,8 @@ use windows_sys::{
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Networking::WinSock::{
             IpDadStatePreferred, IpDadStateTentative, IpPrefixOriginManual, IpSuffixOriginManual,
-            NlroManual, RouterDiscoveryDisabled, AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_LOCAL, MIB_IPPROTO_NETMGMT,
-            SOCKADDR_INET,
+            NlroManual, RouterDiscoveryDisabled, AF_INET, AF_INET6, AF_UNSPEC, MIB_IPPROTO_LOCAL,
+            MIB_IPPROTO_NETMGMT, SOCKADDR_INET,
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
@@ -305,6 +305,11 @@ fn route_row(owner: Identity, ip: IpAddr, prefix: u8) -> MIB_IPFORWARD_ROW2 {
     row.PreferredLifetime = u32::MAX;
     row.Metric = 0;
     row.Protocol = MIB_IPPROTO_NETMGMT;
+    // Never advertise capture routes. Do not inherit the sentinel/default
+    // values returned by InitializeIpForwardEntry for these booleans.
+    row.Publish = false;
+    row.AutoconfigureAddress = false;
+    row.Loopback = false;
     row.Origin = NlroManual;
     row.Immortal = true;
     row
@@ -333,10 +338,12 @@ fn local_ip(address: &SOCKADDR_INET, index: u32) -> Option<IpAddr> {
     if let Some(ip) = decode(address) {
         return Some(ip);
     }
-    let raw = unsafe { std::slice::from_raw_parts((address as *const SOCKADDR_INET).cast::<u8>(), 28) };
+    let raw =
+        unsafe { std::slice::from_raw_parts((address as *const SOCKADDR_INET).cast::<u8>(), 28) };
     if u16::from_ne_bytes(raw[..2].try_into().ok()?) != AF_INET6
         || raw[2..8] != [0; 6]
-        || u32::from_ne_bytes(raw[24..28].try_into().ok()?) != index {
+        || u32::from_ne_bytes(raw[24..28].try_into().ok()?) != index
+    {
         return None;
     }
     let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&raw[8..24]).ok()?);
@@ -357,8 +364,10 @@ fn automatic_address(row: &MIB_UNICASTIPADDRESS_ROW) -> bool {
 fn automatic_route(row: &MIB_IPFORWARD_ROW2) -> bool {
     // Windows adds local host, multicast, broadcast and link-local
     // routes itself. Never treat a managed route as one of those.
-    if row.Protocol != MIB_IPPROTO_LOCAL || row.Publish
-        || !local_ip(&row.NextHop, row.InterfaceIndex).is_some_and(|ip| ip.is_unspecified()) {
+    if row.Protocol != MIB_IPPROTO_LOCAL
+        || row.Publish
+        || !local_ip(&row.NextHop, row.InterfaceIndex).is_some_and(|ip| ip.is_unspecified())
+    {
         return false;
     }
     let prefix = row.DestinationPrefix.PrefixLength;
@@ -387,29 +396,47 @@ fn check_inventory(
     owner.verify()?;
     let mut addresses = Table::<MIB_UNICASTIPADDRESS_TABLE>(ptr::null_mut());
     status(unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut addresses.0) })?;
-    if addresses.0.is_null() { return Err(denied()); }
+    if addresses.0.is_null() {
+        return Err(denied());
+    }
     let count = unsafe { (*addresses.0).NumEntries } as usize;
-    if count > MAX_ROWS { return Err(denied()); }
+    if count > MAX_ROWS {
+        return Err(denied());
+    }
     let base = unsafe { ptr::addr_of!((*addresses.0).Table).cast::<MIB_UNICASTIPADDRESS_ROW>() };
     for i in 0..count {
         let row = unsafe { &*base.add(i) };
-        if unsafe { row.InterfaceLuid.Value != owner.luid.Value } { continue; }
+        if unsafe { row.InterfaceLuid.Value != owner.luid.Value } {
+            continue;
+        }
         if row.InterfaceIndex != owner.index
-            || (!expected_addresses.iter().any(|known| same_address(known, row)) && !automatic_address(row)) {
+            || (!expected_addresses
+                .iter()
+                .any(|known| same_address(known, row))
+                && !automatic_address(row))
+        {
             return Err(denied());
         }
     }
     let mut routes = Table::<MIB_IPFORWARD_TABLE2>(ptr::null_mut());
     status(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut routes.0) })?;
-    if routes.0.is_null() { return Err(denied()); }
+    if routes.0.is_null() {
+        return Err(denied());
+    }
     let count = unsafe { (*routes.0).NumEntries } as usize;
-    if count > MAX_ROWS { return Err(denied()); }
+    if count > MAX_ROWS {
+        return Err(denied());
+    }
     let base = unsafe { ptr::addr_of!((*routes.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
     for i in 0..count {
         let row = unsafe { &*base.add(i) };
-        if unsafe { row.InterfaceLuid.Value != owner.luid.Value } { continue; }
+        if unsafe { row.InterfaceLuid.Value != owner.luid.Value } {
+            continue;
+        }
         if row.InterfaceIndex != owner.index
-            || (!expected_routes.iter().any(|known| same_route(known, row)) && !automatic_route(row)) {
+            || (!expected_routes.iter().any(|known| same_route(known, row))
+                && !automatic_route(row))
+        {
             return Err(denied());
         }
     }
@@ -861,15 +888,21 @@ impl OwnedCapture {
                 return Err(denied());
             }
         }
-        if !guard() { return Err(denied()); }
+        if !guard() {
+            return Err(denied());
+        }
         self.verify_cleaned()?;
-        if !guard() { return Err(denied()); }
+        if !guard() {
+            return Err(denied());
+        }
         Ok(())
     }
 
     pub(in crate::routing) fn verify_cleaned(&self) -> io::Result<()> {
         check_inventory(self.owner, &[], &[])?;
-        if !effective_dns(self.owner)?.is_empty() { return Err(denied()); }
+        if !effective_dns(self.owner)?.is_empty() {
+            return Err(denied());
+        }
         self.owner.verify()
     }
 }
@@ -879,11 +912,18 @@ mod tests {
     use super::*;
     #[test]
     fn only_narrow_os_local_rows_are_eligible_for_implicit_adapter_cleanup() {
-        let owner = Identity { guid: GUID::default(), luid: NET_LUID_LH { Value: 7 }, index: 8 };
+        let owner = Identity {
+            guid: GUID::default(),
+            luid: NET_LUID_LH { Value: 7 },
+            index: 8,
+        };
         let mut route = route_row(owner, "224.0.0.0".parse().unwrap(), 4);
         assert!(!automatic_route(&route));
         route.Protocol = MIB_IPPROTO_LOCAL;
         assert!(automatic_route(&route));
+        route.Publish = true;
+        assert!(!automatic_route(&route));
+        route.Publish = false;
         route.DestinationPrefix.Prefix = sockaddr("192.0.2.0".parse().unwrap());
         assert!(!automatic_route(&route));
         route.DestinationPrefix.Prefix = sockaddr("224.0.0.0".parse().unwrap());

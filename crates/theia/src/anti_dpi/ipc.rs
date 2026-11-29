@@ -401,6 +401,18 @@ pub(crate) async fn exchange_report<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn owned_plan(path: &Path, hosts: &[String]) -> Result<Plan, ManagementError> {
+    owned_plan_for(
+        path,
+        hosts,
+        super::diagnostic::DiagnosticPath::StrategyProbe,
+    )
+}
+
+fn owned_plan_for(
+    path: &Path,
+    hosts: &[String],
+    mode: super::diagnostic::DiagnosticPath,
+) -> Result<Plan, ManagementError> {
     let path = super::authority::canonical_config_path(path)
         .map_err(|_| ManagementError::UnsafeEndpoint)?;
     let overlay = path.with_file_name("anti-dpi-domains.toml");
@@ -409,7 +421,8 @@ fn owned_plan(path: &Path, hosts: &[String]) -> Result<Plan, ManagementError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err(ManagementError::UnsafeEndpoint),
     };
-    Plan::prepare(&path, overlay.as_deref(), hosts).map_err(|_| ManagementError::CandidateRejected)
+    Plan::prepare_for(&path, overlay.as_deref(), hosts, mode)
+        .map_err(|_| ManagementError::CandidateRejected)
 }
 
 fn bound_confirmation(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
@@ -430,6 +443,42 @@ pub async fn diagnose_owned(
     confirmation: Option<[u8; 32]>,
     anonymous: bool,
 ) -> Result<String, ManagementError> {
+    #[cfg(target_arch = "x86_64")]
+    if super::Document::read(path)
+        .is_ok_and(|doc| doc.anti_dpi.ingress_mode == crate::config::IngressMode::Tun)
+    {
+        use crate::routing::windows_guard::service;
+        let plan = owned_plan_for(path, hosts, super::diagnostic::DiagnosticPath::TunIngress)?;
+        return match confirmation {
+            None => {
+                let ticket = service::preview_diagnostic(path, &plan)
+                    .await
+                    .map_err(|_| ManagementError::CandidateRejected)?;
+                Ok(format!(
+                    "{}\nOwned TUN instance={} revision={}\nSingle-use confirmation (valid 120 s): {}",
+                    plan.native_preview(),
+                    hex(ticket.binding.instance),
+                    ticket.binding.revision,
+                    hex(ticket.token)
+                ))
+            }
+            Some(token) => {
+                let binding = service::diagnostic_binding(path, &plan)
+                    .await
+                    .map_err(|_| ManagementError::CandidateRejected)?;
+                let ticket = service::DiagnosticTicket { binding, token };
+                let cancel = AtomicBool::new(false);
+                let result = service::run_diagnostic(path, plan, ticket, &cancel, |_| {})
+                    .await
+                    .map_err(|_| ManagementError::CandidateRejected)?;
+                Ok(if anonymous {
+                    result.anonymous_summary()
+                } else {
+                    result.render()
+                })
+            }
+        };
+    }
     let observed = query(path).await?;
     if observed.phase != "connected" {
         return Err(ManagementError::CandidateRejected);

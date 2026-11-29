@@ -33,7 +33,7 @@ fn catalogue_cli_is_offline_and_reports_historical_sources() {
         .unwrap();
     assert!(result.status.success());
     let output = String::from_utf8(result.stdout).unwrap();
-    assert!(output.contains("built-in=60"));
+    assert!(output.contains("built-in=61"));
     assert!(output.contains("No network checks performed"));
     assert!(output.contains("discord.com"));
     assert!(output.contains("web.telegram.org"));

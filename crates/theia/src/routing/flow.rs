@@ -31,6 +31,7 @@ struct Identity {
     digest: [u8; 32],
     configured: PacketAction,
     native: Option<FlowKey>,
+    diagnostic: bool,
 }
 
 struct Entry {
@@ -85,7 +86,11 @@ impl FlowTable {
     pub(crate) fn counts(&self) -> Option<[u16; 4]> {
         let state = self.state.lock().ok()?;
         let mut counts = [0u16; 4];
-        for entry in state.entries.values() {
+        for entry in state
+            .entries
+            .values()
+            .filter(|entry| !entry.identity.diagnostic)
+        {
             let index = match entry.committed {
                 None => 0,
                 Some(PacketAction::Pass) => 1,
@@ -119,7 +124,7 @@ impl FlowTable {
         port: u16,
         configured: PacketAction,
     ) -> Result<FlowLease, ClientError> {
-        self.begin_inner(policy, protocol, target, port, configured, None)
+        self.begin_inner(policy, protocol, target, port, configured, None, false)
     }
 
     pub(crate) fn begin_native(
@@ -143,9 +148,37 @@ impl FlowTable {
     pub(crate) fn begin_native_target_pinned(
         self: &Arc<Self>,
         policy: PolicyLease,
+        key: FlowKey,
+        target: Address,
+        configured: PacketAction,
+    ) -> Result<FlowLease, ClientError> {
+        self.begin_native_inner(policy, key, target, configured, false)
+    }
+
+    /// Diagnostic entries use the same capacity and native ownership index,
+    /// but are excluded from production flow counters. A caller still needs
+    /// a distinct trusted policy lease and exact native reservation.
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) fn begin_native_diagnostic(
+        self: &Arc<Self>,
+        policy: PolicyLease,
+        key: FlowKey,
+        target: Address,
+        configured: PacketAction,
+    ) -> Result<FlowLease, ClientError> {
+        if self.allow_redirect {
+            return Err(denied());
+        }
+        self.begin_native_inner(policy, key, target, configured, true)
+    }
+
+    fn begin_native_inner(
+        self: &Arc<Self>,
+        policy: PolicyLease,
         mut key: FlowKey,
         target: Address,
         configured: PacketAction,
+        diagnostic: bool,
     ) -> Result<FlowLease, ClientError> {
         // Single native owner in one isolated namespace/compartment. A
         // missing interface on an accepted socket must not create another
@@ -164,6 +197,7 @@ impl FlowTable {
             key.destination.port(),
             configured,
             Some(key),
+            diagnostic,
         )
     }
 
@@ -176,6 +210,7 @@ impl FlowTable {
         port: u16,
         configured: PacketAction,
         native: Option<FlowKey>,
+        diagnostic: bool,
     ) -> Result<FlowLease, ClientError> {
         if port == 0
             || configured == PacketAction::Drop
@@ -192,6 +227,7 @@ impl FlowTable {
             digest,
             configured,
             native,
+            diagnostic,
         };
         let mut state = self.state.lock().map_err(|_| denied())?;
         if state.entries.len() >= self.capacity {
@@ -536,6 +572,68 @@ mod tests {
         assert!(table
             .begin_native(engine, key, [1; 32], PacketAction::Redirect)
             .is_err());
+    }
+
+    #[test]
+    fn diagnostic_and_production_share_exact_tuple_and_quota_not_statistics() {
+        let (_, engine) = setup();
+        let table = Arc::new(FlowTable::local_only(1));
+        let key = FlowKey {
+            source: "192.0.2.1:1234".parse().unwrap(),
+            destination: "198.18.0.1:443".parse().unwrap(),
+            transport: super::super::packet::Transport::Tcp,
+            interface: 1,
+        };
+        let target = Address::Dns("example.org".into());
+        let diagnostic = table
+            .begin_native_diagnostic(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .unwrap();
+        diagnostic.commit(PacketAction::Pass).unwrap();
+        assert_eq!(table.counts(), Some([0, 0, 0, 0]));
+        assert!(table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .is_err());
+        let other = FlowKey {
+            source: "192.0.2.1:1235".parse().unwrap(),
+            ..key
+        };
+        assert!(table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                other,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .is_err());
+        drop(diagnostic);
+        let production = table
+            .begin_native_target_pinned(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target.clone(),
+                PacketAction::Pass,
+            )
+            .unwrap();
+        assert!(table
+            .begin_native_diagnostic(
+                engine.pin([1; 32]).unwrap(),
+                key,
+                target,
+                PacketAction::Pass,
+            )
+            .is_err());
+        production.commit(PacketAction::Pass).unwrap();
+        assert_eq!(table.counts(), Some([0, 1, 0, 0]));
     }
 
     #[test]

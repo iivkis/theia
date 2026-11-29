@@ -62,7 +62,9 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
             _ => SetupIssue::InvalidInstallation,
         })?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            || (directory && !meta.is_dir())
+            || (!directory && !meta.is_file())
+        {
             return Err(SetupIssue::InvalidInstallation);
         }
         Ok(())
@@ -81,7 +83,11 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
     }
-    entry(&root.join("ledger"), true, SetupIssue::IncompleteInstallation)
+    entry(
+        &root.join("ledger"),
+        true,
+        SetupIssue::IncompleteInstallation,
+    )
 }
 
 pub(super) fn setup_policy(path: &Path) -> io::Result<()> {
@@ -91,10 +97,15 @@ pub(super) fn setup_policy(path: &Path) -> io::Result<()> {
     let expected = std::fs::canonicalize(root.join("anti-dpi.toml"))
         .map_err(|error| SetupIssue::from_layout_error(error).error())?;
     let actual = std::fs::canonicalize(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound { SetupIssue::WrongPolicy.error() }
-        else { SetupIssue::from_layout_error(error).error() }
+        if error.kind() == io::ErrorKind::NotFound {
+            SetupIssue::WrongPolicy.error()
+        } else {
+            SetupIssue::from_layout_error(error).error()
+        }
     })?;
-    if actual != expected { return Err(SetupIssue::WrongPolicy.error()); }
+    if actual != expected {
+        return Err(SetupIssue::WrongPolicy.error());
+    }
     Ok(())
 }
 fn command(image: &Path) -> io::Result<std::ffi::OsString> {
@@ -307,8 +318,13 @@ struct Manifest {
 
 pub(super) fn parse_manifest(text: &str) -> io::Result<([u8; 32], [u8; 32])> {
     let manifest: Manifest = toml::from_str(text).map_err(|_| denied())?;
-    if manifest.version != 1 { return Err(denied()); }
-    Ok((digest(&manifest.dll_sha256).ok_or_else(denied)?, digest(&manifest.lineage).ok_or_else(denied)?))
+    if manifest.version != 1 {
+        return Err(denied());
+    }
+    Ok((
+        digest(&manifest.dll_sha256).ok_or_else(denied)?,
+        digest(&manifest.lineage).ok_or_else(denied)?,
+    ))
 }
 
 pub(super) struct Installed {
@@ -385,8 +401,8 @@ impl Installed {
 
 #[cfg(test)]
 mod setup_tests {
-    use super::*;
     use super::super::SetupIssue;
+    use super::*;
     #[test]
     fn missing_or_incomplete_layout_is_not_reported_as_ready() {
         struct Scratch(PathBuf);
@@ -395,8 +411,13 @@ mod setup_tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = Scratch(std::env::temp_dir().join(format!("theia-f20-layout-{}-{unique}", std::process::id())));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("theia-f20-layout-{}-{unique}", std::process::id())),
+        );
         std::fs::create_dir(&dir.0).unwrap();
         let root = dir.0.join("TheiaF20");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
@@ -412,7 +433,10 @@ mod setup_tests {
         assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
         assert!(layout_for_setup(&root).is_ok());
         std::fs::remove_file(root.join("setup-pending")).unwrap();
-        assert_eq!(layout_for_setup(&root), Err(SetupIssue::IncompleteInstallation));
+        assert_eq!(
+            layout_for_setup(&root),
+            Err(SetupIssue::IncompleteInstallation)
+        );
         std::fs::remove_file(root.join("wintun.dll")).unwrap();
         std::fs::create_dir(root.join("wintun.dll")).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));

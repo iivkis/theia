@@ -455,7 +455,7 @@ async fn copy_direction(
     mut input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     activity: &crate::relay_liveness::Activity,
-    meter: &crate::traffic::Relay<'_>,
+    meter: Option<&crate::traffic::Relay<'_>>,
     upload: bool,
     evidence: Option<&ExchangeEvidence>,
     flow: Option<&super::flow::FlowLease>,
@@ -499,10 +499,12 @@ async fn copy_direction(
         if let Some(evidence) = evidence {
             evidence.wrote(upload);
         }
-        if upload {
-            meter.upload(count);
-        } else {
-            meter.download(count);
+        if let Some(meter) = meter {
+            if upload {
+                meter.upload(count);
+            } else {
+                meter.download(count);
+            }
         }
     }
 }
@@ -529,6 +531,7 @@ pub(crate) async fn relay_direct_after_first(
     download: usize,
     flow: Option<&super::flow::FlowLease>,
     scope: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    production: bool,
 ) -> (Result<(), ClientError>, bool, bool) {
     relay_direct_parts(
         tokio::io::split(client),
@@ -538,6 +541,7 @@ pub(crate) async fn relay_direct_after_first(
         flow,
         super::PacketAction::Modify,
         Some(scope),
+        production,
     )
     .await
 }
@@ -559,6 +563,7 @@ async fn relay_direct_inner(
         flow,
         action,
         scope,
+        true,
     )
     .await
 }
@@ -578,11 +583,13 @@ pub(crate) async fn relay_http_direct_guarded(
         flow,
         super::PacketAction::Pass,
         None,
+        true,
     )
     .await
     .0
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_direct_parts(
     (cr, cw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     target: TcpStream,
@@ -591,10 +598,13 @@ async fn relay_direct_parts(
     flow: Option<&super::flow::FlowLease>,
     action: super::PacketAction,
     scope: Option<&(dyn Fn() -> Result<(), ClientError> + Sync)>,
+    production: bool,
 ) -> (Result<(), ClientError>, bool, bool) {
-    let meter = crate::traffic::enter_direct();
-    meter.upload(upload);
-    meter.download(download);
+    let meter = production.then(crate::traffic::enter_direct);
+    if let Some(meter) = &meter {
+        meter.upload(upload);
+        meter.download(download);
+    }
     let activity = crate::relay_liveness::Activity::new();
     let evidence = (upload != 0 && download != 0)
         .then(|| ExchangeEvidence(std::sync::atomic::AtomicU8::new(0)));
@@ -604,7 +614,7 @@ async fn relay_direct_parts(
             cr,
             tw,
             &activity,
-            &meter,
+            meter.as_ref(),
             true,
             evidence.as_ref(),
             flow,
@@ -615,7 +625,7 @@ async fn relay_direct_parts(
             tr,
             cw,
             &activity,
-            &meter,
+            meter.as_ref(),
             false,
             evidence.as_ref(),
             flow,

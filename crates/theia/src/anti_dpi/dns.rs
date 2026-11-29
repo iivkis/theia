@@ -28,6 +28,10 @@ const MAX_ADDRESSES: usize = 64;
 const MAX_TTL: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum DnsError {
     NotConfigured,
     PolicyDenied,
@@ -305,6 +309,11 @@ impl Pins {
     }
     pub(crate) fn current(&self) -> bool {
         Instant::now() < self.expires
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.expires
     }
 }
 

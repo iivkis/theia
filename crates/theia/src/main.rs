@@ -9,10 +9,18 @@ fn main() {
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         if args.first().is_some_and(|arg| arg == "anti-dpi")
-            && args.get(1).is_some_and(|arg| arg == "tun-setup" || arg == "tun-setup-repair" || arg == "tun-setup-open")
+            && args.get(1).is_some_and(|arg| {
+                arg == "tun-setup" || arg == "tun-setup-repair" || arg == "tun-setup-open"
+            })
         {
-            let args = args.into_iter().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
-            let code = args.map_or(10, |args| theia::routing::windows_guard::service::setup::dispatch(&args));
+            let args = args
+                .into_iter()
+                .skip(1)
+                .map(|arg| arg.into_string())
+                .collect::<Result<Vec<_>, _>>();
+            let code = args.map_or(10, |args| {
+                theia::routing::windows_guard::service::setup::dispatch(&args)
+            });
             std::process::exit(code as i32);
         }
     }

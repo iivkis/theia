@@ -1,6 +1,6 @@
 //! Exact-endpoint HTTPS diagnostics. Reuse the production ClientHello
 //! transformer and socket factory, but never publish production evidence.
-use super::{strategy::Strategy, tcp, tls};
+use super::{strategy::Strategy, tcp};
 use crate::{
     net::{
         guarded_io::{revoked, GuardedIo},
@@ -41,11 +41,15 @@ pub(crate) struct Observation {
 
 /// Require complete final HTTP headers, including the empty terminating
 /// line. No redirects, body downloads, cookies or authenticated sessions.
-async fn head_status(input: &mut (impl AsyncRead + Unpin)) -> Result<u16, Failure> {
+pub(crate) async fn head_status(input: &mut (impl AsyncRead + Unpin)) -> Result<u16, Failure> {
     for _ in 0..5 {
         let mut bytes = Vec::new();
         loop {
-            let byte = input.read_u8().await.map_err(|_| Failure::Protocol)?;
+            let byte = input.read_u8().await.map_err(|error| match error.kind() {
+                std::io::ErrorKind::PermissionDenied => Failure::Denied,
+                std::io::ErrorKind::TimedOut => Failure::Timeout,
+                _ => Failure::Protocol,
+            })?;
             if bytes.len() == 8192 {
                 return Err(Failure::Protocol);
             }
@@ -83,7 +87,7 @@ async fn head_status(input: &mut (impl AsyncRead + Unpin)) -> Result<u16, Failur
 }
 
 /// Transport closure/reset during TLS is not itself a certificate rejection.
-fn handshake_failure(error: &std::io::Error) -> Failure {
+pub(crate) fn handshake_failure(error: &std::io::Error) -> Failure {
     use std::io::ErrorKind;
     if error
         .get_ref()
@@ -102,6 +106,49 @@ fn handshake_failure(error: &std::io::Error) -> Failure {
         | ErrorKind::NotConnected => Failure::Network,
         _ => Failure::Tls,
     }
+}
+
+/// Execute the same authenticated application exchange over either an
+/// isolated relay or a captured application stream. The caller owns the
+/// socket, endpoint proof, deadline and diagnostic evidence namespace.
+pub(crate) async fn https_application(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    name: &str,
+    roots: &rustls::RootCertStore,
+    live: &(dyn Fn() -> bool + Sync),
+    verified: &AtomicBool,
+) -> Result<u16, Failure> {
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    let mut config = verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
+    verified_tls::configure_client(&mut config, b"http/1.1");
+    verified_tls::require_full_handshake(&mut config);
+    let server =
+        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server, GuardedIo::new(stream, live))
+        .await
+        .map_err(|error| handshake_failure(&error))?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    if stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .is_some_and(|p| p != b"http/1.1")
+    {
+        return Err(Failure::Tls);
+    }
+    verified.store(true, Ordering::Release);
+    let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.map_err(udp_io)?;
+    let code = head_status(&mut stream).await?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    Ok(code)
 }
 
 /// One independently connected, fully authenticated HTTP HEAD. A requested
@@ -124,11 +171,6 @@ pub(crate) async fn https(
         if !scoped() {
             return Err(Failure::Denied);
         }
-        let mut config =
-            verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
-        verified_tls::configure_client(&mut config, b"http/1.1");
-        let server_name =
-            rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
         let (socket, _admission) = tcp::connect(peer).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 Failure::Denied
@@ -148,34 +190,7 @@ pub(crate) async fn https(
         // Same application TLS configuration and relay shape for Direct and
         // Modify. The latter uses the exact existing production transformer.
         let (local, mut relay) = tokio::io::duplex(64 * 1024);
-        let app = async {
-            let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(server_name, local)
-                .await
-                .map_err(|error| handshake_failure(&error))?;
-            if stream
-                .get_ref()
-                .1
-                .alpn_protocol()
-                .is_some_and(|p| p != b"http/1.1")
-            {
-                return Err(Failure::Tls);
-            }
-            if !scoped() {
-                return Err(Failure::Denied);
-            }
-            verified.store(true, Ordering::Release);
-            let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .map_err(|_| Failure::Network)?;
-            let code = head_status(&mut stream).await?;
-            if !scoped() {
-                return Err(Failure::Denied);
-            }
-            Ok(code)
-        };
+        let app = https_application(local, name, roots, &scoped, &verified);
         let forwarding = async {
             if let Some(strategy) = strategy {
                 let mut first = Vec::new();
@@ -185,9 +200,8 @@ pub(crate) async fn https(
                 {
                     return Err(Failure::Unavailable);
                 }
-                let changed = tls::transform(&first, name, strategy)
-                    .filter(|value| *value != first)
-                    .ok_or(Failure::Unavailable)?;
+                let changed =
+                    super::transform_tcp(&first, name, strategy).ok_or(Failure::Unavailable)?;
                 if !scoped() {
                     return Err(Failure::Denied);
                 }
@@ -237,7 +251,7 @@ pub(crate) struct UdpObservation {
     pub(crate) result: Result<Option<u16>, Failure>,
 }
 
-fn udp_io(error: std::io::Error) -> Failure {
+pub(crate) fn udp_io(error: std::io::Error) -> Failure {
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         Failure::Denied
     } else {
@@ -311,6 +325,124 @@ pub(crate) async fn stun(
     }
 }
 
+/// The application sends a plain credential-free Binding; only the
+/// native egress relay may add a FINGERPRINT. Receipt is checked separately.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) async fn captured_stun_application(
+    socket: &tokio::net::UdpSocket,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(), Failure> {
+    use super::udp::{probe_stun_observed, BindingStrategy};
+    use crate::client::ClientError;
+    let observed = probe_stun_observed(socket, BindingStrategy::Plain, live, |_| {})
+        .await
+        .map_err(|error| match error {
+            ClientError::Open(_) => Failure::Denied,
+            ClientError::Protocol => Failure::Protocol,
+            _ => Failure::Network,
+        })?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    observed.map(|_| ()).ok_or(Failure::Network)
+}
+
+/// Complete the authenticated H3 HEAD on the socket supplied by its caller.
+/// No second socket, redirect, application body or strategy selection.
+async fn h3_head(
+    mut session: crate::quic_core::endpoint::LabSession,
+    name: &str,
+    live: &(dyn Fn() -> bool + Sync),
+    on_verified: impl FnOnce(Option<Duration>) -> Result<(), Failure>,
+) -> Result<Option<u16>, Failure> {
+    use crate::quic_core::{dial, h3_adapter::NativeConnection};
+    dial::confirm(&mut session)
+        .await
+        .map_err(|_| Failure::Tls)?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    on_verified(session.measured_rtt())?;
+    let (transport, _key) = NativeConnection::start(session).map_err(|_| Failure::Tls)?;
+    let _guard = transport.driver_guard();
+    let mut builder = h3::client::builder();
+    builder.max_field_section_size(u64::from(crate::transport_policy::MAX_HEADER_LIST_BYTES));
+    let (mut driver, mut sender) = builder
+        .build::<_, _, bytes::Bytes>(transport)
+        .await
+        .map_err(|_| Failure::Protocol)?;
+    let exchange = async {
+        let request = http::Request::builder()
+            .method(http::Method::HEAD)
+            .uri(format!("https://{name}/"))
+            .body(())
+            .map_err(|_| Failure::Protocol)?;
+        let mut stream = sender
+            .send_request(request)
+            .await
+            .map_err(|_| Failure::Protocol)?;
+        stream.finish().await.map_err(|_| Failure::Protocol)?;
+        for _ in 0..5 {
+            let response = stream
+                .recv_response()
+                .await
+                .map_err(|_| Failure::Protocol)?;
+            let code = response.status().as_u16();
+            if (200..=599).contains(&code) {
+                return Ok(Some(code));
+            }
+            if !(100..200).contains(&code) || code == 101 {
+                return Err(Failure::Protocol);
+            }
+        }
+        Err(Failure::Protocol)
+    };
+    tokio::select! {
+        biased;
+        result = exchange => result,
+        _ = std::future::poll_fn(|cx| driver.poll_close(cx)) => Err(Failure::Protocol),
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn captured_h3_application(
+    socket: tokio::net::UdpSocket,
+    local: SocketAddr,
+    peer: SocketAddr,
+    name: &str,
+    version: crate::quic_core::wire::Version,
+    roots: &rustls::RootCertStore,
+    live: &(dyn Fn() -> bool + Sync),
+    on_verified: impl FnOnce(Option<Duration>) -> Result<(), Failure>,
+) -> Result<Option<u16>, Failure> {
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    let mut config =
+        crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| Failure::Tls)?;
+    verified_tls::configure_client(&mut config, b"h3");
+    verified_tls::require_full_handshake(&mut config);
+    let server =
+        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
+    let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
+        socket,
+        local,
+        peer,
+        Arc::new(config),
+        server,
+        version,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::quic_core::handshake_udp::Error::Scope => Failure::Denied,
+        crate::quic_core::handshake_udp::Error::Timeout => Failure::Timeout,
+        crate::quic_core::handshake_udp::Error::Io(error) => udp_io(error),
+        _ => Failure::Tls,
+    })?;
+    h3_head(session, name, live, on_verified).await
+}
+
 /// Fresh, exact-version H3 over an owned loopback pair and one scoped
 /// remote UDP socket. The same transform is used by the proxy relay.
 /// No original-flight replay, downgrade, tickets, 0-RTT or cache writes.
@@ -325,7 +457,7 @@ pub(crate) async fn quic_https(
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> UdpObservation {
-    use crate::quic_core::{dial, h3_adapter::NativeConnection, handshake_udp};
+    use crate::quic_core::handshake_udp;
     use tokio::net::UdpSocket;
     let received = AtomicBool::new(false);
     let verified = AtomicBool::new(false);
@@ -354,7 +486,7 @@ pub(crate) async fn quic_https(
             verified_tls::require_full_handshake(&mut config);
             let server_name = rustls::pki_types::ServerName::try_from(name.to_owned())
                 .map_err(|_| Failure::Tls)?;
-            let mut session = handshake_udp::connect_diagnostic_socket(
+            let session = handshake_udp::connect_diagnostic_socket(
                 client,
                 relay_address,
                 Arc::new(config),
@@ -368,56 +500,12 @@ pub(crate) async fn quic_https(
                 handshake_udp::Error::Io(error) => udp_io(error),
                 _ => Failure::Tls,
             })?;
-            dial::confirm(&mut session)
-                .await
-                .map_err(|_| Failure::Tls)?;
-            if !scoped() {
-                return Err(Failure::Denied);
-            }
-            verified.store(true, Ordering::Release);
-            // Preserve the native recovery RTT sample; probe elapsed time
-            // also includes the application exchange and is not wire RTT.
-            *rtt.lock().map_err(|_| Failure::Denied)? = session.measured_rtt();
-            let (transport, _key) = NativeConnection::start(session).map_err(|_| Failure::Tls)?;
-            let _guard = transport.driver_guard();
-            let mut builder = h3::client::builder();
-            builder
-                .max_field_section_size(u64::from(crate::transport_policy::MAX_HEADER_LIST_BYTES));
-            let (mut driver, mut sender) = builder
-                .build::<_, _, bytes::Bytes>(transport)
-                .await
-                .map_err(|_| Failure::Protocol)?;
-            let exchange = async {
-                let request = http::Request::builder()
-                    .method(http::Method::HEAD)
-                    .uri(format!("https://{name}/"))
-                    .body(())
-                    .map_err(|_| Failure::Protocol)?;
-                let mut stream = sender
-                    .send_request(request)
-                    .await
-                    .map_err(|_| Failure::Protocol)?;
-                stream.finish().await.map_err(|_| Failure::Protocol)?;
-                for _ in 0..5 {
-                    let response = stream
-                        .recv_response()
-                        .await
-                        .map_err(|_| Failure::Protocol)?;
-                    let code = response.status().as_u16();
-                    if (200..=599).contains(&code) {
-                        return Ok(Some(code));
-                    }
-                    if !(100..200).contains(&code) || code == 101 {
-                        return Err(Failure::Protocol);
-                    }
-                }
-                Err(Failure::Protocol)
-            };
-            tokio::select! {
-                biased;
-                result = exchange => result,
-                _ = std::future::poll_fn(|cx| driver.poll_close(cx)) => Err(Failure::Protocol),
-            }
+            h3_head(session, name, &scoped, |sample| {
+                verified.store(true, Ordering::Release);
+                *rtt.lock().map_err(|_| Failure::Denied)? = sample;
+                Ok(())
+            })
+            .await
         };
         let forward = async {
             let mut first = true;
@@ -435,15 +523,12 @@ pub(crate) async fn quic_https(
                         }
                         if first {
                             first = false;
-                            let header = crate::reality_quic_wire::long(&outgoing[..n])
-                                .ok_or(Failure::Protocol)?;
-                            if header.version != version.wire()
-                                || header.kind != crate::reality_quic_wire::Kind::Initial {
+                            if !super::quic_initial(&outgoing[..n], version) {
                                 return Err(Failure::Protocol);
                             }
                             if modify {
-                                let parts = crate::routing::packet_modify::quic_initial_transform(
-                                    &outgoing[..n], name,
+                                let parts = super::transform_quic_initial(
+                                    &outgoing[..n], name, version,
                                 ).ok_or(Failure::Unavailable)?;
                                 for part in &parts {
                                     if !scoped() {

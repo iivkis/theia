@@ -15,7 +15,7 @@ use std::{
 
 const BUILTIN: &str = include_str!("catalog.tsv");
 const BUILTIN_ENDPOINTS: &str = include_str!("catalog-endpoints.tsv");
-pub const VERSION: &str = "ru-popular-services-2026-v3";
+pub const VERSION: &str = "ru-popular-services-2026-v4";
 pub const MAX_DOMAINS: usize = 256;
 pub const MAX_JOB_DOMAINS: usize = 64;
 pub const MAX_JOB_CELLS: usize = 512;
@@ -185,8 +185,9 @@ impl Catalog {
         let custom = normalized_set(&overlay.custom)?;
         let excluded = normalized_set(&overlay.excluded)?;
         let mut quic_v1 = normalized_set(&overlay.quic_v1)?;
-        let quic_v2 = normalized_set(&overlay.quic_v2)?;
-        let stun = normalized_set(&overlay.stun)?;
+        let mut quic_v2 = normalized_set(&overlay.quic_v2)?;
+        let mut stun = normalized_set(&overlay.stun)?;
+        let mut stun_only = BTreeSet::new();
         let mut entries = BTreeMap::new();
         for line in BUILTIN
             .lines()
@@ -246,15 +247,16 @@ impl Catalog {
                 "combined catalogue exceeds limit",
             ));
         }
-        // Stored third-party observations of h3 on UDP/443, not current
-        // reachability or proof of a QUIC v2 capability. RFC 9369: an
-        // origin advertising h3 should support QUIC v1.
+        // Third-party endpoint candidates are not current reachability or
+        // proof of transformation. H3 support alone is not QUIC v2 evidence.
+        // Each stored UDP capability must explicitly identify its version
+        // or credential-free Binding protocol and have its own provenance.
         for line in BUILTIN_ENDPOINTS
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
         {
             let mut fields = line.split('\t');
-            let (Some(host), Some("quic-v1"), Some(day), Some(source), None) = (
+            let (Some(host), Some(capability), Some(day), Some(source), None) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
@@ -272,7 +274,22 @@ impl Catalog {
                     "invalid embedded endpoint provenance",
                 ));
             }
-            quic_v1.insert(host.to_owned());
+            match capability {
+                "quic-v1" => {
+                    quic_v1.insert(host.to_owned());
+                }
+                "quic-v2" => {
+                    quic_v2.insert(host.to_owned());
+                }
+                "stun-binding" => {
+                    stun.insert(host.to_owned());
+                }
+                "stun-binding-only" => {
+                    stun.insert(host.to_owned());
+                    stun_only.insert(host.to_owned());
+                }
+                _ => return Err(invalid("catalog.endpoint", "unknown embedded capability")),
+            }
         }
         if quic_v1
             .iter()
@@ -290,6 +307,9 @@ impl Catalog {
                 .into_iter()
                 .map(|(hostname, provenance)| {
                     let mut endpoint = EndpointMetadata::default();
+                    if stun_only.contains(&hostname) {
+                        endpoint.tcp_https = EndpointSupport::Unknown;
+                    }
                     if quic_v1.contains(&hostname) {
                         endpoint.quic_v1 = EndpointSupport::QuicH3Candidate;
                     }
@@ -410,8 +430,8 @@ mod tests {
             ..Overlay::default()
         };
         let catalog = Catalog::build(&overlay).unwrap();
-        assert_eq!(catalog.builtin_count(), 60);
-        assert_eq!(catalog.entries().len(), 61);
+        assert_eq!(catalog.builtin_count(), 61);
+        assert_eq!(catalog.entries().len(), 62);
         let entry = catalog
             .entries()
             .iter()
@@ -430,7 +450,7 @@ mod tests {
                 .iter()
                 .filter(|e| e.provenance.is_some())
                 .count(),
-            60
+            61
         );
         assert_eq!(
             catalog
@@ -452,6 +472,20 @@ mod tests {
                 .contains(&e.hostname.as_str())));
         assert!(catalog.select(&["discord.com".into()], 1).is_err());
         assert!(catalog.select(&["custom.example.com".into()], 1).is_ok());
+    }
+
+    #[test]
+    fn embedded_stun_candidate_does_not_imply_quic_or_live_success() {
+        let catalog = Catalog::build(&Overlay::default()).unwrap();
+        let entry = catalog
+            .entries()
+            .iter()
+            .find(|e| e.hostname == "stun.fbsbx.com")
+            .unwrap();
+        assert_eq!(entry.endpoint.stun, EndpointSupport::StunBindingCandidate);
+        assert_eq!(entry.endpoint.tcp_https, EndpointSupport::Unknown);
+        assert_eq!(entry.endpoint.quic_v1, EndpointSupport::Unknown);
+        assert_eq!(entry.endpoint.quic_v2, EndpointSupport::Unknown);
     }
 
     #[test]
@@ -500,7 +534,7 @@ mod tests {
             .iter()
             .map(|e| e.hostname.clone())
             .collect();
-        assert_eq!(catalog.select(&hosts, 8).unwrap().len(), 60);
+        assert_eq!(catalog.select(&hosts, 8).unwrap().len(), 61);
         assert!(catalog.select(&hosts, 9).is_err());
         assert!(Catalog::build(&Overlay {
             custom: (0..256).map(|i| format!("h{i}.example.com")).collect(),

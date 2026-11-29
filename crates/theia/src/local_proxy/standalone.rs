@@ -44,6 +44,9 @@ use tokio::{
 #[path = "standalone/tun_actor.rs"]
 #[allow(dead_code)] // Machine owner supplies the concrete protected OS scope.
 mod tun_actor;
+#[cfg(target_arch = "x86_64")]
+#[path = "standalone/tun_diagnostic.rs"]
+mod tun_diagnostic;
 
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
@@ -154,15 +157,23 @@ impl Runtime {
         &self,
         active: &Arc<Active>,
         name: &str,
+        diagnostic: bool,
     ) -> Result<dns::Pins, dns::DnsError> {
         let live =
             || self.live() && active.live() && active.document().anti_dpi.consent.direct_egress;
         let _permit = tokio::select! {
             biased;
             _ = revoked(&live) => return Err(dns::DnsError::Cancelled),
-            result = timeout(Duration::from_secs(6), self.resolver_slots.production(1)) =>
-                result.map_err(|_| dns::DnsError::Timeout)?
-                    .map_err(|_| dns::DnsError::Limit)?,
+            result = async {
+                if diagnostic {
+                    self.resolver_slots.diagnostic(Instant::now() + Duration::from_secs(6))
+                        .await.ok_or(dns::DnsError::Limit)
+                } else {
+                    timeout(Duration::from_secs(6), self.resolver_slots.production(1))
+                        .await.map_err(|_| dns::DnsError::Timeout)?
+                        .map_err(|_| dns::DnsError::Limit)
+                }
+            } => result?,
         };
         dns::resolve(
             active.document().anti_dpi.resolver.as_ref(),
@@ -183,6 +194,19 @@ impl Runtime {
         allow_modify: bool,
         family_v4: Option<bool>,
     ) -> Result<Target, ClientError> {
+        self.target_for(active, address, port, allow_modify, family_v4, false)
+            .await
+    }
+
+    async fn target_for(
+        &self,
+        active: &Arc<Active>,
+        address: &Address,
+        port: u16,
+        allow_modify: bool,
+        family_v4: Option<bool>,
+        diagnostic: bool,
+    ) -> Result<Target, ClientError> {
         if !self.live()
             || !active.live()
             || !active.document().anti_dpi.consent.direct_egress
@@ -201,16 +225,15 @@ impl Runtime {
                     Decision::Modify if !allow_modify => return Err(denied()),
                     _ => {}
                 }
-                let result =
-                    self.resolve_pins(active, &name)
-                        .await
-                        .map_err(|error| match error {
-                            dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
-                            dns::DnsError::Tls => ClientError::Tls,
-                            dns::DnsError::Timeout => ClientError::Timeout,
-                            dns::DnsError::Limit => ClientError::Open(ErrorCode::ResourceLimit),
-                            _ => ClientError::Open(ErrorCode::DialFailed),
-                        })?;
+                let result = self.resolve_pins(active, &name, diagnostic).await.map_err(
+                    |error| match error {
+                        dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
+                        dns::DnsError::Tls => ClientError::Tls,
+                        dns::DnsError::Timeout => ClientError::Timeout,
+                        dns::DnsError::Limit => ClientError::Open(ErrorCode::ResourceLimit),
+                        _ => ClientError::Open(ErrorCode::DialFailed),
+                    },
+                )?;
                 if !(result.decision() == Decision::Pass
                     || (allow_modify && result.decision() == Decision::Modify))
                     || !result.current()
@@ -244,6 +267,8 @@ impl Runtime {
             pins,
             decision,
             active: active.clone(),
+            #[cfg(target_arch = "x86_64")]
+            diagnostic: None,
         };
         if !target.live(self) {
             return Err(denied());
@@ -258,14 +283,27 @@ struct Target {
     pins: Option<dns::Pins>,
     decision: Decision,
     active: Arc<Active>,
+    #[cfg(target_arch = "x86_64")]
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 
 impl Target {
+    fn diagnostic_live(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.diagnostic.as_ref().is_none_or(|lease| lease.live())
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            true
+        }
+    }
     fn live(&self, runtime: &Runtime) -> bool {
         runtime.live()
             && self.active.live()
             && self.pins.as_ref().is_none_or(dns::Pins::current)
             && network_scope::observe(self.peer) == Some(self.scope)
+            && self.diagnostic_live()
     }
 }
 
@@ -418,6 +456,7 @@ struct NativeTarget {
     key: FlowKey,
     incarnation: u64,
     address: Address,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 #[cfg(target_arch = "x86_64")]
 impl NativeTarget {
@@ -448,6 +487,7 @@ impl NativeTarget {
             key,
             incarnation,
             address,
+            diagnostic: None,
         })
     }
 }
@@ -589,6 +629,22 @@ fn publish_tcp_permit(
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+async fn copy_native_tcp(
+    local: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    origin: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        _ = revoked(live) => Err(denied()),
+        result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(local, origin)) =>
+            result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
+            }),
+    }
+}
+
 // The TUN driver owns the bounded application stream/packet buffers. It
 // supplies the accepted native tuple, not a guessed SNI or a proxy hop.
 // The native owner must supply the actual isolated ring and scoped registrar.
@@ -600,10 +656,14 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: T,
     ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
 ) -> Result<(), ClientError> {
+    if target.diagnostic.is_some() {
+        return tun_diagnostic::relay_tcp(runtime, target, stream, ready).await;
+    }
     let NativeTarget {
         key,
         incarnation,
         address,
+        diagnostic: _,
     } = target;
     if key.transport != Transport::Tcp || !runtime.native_tun || !carrier_socket::active() {
         return Err(denied());
@@ -680,12 +740,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let mut origin = GuardedIo::new(origin, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.uploaded);
-            let result = tokio::select! {
-                biased;
-                _ = revoked(&live) => Err(denied()),
-                result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(&mut local, &mut origin)) =>
-                    result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|_| ClientError::Io),
-            };
+            let result = copy_native_tcp(&mut local, &mut origin, &live).await;
             life.drained = result.is_ok();
             result
         }
@@ -705,6 +760,7 @@ struct PreparedVirtualDns {
     active: Arc<Active>,
     verdict: routing::tun_ledger::dns::Verdict,
     pins: Option<dns::Pins>,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -719,6 +775,7 @@ impl PreparedVirtualDns {
                 .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
             && self.active.document().anti_dpi.consent.direct_egress
             && self.pins.as_ref().is_none_or(dns::Pins::current)
+            && self.diagnostic.as_ref().is_none_or(|lease| lease.live())
     }
 
     #[allow(dead_code)]
@@ -726,7 +783,7 @@ impl PreparedVirtualDns {
         use routing::tun_ledger::dns::{self as wire, Verdict};
         let reply = carrier_socket::with_captured_registrar(&self.registrar, || {
             let verify = |_: &str, _: routing::tun_ledger::Family| {
-                if self.verdict == Verdict::Verified
+                if matches!(self.verdict, Verdict::Verified | Verdict::NoAddress)
                     && !self.pins.as_ref().is_some_and(dns::Pins::current)
                 {
                     Verdict::Unavailable
@@ -827,6 +884,7 @@ async fn prepare_virtual_dns(
     incarnation: u64,
     resolver: IpAddr,
     bytes: Vec<u8>,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 ) -> Result<PreparedVirtualDns, ClientError> {
     use routing::tun_ledger::{
         dns::{self as wire, Verdict},
@@ -862,6 +920,7 @@ async fn prepare_virtual_dns(
         active,
         verdict: Verdict::Unavailable,
         pins: None,
+        diagnostic,
     };
     let query = if tcp {
         let Some(length) = result.bytes.get(..2) else {
@@ -878,24 +937,47 @@ async fn prepare_virtual_dns(
     let Some((name, family)) = wire::resolution_question(query) else {
         return Ok(result); // FORMERR/NOTIMP produced without any network operation.
     };
+    if result
+        .diagnostic
+        .as_ref()
+        .is_some_and(|lease| !lease.dns_name(&name))
+    {
+        return Err(denied());
+    }
     if result.active.policy().classify_domain(&name) == Decision::Drop {
         result.verdict = Verdict::Refused;
         return Ok(result);
     }
-    if let Ok(pins) = runtime.resolve_pins(&result.active, &name).await {
-        let consent = &result.active.document().anti_dpi.consent;
-        let permitted = pins.decision() == Decision::Pass
-            || (pins.decision() == Decision::Modify && consent.direct_dpi);
-        if permitted
-            && pins.current()
-            && pins
-                .addresses()
-                .iter()
-                .any(|ip| ip.is_ipv4() == (family == Family::V4))
-        {
-            result.verdict = Verdict::Verified;
-            result.pins = Some(pins);
+    let pins = {
+        let live = || result.live();
+        tokio::select! {
+            biased;
+            _ = revoked(&live) => return Err(denied()),
+            pins = runtime.resolve_pins(&result.active, &name, result.diagnostic.is_some()) => pins,
         }
+    };
+    match pins {
+        Ok(pins) => {
+            let consent = &result.active.document().anti_dpi.consent;
+            let permitted = pins.decision() == Decision::Pass
+                || (pins.decision() == Decision::Modify && consent.direct_dpi);
+            if !permitted {
+                result.verdict = Verdict::Refused;
+            } else if pins.current() {
+                result.verdict = if pins
+                    .addresses()
+                    .iter()
+                    .any(|ip| ip.is_ipv4() == (family == Family::V4))
+                {
+                    Verdict::Verified
+                } else {
+                    Verdict::NoAddress
+                };
+                result.pins = Some(pins);
+            }
+        }
+        Err(dns::DnsError::PolicyDenied) => result.verdict = Verdict::Refused,
+        Err(_) => {}
     }
     Ok(result)
 }
@@ -1017,6 +1099,32 @@ async fn handle(
 /// Recheck after readiness and immediately before each actual datagram
 /// syscall. WouldBlock is not a successful send and never queues a retry
 /// after a datagram has been emitted.
+/// Common physical UDP admission for ordinary and diagnostic flows.
+/// The caller retains the lease and its independent policy/live checks.
+async fn udp_origin(
+    target: &Target,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(UdpSocket, carrier_socket::Lease), ClientError> {
+    let (origin, admission) = tokio::select! {
+        biased;
+        _ = revoked(live) => return Err(denied()),
+        result = timeout(Duration::from_secs(6),
+            carrier_socket::dial_udp(target.scope.bind_address(), target.peer, true, |local| target.scope.matches_local(local))) =>
+            result.map_err(|_| ClientError::Timeout)?.map_err(|error| {
+                let error = error.into_io();
+                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
+            })?,
+    };
+    if !live()
+        || !origin
+            .local_addr()
+            .is_ok_and(|a| target.scope.matches_local(a))
+    {
+        return Err(denied());
+    }
+    Ok((origin, admission))
+}
+
 async fn send_udp(
     socket: &UdpSocket,
     bytes: &[u8],
@@ -1224,10 +1332,14 @@ async fn relay_tun_udp(
     queued: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<NativeDatagram>,
 ) -> Result<(), ClientError> {
+    if target.diagnostic.is_some() {
+        return tun_diagnostic::relay_udp(runtime, target, queued, output).await;
+    }
     let NativeTarget {
         key,
         incarnation,
         address,
+        diagnostic: _,
     } = target;
     if key.transport != Transport::Udp
         || !runtime.native_tun
@@ -1341,52 +1453,113 @@ async fn relay_udp(
         native,
     )?);
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
-    let (origin, _admission) = tokio::select! {
-        biased;
-        _ = revoked(&live) => return Err(denied()),
-        result = timeout(Duration::from_secs(6),
-            carrier_socket::dial_udp(target.scope.bind_address(), target.peer, true, |local| target.scope.matches_local(local))) =>
-            result.map_err(|_| ClientError::Timeout)?.map_err(|error| {
-                let error = error.into_io();
-                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
-            })?,
-    };
-    if !live()
-        || !origin
-            .local_addr()
-            .is_ok_and(|a| target.scope.matches_local(a))
-    {
-        return Err(denied());
-    }
-    let activity = udp_relay::Activity::new();
-    let mut buffer = vec![0; 65536];
+    let (origin, _admission) = udp_origin(&target, &live).await?;
     send_udp(&origin, &first, None, &live, Some(&flow)).await?;
     runtime
         .control
         .uploaded
         .fetch_add(first.len() as u64, Ordering::Relaxed);
+    connected_udp_loop(
+        &runtime,
+        &target,
+        &flow,
+        &origin,
+        &address,
+        port,
+        &mut down,
+        &mut queued,
+        PacketAction::Pass,
+        ConnectedUdp::ProductionPass,
+    )
+    .await
+}
+
+enum ConnectedUdp {
+    ProductionPass,
+    #[cfg(target_arch = "x86_64")]
+    Diagnostic(Option<(dpi::udp::BindingTransactions, dpi::udp::BindingStrategy)>),
+}
+
+/// Common bounded connected-datagram pump. Diagnostic transactions and
+/// production statistics remain separate; the caller owns first-flight
+/// validation, actual emission proof, socket admission and flow commitment.
+#[allow(clippy::too_many_arguments)]
+async fn connected_udp_loop(
+    runtime: &Arc<Runtime>,
+    target: &Arc<Target>,
+    flow: &Arc<FlowLease>,
+    origin: &UdpSocket,
+    address: &Address,
+    port: u16,
+    down: &mut UdpDown,
+    queued: &mut mpsc::Receiver<Vec<u8>>,
+    action: PacketAction,
+    mut mode: ConnectedUdp,
+) -> Result<(), ClientError> {
+    let live = || target.live(runtime) && flow.check_live(action).is_ok();
+    let production = matches!(mode, ConnectedUdp::ProductionPass);
+    let activity = udp_relay::Activity::new();
+    let mut buffer = vec![0; 65536];
     activity.touch();
     loop {
         tokio::select! {
             biased;
             _ = revoked(&live) => return Err(denied()),
-            _ = activity.expire() => return Ok(()),
+            _ = activity.expire(), if production => return Ok(()),
             outgoing = queued.recv() => {
                 let Some(data) = outgoing else { return Ok(()) };
                 if !live() { return Err(denied()); }
-                send_udp(&origin, &data, None, &live, Some(&flow)).await?;
-                runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
-                activity.touch();
+                let wire = match &mut mode {
+                    #[cfg(target_arch = "x86_64")]
+                    ConnectedUdp::Diagnostic(Some((transactions, strategy))) => {
+                        if !transactions.admit(&data) { return Err(denied()); }
+                        dpi::udp::prepare_binding(&data, *strategy).ok_or_else(denied)?
+                    }
+                    _ => std::borrow::Cow::Borrowed(data.as_slice()),
+                };
+                send_udp(origin, &wire, None, &live, production.then_some(flow.as_ref())).await?;
+                if production {
+                    runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    activity.touch();
+                }
             }
             received = origin.recv(&mut buffer) => {
                 let count = received.map_err(|_| ClientError::Io)?;
                 if !live() { return Err(denied()); }
-                down.send(&runtime, &target, &flow, None, &address, port, &buffer[..count]).await?;
-                runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
-                activity.touch();
+                if !production && count > crate::protocol::MAX_DATAGRAM { continue; }
+                #[cfg(target_arch = "x86_64")]
+                if let ConnectedUdp::Diagnostic(Some((transactions, _))) = &mut mode {
+                    if !transactions.accept(&buffer[..count]) { continue; }
+                }
+                down.send(runtime, target, flow, None, address, port, &buffer[..count]).await?;
+                if production {
+                    runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
+                    activity.touch();
+                }
             }
         }
     }
+}
+
+/// The same bounded reverse-delivery adapter for both selected Modify
+/// paths. Production carries its additional evidence-backed delivery pin;
+/// diagnostic flow liveness already includes its one-shot reservation.
+#[allow(clippy::too_many_arguments)]
+async fn forward_modified_udp(
+    runtime: &Arc<Runtime>,
+    target: &Arc<Target>,
+    flow: &Arc<FlowLease>,
+    delivery: Option<&Arc<dpi::FallbackPolicy>>,
+    address: &Address,
+    port: u16,
+    sink: &mut UdpDown,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), ClientError> {
+    while let Some(data) = rx.recv().await {
+        sink.send(runtime, target, flow, delivery, address, port, &data)
+            .await?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1424,22 +1597,17 @@ async fn modify_udp(
         } => result?.ok_or_else(denied)?,
     };
     let delivery = Arc::new(verified.fallback_policy());
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
-    let down = async {
-        while let Some(data) = rx.recv().await {
-            sink.send(
-                &runtime,
-                &target,
-                &flow,
-                Some(&delivery),
-                &address,
-                port,
-                &data,
-            )
-            .await?;
-        }
-        Ok(())
-    };
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
+    let down = forward_modified_udp(
+        &runtime,
+        &target,
+        &flow,
+        Some(&delivery),
+        &address,
+        port,
+        &mut sink,
+        rx,
+    );
     tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),
@@ -1613,7 +1781,7 @@ async fn diagnostic(runtime: Arc<Runtime>, job: Job) {
             return;
         }
     };
-    let ready = || runtime.live() && active.live();
+    let ready = || runtime.live() && active.live() && runtime.control.matches(job.binding);
     let result = job
         .plan
         .run_owned(
@@ -1804,6 +1972,7 @@ pub(crate) async fn run_owned_tun(
         let monitor = registrar.clone();
         let guard: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || monitor.verify_live().is_ok());
+        let (diagnostics, diagnostic_rx) = mpsc::channel(1);
         let serving = tun_actor::serve_wintun(
             active,
             expected,
@@ -1813,6 +1982,7 @@ pub(crate) async fn run_owned_tun(
             &mut store,
             registrar,
             guard,
+            diagnostic_rx,
         );
         tokio::pin!(serving);
         let mut explicit_release = false;
@@ -1838,7 +2008,12 @@ pub(crate) async fn run_owned_tun(
                             let _ = reply.send(Err("Disconnect and review the new TUN policy before Apply".into()));
                         }
                         Some(Command::Diagnose(job)) => {
-                            let _ = job.updates.send(DiagnosticUpdate::Done(Err("Owned diagnostics are unavailable during TUN capture".into())));
+                            if !control.matches(job.binding) || !control.ready() {
+                                let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN owner changed".into())));
+                            } else if let Err(error) = diagnostics.try_send(job) {
+                                let job = error.into_inner();
+                                let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN diagnostic queue busy or closed".into())));
+                            }
                         }
                         None => {
                             control.disconnect();

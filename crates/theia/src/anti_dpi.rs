@@ -284,6 +284,10 @@ pub enum SaveError {
 /// Classification alone does not grant dial/send permissions. The runtime
 /// must check consent, live generation, DNS pins and accepted strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(windows, target_arch = "x86_64"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Decision {
     Pass,
     Modify,

@@ -55,6 +55,7 @@ pub(crate) enum DiagnosticUpdate {
 pub(crate) struct Job {
     pub plan: Plan,
     pub confirmation: [u8; 32],
+    pub binding: Binding,
     pub cancel: Arc<AtomicBool>,
     pub updates: mpsc::Sender<DiagnosticUpdate>,
 }
@@ -186,10 +187,20 @@ impl Control {
         cancel: Arc<AtomicBool>,
         updates: mpsc::Sender<DiagnosticUpdate>,
     ) -> Result<(), ConfigError> {
-        if !self.ready() {
+        self.diagnose_bound(self.status().binding, plan, cancel, updates)
+    }
+
+    pub(crate) fn diagnose_bound(
+        &self,
+        binding: Binding,
+        plan: Plan,
+        cancel: Arc<AtomicBool>,
+        updates: mpsc::Sender<DiagnosticUpdate>,
+    ) -> Result<(), ConfigError> {
+        if !self.matches(binding) {
             return Err(super::invalid(
                 "diagnostic.owner",
-                "owned proxy is not connected",
+                "owner is not connected or changed",
             ));
         }
         let confirmation = plan.digest();
@@ -197,6 +208,7 @@ impl Control {
             .try_send(Command::Diagnose(Job {
                 plan,
                 confirmation,
+                binding,
                 cancel,
                 updates,
             }))
