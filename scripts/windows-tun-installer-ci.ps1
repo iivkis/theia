@@ -75,11 +75,6 @@ try {
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
 
-    Write-Host 'Native installer E2E: completed installation cannot be repaired'
-    $code = Invoke-Helper $Image 'tun-setup-repair'
-    if ($code -eq 0) { throw 'Completed installation was silently replaced.' }
-    Assert-Complete $old
-
     # Simulate the precise persisted state of an interrupted pre-activation
     # install: all objects owned, stopped SCM, empty ledger, pending marker.
     Write-PendingMarker
@@ -102,14 +97,22 @@ try {
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Repair mutated original policy, lineage or driver.'
     }
+    # This check runs last because the helper opens a protected installed
+    # logs directory for a completed installation, unlike a pending setup.
+    Write-Host 'Native installer E2E: completed installation cannot be repaired'
+    $code = Invoke-Helper $old 'tun-setup-repair'
+    if ($code -eq 0) { throw 'Completed installation was silently replaced.' }
+    Assert-Complete $Image
     Write-Host 'Native installer E2E passed.'
 } finally {
     # Protected logs contain only structured diagnostics. Copy on all outcomes
     # into the existing failure-artifact directory; no raw SCM or policy data.
-    if ((Test-Path -LiteralPath $bootstrap) -and $env:THEIA_TRACE_DIR) {
-        [void][IO.Directory]::CreateDirectory($env:THEIA_TRACE_DIR)
-        Get-ChildItem -LiteralPath $bootstrap -Filter 'theia-*.trace.log*' -File |
-            Copy-Item -Destination $env:THEIA_TRACE_DIR -Force
+    foreach ($directory in @($bootstrap, (Join-Path $root 'logs'))) {
+        if ((Test-Path -LiteralPath $directory) -and $env:THEIA_TRACE_DIR) {
+            [void][IO.Directory]::CreateDirectory($env:THEIA_TRACE_DIR)
+            Get-ChildItem -LiteralPath $directory -Filter 'theia-*.trace.log*' -File |
+                Copy-Item -Destination $env:THEIA_TRACE_DIR -Force
+        }
     }
     # Preflight excluded foreign state; never start the service or remove the
     # machine recovery journal. Runner disposal handles unexpected leftovers.
@@ -132,6 +135,15 @@ try {
         }
         $ledger = Join-Path $root 'ledger'
         if (Test-Path -LiteralPath $ledger -PathType Container) { [IO.Directory]::Delete($ledger,$false) }
+        $logs = Join-Path $root 'logs'
+        if (Test-Path -LiteralPath $logs -PathType Container) {
+            # No recursive deletion, only files created by the trace writer.
+            $item = Get-Item -LiteralPath $logs -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected logs reparse point.' }
+            Get-ChildItem -LiteralPath $logs -File -Filter 'theia-*.trace.log*' |
+                ForEach-Object { [IO.File]::Delete($_.FullName) }
+            [IO.Directory]::Delete($logs,$false)
+        }
         [IO.Directory]::Delete($root,$false)
     }
     Remove-Item -LiteralPath $work -Recurse -Force
