@@ -220,16 +220,19 @@ fn install_status(code: u32) -> Option<(u32, Option<u32>)> {
     }
     let phase = (code >> 16) & 0xff;
     let os = code & 0xffff;
-    (code >> 24 == 0x54 && (20..=37).contains(&phase) && os != 0)
-        .then_some((phase, Some(os)))
+    (code >> 24 == 0x54 && (20..=37).contains(&phase) && os != 0).then_some((phase, Some(os)))
 }
 
 fn install_status_message(code: u32) -> Option<String> {
     let (phase, os) = install_status(code)?;
     if let Some(os) = os {
-        crate::diag!(Error, "tun_setup", "helper_native_failure",
+        crate::diag!(
+            Error,
+            "tun_setup",
+            "helper_native_failure",
             "phase" = Value::Count(u64::from(phase)),
-            "os_code" = Value::Count(u64::from(os)));
+            "os_code" = Value::Count(u64::from(os))
+        );
     }
     let detail = match (phase, os) {
         (37, Some(32 | 33)) => "EXE занят другим процессом. Закройте другие экземпляры Theia и повторите восстановление.",
@@ -270,7 +273,9 @@ fn install_failure_text(code: u32) -> &'static str {
 struct InstallFailure(u32);
 impl std::fmt::Display for InstallFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(install_failure_text(install_status(self.0).map_or(self.0, |(phase, _)| phase)))
+        out.write_str(install_failure_text(
+            install_status(self.0).map_or(self.0, |(phase, _)| phase),
+        ))
     }
 }
 impl std::error::Error for InstallFailure {}
@@ -1041,7 +1046,9 @@ mod tests {
         assert_eq!(install_status(37), Some((37, None)));
         assert_eq!(install_status(0x54000000 | (38 << 16) | 32), None);
         assert_eq!(install_status(0x54000000 | (37 << 16)), None);
-        assert!(install_status_message(code).unwrap().contains("Windows: 32"));
+        assert!(install_status_message(code)
+            .unwrap()
+            .contains("Windows: 32"));
     }
 
     #[test]
@@ -1170,43 +1177,50 @@ if ($env:THEIA_TEST_NATIVE -eq '1') { $e.Data['TheiaSetupHResult'] = [int]-21470
 throw $e
 "#;
         for native in [false, true] {
-        let mut child = Command::new(&powershell)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &encoded_script(),
-            ])
-            .env("THEIA_SETUP_EXE", "literal test value")
-            .env("THEIA_TEST_NATIVE", if native { "1" } else { "0" })
-            .env("THEIA_SETUP_REPAIR", "1")
-            .env_remove("THEIA_SETUP_SITE_SHA")
-            .env_remove("THEIA_SETUP_IP_SHA")
-            .current_dir(&system)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        {
-            let mut input = child.stdin.take().unwrap();
-            writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
-            writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
-        }
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(if native { 0x54000000 | (27 << 16) | 5 } else { 27 }));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
-        assert_eq!(
-            events,
-            vec![
-                SetupTrace::Phase(27),
-                SetupTrace::Native(27, 5),
-                SetupTrace::Failure(27, 7, -2147024891, 42),
-            ]
-        );
+            let mut child = Command::new(&powershell)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &encoded_script(),
+                ])
+                .env("THEIA_SETUP_EXE", "literal test value")
+                .env("THEIA_TEST_NATIVE", if native { "1" } else { "0" })
+                .env("THEIA_SETUP_REPAIR", "1")
+                .env_remove("THEIA_SETUP_SITE_SHA")
+                .env_remove("THEIA_SETUP_IP_SHA")
+                .current_dir(&system)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            {
+                let mut input = child.stdin.take().unwrap();
+                writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
+                writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if native {
+                    0x54000000 | (27 << 16) | 5
+                } else {
+                    27
+                })
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
+            assert_eq!(
+                events,
+                vec![
+                    SetupTrace::Phase(27),
+                    SetupTrace::Native(27, 5),
+                    SetupTrace::Failure(27, 7, -2147024891, 42),
+                ]
+            );
         }
     }
 
