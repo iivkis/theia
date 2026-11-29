@@ -166,15 +166,26 @@ fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     assert_ne!(pin(&proxy), pin(&tun));
     assert!(tun.contains("machine-wide IPv4/IPv6 TCP/UDP capture"));
     assert!(tun.contains("interrupted service retains Guard"));
-    // A foreign configuration path and zero confirmation must never
-    // initiate SCM/Guard, even on a Windows machine with an installed owner.
-    let bad = Command::new(env!("CARGO_BIN_EXE_theia"))
-        .args(["anti-dpi", "connect", "--config"])
-        .arg(&path)
-        .args(["--confirm", &"00".repeat(32)])
-        .output()
-        .unwrap();
-    assert!(!bad.status.success());
+    // Neither a fabricated confirmation nor one from a different ingress
+    // can start the native owner or apply OS settings. Exercise both
+    // directions using the actual digests returned by the compiled CLI.
+    let confirm = |digest: &str| {
+        Command::new(env!("CARGO_BIN_EXE_theia"))
+            .args(["anti-dpi", "connect", "--config"])
+            .arg(&path)
+            .args(["--confirm", digest])
+            .output()
+            .unwrap()
+    };
+    let tun_policy = std::fs::read(&path).unwrap();
+    for digest in ["00".repeat(32), pin(&proxy)] {
+        assert!(!confirm(&digest).status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), tun_policy);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    std::fs::write(&path, source).unwrap();
+    assert!(!confirm(&pin(&tun)).status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
