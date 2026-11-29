@@ -21,6 +21,53 @@ struct Receipt {
     modified: bool,
 }
 
+/// A comparison never changes physical endpoint, source, network generation
+/// or the original DNS lease. A fresh per-flow DNS resolution must agree
+/// with the group's original pin; it cannot silently replace it.
+#[derive(Clone, Copy)]
+struct ComparisonPin {
+    peer: SocketAddr,
+    scope: network_scope::Scope,
+    expires: Instant,
+    single_use: bool,
+}
+
+#[derive(Default)]
+struct ComparisonGroup {
+    pin: Mutex<Option<ComparisonPin>>,
+    stale: AtomicBool,
+}
+
+impl ComparisonGroup {
+    fn current(&self) -> bool {
+        !self.stale.load(Ordering::Acquire)
+            && self.pin.lock().is_ok_and(|pin| {
+                pin.as_ref().is_none_or(|pin| Instant::now() < pin.expires)
+            })
+    }
+
+    fn observe(&self, candidate: ComparisonPin) -> Result<(), ClientError> {
+        if self.stale.load(Ordering::Acquire) {
+            return Err(denied());
+        }
+        let mut slot = self.pin.lock().map_err(|_| denied())?;
+        let now = Instant::now();
+        if now >= candidate.expires
+            || slot.as_ref().is_some_and(|pin| {
+                pin.single_use || now >= pin.expires
+                    || pin.peer != candidate.peer || pin.scope != candidate.scope
+            })
+        {
+            self.stale.store(true, Ordering::Release);
+            return Err(denied());
+        }
+        if slot.is_none() {
+            *slot = Some(candidate);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Evidence {
     incarnation: Option<u64>,
@@ -33,6 +80,7 @@ pub(super) struct Reservation {
     key: FlowKey,
     name: String,
     column: Option<Column>,
+    group: Option<Arc<ComparisonGroup>>,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     retired: AtomicBool,
@@ -43,6 +91,7 @@ impl Reservation {
         !self.cancel.load(Ordering::Acquire)
             && !self.retired.load(Ordering::Acquire)
             && Instant::now() < self.deadline
+            && self.group.as_ref().is_none_or(|group| group.current())
     }
     fn claim(&self, incarnation: u64, name: Option<&str>) -> Result<(), ClientError> {
         if !self.live()
@@ -149,6 +198,7 @@ impl Registry {
         key: FlowKey,
         name: &str,
         column: Option<Column>,
+        group: Option<Arc<ComparisonGroup>>,
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Registration, ClientError> {
@@ -167,6 +217,8 @@ impl Registry {
             }
         };
         if !valid_kind
+            || column.is_some() != group.is_some()
+            || group.as_ref().is_some_and(|group| !group.current())
             || key.interface != self.capture.interface
             || key.source.ip() != self.capture.source4
             || key.source.port() == 0
@@ -185,6 +237,7 @@ impl Registry {
             key,
             name: name.to_owned(),
             column,
+            group,
             cancel,
             deadline,
             retired: AtomicBool::new(false),
@@ -261,6 +314,13 @@ async fn exact_target(
         reservation.mismatch();
         return Err(denied());
     }
+    let pins = target.pins.as_ref().ok_or_else(denied)?;
+    reservation.group.as_ref().ok_or_else(denied)?.observe(ComparisonPin {
+        peer: target.peer,
+        scope: target.scope,
+        expires: pins.expires_at(),
+        single_use: pins.single_use(),
+    })?;
     target.diagnostic = Some(reservation.clone());
     if !target.live(runtime) {
         return Err(denied());
@@ -534,12 +594,52 @@ fn key(
         interface: registry.capture.interface,
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum AliasFailure {
+    Dns(dns::DnsError),
+    CaptureUnconfirmed,
+}
+
+impl From<Failure> for AliasFailure {
+    fn from(error: Failure) -> Self {
+        Self::Dns(match error {
+            Failure::Denied => dns::DnsError::PolicyDenied,
+            Failure::Timeout => dns::DnsError::Timeout,
+            Failure::Network => dns::DnsError::Transport,
+            Failure::Tls => dns::DnsError::Tls,
+            Failure::Protocol => dns::DnsError::Malformed,
+            Failure::Unavailable => dns::DnsError::ResolverFailure,
+        })
+    }
+}
+
+fn virtual_dns_result(query: &[u8], reply: &[u8]) -> Result<IpAddr, AliasFailure> {
+    if let Some(ip) = dns_alias(query, reply) {
+        return Ok(ip);
+    }
+    // A real virtual resolver can refuse an allowed query without an answer.
+    // Accept only an exact transaction/question and the defined wire shape.
+    if reply.len() == query.len()
+        && reply.get(..2) == query.get(..2)
+        && reply.get(4..12).is_some_and(|bytes| bytes == [0, 1, 0, 0, 0, 0, 0, 0])
+        && reply.get(12..) == query.get(12..)
+        && reply.get(2) == Some(&0x81)
+    {
+        match reply.get(3) {
+            Some(0x85) => return Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
+            Some(0x82) => return Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)),
+            _ => {}
+        }
+    }
+    Err(AliasFailure::Dns(dns::DnsError::Malformed))
+}
+
 async fn resolve_alias(
     registry: &Registry,
     name: &str,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
-) -> Result<IpAddr, Failure> {
+) -> Result<IpAddr, AliasFailure> {
     let socket = exclusive_udp(registry.capture.source4)?;
     let local = socket.local_addr().map_err(probe::udp_io)?;
     let peer = SocketAddr::new(registry.capture.dns4, 53);
@@ -548,6 +648,7 @@ async fn resolve_alias(
             key(registry, local, peer, Transport::Udp),
             name,
             None,
+            None,
             cancel,
             deadline,
         )
@@ -555,29 +656,14 @@ async fn resolve_alias(
     socket.connect(peer).await.map_err(probe::udp_io)?;
     let query = dns_query(name)?;
     if socket.send(&query).await.map_err(probe::udp_io)? != query.len() {
-        return Err(Failure::Network);
+        return Err(Failure::Network.into());
     }
     let mut response = [0; 512];
     let n = socket.recv(&mut response).await.map_err(probe::udp_io)?;
     if !registration.0.dns_delivered() {
-        return Err(Failure::Denied);
+        return Err(AliasFailure::CaptureUnconfirmed);
     }
-    let reply = &response[..n];
-    // Distinguish exact virtual resolver refusal/failure from malformed
-    // or foreign datagrams. The resolver deliberately hides upstream details.
-    if reply.len() == query.len()
-        && reply.get(..2) == query.get(..2)
-        && reply.get(4..12) == Some(&[0, 1, 0, 0, 0, 0, 0, 0])
-        && reply.get(12..) == query.get(12..)
-        && reply.get(2) == Some(&0x81)
-    {
-        match reply.get(3) {
-            Some(0x85) => return Err(Failure::Denied),
-            Some(0x82) => return Err(Failure::Unavailable),
-            _ => {}
-        }
-    }
-    dns_alias(&query, reply).ok_or(Failure::Protocol)
+    virtual_dns_result(&query, &response[..n])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,28 +704,26 @@ fn apply_receipt(cell: &mut CellResult, receipt: Receipt) {
     cell.policy_action = Some(receipt.decision);
     cell.actual_modification = Some(receipt.modified);
 }
+#[allow(clippy::too_many_arguments)]
 async fn execute_cell(
     runtime: &Arc<Runtime>,
     registry: &Registry,
     column: Column,
     cell: &mut CellResult,
     cancel: Arc<AtomicBool>,
+    group: &Arc<ComparisonGroup>,
     deadline: Instant,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Failure> {
     let name = cell.domain.clone();
     let alias = match resolve_alias(registry, &name, cancel.clone(), deadline).await {
         Ok(alias) => alias,
-        Err(error) => {
-            let error = match error {
-                Failure::Denied => dns::DnsError::PolicyDenied,
-                Failure::Timeout => dns::DnsError::Timeout,
-                Failure::Network => dns::DnsError::Transport,
-                Failure::Tls => dns::DnsError::Tls,
-                Failure::Protocol => dns::DnsError::Malformed,
-                Failure::Unavailable => dns::DnsError::ResolverFailure,
-            };
+        Err(AliasFailure::Dns(error)) => {
             diagnostic::dns_failed(cell, error);
+            return Ok(());
+        }
+        Err(AliasFailure::CaptureUnconfirmed) => {
+            diagnostic::stopped(cell, Reason::TunCaptureUnconfirmed);
             return Ok(());
         }
     };
@@ -661,6 +745,7 @@ async fn execute_cell(
                     key(registry, local, peer, Transport::Tcp),
                     &name,
                     Some(column),
+                    Some(group.clone()),
                     cancel,
                     deadline,
                 )
@@ -702,6 +787,7 @@ async fn execute_cell(
                     key(registry, local, peer, Transport::Udp),
                     &name,
                     Some(column),
+                    Some(group.clone()),
                     cancel,
                     deadline,
                 )
@@ -775,9 +861,23 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
         return;
     }
     let job_deadline = Instant::now() + JOB;
-    let mut cells = Vec::new();
+    let mut cells: Vec<CellResult> = Vec::new();
+    let mut group = Arc::new(ComparisonGroup::default());
+    let mut group_key = None;
+    let mut group_start = 0;
     for (column, mut cell) in job.plan.tun_cells() {
-        if !context() {
+        let key = (cell.domain.clone(), column.protocol());
+        if group_key.as_ref() != Some(&key) {
+            if !group.current() {
+                for cell in &mut cells[group_start..] {
+                    cell.stale = true;
+                }
+            }
+            group = Arc::new(ComparisonGroup::default());
+            group_key = Some(key);
+            group_start = cells.len();
+        }
+        if !context() || !group.current() {
             diagnostic::stopped(&mut cell, Reason::ContextChanged);
         } else if job.cancel.load(Ordering::Acquire) {
             diagnostic::stopped(&mut cell, Reason::Cancelled);
@@ -805,11 +905,11 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
                 biased;
                 _ = revoked(&context_live) => Err(Failure::Denied),
                 _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout),
-                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),deadline,&live) => result,
+                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),&group,deadline,&live) => result,
             };
             let mismatch = registry.policy_mismatch();
             registry.retire();
-            if !context() {
+            if !context() || !group.current() {
                 diagnostic::stopped(&mut cell, Reason::ContextChanged);
             } else if job.cancel.load(Ordering::Acquire) {
                 diagnostic::stopped(&mut cell, Reason::Cancelled);
@@ -836,6 +936,11 @@ pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job:
         }
         cells.push(cell);
     }
+    if !group.current() {
+        for cell in &mut cells[group_start..] {
+            cell.stale = true;
+        }
+    }
     if !context() {
         for cell in &mut cells {
             cell.stale = true;
@@ -859,6 +964,50 @@ mod tests {
         })
     }
     #[test]
+    fn comparison_never_switches_peer_scope_or_expired_pin() {
+        let pin = ComparisonPin {
+            peer: "1.1.1.1:443".parse().unwrap(),
+            scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 1),
+            expires: Instant::now() + CELL,
+            single_use: false,
+        };
+        let group = ComparisonGroup::default();
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(ComparisonPin {
+            peer: "8.8.8.8:443".parse().unwrap(), ..pin
+        }).is_err());
+        assert!(!group.current());
+        assert!(group.observe(pin).is_err());
+
+        let group = ComparisonGroup::default();
+        assert!(group.observe(pin).is_ok());
+        assert!(group.observe(ComparisonPin {
+            scope: network_scope::Scope::fixture("192.0.2.1:0".parse().unwrap(), 2), ..pin
+        }).is_err());
+        assert!(!group.current());
+
+        let group = ComparisonGroup::default();
+        assert!(group.observe(ComparisonPin { expires: Instant::now(), ..pin }).is_err());
+        assert!(!group.current());
+        let group = ComparisonGroup::default();
+        assert!(group.observe(ComparisonPin { single_use: true, ..pin }).is_ok());
+        assert!(group.observe(pin).is_err());
+    }
+
+    #[test]
+    fn virtual_dns_failures_require_exact_question_and_transaction() {
+        let query = dns_query("www.youtube.com").unwrap();
+        let mut reply = query.clone();
+        reply[2..12].copy_from_slice(&[0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)));
+        reply[3] = 0x82;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)));
+        reply[0] ^= 1;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::Malformed)));
+    }
+
+    #[test]
     fn exact_tuple_claim_is_one_shot_and_dns_requires_actual_ring_delivery() {
         let registry = registry();
         let tuple = key(
@@ -872,6 +1021,7 @@ mod tests {
             .reserve(
                 tuple,
                 "www.youtube.com",
+                None,
                 None,
                 cancel.clone(),
                 Instant::now() + CELL,
@@ -1020,6 +1170,7 @@ mod tests {
                     tuple,
                     "www.youtube.com",
                     Some(column),
+                    Some(Arc::new(ComparisonGroup::default())),
                     Arc::new(AtomicBool::new(false)),
                     Instant::now() + CELL,
                 )
