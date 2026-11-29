@@ -65,6 +65,9 @@ impl TcpFramer {
 pub enum Verdict {
     // All real answers checked by the current policy, including requested family.
     Verified,
+    // Protected resolution succeeded and policy allowed every real answer,
+    // but no answer exists in the requested address family.
+    NoAddress,
     Refused,
     Unavailable,
 }
@@ -243,6 +246,7 @@ pub(crate) fn diagnostic_query(name: &str, family: Family, id: [u8; 2]) -> Optio
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) enum DiagnosticAnswer {
     Address(IpAddr),
+    NoAddress,
     Refused,
     Unavailable,
 }
@@ -257,10 +261,13 @@ pub(crate) fn diagnostic_answer(query: &[u8], response: &[u8]) -> Option<Diagnos
     if q.edns || q.dnssec {
         return None;
     }
-    if response == reply(query, &q, Rcode::Refused, None) {
+    if response == reply(query, &q, Rcode::Ok, None).as_slice() {
+        return Some(DiagnosticAnswer::NoAddress);
+    }
+    if response == reply(query, &q, Rcode::Refused, None).as_slice() {
         return Some(DiagnosticAnswer::Refused);
     }
-    if response == reply(query, &q, Rcode::Servfail, None) {
+    if response == reply(query, &q, Rcode::Servfail, None).as_slice() {
         return Some(DiagnosticAnswer::Unavailable);
     }
     let data = response.get(query.len().checked_add(12)?..)?;
@@ -268,7 +275,7 @@ pub(crate) fn diagnostic_answer(query: &[u8], response: &[u8]) -> Option<Diagnos
         Family::V4 => IpAddr::V4(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
         Family::V6 => IpAddr::V6(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
     };
-    if super::alias_family(ip) != Some(family) || response != reply(query, &q, Rcode::Ok, Some(ip)) {
+    if super::alias_family(ip) != Some(family) || response != reply(query, &q, Rcode::Ok, Some(ip)).as_slice() {
         return None;
     }
     Some(DiagnosticAnswer::Address(ip))
@@ -299,6 +306,8 @@ pub fn answer(
         return Some(reply(bytes, &q, Rcode::Servfail, None));
     }
     let (rcode, ip) = match verify(&q.name, family) {
+        Verdict::NoAddress if live() => (Rcode::Ok, None),
+        Verdict::NoAddress => (Rcode::Servfail, None),
         Verdict::Refused => (Rcode::Refused, None),
         Verdict::Unavailable => (Rcode::Servfail, None),
         Verdict::Verified if live() => match store.allocate(family, &q.name) {

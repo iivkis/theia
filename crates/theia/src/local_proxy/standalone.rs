@@ -783,7 +783,7 @@ impl PreparedVirtualDns {
         use routing::tun_ledger::dns::{self as wire, Verdict};
         let reply = carrier_socket::with_captured_registrar(&self.registrar, || {
             let verify = |_: &str, _: routing::tun_ledger::Family| {
-                if self.verdict == Verdict::Verified
+                if matches!(self.verdict, Verdict::Verified | Verdict::NoAddress)
                     && !self.pins.as_ref().is_some_and(dns::Pins::current)
                 {
                     Verdict::Unavailable
@@ -956,20 +956,26 @@ async fn prepare_virtual_dns(
             pins = runtime.resolve_pins(&result.active, &name, result.diagnostic.is_some()) => pins,
         }
     };
-    if let Ok(pins) = pins {
-        let consent = &result.active.document().anti_dpi.consent;
-        let permitted = pins.decision() == Decision::Pass
-            || (pins.decision() == Decision::Modify && consent.direct_dpi);
-        if permitted
-            && pins.current()
-            && pins
-                .addresses()
-                .iter()
-                .any(|ip| ip.is_ipv4() == (family == Family::V4))
-        {
-            result.verdict = Verdict::Verified;
-            result.pins = Some(pins);
+    match pins {
+        Ok(pins) => {
+            let consent = &result.active.document().anti_dpi.consent;
+            let permitted = pins.decision() == Decision::Pass
+                || (pins.decision() == Decision::Modify && consent.direct_dpi);
+            if !permitted {
+                result.verdict = Verdict::Refused;
+            } else if pins.current() {
+                result.verdict = if pins.addresses().iter()
+                    .any(|ip| ip.is_ipv4() == (family == Family::V4))
+                {
+                    Verdict::Verified
+                } else {
+                    Verdict::NoAddress
+                };
+                result.pins = Some(pins);
+            }
         }
+        Err(dns::DnsError::PolicyDenied) => result.verdict = Verdict::Refused,
+        Err(_) => {}
     }
     Ok(result)
 }

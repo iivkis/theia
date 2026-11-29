@@ -592,6 +592,8 @@ impl From<Failure> for AliasFailure {
 fn virtual_dns_result(query: &[u8], reply: &[u8]) -> Result<IpAddr, AliasFailure> {
     match virtual_dns::diagnostic_answer(query, reply) {
         Some(virtual_dns::DiagnosticAnswer::Address(ip)) => Ok(ip),
+        Some(virtual_dns::DiagnosticAnswer::NoAddress) =>
+            Err(AliasFailure::Dns(dns::DnsError::NoAddress)),
         Some(virtual_dns::DiagnosticAnswer::Refused) =>
             Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)),
         Some(virtual_dns::DiagnosticAnswer::Unavailable) =>
@@ -693,13 +695,13 @@ async fn execute_cell(
 ) -> Result<(), Failure> {
     let name = cell.domain.clone();
     // Select the family before any target application flow. Only an
-    // exact SERVFAIL from the captured virtual resolver permits trying
-    // AAAA; a protective refusal, cancellation or missing proof does not.
+    // exact NOERROR/NODATA from the captured virtual resolver permits
+    // trying AAAA; refusal, SERVFAIL, cancellation or missing proof do not.
     let first_family = group_family.unwrap_or(Family::V4);
     let mut resolved = resolve_alias(registry, &name, first_family, cancel.clone(), deadline).await;
     if group_family.is_none()
         && first_family == Family::V4
-        && matches!(resolved, Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)))
+        && matches!(&resolved, Err(AliasFailure::Dns(dns::DnsError::NoAddress)))
         && live()
     {
         resolved = resolve_alias(registry, &name, Family::V6, cancel.clone(), deadline).await;
@@ -1004,6 +1006,8 @@ mod tests {
         assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::PolicyDenied)));
         reply[3] = 0x82;
         assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::ResolverFailure)));
+        reply[3] = 0x80;
+        assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::NoAddress)));
         reply[0] ^= 1;
         assert_eq!(virtual_dns_result(&query, &reply), Err(AliasFailure::Dns(dns::DnsError::Malformed)));
     }

@@ -463,7 +463,7 @@ impl Plan {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn native_preview(&self) -> String {
-        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4, либо IPv6 при недоступности IPv4 DNS; одно семейство на группу)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
+        let mut out = String::from("Через TUN · фактический L3 ingress (IPv4, либо IPv6 при подтверждённом отсутствии A-адреса; одно семейство на группу)\nДо подтверждения сетевых запросов нет. DNS и сайты получат публичный IP.\nGuard, маршруты и рабочая политика не изменяются. Контроль или стратегия, несовместимые с рабочим действием, недоступны.\n");
         let mut count = 0;
         for column in columns() {
             let n = if column.modifies() && !self.document.anti_dpi.consent.direct_dpi {
