@@ -21,7 +21,8 @@ use std::{
 pub const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
 const SEGMENT_BYTES: u64 = MAX_LOG_BYTES / 2;
 const QUEUE_CAPACITY: usize = 4096;
-const MAX_SESSIONS: usize = 8;
+/// Accommodates 12 simultaneous CLI processes plus owner/helper/runtime headroom.
+pub const MAX_SESSIONS: usize = 16;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const EXPORT_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -341,15 +342,17 @@ fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
     let lease = reserve_session(directory, &base, MAX_SESSIONS, SystemTime::now())?;
     let name = format!("{base}.log");
     let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES)?;
-    sink.write(&format!(
-        "unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        std::process::id(),
-        crate::version()
-    ))?;
+    if level.allows(Level::Info) {
+        sink.write(&format!(
+            "unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            std::process::id(),
+            crate::version()
+        ))?;
+    }
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let lost = dropped.clone();
