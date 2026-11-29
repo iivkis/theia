@@ -414,7 +414,7 @@ fn parent(
                 }
                 match ClientOptions::new()
                     .security_qos_flags(SECURITY_IDENTIFICATION)
-                    .open(&name(nonce))
+                    .open(name(nonce))
                 {
                     Ok(client) => {
                         let mut actual = 0;
