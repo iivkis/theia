@@ -518,7 +518,7 @@ try {
     if ($nativeExit -ne 0) { throw 'Service SID setup failed.' }
     $phase = 28
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
-    $nativeExit = Invoke-SetupNative $sc 'sdset TheiaF20Owner O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)' $phase
+    $nativeExit = Invoke-SetupNative $image 'anti-dpi tun-setup-scm-security' $phase
     if ($nativeExit -ne 0) { throw 'Service ACL setup failed.' }
     $phase = 29
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }

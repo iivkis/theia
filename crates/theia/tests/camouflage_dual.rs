@@ -24,6 +24,53 @@ struct Loopback {
     udp_task: tokio::task::JoinHandle<()>,
 }
 
+// Prefer an OS-selected UDP port; if Windows reserves the corresponding
+// TCP port, scan a bounded randomized non-ephemeral range. Neither socket
+// is released before its peer is acquired. No retry of a failed test.
+async fn reserve_pair() -> (TcpListener, std::net::UdpSocket, SocketAddr) {
+    use std::io::ErrorKind;
+    let conflict = |error: &std::io::Error| {
+        error.kind() == ErrorKind::AddrInUse
+            || (cfg!(windows) && error.raw_os_error() == Some(10013))
+    };
+    let mut random = [0; 2];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).unwrap();
+    let offset = usize::from(u16::from_ne_bytes(random));
+    for attempt in 0..256 {
+        let port = if attempt < 16 {
+            0
+        } else {
+            20000 + ((offset + attempt * 97) % 20000) as u16
+        };
+        let socket = match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+            Ok(socket) => socket,
+            Err(error) if conflict(&error) => continue,
+            Err(error) => panic!("UDP fixture bind: {error}"),
+        };
+        let address = socket.local_addr().unwrap();
+        let listener = match TcpListener::bind(address).await {
+            Ok(listener) => listener,
+            Err(error) if conflict(&error) => continue,
+            Err(error) => panic!("TCP fixture bind: {error}"),
+        };
+        socket.set_nonblocking(true).unwrap();
+        return (listener, socket, address);
+    }
+    panic!("no available shared TCP/UDP loopback port after bounded allocation");
+}
+
+#[tokio::test]
+async fn shared_port_reservations_keep_both_protocols_owned() {
+    let mut pairs = Vec::new();
+    for _ in 0..8 {
+        let pair = reserve_pair().await;
+        assert_eq!(pair.0.local_addr().unwrap(), pair.2);
+        assert_eq!(pair.1.local_addr().unwrap(), pair.2);
+        assert!(!pairs.iter().any(|other: &(TcpListener, std::net::UdpSocket, SocketAddr)| other.2 == pair.2));
+        pairs.push(pair);
+    }
+}
+
 async fn fixture(both: bool) -> Loopback {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
@@ -38,34 +85,22 @@ async fn fixture(both: bool) -> Loopback {
     .unwrap();
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
-    // Reserve both protocols before publishing the shared port. Another
-    // test may already own the corresponding UDP ephemeral port.
-    let mut pair = None;
-    for _ in 0..64 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let udp = if both {
-            match quic_transport::server_endpoint(
-                address,
-                vec![cert.clone()],
-                key.clone_key().into(),
-            ) {
-                Ok(endpoint) => Ok((Some(endpoint), None)),
-                Err(theia::quic_transport::QuicError::Bind) => continue,
-                Err(other) => Err(format!("QUIC fixture configuration: {other:?}")),
-            }
-        } else {
-            match tokio::net::UdpSocket::bind(address).await {
-                Ok(socket) => Ok((None, Some(socket))),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-                Err(error) => Err(error.to_string()),
-            }
-        }
-        .unwrap();
-        pair = Some((listener, address, udp));
-        break;
-    }
-    let (listener, address, (endpoint, socket)) = pair.expect("shared TCP/UDP loopback port");
+    // Windows can have disjoint dynamic TCP/UDP ranges. Reserve UDP and
+    // TCP together before publishing the endpoint, retaining both handles.
+    let (listener, socket, address) = reserve_pair().await;
+    let (endpoint, socket) = if both {
+        let config = quic_transport::server_config(vec![cert.clone()], key.clone_key().into()).unwrap();
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .expect("QUIC on reserved UDP socket");
+        (Some(endpoint), None)
+    } else {
+        (None, Some(socket))
+    };
     let tcp_task = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let _ = acceptor.accept(tcp).await;

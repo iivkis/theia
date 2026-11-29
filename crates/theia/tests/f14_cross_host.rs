@@ -64,6 +64,81 @@ fn installed_wintun_loads_native_abi_and_rejects_wrong_digest() {
     drop(driver);
 }
 
+// Independent native SCM oracle: query the kernel-returned owner, group
+// and ACL directly, not the production installation verifier or sc sdshow.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires installed owner on the disposable installer CI runner"]
+fn installed_owner_has_exact_native_security_descriptor() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Security::{
+            GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+            GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, IsWellKnownSid,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL,
+        },
+        Storage::FileSystem::READ_CONTROL,
+        System::Services::*,
+    };
+
+    assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+    struct Handle(SC_HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+    let manager = Handle(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
+    assert!(!manager.0.is_null());
+    let name: Vec<u16> = "TheiaF20Owner".encode_utf16().chain([0]).collect();
+    let service = Handle(unsafe { OpenServiceW(manager.0, name.as_ptr(), READ_CONTROL) });
+    assert!(!service.0.is_null());
+
+    let mut buffer = [0u64; 1024];
+    let mut needed = 0;
+    let sd = buffer.as_mut_ptr().cast();
+    unsafe {
+        // OWNER | GROUP | DACL, in bytes, not machine words.
+        assert_ne!(QueryServiceObjectSecurity(service.0, 7, sd, 8192, &mut needed), 0);
+        let mut owner = null_mut();
+        let mut group = null_mut();
+        let mut acl: *mut ACL = null_mut();
+        let (mut present, mut defaulted) = (0, 0);
+        assert_ne!(GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted), 0);
+        assert_ne!(GetSecurityDescriptorGroup(sd, &mut group, &mut defaulted), 0);
+        assert!(!owner.is_null() && !group.is_null());
+        assert_ne!(IsWellKnownSid(owner, WinBuiltinAdministratorsSid), 0, "SCM owner");
+        assert_ne!(IsWellKnownSid(group, WinBuiltinAdministratorsSid), 0, "SCM group");
+        assert_ne!(GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted), 0);
+        assert!(present != 0 && !acl.is_null());
+        let (mut control, mut revision) = (0, 0);
+        assert_ne!(GetSecurityDescriptorControl(sd, &mut control, &mut revision), 0);
+        assert_ne!(control & 0x1000, 0, "protected DACL");
+        assert_eq!((*acl).AceCount, 2);
+        let mut principals = Vec::new();
+        for index in 0..2 {
+            let mut raw = null_mut();
+            assert_ne!(GetAce(acl, index, &mut raw), 0);
+            assert!(!raw.is_null());
+            let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+            assert_eq!(ace.Header.AceType, 0);
+            assert_eq!(ace.Header.AceFlags, 0);
+            assert_eq!(ace.Mask, 0x000f01ff);
+            let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
+            if IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 {
+                principals.push("BA");
+            } else {
+                assert_ne!(IsWellKnownSid(sid, WinLocalSystemSid), 0);
+                principals.push("SY");
+            }
+        }
+        principals.sort_unstable();
+        assert_eq!(principals, ["BA", "SY"]);
+    }
+}
+
 struct Directory(PathBuf);
 
 impl Drop for Directory {

@@ -88,6 +88,10 @@ function Assert-Complete([string]$Expected) {
         throw 'SCM executable binding differs from the installed image.'
     }
     Assert-InstalledSecurity
+    $ownerAcl = @(& $Harness --ignored --exact installed_owner_has_exact_native_security_descriptor --nocapture)
+    if ($LASTEXITCODE -ne 0 -or ($ownerAcl -join "`n") -notmatch 'test installed_owner_has_exact_native_security_descriptor \.\.\. ok') {
+        throw 'Independent native SCM owner/group/ACL test failed or did not run.'
+    }
     $dll = Join-Path $root 'wintun.dll'
     if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') { throw 'Installed Wintun signature is invalid.' }
     $manifest = [IO.File]::ReadAllText((Join-Path $root 'install.toml'))
@@ -224,6 +228,8 @@ try {
 
     Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
     Write-PendingMarker 'invalid-marker'
+    $result = Invoke-InstalledCli 'anti-dpi tun-setup-scm-security'
+    if ($result.Code -eq 0) { throw 'SCM finalizer accepted an invalid setup marker.' }
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 31 -or [IO.File]::ReadAllText($marker) -cne 'invalid-marker' -or
         (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
@@ -267,6 +273,9 @@ try {
     Write-Host 'Native installer E2E: clean install over existing installation rejected'
     $code = Invoke-Helper $Image 'tun-setup'
     if ($code -ne 11) { throw "Existing installation was not rejected: $code" }
+    Assert-Complete $Image
+    $result = Invoke-InstalledCli 'anti-dpi tun-setup-scm-security'
+    if ($result.Code -eq 0) { throw 'SCM finalizer accepted a completed installation.' }
     Assert-Complete $Image
 
     # Reuse the exact-SHA compiled test executable; no extra Cargo build.

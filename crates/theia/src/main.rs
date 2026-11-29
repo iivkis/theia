@@ -13,6 +13,7 @@ fn main() {
                 arg == "tun-setup"
                     || arg == "tun-setup-repair"
                     || arg == "tun-setup-open"
+                    || arg == "tun-setup-scm-security"
                     || arg == "tun-ui-session"
             })
         {

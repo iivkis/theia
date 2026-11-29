@@ -221,6 +221,11 @@ impl ServiceHandle {
     }
 
     fn verify(&self, image: &Path) -> io::Result<()> {
+        self.verify_config(image)?;
+        self.verify_security()
+    }
+
+    fn verify_config(&self, image: &Path) -> io::Result<()> {
         // Fixed bounded SCM buffers. Pointers returned in QUERY_SERVICE_CONFIG
         // must be inside the allocation and NUL terminated.
         let mut buffer = scm_query_buffer();
@@ -271,6 +276,11 @@ impl ServiceHandle {
             );
             return Err(denied());
         }
+        Ok(())
+    }
+
+    fn verify_security(&self) -> io::Result<()> {
+        let mut needed = 0;
         let mut descriptor = scm_query_buffer();
         let bytes = std::mem::size_of_val(descriptor.as_slice()) as u32;
         let sd = descriptor.as_mut_ptr().cast();
@@ -321,6 +331,58 @@ impl ServiceHandle {
             return Err(denied());
         }
         Ok(())
+    }
+
+    /// Setup-only: require the exact protected pending installation and
+    /// stopped demand-start owner before changing its security descriptor.
+    /// No arbitrary service name, descriptor, executable or policy input.
+    pub(super) fn finalize_setup_security() -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
+
+        let root = root()?;
+        layout_for_setup(&root).map_err(super::SetupIssue::error)?;
+        let _directory = protected(&root, true)?;
+        let image = root.join("theia.exe");
+        let _image = protected(&image, false)?;
+        if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)?
+            || crate::windows_mode::recovery_pending()?
+        {
+            return Err(denied());
+        }
+        let marker = protected(&root.join("setup-pending"), false)?;
+        let mut bytes = Vec::new();
+        marker.take(65).read_to_end(&mut bytes)?;
+        if bytes != b"theia-f20-setup-v1" {
+            return Err(denied());
+        }
+        let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let manager = Self(manager);
+        let service = unsafe {
+            OpenServiceW(
+                manager.0,
+                wide(SERVICE_NAME).as_ptr(),
+                SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            )
+        };
+        if service.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let service = Self(service);
+        service.verify_config(&image)?;
+        let status = service.status()?;
+        if status.dwCurrentState != SERVICE_STOPPED || status.dwProcessId != 0 {
+            return Err(denied());
+        }
+        let sd = Security::from_sddl("O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)")?;
+        // sc.exe sdset only applies DACL information. Explicitly request
+        // all three components, then read the actual SCM descriptor back.
+        if unsafe { SetServiceObjectSecurity(service.0, SECURITY_INFO, sd.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        service.verify(&image)
     }
 
     pub(super) fn status(&self) -> io::Result<SERVICE_STATUS_PROCESS> {
