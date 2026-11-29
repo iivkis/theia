@@ -170,6 +170,54 @@ fn cell_color(cell: Option<&CellResult>) -> ratatui::style::Color {
     }
 }
 
+// Production selections are independent of diagnostic selections and overlay.
+struct SitePicker {
+    initial: BTreeSet<String>,
+    selected: BTreeSet<String>,
+    custom: BTreeSet<String>,
+    filter: String,
+    input: Option<(bool, String)>,
+    row: usize,
+}
+
+impl SitePicker {
+    fn new(doc: &Document) -> Self {
+        let initial: BTreeSet<_> = Draft::simple_rule_indices(doc).into_iter()
+            .flat_map(|i| doc.anti_dpi.rules[i].domains.iter())
+            .filter_map(|s| s.strip_prefix("full:").map(str::to_owned)).collect();
+        Self { selected: initial.clone(), custom: initial.clone(), initial, filter: String::new(), input: None, row: 0 }
+    }
+
+    fn rows(&self, catalogue: &Catalog) -> Vec<(String, String)> {
+        let mut rows: BTreeMap<String, String> = self.custom.iter().map(|h| (h.clone(), "Свой сайт".into())).collect();
+        for entry in catalogue.entries() {
+            rows.insert(entry.hostname.clone(), entry.provenance.as_ref().map_or_else(|| "Свой сайт".into(), |p| p.service.to_string()));
+        }
+        let mut rows: Vec<_> = rows.into_iter().filter(|(h, service)| h.contains(&self.filter) || service.to_lowercase().contains(&self.filter)).collect();
+        rows.sort_by(|a, b| (!self.initial.contains(&a.0), &a.1, &a.0).cmp(&(!self.initial.contains(&b.0), &b.1, &b.0)));
+        rows
+    }
+
+    fn render(&self, catalogue: &Catalog, frame: &mut Frame<'_>, area: Rect) {
+        let parts = Layout::vertical([Constraint::Length(3), Constraint::Min(2), Constraint::Length(2)]).split(area);
+        let dirty = self.initial != self.selected;
+        let header = format!("Сайты Anti-DPI · выбрано {}{}\nПоиск: {}", self.selected.len(), if dirty { " · есть изменения" } else { "" }, if self.filter.is_empty() { "все" } else { &self.filter });
+        frame.render_widget(Paragraph::new(header).style(Style::default().fg(TEXT)).wrap(Wrap { trim: true }), parts[0]);
+        let rows = self.rows(catalogue);
+        let height = usize::from(parts[1].height.saturating_sub(1)).max(1);
+        let row = self.row.min(rows.len().saturating_sub(1));
+        let offset = row.saturating_sub(height.saturating_sub(1));
+        let data = rows.iter().enumerate().skip(offset).take(height).map(|(i, (host, service))| {
+            Row::new(vec![if self.selected.contains(host) { "✓" } else { "□" }.to_owned(), format!("{service} · {host}"), if self.initial.contains(host) { "Сохранён" } else { "Каталог" }.to_owned()])
+                .style(Style::default().fg(TEXT).bg(if i == row { FOCUS } else { SURFACE }))
+        }).collect::<Vec<_>>();
+        frame.render_widget(Table::new(data, [Constraint::Length(3), Constraint::Min(12), Constraint::Length(10)]).header(Row::new(["", "Сайт", "Источник"]).style(Style::default().fg(ACCENT))), parts[1]);
+        let hint = self.input.as_ref().map_or_else(|| if dirty { "Enter — проверить изменения · / поиск · + свой сайт".into() } else { "Пробел — изменить выбор · / поиск · + свой сайт".into() },
+            |(custom, value)| format!("{}: {value}", if *custom { "Свой сайт" } else { "Поиск" }));
+        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[2]);
+    }
+}
+
 /// All edits stay in this local draft until a separate reviewed Save.
 /// Existing routing rules are never implicitly populated from the catalogue.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,6 +235,7 @@ enum SetupStep {
 }
 
 struct Draft {
+    sites: Option<SitePicker>,
     step: SetupStep,
     choice: usize,
     input_backup: Option<[String; 5]>,
@@ -226,6 +275,7 @@ impl Draft {
             local.consent.direct_dpi_stun,
         ];
         Self {
+            sites: None,
             step: if expected.is_none() {
                 SetupStep::Mode
             } else {
@@ -288,6 +338,12 @@ impl Draft {
         }
     }
     fn paste(&mut self, value: &str) {
+        if let Some(picker) = &mut self.sites {
+            if let Some((_, text)) = &mut picker.input {
+                if !value.chars().any(char::is_control) && text.len() + value.len() <= 253 { text.push_str(value); }
+            }
+            return;
+        }
         if let Some(i) = self.input_index() {
             if !value.chars().any(char::is_control) && self.values[i].len() + value.len() <= 16_384
             {
@@ -524,6 +580,30 @@ impl Draft {
 
     fn next_document(&self) -> Result<Document, String> {
         let mut next = self.original.clone();
+        if let Some(picker) = &self.sites {
+            if picker.initial == picker.selected { return Ok(next); }
+            let indices = Self::simple_rule_indices(&self.original);
+            for index in indices.into_iter().rev() {
+                let rule = &mut next.anti_dpi.rules[index];
+                rule.domains.retain(|d| d.strip_prefix("full:").is_some_and(|h| picker.selected.contains(h)));
+                if rule.domains.is_empty() { next.anti_dpi.rules.remove(index); }
+            }
+            let revision = next.anti_dpi.revision.checked_add(1).ok_or("Исчерпан номер ревизии")?;
+            let additions = picker.selected.difference(&picker.initial).cloned().collect::<Vec<_>>();
+            // Append new sites without changing existing first-match priorities.
+            for (i, chunk) in additions.chunks(MAX_JOB_DOMAINS).enumerate() {
+                let mut name = format!("Сайты Anti-DPI ({revision}.{i})");
+                while next.anti_dpi.rules.iter().any(|rule| rule.name == name) { name.push('_'); }
+                next.anti_dpi.rules.push(crate::routing::Rule {
+                    name, action: crate::routing::Action::DirectDpi,
+                    domains: chunk.iter().map(|h| format!("full:{h}")).collect(),
+                    ips: Vec::new(), applications: Vec::new(),
+                });
+            }
+            next.anti_dpi.revision = revision;
+            next.prepare().map_err(|e| e.to_string())?;
+            return Ok(next);
+        }
         if let Some(index) = self.edit_rule {
             if !Self::simple_rule_indices(&self.original).contains(&index) {
                 return Err("Это правило нужно менять в расширенном редакторе.".into());
@@ -1568,6 +1648,14 @@ impl Panel {
         }
     }
 
+    fn select_sites(&mut self) {
+        self.open_settings();
+        if let Some(draft) = &mut self.draft {
+            draft.sites = Some(SitePicker::new(&draft.original));
+        }
+    }
+
+    #[cfg(test)]
     fn add_sites(&mut self) {
         self.open_settings();
         if let Some(draft) = &mut self.draft {
@@ -1576,6 +1664,7 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
     fn edit_sites(&mut self) {
         self.open_settings();
         if let Some(mut draft) = self.draft.take() {
@@ -1893,10 +1982,51 @@ impl Panel {
         self.draft = Some(draft);
     }
 
+    fn site_picker_key(&mut self, mut draft: Draft, code: KeyCode) {
+        let picker = draft.sites.as_mut().expect("site picker");
+        if let Some((custom, mut value)) = picker.input.take() {
+            match code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if custom => {
+                    let result = crate::routing::domain_name(value.trim()).map_err(|_| "Введите домен без https:// и пути.".to_owned())
+                        .and_then(|host| Catalog::build(&Overlay { custom: vec![host.clone()], ..Overlay::default() }).map(|_| host).map_err(|e| e.to_string()));
+                    match result {
+                        Ok(host) => { picker.custom.insert(host.clone()); picker.selected.insert(host); picker.filter.clear(); picker.row = 0; draft.error.clear(); }
+                        Err(error) => { draft.error = error; picker.input = Some((custom, value)); }
+                    }
+                }
+                KeyCode::Enter => { picker.filter = value.to_lowercase(); picker.row = 0; }
+                KeyCode::Backspace => { value.pop(); picker.input = Some((custom, value)); }
+                KeyCode::Char(ch) if !ch.is_control() && value.len() < 253 => { value.push(ch); picker.input = Some((custom, value)); }
+                _ => picker.input = Some((custom, value)),
+            }
+        } else {
+            let rows = picker.rows(&self.catalog);
+            match code {
+                KeyCode::Esc => { self.notice = "Изменения сайтов отменены.".into(); return; }
+                KeyCode::Up | KeyCode::BackTab => picker.row = picker.row.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => picker.row = (picker.row + 1).min(rows.len().saturating_sub(1)),
+                KeyCode::PageUp => picker.row = picker.row.saturating_sub(12),
+                KeyCode::PageDown => picker.row = (picker.row + 12).min(rows.len().saturating_sub(1)),
+                KeyCode::Char(' ') | KeyCode::Delete => {
+                    if let Some((host, _)) = rows.get(picker.row) {
+                        if !picker.selected.remove(host) && code != KeyCode::Delete { picker.selected.insert(host.clone()); }
+                    }
+                }
+                KeyCode::Char('/') => picker.input = Some((false, picker.filter.clone())),
+                KeyCode::Char('+') => picker.input = Some((true, String::new())),
+                KeyCode::Enter if picker.selected != picker.initial => { self.preview_draft(draft); return; }
+                _ => {}
+            }
+        }
+        self.draft = Some(draft);
+    }
+
     fn draft_key(&mut self, code: KeyCode) {
         let Some(mut draft) = self.draft.take() else {
             return;
         };
+        if draft.sites.is_some() { self.site_picker_key(draft, code); return; }
         if draft.step != SetupStep::Advanced {
             self.wizard_key(draft, code);
             return;
@@ -2064,14 +2194,8 @@ impl Panel {
             }
             ROUTING => {
                 if let Ok(doc) = Document::read(&self.path) {
-                    let mut items = vec![
-                        item('w', "Добавить сайты"),
-                        item('r', "Расширенные правила"),
-                    ];
-                    if !Draft::simple_rule_indices(&doc).is_empty() {
-                        items.insert(1, item('m', "Изменить выбранные сайты"));
-                    }
-                    items
+                    let _ = doc;
+                    vec![item('w', "Выбрать сайты"), item('r', "Расширенные правила")]
                 } else if std::fs::symlink_metadata(&self.path)
                     .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
@@ -2862,9 +2986,8 @@ impl Panel {
             KeyCode::Char('r') if self.page == ROUTING => self.open_routing(),
             KeyCode::Char('w') if self.page == ROUTING => {
                 self.open_page(ROUTING);
-                self.add_sites();
+                self.select_sites();
             }
-            KeyCode::Char('m') if self.page == ROUTING => self.edit_sites(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('r')
                 if self.page == CONNECTION
@@ -3941,7 +4064,9 @@ impl Panel {
                     if *enroll { "Первичная регистрация локальной ревизии (не регистрация на сервере)." } else { "Применить сохранённую ревизию." },
                     policy_text(candidate.document())), "Применить"),
                 Review::Save(draft, next) => {
-                    let change = if draft.adding_sites && draft.edit_rule.is_none() {
+                    let change = if let Some(picker) = &draft.sites {
+                        format!("Добавлено: {} · Удалено: {}\nПорядок остальных правил сохраняется; новые сайты добавляются в конец.\n\n", picker.selected.difference(&picker.initial).count(), picker.initial.difference(&picker.selected).count())
+                    } else if draft.adding_sites && draft.edit_rule.is_none() {
                         "Новое правило будет последним. Существующие правила сохраняются и имеют приоритет. Способ Anti-DPI выбирается автоматически; диагностика не выдаёт рабочее разрешение.\n\n".into()
                     } else if let Some(index) = draft.edit_rule {
                         let old = &draft.original.anti_dpi.rules[index];
@@ -4006,7 +4131,10 @@ impl Panel {
             );
             return;
         } else if let Some(draft) = &self.draft {
-            if draft.step != SetupStep::Advanced {
+            if let Some(picker) = &draft.sites {
+                picker.render(&self.catalog, frame, body);
+                footer = "↑ ↓ сайты · Пробел выбор · / поиск · + свой сайт · Enter сохранить · Esc назад".into();
+            } else if draft.step != SetupStep::Advanced {
                 draft.render_wizard(frame, body);
                 footer = if matches!(draft.step, SetupStep::DomainInput | SetupStep::CustomDns) {
                     "↑ ↓ поля · Enter далее · Del очистить · Esc назад".into()
@@ -4295,6 +4423,9 @@ mod tests {
         panel.open_page(ROUTING);
         capture("anti-dpi-routing", &mut panel);
         panel.key(KeyCode::Enter).unwrap();
+        capture("anti-dpi-sites-picker", &mut panel);
+        panel.key(KeyCode::Esc).unwrap();
+        panel.add_sites();
         capture("anti-dpi-routing-sites", &mut panel);
         panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap();
@@ -4492,8 +4623,7 @@ mod tests {
         });
         std::fs::write(&path, doc.to_toml().unwrap()).unwrap();
         panel.open_page(ROUTING);
-        panel.key(KeyCode::Down).unwrap();
-        panel.key(KeyCode::Enter).unwrap();
+        panel.edit_sites();
         capture("anti-dpi-routing-edit-list", &mut panel);
         panel.key(KeyCode::Enter).unwrap();
         capture("anti-dpi-routing-edit-sites", &mut panel);
