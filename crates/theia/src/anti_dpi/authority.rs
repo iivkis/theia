@@ -252,6 +252,12 @@ impl Candidate {
     }
 
     #[cfg(windows)]
+    pub(crate) fn floor_absent(&self) -> Result<bool, ConfigError> {
+        let path = policy_floor_path(&self.path, self.document.anti_dpi.ingress_mode)?;
+        load_floor(&path).map(|floor| floor.is_none())
+    }
+
+    #[cfg(windows)]
     pub(crate) fn apply_over(
         &self,
         expected: [u8; 32],

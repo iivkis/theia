@@ -914,16 +914,9 @@ impl OwnedSession {
                     .enable_all()
                     .build()
                     .map_err(|_| "Не удалось создать runtime".to_owned())?;
-                // The user explicitly reviewed this saved configuration and
-                // the OS scope. Enrollment remains restricted to a new file.
-                if enroll {
-                    candidate.enroll(digest)
-                } else {
-                    candidate.apply(digest)
-                }.map_err(|error| error.to_string())?;
                 runtime
                     .block_on(crate::local_proxy::run_standalone_controlled(
-                        candidate, digest, owner, commands, review,
+                        candidate, digest, owner, commands, review, enroll,
                     ))
                     .map_err(|error| error.to_string())
             })
@@ -1399,6 +1392,13 @@ impl Panel {
                             "Apply: ответ владельца не получен; проверьте состояние.".into();
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(session) = &self.session {
+                let status = session.control.status();
+                if status.admitting {
+                    self.applied_revision = Some(status.revision);
+                    self.newly_saved = false;
                 }
             }
             if self
@@ -2004,6 +2004,14 @@ impl Panel {
                         },
                     )];
                     if local.resolver.is_some() && local.consent.direct_egress {
+                        #[cfg(windows)]
+                        if !self.selected_tun() && !self.newly_saved && !self.owner_active()
+                            && Candidate::read(&self.path).is_ok_and(|candidate| candidate.floor_absent().is_ok_and(|absent| absent))
+                        {
+                            // Existing files without a known floor need a
+                            // distinct explicit recovery/enrollment choice.
+                            items.push(item('e', "Первичное подключение (новый профиль)"));
+                        }
                         if cfg!(windows) && !self.owner_active() {
                             items.insert(0, item('p', "Подключить"));
                         } else if self.owner_active() && self.applied_revision != Some(local.revision) {
