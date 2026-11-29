@@ -222,6 +222,16 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Read only the fixed, verified machine trace directory. Export never
+/// requests elevation, creates an installation, or uses caller paths.
+pub(crate) fn export_machine_trace() -> io::Result<PathBuf> {
+    let root = installation::root()?;
+    let directory = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
+    // Retain the verified directory handle for the duration of the export.
+    let _pin = installation::protected(&directory, true)?;
+    diagnostics::export_from(&directory)
+}
+
 pub fn init_diagnostics() {
     diagnostics::init_protected(protected_trace_directory().ok().as_deref());
 }

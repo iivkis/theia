@@ -473,16 +473,30 @@ pub fn export_recent() -> io::Result<PathBuf> {
 
 /// Shared TUI action: only invoked by explicit user input.
 pub(crate) fn export_message() -> String {
-    match export_recent() {
+    let result = match export_recent() {
         Ok(path) => {
             let display: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
-            format!("Журнал сохранён локально:\n{display}\n\nПеред отправкой проверьте содержимое. Системные журналы TUN могут находиться отдельно.")
+            format!("Журнал сохранён локально:\n{display}")
         }
         Err(error) => format!("Экспорт журнала не выполнен ({:?}).\n{}", error.kind(), trace_status()),
-    }
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let result = {
+        let machine = match crate::routing::windows_guard::service::export_machine_trace() {
+            Ok(path) => {
+                let display: String = path.to_string_lossy().chars().filter(|c| !c.is_control()).collect();
+                format!("Системный журнал TUN сохранён:\n{display}")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => "Системных журналов TUN пока нет.".into(),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into(),
+            Err(error) => format!("Экспорт системного журнала не выполнен ({:?}).", error.kind()),
+        };
+        format!("{result}\n\n{machine}")
+    };
+    format!("{result}\n\nПеред отправкой проверьте содержимое. Автоматической отправки нет.")
 }
 
-fn export_from(directory: &Path) -> io::Result<PathBuf> {
+pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
     private_directory(directory)?;
     let mut sources = Vec::new();
     for entry in fs::read_dir(directory)? {
