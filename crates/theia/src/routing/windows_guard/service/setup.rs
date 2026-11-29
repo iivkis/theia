@@ -727,7 +727,9 @@ impl RepairEvidence {
                 self.phase = phase;
                 self.native_failure = None;
             }
-            Some(SetupTrace::Native(phase, code)) if phase == self.phase && (1..=65535).contains(&code) => {
+            Some(SetupTrace::Native(phase, code))
+                if phase == self.phase && (1..=65535).contains(&code) =>
+            {
                 self.native_failure = Some((phase, code as u32));
             }
             Some(SetupTrace::RepairStep(step)) if self.phase == 37 => {
