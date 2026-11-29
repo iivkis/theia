@@ -324,10 +324,14 @@ mod tests {
         file.write_all(b"abcd").unwrap();
         drop(file);
         assert_eq!(read(&path, 4, true, true).unwrap().as_slice(), b"abcd");
-        let broad = dir.0.join("broad");
+        assert_eq!(read_state(&path, 4).unwrap().as_slice(), b"abcd");
+        let broad = dir.0.join(".anti-dpi-floor-fixture.tun.toml");
         crate::client_import::test_broad_file(&broad).unwrap();
         assert!(read(&broad, 4, true, false).is_ok());
         assert!(read(&broad, 4, true, true).is_err());
+        // A machine-looking name outside the fixed protected directory
+        // does not change the required user-private ACL.
+        assert!(read_state(&broad, 4).is_err());
     }
 
     #[cfg(target_os = "linux")]
