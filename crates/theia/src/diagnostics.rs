@@ -96,15 +96,15 @@ pub fn init() {
 // The caller creates and verifies the administrator-only directory first.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn init_protected(directory: Option<&Path>) {
-    let _ = LOGGER.get_or_init(
-        || match directory.map(|path| open_logger_in(path, Level::Info, true)) {
+    let _ = LOGGER.get_or_init(|| {
+        match directory.map(|path| open_logger_in(path, Level::Info, true)) {
             Some(Ok(logger)) => Some(logger),
             _ => {
                 eprintln!("theia: protected trace unavailable; diagnostics are incomplete");
                 None
             }
-        },
-    );
+        }
+    });
 }
 
 /// Log native operation boundaries without formatting errors or their inputs.
@@ -436,7 +436,10 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
         options.open(path)?
     };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let file = { let _ = protected; options.open(path)? };
+    let file = {
+        let _ = protected;
+        options.open(path)?
+    };
     let meta = file.metadata()?;
     if !crate::bounded_input::regular_file(&meta) || meta.len() != 0 {
         return Err(io::Error::other("unsafe trace lease"));
