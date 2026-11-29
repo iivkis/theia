@@ -271,6 +271,10 @@ jobs:
           path: ${{ runner.temp }}/theia-boringssl
           if-no-files-found: error
           retention-days: 1
+      - name: Real elevated TUN installer and repair lifecycle (mandatory)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe"
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
