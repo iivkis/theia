@@ -165,7 +165,10 @@ pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
             &mut descriptor.0,
         )
     };
-    if result != 0 || !exact_admin_acl(descriptor.0, owner, group, acl, FILE_ALL_ACCESS) {
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    if !exact_admin_acl(descriptor.0, owner, group, acl, FILE_ALL_ACCESS) {
         return Err(denied());
     }
     Ok(file)
