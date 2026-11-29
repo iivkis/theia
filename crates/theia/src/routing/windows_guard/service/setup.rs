@@ -308,17 +308,15 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
     }
 }
 
-// Fixed script source is compiled into the current executable. All variable
-// data are passed via environment or stdin, not interpolated into script.
-fn encoded_script() -> String {
-    let source = STANDARD.encode(SCRIPT.as_bytes());
-    let wrapper = format!(
-        r#"
+// The fixed loader reads the embedded script as the first line of the
+// private stdin pipe. No script or user data is placed on the command line,
+// in a temporary file, or in a user-writable environment variable.
+const INSTALLER_LOADER: &str = r#"
 $ErrorActionPreference = 'Stop'
-try {{
+try {
     $env:PSModulePath = $PSHOME + '\Modules'
-    $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{source}'))
-    $params = @{{
+    $source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
+    $params = @{
         TheiaExe = $env:THEIA_SETUP_EXE
         TheiaSha256 = $env:THEIA_SETUP_EXE_SHA
         ExpectedRoot = $env:THEIA_SETUP_ROOT
@@ -329,34 +327,26 @@ try {{
         DeferFinalize = $true
         ConfirmInstall = $true
         Confirm = $false
-    }}
-    if ($env:THEIA_SETUP_SITE_SHA) {{
+    }
+    if ($env:THEIA_SETUP_SITE_SHA) {
         $params.GeoSiteSha256 = $env:THEIA_SETUP_SITE_SHA
         $params.GeoIpSha256 = $env:THEIA_SETUP_IP_SHA
         $params.GeoSiteBytes = [Convert]::FromBase64String([Console]::In.ReadLine())
         $params.GeoIpBytes = [Convert]::FromBase64String([Console]::In.ReadLine())
-    }}
+    }
     & ([ScriptBlock]::Create($source)) @params
     exit 0
-}} catch {{
+} catch {
     $code = $_.Exception.Data['TheiaSetupExit']
-    if ($code -is [int] -and $code -ge 20 -and $code -le 30) {{ exit $code }}
+    if ($code -is [int] -and $code -ge 20 -and $code -le 30) { exit $code }
     exit 20
-}}
-"#
-    );
-    // Compress only the embedded source wrapper, never user input. This
-    // keeps the Windows command line well below its UTF-16 limit.
-    use flate2::{write::GzEncoder, Compression};
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(wrapper.as_bytes())
-        .expect("in-memory script compression");
-    let packed = STANDARD.encode(gzip.finish().expect("in-memory script compression"));
-    let loader = format!(
-        r#"$m=[IO.MemoryStream]::new([Convert]::FromBase64String('{packed}'));$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);$r=[IO.StreamReader]::new($g);$s=$r.ReadToEnd();$r.Dispose();& ([ScriptBlock]::Create($s))"#
-    );
+}
+"#;
+const MAX_ENCODED_COMMAND: usize = 28000;
+
+fn encoded_script() -> String {
     STANDARD.encode(
-        loader
+        INSTALLER_LOADER
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
@@ -382,7 +372,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         .join("v1.0")
         .join("powershell.exe");
     let encoded = encoded_script();
-    if encoded.len() > 28000 {
+    if encoded.len() >= MAX_ENCODED_COMMAND {
         return Err(denied());
     }
     let modules = powershell.parent().ok_or_else(denied)?.join("Modules");
@@ -422,6 +412,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     let mut child = command.spawn()?;
     let written = (|| -> io::Result<()> {
         let mut input = child.stdin.take().ok_or_else(denied)?;
+        writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes()))?;
         writeln!(input, "{}", STANDARD.encode(config.as_bytes()))?;
         if let Some(pair) = &pair {
             writeln!(input, "{}", STANDARD.encode(pair.geosite()))?;
@@ -751,9 +742,45 @@ try {
     }
 
     #[test]
+    fn native_loader_consumes_private_script_then_config_and_preserves_exit_code() {
+        let system = windows_mode::known_folder(&FOLDERID_System).unwrap();
+        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        // Exercise the actual production loader, with a harmless script
+        // standing in for installation. No filesystem/network/SCM mutation.
+        let fixture = r#"
+param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
+    $DownloadWintun,$RepairOnly,$DeferFinalize,$ConfirmInstall,$Confirm)
+if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
+    $TheiaExe -ne 'literal test value' -or !$RepairOnly -or !$DeferFinalize -or
+    !$ConfirmInstall -or !$DownloadWintun -or $Confirm) { throw 'Incorrect loader arguments' }
+$e = [Exception]::new('fixture')
+$e.Data['TheiaSetupExit'] = 27
+throw $e
+"#;
+        let mut child = Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded_script()])
+            .env("THEIA_SETUP_EXE", "literal test value")
+            .env("THEIA_SETUP_REPAIR", "1")
+            .env_remove("THEIA_SETUP_SITE_SHA")
+            .env_remove("THEIA_SETUP_IP_SHA")
+            .current_dir(&system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
+            writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(27));
+    }
+
+    #[test]
     fn installer_command_is_bounded_and_contains_no_user_data() {
         let encoded = encoded_script();
-        assert!(encoded.len() < 28000);
+        assert!(encoded.len() < MAX_ENCODED_COMMAND);
         assert!(STANDARD.decode(encoded).is_ok());
         let proxy = include_str!("../../../../../../examples/anti-dpi.toml");
         assert!(parse_policy(proxy.as_bytes()).is_err());

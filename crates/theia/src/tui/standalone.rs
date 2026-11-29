@@ -946,7 +946,7 @@ enum TunResult {
     Action(Result<String, String>, Option<u64>),
     ReleasePreview(Result<[u8; 32], String>),
     RecoveryPreview(Result<String, String>),
-    DiagnosticPreview(Result<(Plan, crate::anti_dpi::session::Binding), String>),
+    DiagnosticPreview(Result<(Box<Plan>, crate::anti_dpi::session::Binding), String>),
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_worker<T: Send + 'static>(
@@ -1293,7 +1293,7 @@ impl Panel {
                 },
                 TunResult::DiagnosticPreview(result) => match result {
                     Ok((plan, binding)) => {
-                        self.review = Some(Review::TunDiagnostic(plan, binding));
+                        self.review = Some(Review::TunDiagnostic(*plan, binding));
                         self.review_scroll = 0;
                         self.confirm_selected = false;
                     }
@@ -2353,7 +2353,7 @@ impl Panel {
                     self.start_tun(move || {
                         TunResult::DiagnosticPreview(
                             tun_call(tun_service::diagnostic_binding(&path, &plan))
-                                .map(|binding| (plan, binding)),
+                                .map(|binding| (Box::new(plan), binding)),
                         )
                     });
                     return;
