@@ -1087,6 +1087,54 @@ struct DiagnosticSnapshot {
     context: Option<ReportContext>,
 }
 
+// The same typed observation drives the status line and the main action.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Windows backend observations are unavailable on other targets.
+enum ConnectionView {
+    Configure, Invalid, Dns, Consent, Ready, Preparing, Connected, Interrupted,
+    Stopping, Recovery, Install, Repair, Authority, Unknown, Conflict, Unsupported, Failed,
+}
+impl ConnectionView {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Configure => "Настройте Anti-DPI",
+            Self::Invalid => "Настройки не прочитаны",
+            Self::Dns => "Не выбран DNS",
+            Self::Consent => "Не разрешён выход в интернет",
+            Self::Ready => "Отключено",
+            Self::Preparing => "Подключение…",
+            Self::Connected => "Подключено",
+            Self::Interrupted => "Приём трафика остановлен",
+            Self::Stopping => "Отключение / восстановление…",
+            Self::Recovery => "Требуется восстановление · сеть может быть заблокирована",
+            Self::Install => "TUN не установлен",
+            Self::Repair => "Установка TUN не завершена",
+            Self::Authority => "Требуются права Windows для проверки TUN",
+            Self::Unknown => "Состояние сети не подтверждено",
+            Self::Conflict => "Установка или настройки сети требуют проверки",
+            Self::Unsupported => "Подключение доступно только на Windows",
+            Self::Failed => "Ошибка подключения",
+        }
+    }
+    fn primary(self) -> Option<ActionItem> {
+        let (key, label) = match self {
+            Self::Configure => ('n', "Настроить Anti-DPI"),
+            Self::Invalid => ('t', "Проверить настройки"),
+            Self::Dns => ('t', "Выбрать DNS"),
+            Self::Consent => ('t', "Разрешить выход в интернет"),
+            Self::Ready => ('p', "Подключить"),
+            Self::Connected | Self::Interrupted => ('p', "Отключить"),
+            Self::Recovery => ('v', "Восстановить сеть"),
+            Self::Install => ('i', "Подключить с установкой"),
+            Self::Repair => ('r', "Восстановить установку"),
+            Self::Authority => ('i', "Подключить TUN"),
+            Self::Failed => ('p', "Отключить"),
+            _ => return None,
+        };
+        Some(ActionItem { key, label })
+    }
+}
+
 struct Panel {
     #[cfg(all(windows, target_arch = "x86_64"))]
     tun_state: TunState,
@@ -2188,115 +2236,36 @@ impl Panel {
         let item = |key, label| ActionItem { key, label };
         match self.page {
             CONNECTION => {
-                let mut actions = if let Ok(doc) = Document::read(&self.path) {
-                    let local = &doc.anti_dpi;
-                    let mut items = vec![item(
-                        't',
-                        if local.resolver.is_none() {
-                            "Выбрать DNS"
-                        } else if !local.consent.direct_egress {
-                            "Разрешить выход в интернет"
-                        } else {
-                            "Настройки подключения"
-                        },
-                    )];
-                    if local.resolver.is_some() && local.consent.direct_egress {
-                        #[cfg(windows)]
-                        if !self.selected_tun() && !self.newly_saved && !self.owner_active()
-                            && Candidate::read(&self.path).is_ok_and(|candidate| candidate.floor_absent().is_ok_and(|absent| absent))
-                        {
-                            // Existing files without a known floor need a
-                            // distinct explicit recovery/enrollment choice.
-                            items.push(item('e', "Первичное подключение (новый профиль)"));
-                        }
-                        if cfg!(windows) && !self.owner_active() {
-                            items.insert(0, item('p', "Подключить"));
-                        } else if self.owner_active() && self.applied_revision != Some(local.revision) {
-                            items.insert(0, item('a', "Применить изменения"));
-                        }
-                    }
-                    items
-                } else if std::fs::symlink_metadata(&self.path)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    vec![item('n', "Настроить Anti-DPI")]
-                } else {
-                    vec![item('t', "Проверить конфигурацию")]
-                };
-                if self.owner_active() {
-                    actions.retain(|a| a.key != 'p');
-                    actions.insert(0, item('p', "Отключить"));
-                }
+                let document = Document::read(&self.path).ok();
+                let state = self.connection_view(document.as_ref());
+                let mut actions = state.primary().into_iter().collect::<Vec<_>>();
+                let ready = document.as_ref().is_some_and(|doc| doc.anti_dpi.resolver.is_some() && doc.anti_dpi.consent.direct_egress);
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    if matches!(
-                        self.tun_state,
-                        TunState::Preparing | TunState::Stopping | TunState::Unknown
-                    ) && self.selected_tun()
-                    {
-                        actions.retain(|a| a.key != 'p');
+                    if self.selected_tun() && state == ConnectionView::Unknown && self.broker.is_none() && ready {
+                        actions.push(item('i', "Проверить и подключить TUN"));
                     }
-                    if self.selected_tun() {
-                        if let TunState::Unavailable(issue) = self.tun_state {
-                            actions.retain(|a| !matches!(a.key, 'p' | 'a' | 'e'));
-                            let ready = Document::read(&self.path).is_ok_and(|doc| doc.anti_dpi.resolver.is_some() && doc.anti_dpi.consent.direct_egress);
-                            match issue {
-                                SetupIssue::MissingInstallation if ready => actions.insert(0, item('i', "Подключить с установкой")),
-                                SetupIssue::MissingInstallation => {}
-                                SetupIssue::IncompleteInstallation => actions.insert(0, item('r', "Восстановить установку")),
-                                SetupIssue::WrongPolicy | SetupIssue::Administrator if ready => actions.insert(0, item('i', "Подключить TUN")),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if self.selected_tun() && self.tun_state == TunState::Unknown && self.broker.is_none()
-                        && Document::read(&self.path).is_ok_and(|doc| doc.anti_dpi.resolver.is_some() && doc.anti_dpi.consent.direct_egress)
-                    {
-                        actions.insert(0, item('i', "Проверить и подключить TUN"));
-                    }
-                    if self.tun_state == TunState::Connected && !self.owner_active() {
-                        actions.retain(|a| a.key != 'p');
-                        actions.insert(0, item('p', "Отключить TUN"));
-                    } else if self.tun_state == TunState::Recovery {
-                        actions.retain(|a| a.key != 'p');
-                        actions.insert(0, item('v', "Восстановить TUN"));
-                    }
-                    if !self.owner_active() && !self.tun_state.busy() {
-                        actions.push(item(
-                            'g',
-                            if self.selected_tun() {
-                                "Выбрать системный прокси"
-                            } else {
-                                "Выбрать TUN"
-                            },
-                        ));
+                    if document.is_some() && !self.owner_active() && !self.tun_state.busy() {
+                        actions.push(item('g', if self.selected_tun() { "Выбрать системный прокси" } else { "Выбрать TUN" }));
                     }
                 }
-                actions.push(item('d', "Проверить сайты"));
-                actions.push(item('l', "Журналы и диагностика ошибок"));
-                let recovery = {
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    {
-                        self.tun_state == TunState::Recovery
-                    }
-                    #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    {
-                        false
-                    }
-                };
                 #[cfg(windows)]
-                if !self.owner_active() && !self.selected_tun() && !recovery
-                    && matches!(self.os_observation, Some(crate::windows_system_proxy::ObservedProxy::Journal(
-                        crate::windows_system_proxy::ProxyStatus::PendingOwned |
-                        crate::windows_system_proxy::ProxyStatus::PendingConflict |
-                        crate::windows_system_proxy::ProxyStatus::PendingAlreadyRestored
-                    )))
-                {
-                    actions.retain(|a| !matches!(a.key, 'p' | 'e' | 'a'));
-                    actions.insert(0, item('v', "Восстановить сеть"));
+                if let Some(doc) = &document {
+                    if self.owner_active() && self.applied_revision != Some(doc.anti_dpi.revision) {
+                        actions.push(item('a', "Применить сохранённые изменения"));
+                    } else if ready && state == ConnectionView::Ready && !self.selected_tun() && !self.newly_saved
+                        && Candidate::read(&self.path).is_ok_and(|candidate| candidate.floor_absent().is_ok_and(|absent| absent)) {
+                        actions.push(item('e', "Первичное подключение (новый профиль)"));
+                    }
                 }
                 #[cfg(not(windows))]
-                let _ = recovery;
+                let _ = ready;
+                if document.is_some() && !actions.iter().any(|a| a.key == 't') {
+                    actions.push(item('t', "Настройки подключения"));
+                }
+                actions.push(item('o', "Открыть папку журналов"));
+                actions.push(item('l', "Экспорт журналов"));
+                actions.push(item('j', "Подробности подключения"));
                 actions
             }
             ROUTING => {
@@ -3143,7 +3112,8 @@ impl Panel {
                 }
             }
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
-            KeyCode::Char('o') if self.page == SETTINGS => {
+            KeyCode::Char('j') if self.page == CONNECTION => self.details = true,
+            KeyCode::Char('o') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.notice = crate::diagnostics::open_log_directory()
                     .map_or_else(|error| format!("Не удалось открыть папку журналов: {:?}", error.kind()), |_| "Папка журналов открыта.".into());
             }
@@ -3503,60 +3473,78 @@ impl Panel {
         Ok(false)
     }
 
-    fn owner_text(&self) -> &'static str {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.selected_tun()
-            || matches!(
-                self.tun_state,
-                TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery
-            )
-        {
-            return match self.tun_state {
-                TunState::Unavailable(issue) => setup_text(issue),
-                TunState::Disconnected => "TUN отключён",
-                TunState::Preparing => "Подготовка TUN",
-                TunState::Connected => "Подключено",
-                TunState::Stopping => "Остановка TUN",
-                TunState::Recovery => "Требуется восстановление · сеть может быть заблокирована",
-                TunState::Unknown => "Состояние TUN не подтверждено",
+    fn connection_view(&self, document: Option<&Document>) -> ConnectionView {
+        #[cfg(windows)]
+        if let Some(session) = &self.session {
+            let status = session.control.status();
+            return match status.phase {
+                Phase::Starting => ConnectionView::Preparing,
+                Phase::Connected if status.admitting => ConnectionView::Connected,
+                Phase::Connected => ConnectionView::Interrupted,
+                Phase::Stopping => ConnectionView::Stopping,
+                Phase::Stopped => ConnectionView::Ready,
+                Phase::Failed => ConnectionView::Failed,
             };
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            if self.tun_task.is_some() { return ConnectionView::Preparing; }
+            match self.tun_state {
+                TunState::Connected => return ConnectionView::Connected,
+                TunState::Preparing => return ConnectionView::Preparing,
+                TunState::Stopping => return ConnectionView::Stopping,
+                TunState::Recovery => return ConnectionView::Recovery,
+                _ => {}
+            }
+        }
         #[cfg(windows)]
-        {
-            if let Some(session) = &self.session {
-                return match session.control.status().phase {
-                    Phase::Starting => "Подготовка подключения",
-                    Phase::Connected if session.control.status().admitting => "Подключено",
-                    Phase::Connected => "Приём трафика остановлен",
-                    Phase::Stopping => "Отключение / восстановление",
-                    Phase::Stopped => "Отключено",
-                    Phase::Failed => "Ошибка подключения",
-                };
-            }
-            use crate::windows_system_proxy::{ObservedProxy, ProxyStatus};
-            match self.os_observation {
-                Some(ObservedProxy::Direct) => "Отключено",
-                Some(ObservedProxy::External) => {
-                    "Windows: сторонние настройки прокси · Theia не подключена"
-                }
-                Some(ObservedProxy::Journal(ProxyStatus::PendingOwned)) => {
-                    "Требуется проверка восстановления"
-                }
-                Some(ObservedProxy::Journal(ProxyStatus::PendingConflict)) => {
-                    "Требуется восстановление · чужое изменение"
-                }
-                Some(ObservedProxy::Journal(ProxyStatus::PendingAlreadyRestored)) => {
-                    "Журнал требует проверки"
-                }
-                Some(ObservedProxy::Journal(ProxyStatus::NoJournal)) | None => {
-                    "Состояние Windows не подтверждено"
-                }
-            }
+        if !self.selected_tun() && matches!(self.os_observation, Some(crate::windows_system_proxy::ObservedProxy::Journal(
+            crate::windows_system_proxy::ProxyStatus::PendingOwned |
+            crate::windows_system_proxy::ProxyStatus::PendingConflict |
+            crate::windows_system_proxy::ProxyStatus::PendingAlreadyRestored
+        ))) {
+            return ConnectionView::Recovery;
         }
-        #[cfg(not(windows))]
-        {
-            "Системный прокси MVP доступен только на Windows"
+        let Some(doc) = document else {
+            return if std::fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) { ConnectionView::Configure } else { ConnectionView::Invalid };
+        };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.selected_tun() && self.tun_state == TunState::Unavailable(SetupIssue::IncompleteInstallation) {
+            return ConnectionView::Repair;
         }
+        if doc.anti_dpi.resolver.is_none() { return ConnectionView::Dns; }
+        if !doc.anti_dpi.consent.direct_egress { return ConnectionView::Consent; }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.selected_tun() {
+            return match self.tun_state {
+                TunState::Unavailable(SetupIssue::MissingInstallation) => ConnectionView::Install,
+                TunState::Unavailable(SetupIssue::IncompleteInstallation) => ConnectionView::Repair,
+                TunState::Unavailable(SetupIssue::WrongPolicy | SetupIssue::Administrator) => ConnectionView::Authority,
+                TunState::Unavailable(_) => ConnectionView::Conflict,
+                TunState::Disconnected => ConnectionView::Ready,
+                TunState::Unknown => ConnectionView::Unknown,
+                _ => ConnectionView::Unknown,
+            };
+        }
+        if cfg!(windows) && !self.selected_tun() { ConnectionView::Ready } else { ConnectionView::Unsupported }
+    }
+
+    fn owner_text(&self) -> &'static str {
+        self.connection_view(Document::read(&self.path).ok().as_ref()).status()
+    }
+
+    fn connection_details_text(&self) -> String {
+        let mut text = self.connection_text(Document::read(&self.path).ok().as_ref());
+        use std::fmt::Write as _;
+        if let Ok(doc) = Document::read(&self.path) {
+            let _ = write!(text, "\n\nСохранённая ревизия: {}\nПодтверждённая активная ревизия: {}", doc.anti_dpi.revision, self.applied_revision.map_or_else(|| "неизвестна".into(), |rev| rev.to_string()));
+        }
+        #[cfg(windows)]
+        if let Some(session) = &self.session {
+            let s = session.control.status();
+            let _ = write!(text, "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}", s.accepted, s.errors, s.uploaded, s.downloaded);
+        }
+        text
     }
 
     fn file_state(&self, document: Option<&Document>) -> String {
@@ -4341,8 +4329,8 @@ impl Panel {
             super::panel(
                 frame,
                 body,
-                "Подробности проверки",
-                &self.detail_text(),
+                if self.page == CONNECTION { "Подробности подключения" } else { "Подробности проверки" },
+                &if self.page == CONNECTION { self.connection_details_text() } else { self.detail_text() },
                 true,
             );
             footer = "Esc назад · F7 закрыть".into();
