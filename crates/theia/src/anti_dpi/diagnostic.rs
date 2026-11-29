@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-const CELL_BUDGET: Duration = Duration::from_secs(6);
-const JOB_BUDGET: Duration = Duration::from_secs(600);
+pub(crate) const CELL_BUDGET: Duration = Duration::from_secs(6);
+pub(crate) const JOB_BUDGET: Duration = Duration::from_secs(600);
 const CONCURRENCY: usize = 4;
 
 /// Borrowed, exact runtime context; owned jobs must provide the shared budget.
@@ -187,7 +187,6 @@ impl Column {
         matches!(self, Self::Tcp(Some(_)) | Self::Udp(Some(_), _))
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn port(self) -> u16 {
         if self.protocol() == Protocol::Stun {
             3478
@@ -993,7 +992,7 @@ pub(crate) fn stopped(cell: &mut CellResult, reason: Reason) {
     cell.stale = reason == Reason::ContextChanged;
 }
 
-fn dns_failed(cell: &mut CellResult, error: DnsError) {
+pub(crate) fn dns_failed(cell: &mut CellResult, error: DnsError) {
     cell.reason = Reason::Dns(error);
     cell.status = match error {
         DnsError::PolicyDenied => CellStatus::PolicyDenied,
@@ -1204,11 +1203,7 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
             stopped(cell, Reason::ProtectiveDenial);
             continue;
         }
-        let port = if column.protocol() == Protocol::Stun {
-            3478
-        } else {
-            443
-        };
+        let port = column.port();
         let peer = SocketAddr::new(pins.addresses()[0], port);
         let Some(scope) = network_scope::observe(peer) else {
             stopped(cell, Reason::ContextChanged);

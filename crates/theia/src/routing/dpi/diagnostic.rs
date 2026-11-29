@@ -1,6 +1,6 @@
 //! Exact-endpoint HTTPS diagnostics. Reuse the production ClientHello
 //! transformer and socket factory, but never publish production evidence.
-use super::{strategy::Strategy, tcp, tls};
+use super::{strategy::Strategy, tcp};
 use crate::{
     net::{
         guarded_io::{revoked, GuardedIo},
@@ -104,6 +104,44 @@ pub(crate) fn handshake_failure(error: &std::io::Error) -> Failure {
     }
 }
 
+/// Execute the same authenticated application exchange over either an
+/// isolated relay or a captured application stream. The caller owns the
+/// socket, endpoint proof, deadline and diagnostic evidence namespace.
+pub(crate) async fn https_application(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    name: &str,
+    roots: &rustls::RootCertStore,
+    live: &(dyn Fn() -> bool + Sync),
+    verified: &AtomicBool,
+) -> Result<u16, Failure> {
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    let mut config = verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
+    verified_tls::configure_client(&mut config, b"http/1.1");
+    verified_tls::require_full_handshake(&mut config);
+    let server = rustls::pki_types::ServerName::try_from(name.to_owned())
+        .map_err(|_| Failure::Tls)?;
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server, GuardedIo::new(stream, live))
+        .await
+        .map_err(|error| handshake_failure(&error))?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    if stream.get_ref().1.alpn_protocol().is_some_and(|p| p != b"http/1.1") {
+        return Err(Failure::Tls);
+    }
+    verified.store(true, Ordering::Release);
+    let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.map_err(udp_io)?;
+    let code = head_status(&mut stream).await?;
+    if !live() {
+        return Err(Failure::Denied);
+    }
+    Ok(code)
+}
+
 /// One independently connected, fully authenticated HTTP HEAD. A requested
 /// transform must actually change the wire first flight; no plain fallback.
 /// The caller binds the exact pinned endpoint and strategy to its lease.
@@ -124,12 +162,7 @@ pub(crate) async fn https(
         if !scoped() {
             return Err(Failure::Denied);
         }
-        let mut config =
-            verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
-        verified_tls::configure_client(&mut config, b"http/1.1");
-        let server_name =
-            rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
-        let (socket, _admission) = tcp::connect(peer).await.map_err(|error| {
+         let (socket, _admission) = tcp::connect(peer).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 Failure::Denied
             } else {
@@ -148,34 +181,7 @@ pub(crate) async fn https(
         // Same application TLS configuration and relay shape for Direct and
         // Modify. The latter uses the exact existing production transformer.
         let (local, mut relay) = tokio::io::duplex(64 * 1024);
-        let app = async {
-            let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(server_name, local)
-                .await
-                .map_err(|error| handshake_failure(&error))?;
-            if stream
-                .get_ref()
-                .1
-                .alpn_protocol()
-                .is_some_and(|p| p != b"http/1.1")
-            {
-                return Err(Failure::Tls);
-            }
-            if !scoped() {
-                return Err(Failure::Denied);
-            }
-            verified.store(true, Ordering::Release);
-            let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .map_err(|_| Failure::Network)?;
-            let code = head_status(&mut stream).await?;
-            if !scoped() {
-                return Err(Failure::Denied);
-            }
-            Ok(code)
-        };
+        let app = https_application(local, name, roots, &scoped, &verified);
         let forwarding = async {
             if let Some(strategy) = strategy {
                 let mut first = Vec::new();
@@ -185,8 +191,7 @@ pub(crate) async fn https(
                 {
                     return Err(Failure::Unavailable);
                 }
-                let changed = tls::transform(&first, name, strategy)
-                    .filter(|value| *value != first)
+                let changed = super::transform_tcp(&first, name, strategy)
                     .ok_or(Failure::Unavailable)?;
                 if !scoped() {
                     return Err(Failure::Denied);
@@ -309,17 +314,6 @@ pub(crate) async fn stun(
         rtt: None,
         result,
     }
-}
-
-/// The native diagnostic relay must transform the actual captured prefix,
-/// never the application-side TLS stream. Return None for a no-op.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn captured_tcp_transform(
-    first: &[u8],
-    name: &str,
-    strategy: Strategy,
-) -> Option<Vec<u8>> {
-    tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)
 }
 
 /// The application sends a plain credential-free Binding; only the
@@ -520,15 +514,12 @@ pub(crate) async fn quic_https(
                         }
                         if first {
                             first = false;
-                            let header = crate::reality_quic_wire::long(&outgoing[..n])
-                                .ok_or(Failure::Protocol)?;
-                            if header.version != version.wire()
-                                || header.kind != crate::reality_quic_wire::Kind::Initial {
+                            if !super::quic_initial(&outgoing[..n], version) {
                                 return Err(Failure::Protocol);
                             }
                             if modify {
-                                let parts = crate::routing::packet_modify::quic_initial_transform(
-                                    &outgoing[..n], name,
+                                let parts = super::transform_quic_initial(
+                                    &outgoing[..n], name, version,
                                 ).ok_or(Failure::Unavailable)?;
                                 for part in &parts {
                                     if !scoped() {

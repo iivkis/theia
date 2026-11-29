@@ -27,7 +27,8 @@ const NAME: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v1";
 const REQUEST_LIMIT: usize = 18 * 1024;
 const FRAME_LIMIT: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
-const JOB: Duration = Duration::from_secs(605);
+const JOB: Duration = crate::anti_dpi::diagnostic::JOB_BUDGET
+    .saturating_add(Duration::from_secs(5));
 
 pub(crate) fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};

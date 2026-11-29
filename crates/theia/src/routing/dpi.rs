@@ -155,6 +155,54 @@ impl UdpStrategy {
     }
 }
 
+/// The same no-op rejection is required by production and diagnostics.
+pub(crate) fn transform_tcp(
+    first: &[u8],
+    name: &str,
+    strategy: Strategy,
+) -> Option<Vec<u8>> {
+    tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)
+}
+
+/// Validate the exact QUIC version and Initial shape before transformation.
+/// A Direct control needs only the validated protocol, not a successful split.
+pub(crate) fn quic_initial(
+    first: &[u8],
+    version: crate::quic_core::wire::Version,
+) -> bool {
+    crate::reality_quic_wire::long(first).is_some_and(|header| {
+        header.version == version.wire()
+            && header.kind == crate::reality_quic_wire::Kind::Initial
+    })
+}
+
+pub(crate) fn transform_quic_initial(
+    first: &[u8],
+    name: &str,
+    version: crate::quic_core::wire::Version,
+) -> Option<Vec<Vec<u8>>> {
+    if !quic_initial(first, version) {
+        return None;
+    }
+    super::packet_modify::quic_initial_transform(first, name)
+        .filter(|parts| !parts.is_empty() && (parts.len() != 1 || parts[0].as_slice() != first))
+}
+
+/// Read-only classification of a complete application Initial. Unlike
+/// Observer::outgoing this does not update production traffic metrics.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn matches_quic_initial(
+    first: &[u8],
+    name: &str,
+    version: crate::quic_core::wire::Version,
+) -> bool {
+    matches!(
+        quic::Observer::default().observe(first),
+        quic::Result::Hello { name: observed, version: actual, h3: true }
+            if observed == name && actual == version.wire()
+    )
+}
+
 pub(crate) struct VerifiedUdp {
     pub(crate) socket: tokio::net::UdpSocket,
     pub(crate) strategy: UdpStrategy,
@@ -200,10 +248,7 @@ impl VerifiedUdp {
         let UdpStrategy::Quic(version) = self.strategy else {
             return None;
         };
-        if crate::reality_quic_wire::long(first)?.version != version.wire() {
-            return None;
-        }
-        super::packet_modify::quic_initial_transform(first, &self.key.name)
+        transform_quic_initial(first, &self.key.name, version)
     }
 
     /// Once the real flow is selected, cache expiry is not a reason to
@@ -1340,11 +1385,11 @@ impl Tunnel {
             return Err(stale_policy());
         }
         let transformed = if ready {
-            tls::transform(&prefix, &self.key.name, self.strategy)
+            transform_tcp(&prefix, &self.key.name, self.strategy)
         } else {
             None
         };
-        let Some(transformed) = transformed.filter(|bytes| bytes != &prefix) else {
+        let Some(transformed) = transformed else {
             // Unsupported protocol, ECH, SNI mismatch, partial input or
             // timeout: no origin application bytes have left this process.
             return Ok(RelayOutcome::Fallback { client, prefix });

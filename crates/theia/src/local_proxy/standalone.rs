@@ -1080,6 +1080,32 @@ async fn handle(
 /// Recheck after readiness and immediately before each actual datagram
 /// syscall. WouldBlock is not a successful send and never queues a retry
 /// after a datagram has been emitted.
+/// Common physical UDP admission for ordinary and diagnostic flows.
+/// The caller retains the lease and its independent policy/live checks.
+async fn udp_origin(
+    target: &Target,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(UdpSocket, carrier_socket::Lease), ClientError> {
+    let (origin, admission) = tokio::select! {
+        biased;
+        _ = revoked(live) => return Err(denied()),
+        result = timeout(Duration::from_secs(6),
+            carrier_socket::dial_udp(target.scope.bind_address(), target.peer, true, |local| target.scope.matches_local(local))) =>
+            result.map_err(|_| ClientError::Timeout)?.map_err(|error| {
+                let error = error.into_io();
+                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
+            })?,
+    };
+    if !live()
+        || !origin
+            .local_addr()
+            .is_ok_and(|a| target.scope.matches_local(a))
+    {
+        return Err(denied());
+    }
+    Ok((origin, admission))
+}
+
 async fn send_udp(
     socket: &UdpSocket,
     bytes: &[u8],
@@ -1408,23 +1434,7 @@ async fn relay_udp(
         native,
     )?);
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
-    let (origin, _admission) = tokio::select! {
-        biased;
-        _ = revoked(&live) => return Err(denied()),
-        result = timeout(Duration::from_secs(6),
-            carrier_socket::dial_udp(target.scope.bind_address(), target.peer, true, |local| target.scope.matches_local(local))) =>
-            result.map_err(|_| ClientError::Timeout)?.map_err(|error| {
-                let error = error.into_io();
-                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
-            })?,
-    };
-    if !live()
-        || !origin
-            .local_addr()
-            .is_ok_and(|a| target.scope.matches_local(a))
-    {
-        return Err(denied());
-    }
+    let (origin, _admission) = udp_origin(&target, &live).await?;
     let activity = udp_relay::Activity::new();
     let mut buffer = vec![0; 65536];
     send_udp(&origin, &first, None, &live, Some(&flow)).await?;
