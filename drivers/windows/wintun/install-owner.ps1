@@ -91,6 +91,15 @@ function Write-Protected([string]$Path, [byte[]]$Bytes) {
     try { $stream.Write($Bytes, 0, $Bytes.Length); $stream.Flush($true) }
     finally { $stream.Dispose() }
 }
+# Windows PowerShell 5.1 can coerce a null string argument to an empty
+# path. Use a real backup on the same protected volume instead. Neither
+# this function nor its caller may replace a completed installation.
+function Replace-PendingImage([string]$Source, [string]$Destination, [string]$Backup) {
+    if ([string]::IsNullOrWhiteSpace($Backup) -or (Test-Path -LiteralPath $Backup)) {
+        throw 'Expected a new protected backup path.'
+    }
+    [IO.File]::Replace($Source, $Destination, $Backup)
+}
 function Assert-BytesHash([byte[]]$Bytes, [string]$Expected) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $actual = [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') }
@@ -219,6 +228,7 @@ if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
 $published = $false
 try {
     $image = Join-Path $stage 'theia.exe'
+    $backupImage = Join-Path $stage 'previous-theia.exe'
     $dll = Join-Path $stage 'wintun.dll'
     $policy = Join-Path $stage 'anti-dpi.toml'
     Write-Protected $image $exeBytes
@@ -342,10 +352,30 @@ try {
             throw 'Pending machine recovery.'
         }
         $phase = 37
-        if ((Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash -ine $TheiaSha256) {
-            [IO.File]::Replace($image, $existingImage, $null)
-            Assert-ProtectedEntry $existingImage $false
-            Assert-Hash $existingImage $TheiaSha256
+        try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
+        $oldImageHash = (Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash
+        if ($oldImageHash -ine $TheiaSha256) {
+            try {
+                Replace-PendingImage $image $existingImage $backupImage
+                Assert-ProtectedEntry $existingImage $false
+                Assert-Hash $existingImage $TheiaSha256
+                Assert-ProtectedEntry $backupImage $false
+                Assert-Hash $backupImage $oldImageHash
+            } catch {
+                # ReplaceFile can fail after moving the original. Restore
+                # only a verified original if the destination is absent.
+                # Otherwise retain the protected backup for investigation.
+                $replacementFailure = $_
+                if (!(Test-Path -LiteralPath $existingImage) -and (Test-Path -LiteralPath $backupImage)) {
+                    try {
+                        Assert-ProtectedEntry $backupImage $false
+                        Assert-Hash $backupImage $oldImageHash
+                        [IO.File]::Move($backupImage, $existingImage)
+                    } catch { }
+                }
+                throw $replacementFailure
+            }
+            [IO.File]::Delete($backupImage)
             try { [Console]::WriteLine("THEIA_SETUP_NATIVE 37 0") } catch { }
         }
     } else {
@@ -439,7 +469,11 @@ try {
     $failure = $_
     try {
         $category = [int]$failure.CategoryInfo.Category
-        $hresult = [int]$failure.Exception.HResult
+        # MethodInvocationException is a PowerShell wrapper; retain the
+        # actual underlying HRESULT rather than the wrapper's generic code.
+        $cause = $failure.Exception.GetBaseException()
+        $hresult = [int]$cause.HResult
+        $failure.Exception.Data['TheiaSetupHResult'] = $hresult
         $line = [int]$failure.InvocationInfo.ScriptLineNumber
         [Console]::WriteLine("THEIA_SETUP_ERROR $phase $category $hresult $line")
     } catch { }
