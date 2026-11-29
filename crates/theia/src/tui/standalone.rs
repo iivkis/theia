@@ -957,7 +957,7 @@ enum Review {
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunSetup(tun_service::setup::Plan),
     #[cfg(all(windows, target_arch = "x86_64"))]
-    TunBroker(tun_service::setup::BrokerPlan, Candidate),
+    TunBroker(tun_service::setup::BrokerPlan),
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunDisconnect([u8; 32]),
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2696,7 +2696,7 @@ impl Panel {
                                         self.open_page(CONNECTION);
                                         #[cfg(all(windows, target_arch = "x86_64"))]
                                         if let (Some(broker), Some(pin)) = (&self.broker, draft.tun_review) {
-                                            match broker.apply(pin, &self.path) {
+                                            match broker.apply(pin, &self.path, &next) {
                                                 Ok(()) => {
                                                     self.tun_state = TunState::Preparing;
                                                     self.notice = "Настройки сохранены. Переподключение TUN…".into();
@@ -2875,7 +2875,7 @@ impl Panel {
                                 self.start_tun(move || TunResult::Action(plan.launch(), None));
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
-                            Review::TunBroker(plan, _) => {
+                            Review::TunBroker(plan) => {
                                 match tun_service::setup::Broker::start(plan) {
                                     Ok(broker) => {
                                         self.broker = Some(broker);
@@ -3169,8 +3169,8 @@ impl Panel {
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
                 let issue = match self.tun_state { TunState::Unavailable(issue) => Some(issue), _ => None };
-                match (tun_service::setup::BrokerPlan::prepare(&self.path, issue), Candidate::read(&self.path)) {
-                    (Ok(plan), Ok(candidate)) => self.review = Some(Review::TunBroker(plan, candidate)),
+                match tun_service::setup::BrokerPlan::prepare(&self.path, issue) {
+                    Ok(plan) => self.review = Some(Review::TunBroker(plan)),
                     _ => self.notice = "Проверьте настройки TUN и журнал.".into(),
                 }
                 self.review_scroll = 0;
@@ -3240,14 +3240,9 @@ impl Panel {
                                 self.start_tun(|| TunResult::ReleasePreview(tun_call(tun_service::release_preview())));
                             }
                         },
-                        TunState::Disconnected => match Candidate::read(&self.path) {
-                            Ok(candidate) => {
-                                match tun_service::setup::BrokerPlan::prepare(&self.path, None) {
-                                    Ok(plan) => self.review = Some(Review::TunBroker(plan, candidate)),
-                                    Err(_) => self.notice = "Не удалось проверить настройки TUN.".into(),
-                                }
-                            }
-                            Err(error) => self.notice = error.to_string(),
+                        TunState::Disconnected => match tun_service::setup::BrokerPlan::prepare(&self.path, None) {
+                            Ok(plan) => self.review = Some(Review::TunBroker(plan)),
+                            Err(_) => self.notice = "Не удалось проверить настройки TUN.".into(),
                         },
                         TunState::Unavailable(issue) => self.notice = setup_text(issue).into(),
                         TunState::Recovery => {
@@ -4253,7 +4248,7 @@ impl Panel {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetup(_) => ("Установить TUN", "Theia скачает официальный Wintun 0.14.1, проверит SHA-256 и подпись, установит защищённую службу. Windows запросит права администратора. Служба останется остановленной.".into(), "Установить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                Review::TunBroker(plan, candidate) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 компьютера. При аварии сеть может оставаться заблокированной до восстановления.\n{}\nОдин запрос Windows предоставит права узкому управляющему процессу этой панели.\n\n{}", if plan.installs() { "Theia скачает и проверит официальный Wintun, установит службу и подключится." } else if plan.repairs() { "Theia восстановит собственную незавершённую установку и подключится только при совпадении профиля." } else { "Theia проверит установленную службу и выбранный профиль." }, policy_text(candidate.document())), "Подключить"),
+                Review::TunBroker(plan) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 компьютера. При аварии сеть может оставаться заблокированной до восстановления.\n{}\nОдин запрос Windows предоставит права узкому управляющему процессу этой панели.\n\n{}", if plan.installs() { "Theia скачает и проверит официальный Wintun, установит службу и подключится." } else if plan.repairs() { "Theia восстановит собственную незавершённую установку и подключится только при совпадении профиля." } else { "Theia проверит установленную службу и выбранный профиль." }, policy_text(plan.document())), "Подключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunDisconnect(_) => ("Отключить TUN", "Остановить потоки, восстановить принадлежащие Theia маршруты и DNS, снять Guard. После отключения сеть больше не защищена Theia.".into(), "Отключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -5128,7 +5123,7 @@ mod tests {
         panel.tun_state = TunState::Unavailable(SetupIssue::WrongPolicy);
         assert!(!panel.actions().iter().any(|a| a.key == 'r'));
         panel.key(KeyCode::Char('i')).unwrap();
-        assert!(matches!(panel.review, Some(Review::TunBroker(_, _))));
+        assert!(matches!(panel.review, Some(Review::TunBroker(_))));
         panel.key(KeyCode::Esc).unwrap();
         assert!(panel.review.is_none());
         assert!(panel.tun_task.is_none());
