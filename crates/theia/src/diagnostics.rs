@@ -82,6 +82,7 @@ enum Message {
 
 struct Logger {
     directory: PathBuf,
+    protected: bool,
     level: Level,
     sender: SyncSender<Message>,
     dropped: std::sync::Arc<AtomicU64>,
@@ -96,7 +97,7 @@ pub fn init() {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn init_protected(directory: Option<&Path>) {
     let _ = LOGGER.get_or_init(
-        || match directory.map(|path| open_logger_in(path, Level::Info)) {
+        || match directory.map(|path| open_logger_in(path, Level::Info, true)) {
             Some(Ok(logger)) => Some(logger),
             _ => {
                 eprintln!("theia: protected trace unavailable; diagnostics are incomplete");
@@ -329,18 +330,18 @@ fn open_logger() -> io::Result<Logger> {
     }
     private_directory(&directory)?;
     let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
-    open_logger_in(&directory, level)
+    open_logger_in(&directory, level, false)
 }
 
-fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
+fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result<Logger> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let base = format!("theia-{}-{stamp}.trace", std::process::id());
-    let lease = reserve_session(directory, &base, MAX_SESSIONS, SystemTime::now())?;
+    let lease = reserve_session(directory, &base, MAX_SESSIONS, SystemTime::now(), protected)?;
     let name = format!("{base}.log");
-    let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES)?;
+    let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES, protected)?;
     if level.allows(Level::Info) {
         sink.write(&format!(
             "unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n",
@@ -395,6 +396,7 @@ fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
         })?;
     Ok(Logger {
         directory: directory.to_path_buf(),
+        protected,
         level,
         sender,
         dropped,
@@ -418,7 +420,7 @@ fn trace_base(name: &str, suffix: &str) -> Option<(String, u128)> {
     Some((base.to_owned(), stamp.parse().ok()?))
 }
 
-fn lock_file(path: &Path) -> io::Result<fs::File> {
+fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     crate::bounded_input::no_follow(&mut options);
@@ -427,7 +429,14 @@ fn lock_file(path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(path)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let file = if protected {
+        crate::routing::windows_guard::service::machine_trace_file(path, true)?
+    } else {
+        options.open(path)?
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let file = { let _ = protected; options.open(path)? };
     let meta = file.metadata()?;
     if !crate::bounded_input::regular_file(&meta) || meta.len() != 0 {
         return Err(io::Error::other("unsafe trace lease"));
@@ -440,8 +449,9 @@ fn reserve_session(
     base: &str,
     limit: usize,
     now: SystemTime,
+    protected: bool,
 ) -> io::Result<fs::File> {
-    let admission = lock_file(&directory.join(".theia-trace-admission.lock"))?;
+    let admission = lock_file(&directory.join(".theia-trace-admission.lock"), protected)?;
     // Short, bounded retry for simultaneous startup. Never wait on a
     // potentially stalled process while holding a runtime or network lock.
     let mut acquired = false;
@@ -479,7 +489,7 @@ fn reserve_session(
             continue;
         }
         let lease_path = directory.join(format!("{old}.lease"));
-        let Ok(lease) = lock_file(&lease_path) else {
+        let Ok(lease) = lock_file(&lease_path, protected) else {
             continue;
         };
         if lease.try_lock().is_err() {
@@ -509,7 +519,7 @@ fn reserve_session(
         ));
     }
     let lease_path = directory.join(format!("{base}.lease"));
-    let lease = lock_file(&lease_path)?;
+    let lease = lock_file(&lease_path, protected)?;
     lease
         .try_lock()
         .map_err(|_| io::Error::other("trace session busy"))?;
@@ -571,7 +581,7 @@ pub fn export_recent() -> io::Result<PathBuf> {
         .and_then(Option::as_ref)
         .ok_or_else(|| io::Error::other("trace unavailable"))?;
     flush();
-    export_from(&logger.directory)
+    export_from(&logger.directory, logger.protected)
 }
 
 /// Shared TUI action: only invoked by explicit user input.
@@ -623,7 +633,7 @@ pub(crate) fn export_message() -> String {
     format!("{result}\n\nПеред отправкой проверьте содержимое. Автоматической отправки нет.")
 }
 
-pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
+pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathBuf> {
     private_directory(directory)?;
     let mut sources = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -649,7 +659,7 @@ pub(crate) fn export_from(directory: &Path) -> io::Result<PathBuf> {
         .unwrap_or_default()
         .as_nanos();
     let output = directory.join(format!("theia-diagnostic-{stamp}.txt"));
-    let mut file = new_file(&output)?;
+    let mut file = new_file(&output, protected)?;
     let result = (|| -> io::Result<()> {
         let mut remaining = EXPORT_MAX_BYTES;
         let mut copied = 0;
@@ -709,10 +719,11 @@ struct RotatingFile {
     file: Option<fs::File>,
     size: u64,
     segment_bytes: u64,
+    protected: bool,
 }
 
 impl RotatingFile {
-    fn new(active: PathBuf, segment_bytes: u64) -> io::Result<Self> {
+    fn new(active: PathBuf, segment_bytes: u64, protected: bool) -> io::Result<Self> {
         if segment_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -720,13 +731,14 @@ impl RotatingFile {
             ));
         }
         let previous = active.with_extension("log.1");
-        let file = new_file(&active)?;
+        let file = new_file(&active, protected)?;
         Ok(Self {
             active,
             previous,
             file: Some(file),
             size: 0,
             segment_bytes,
+            protected,
         })
     }
 
@@ -750,7 +762,7 @@ impl RotatingFile {
                 fs::remove_file(&self.previous)?;
             }
             fs::rename(&self.active, &self.previous)?;
-            self.file = Some(new_file(&self.active)?);
+            self.file = Some(new_file(&self.active, self.protected)?);
             self.size = 0;
         }
         let file = self
@@ -764,7 +776,13 @@ impl RotatingFile {
     }
 }
 
-fn new_file(path: &Path) -> io::Result<fs::File> {
+fn new_file(path: &Path, protected: bool) -> io::Result<fs::File> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if protected {
+        return crate::routing::windows_guard::service::machine_trace_file(path, false);
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = protected;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -806,17 +824,17 @@ mod tests {
         let old = "theia-1-1.trace";
         let live = "theia-2-777600000000000.trace";
         let new = "theia-3-777600000000001.trace";
-        let old_lease = reserve_session(&dir, old, 2, UNIX_EPOCH).unwrap();
+        let old_lease = reserve_session(&dir, old, 2, UNIX_EPOCH, false).unwrap();
         fs::write(dir.join(format!("{old}.log")), b"old\n").unwrap();
         drop(old_lease);
-        let live_lease = reserve_session(&dir, live, 2, UNIX_EPOCH).unwrap();
+        let live_lease = reserve_session(&dir, live, 2, UNIX_EPOCH, false).unwrap();
         fs::write(dir.join(format!("{live}.log")), b"live\n").unwrap();
         fs::write(dir.join("anti-dpi.toml"), b"unrelated").unwrap();
-        let new_lease = reserve_session(&dir, new, 2, now).unwrap();
+        let new_lease = reserve_session(&dir, new, 2, now, false).unwrap();
         assert!(!dir.join(format!("{old}.log")).exists());
         assert!(dir.join(format!("{live}.log")).exists());
         assert!(dir.join("anti-dpi.toml").exists());
-        assert!(reserve_session(&dir, "theia-4-777600000000002.trace", 2, now).is_err());
+        assert!(reserve_session(&dir, "theia-4-777600000000002.trace", 2, now, false).is_err());
         drop((live_lease, new_lease));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -831,7 +849,7 @@ mod tests {
         }
         fs::write(dir.join("theia-1-123.trace.log"), b"event=fixture\npartial").unwrap();
         fs::write(dir.join("anti-dpi.toml"), b"not-for-export").unwrap();
-        let output = export_from(&dir).unwrap();
+        let output = export_from(&dir, false).unwrap();
         let text = fs::read_to_string(output).unwrap();
         assert!(text.contains("event=fixture"));
         assert!(!text.contains("partial"));
@@ -876,7 +894,7 @@ mod tests {
     #[test]
     fn two_segments_never_exceed_total_budget_and_keep_recent_context() {
         let dir = directory();
-        let mut writer = RotatingFile::new(dir.join("trace.log"), 128).unwrap();
+        let mut writer = RotatingFile::new(dir.join("trace.log"), 128, false).unwrap();
         for index in 0..100 {
             writer
                 .write(&format!("sequence={index:03} payload=static\n"))
@@ -896,7 +914,7 @@ mod tests {
     #[test]
     fn refuses_oversized_record_and_preserves_existing_file() {
         let dir = directory();
-        let mut writer = RotatingFile::new(dir.join("trace.log"), 10).unwrap();
+        let mut writer = RotatingFile::new(dir.join("trace.log"), 10, false).unwrap();
         writer.write("ok\n").unwrap();
         assert!(writer.write("very-long-record\n").is_err());
         assert_eq!(fs::read_to_string(dir.join("trace.log")).unwrap(), "ok\n");
@@ -952,7 +970,7 @@ mod tests {
         assert!(private_directory(&dir).is_err());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         private_directory(&dir).unwrap();
-        let writer = RotatingFile::new(dir.join("trace.log"), 100).unwrap();
+        let writer = RotatingFile::new(dir.join("trace.log"), 100, false).unwrap();
         assert_eq!(
             writer
                 .file
