@@ -1,0 +1,622 @@
+//! Native diagnostic application and egress for one protected owner.
+//! No caller-supplied socket, raw packet, physical address or policy override.
+//! The actor must observe the exact reserved tuple and successfully return a
+//! payload through its owned Wintun ring before application evidence counts.
+use super::*;
+use crate::{
+    anti_dpi::diagnostic::{self, CellResult, CellStatus, Column, Reason},
+    anti_dpi::session::Job as DiagnosticJob,
+    routing::dpi::diagnostic::{self as probe, Failure, Observation, UdpObservation},
+};
+use std::sync::{atomic::AtomicBool, Mutex};
+use tokio::net::TcpSocket;
+
+const CELL: Duration = Duration::from_secs(6);
+const JOB: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Receipt {
+    peer: SocketAddr,
+    source: IpAddr,
+    decision: Decision,
+    modified: bool,
+}
+
+#[derive(Default)]
+struct Evidence {
+    incarnation: Option<u64>,
+    emitted: Option<Receipt>,
+    delivered: bool,
+    policy_mismatch: bool,
+}
+
+pub(super) struct Reservation {
+    key: FlowKey,
+    name: String,
+    column: Option<Column>,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    retired: AtomicBool,
+    evidence: Mutex<Evidence>,
+}
+impl Reservation {
+    pub(super) fn live(&self) -> bool {
+        !self.cancel.load(Ordering::Acquire)
+            && !self.retired.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+    }
+    fn claim(&self, incarnation: u64, name: Option<&str>) -> Result<(), ClientError> {
+        if !self.live() || incarnation == 0
+            || (self.column.is_some() && name != Some(self.name.as_str()))
+            || (self.column.is_none() && name.is_some())
+        {
+            return Err(denied());
+        }
+        let mut state = self.evidence.lock().map_err(|_| denied())?;
+        if state.incarnation.is_some() { return Err(denied()); }
+        state.incarnation = Some(incarnation);
+        Ok(())
+    }
+    pub(super) fn dns_name(&self, name: &str) -> bool {
+        self.live() && self.column.is_none() && self.name == name
+    }
+    fn mismatch(&self) {
+        if let Ok(mut state) = self.evidence.lock() { state.policy_mismatch = true; }
+    }
+    fn emitted(&self, incarnation: u64, target: &Target, modified: bool) -> Result<(), ClientError> {
+        let column = self.column.ok_or_else(denied)?;
+        if !self.live() || modified != column.modifies()
+            || target.decision != expected_decision(column)
+        {
+            return Err(denied());
+        }
+        let mut state = self.evidence.lock().map_err(|_| denied())?;
+        if state.incarnation != Some(incarnation) || state.emitted.is_some() {
+            return Err(denied());
+        }
+        state.emitted = Some(Receipt {
+            peer: target.peer,
+            source: target.scope.bind_address().ip(),
+            decision: target.decision,
+            modified,
+        });
+        Ok(())
+    }
+    /// Called only by the owning ring actor after try_send and ticket commit.
+    pub(super) fn delivered(&self, key: FlowKey, incarnation: u64) -> Result<(), ClientError> {
+        if !self.live() || key != self.key { return Err(denied()); }
+        let mut state = self.evidence.lock().map_err(|_| denied())?;
+        if state.incarnation != Some(incarnation)
+            || (self.column.is_some() && state.emitted.is_none())
+        {
+            return Err(denied());
+        }
+        state.delivered = true;
+        Ok(())
+    }
+    fn receipt(&self) -> Option<Receipt> {
+        let state = self.evidence.lock().ok()?;
+        (self.live() && state.delivered).then_some(state.emitted).flatten()
+    }
+    fn dns_delivered(&self) -> bool {
+        self.live() && self.column.is_none()
+            && self.evidence.lock().is_ok_and(|state| state.delivered)
+    }
+    fn policy_mismatch(&self) -> bool {
+        self.evidence.lock().is_ok_and(|state| state.policy_mismatch)
+    }
+}
+
+/// One exclusive application socket at a time. The machine actor alone
+/// claims a reservation from observed L3 ingress. No production flow may
+/// borrow a diagnostic action by matching only a hostname or destination.
+pub(super) struct Registry {
+    capture: tun_actor::Capture,
+    slot: Mutex<Option<Arc<Reservation>>>,
+}
+pub(super) struct Registration(Arc<Reservation>);
+impl Drop for Registration {
+    fn drop(&mut self) { self.0.retired.store(true, Ordering::Release); }
+}
+impl Registry {
+    pub(super) fn new(capture: tun_actor::Capture) -> Self {
+        Self { capture, slot: Mutex::new(None) }
+    }
+    fn reserve(
+        &self,
+        key: FlowKey,
+        name: &str,
+        column: Option<Column>,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Registration, ClientError> {
+        let valid_kind = match column {
+            Some(column) => key.destination.port() == column.port()
+                && matches!((column, key.transport),
+                    (Column::Tcp(_), Transport::Tcp) | (Column::Udp(_, _), Transport::Udp))
+                && alias_v4(key.destination.ip()),
+            None => key.destination == SocketAddr::new(self.capture.dns4, 53)
+                && key.transport == Transport::Udp,
+        };
+        if !valid_kind || key.interface != self.capture.interface
+            || key.source.ip() != self.capture.source4 || key.source.port() == 0
+            || key.source == key.destination || name.is_empty()
+            || cancel.load(Ordering::Acquire) || Instant::now() >= deadline
+        {
+            return Err(denied());
+        }
+        let mut slot = self.slot.lock().map_err(|_| denied())?;
+        if slot.as_ref().is_some_and(|old| old.live()) { return Err(denied()); }
+        let reservation = Arc::new(Reservation {
+            key, name: name.to_owned(), column, cancel, deadline,
+            retired: AtomicBool::new(false), evidence: Mutex::new(Evidence::default()),
+        });
+        *slot = Some(reservation.clone());
+        Ok(Registration(reservation))
+    }
+    pub(super) fn claim(
+        &self, key: FlowKey, incarnation: u64, name: Option<&str>,
+    ) -> Result<Option<Arc<Reservation>>, ClientError> {
+        let slot = self.slot.lock().map_err(|_| denied())?;
+        let Some(reservation) = slot.as_ref().filter(|r| r.key == key) else {
+            return Ok(None);
+        };
+        // A retired matching tuple is never converted into another diagnostic.
+        if Instant::now() >= reservation.deadline { return Ok(None); }
+        reservation.claim(incarnation, name)?;
+        Ok(Some(reservation.clone()))
+    }
+    pub(super) fn retire(&self) {
+        if let Ok(slot) = self.slot.lock() {
+            if let Some(reservation) = slot.as_ref() {
+                reservation.retired.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn expected_decision(column: Column) -> Decision {
+    if column.modifies() { Decision::Modify } else { Decision::Pass }
+}
+
+async fn exact_target(
+    runtime: &Arc<Runtime>,
+    native: &NativeTarget,
+    column: Column,
+    reservation: &Arc<Reservation>,
+) -> Result<Arc<Target>, ClientError> {
+    let Address::Dns(name) = &native.address else { return Err(denied()); };
+    let active = runtime.snapshot()?;
+    let consent = &active.document().anti_dpi.consent;
+    if reservation.column != Some(column) || reservation.name != *name
+        || native.key.destination.port() != column.port()
+        || !reservation.live()
+        || (column.modifies() && !consent.direct_dpi)
+        || (column.protocol() == diagnostic::Protocol::Stun && !consent.direct_dpi_stun)
+    {
+        return Err(denied());
+    }
+    let live = || runtime.live() && active.live() && reservation.live();
+    let mut target = tokio::select! {
+        biased;
+        _ = revoked(&live) => return Err(denied()),
+        result = runtime.target(&active, &native.address, column.port(), true, Some(true)) => result?,
+    };
+    if target.decision != expected_decision(column) {
+        reservation.mismatch();
+        return Err(denied());
+    }
+    target.diagnostic = Some(reservation.clone());
+    if !target.live(runtime) { return Err(denied()); }
+    Ok(Arc::new(target))
+}
+fn diagnostic_pin(runtime: &Arc<Runtime>, target: &Arc<Target>, column: Column) -> Result<PolicyLease, ClientError> {
+    if !column.modifies() { return pass_pin(runtime, target); }
+    let digest = target.active.policy().digest();
+    let runtime = runtime.clone();
+    let target = target.clone();
+    PolicyState::standalone(digest, Arc::new(move || {
+        target.live(&runtime) && target.active.document().anti_dpi.consent.direct_dpi
+    }), column.protocol() == diagnostic::Protocol::Stun).pin(digest)
+}
+
+/// Unlike production automatic selection this relay has exactly one
+/// explicitly reviewed strategy and no shared strategy cache or counters.
+pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    runtime: Arc<Runtime>, native: NativeTarget, mut stream: T,
+    ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
+) -> Result<(), ClientError> {
+    let reservation = native.diagnostic.as_ref().ok_or_else(denied)?;
+    let Some(column @ Column::Tcp(strategy)) = reservation.column else { return Err(denied()); };
+    let target = exact_target(&runtime, &native, column, reservation).await?;
+    let pin = diagnostic_pin(&runtime, &target, column)?;
+    let action = if column.modifies() { PacketAction::Modify } else { PacketAction::Pass };
+    let flow = Arc::new(runtime.begin_flow(pin, Protocol::Tcp, native.address.clone(),
+        column.port(), action, Some(native.key))?);
+    let live = || target.live(&runtime) && flow.check_live(action).is_ok();
+    let (origin, _admission) = tcp(&runtime, &target).await?;
+    let mut life = publish_tcp_permit(ready, &runtime, &target, &flow, native.key,
+        native.incarnation, action, None)?;
+    let result = tokio::select! {
+        biased;
+        _ = revoked(&live) => Err(denied()),
+        result = async {
+            let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
+            if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
+            let wire = match strategy {
+                Some(strategy) => probe::captured_tcp_transform(&prefix, &reservation.name, strategy)
+                    .ok_or_else(denied)?,
+                None => prefix,
+            };
+            let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
+            origin.write_all(&wire).await.map_err(|_| ClientError::Io)?;
+            reservation.emitted(native.incarnation, &target, strategy.is_some())?;
+            let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
+            tokio::io::copy_bidirectional(&mut app, &mut origin).await.map_err(|_| ClientError::Io)?;
+            Ok(())
+        } => result,
+    };
+    life.drained = result.is_ok();
+    result
+}
+
+fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
+    use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
+    let Column::Udp(requested, protocol) = column else { return Err(denied()); };
+    let mut observer = dpi::udp::Observer::default();
+    let actual = super::super::egress::udp_strategy(address, column.port(),
+        &observer.outgoing(first), first, true).ok_or_else(denied)?;
+    let expected = match protocol {
+        diagnostic::Protocol::QuicV1 => UdpStrategy::Quic(Version::V1),
+        diagnostic::Protocol::QuicV2 => UdpStrategy::Quic(Version::V2),
+        diagnostic::Protocol::Stun => UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
+        _ => return Err(denied()),
+    };
+    if actual != expected || requested.is_some_and(|value| value != expected) {
+        return Err(denied());
+    }
+    let Address::Dns(name) = address else { return Err(denied()); };
+    let parts = match requested {
+        None => vec![first.to_vec()],
+        Some(UdpStrategy::Quic(_)) => routing::packet_modify::quic_initial_transform(first, name)
+            .ok_or_else(denied)?,
+        Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)) =>
+            vec![dpi::udp::prepare_binding(first, BindingStrategy::Fingerprint)
+                .ok_or_else(denied)?.into_owned()],
+        _ => return Err(denied()),
+    };
+    if parts.is_empty() || parts.len() > 3
+        || parts.iter().any(|part| part.is_empty() || part.len() > crate::protocol::MAX_DATAGRAM)
+        || (column.modifies() && parts.len() == 1 && parts[0].as_slice() == first)
+    { return Err(denied()); }
+    Ok(parts)
+}
+
+pub(super) async fn relay_udp(
+    runtime: Arc<Runtime>, native: NativeTarget,
+    mut queued: mpsc::Receiver<Vec<u8>>, output: mpsc::Sender<NativeDatagram>,
+) -> Result<(), ClientError> {
+    use dpi::udp::{BindingStrategy, BindingTransactions};
+    let reservation = native.diagnostic.as_ref().ok_or_else(denied)?;
+    let Some(column @ Column::Udp(_, _)) = reservation.column else { return Err(denied()); };
+    let target = exact_target(&runtime, &native, column, reservation).await?;
+    let pin = diagnostic_pin(&runtime, &target, column)?;
+    let action = if column.modifies() { PacketAction::Modify } else { PacketAction::Pass };
+    let flow = Arc::new(runtime.begin_flow(pin, Protocol::Udp, native.address.clone(),
+        column.port(), action, Some(native.key))?);
+    let live = || target.live(&runtime) && flow.check_live(action).is_ok();
+    let first = tokio::select! {
+        biased;
+        _ = revoked(&live) => return Err(denied()),
+        data = queued.recv() => data.ok_or_else(denied)?,
+    };
+    let parts = udp_first(column, &native.address, &first)?;
+    let stun = column.protocol() == diagnostic::Protocol::Stun;
+    let mut transactions = BindingTransactions::default();
+    if stun && !transactions.admit(&first) { return Err(denied()); }
+    let (origin, _admission) = tokio::select! {
+        biased;
+        _ = revoked(&live) => return Err(denied()),
+        result = timeout(CELL, carrier_socket::dial_udp(target.scope.bind_address(), target.peer,
+            true, |local| target.scope.matches_local(local))) =>
+            result.map_err(|_| ClientError::Timeout)?.map_err(|_| ClientError::Io)?,
+    };
+    let registrar = carrier_socket::capture_registrar().ok_or_else(denied)?;
+    let mut sink = UdpDown::Tun { key: native.key, incarnation: native.incarnation, output, registrar };
+    flow.commit(action)?;
+    for part in &parts { send_udp(&origin, part, None, &live, None).await?; }
+    reservation.emitted(native.incarnation, &target, column.modifies())?;
+    let mut buffer = vec![0; crate::protocol::MAX_DATAGRAM + 1];
+    loop {
+        tokio::select! {
+            biased;
+            _ = revoked(&live) => return Err(denied()),
+            outgoing = queued.recv() => {
+                let Some(data) = outgoing else { return Ok(()); };
+                if stun {
+                    if !transactions.admit(&data) { return Err(denied()); }
+                    let strategy = if column.modifies() { BindingStrategy::Fingerprint } else { BindingStrategy::Plain };
+                    let wire = dpi::udp::prepare_binding(&data, strategy).ok_or_else(denied)?;
+                    send_udp(&origin, &wire, None, &live, None).await?;
+                } else {
+                    send_udp(&origin, &data, None, &live, None).await?;
+                }
+            }
+            received = origin.recv(&mut buffer) => {
+                let count = received.map_err(|_| ClientError::Io)?;
+                if count > crate::protocol::MAX_DATAGRAM { continue; }
+                if stun && !transactions.accept(&buffer[..count]) { continue; }
+                sink.send(&runtime, &target, &flow, None, &native.address, column.port(), &buffer[..count]).await?;
+            }
+        }
+    }
+}
+
+fn alias_v4(ip: IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip else { return false; };
+    let offset = u32::from(ip).checked_sub(u32::from(std::net::Ipv4Addr::new(198,18,0,0)));
+    offset.is_some_and(|n| n != 0 && n <= routing::tun_ledger::LAB_CAPACITY_PER_FAMILY as u32)
+}
+fn dns_query(name: &str) -> Result<Vec<u8>, Failure> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut query = vec![0,0,1,0,0,1,0,0,0,0,0,0];
+    SystemRandom::new().fill(&mut query[..2]).map_err(|_| Failure::Protocol)?;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 { return Err(Failure::Protocol); }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0,0,1,0,1]);
+    if routing::tun_ledger::dns::resolution_question(&query)
+        != Some((name.to_owned(), routing::tun_ledger::Family::V4))
+    { return Err(Failure::Protocol); }
+    Ok(query)
+}
+fn dns_alias(query: &[u8], reply: &[u8]) -> Option<IpAddr> {
+    // Exact single-question A response from our virtual resolver. No
+    // external DNS parsing or guessed literal target is accepted.
+    if reply.len() != query.len() + 16 || reply.get(..2)? != query.get(..2)?
+        || reply.get(2..12)? != [0x81,0x80,0,1,0,1,0,0,0,0]
+        || reply.get(12..query.len())? != query.get(12..)?
+        || reply.get(query.len()..query.len()+12)? != [0xc0,0x0c,0,1,0,1,0,0,0,0,0,4]
+    { return None; }
+    let ip = IpAddr::V4(std::net::Ipv4Addr::from(<[u8;4]>::try_from(reply.get(query.len()+12..)?).ok()?));
+    alias_v4(ip).then_some(ip)
+}
+fn exclusive_udp(source: IpAddr) -> Result<UdpSocket, Failure> {
+    if carrier_socket::active() { return Err(Failure::Denied); }
+    routing::windows_carrier::bind_carrier_udp(SocketAddr::new(source,0)).map_err(probe::udp_io)
+}
+fn key(registry: &Registry, source: SocketAddr, destination: SocketAddr, transport: Transport) -> FlowKey {
+    FlowKey { source, destination, transport, interface: registry.capture.interface }
+}
+async fn resolve_alias(
+    registry: &Registry, name: &str, cancel: Arc<AtomicBool>, deadline: Instant,
+) -> Result<IpAddr, Failure> {
+    let socket = exclusive_udp(registry.capture.source4)?;
+    let local = socket.local_addr().map_err(probe::udp_io)?;
+    let peer = SocketAddr::new(registry.capture.dns4,53);
+    let registration = registry.reserve(key(registry,local,peer,Transport::Udp),name,None,cancel,deadline)
+        .map_err(|_| Failure::Denied)?;
+    socket.connect(peer).await.map_err(probe::udp_io)?;
+    let query = dns_query(name)?;
+    if socket.send(&query).await.map_err(probe::udp_io)? != query.len() { return Err(Failure::Network); }
+    let mut response = [0;512];
+    let n = socket.recv(&mut response).await.map_err(probe::udp_io)?;
+    if !registration.0.dns_delivered() { return Err(Failure::Denied); }
+    dns_alias(&query, &response[..n]).ok_or(Failure::Protocol)
+}
+
+async fn tcp_application(
+    socket: TcpSocket, peer: SocketAddr, local: SocketAddr, name: &str,
+    roots: &rustls::RootCertStore, live: &(dyn Fn() -> bool + Sync),
+    connected: &AtomicBool, verified: &AtomicBool,
+) -> Result<u16, Failure> {
+    let mut config = crate::net::tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
+    crate::net::tls::configure_client(&mut config, b"http/1.1");
+    let server = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
+    if !live() { return Err(Failure::Denied); }
+    let stream = socket.connect(peer).await.map_err(probe::udp_io)?;
+    if stream.local_addr().map_err(probe::udp_io)? != local
+        || stream.peer_addr().map_err(probe::udp_io)? != peer
+    { return Err(Failure::Denied); }
+    connected.store(true, Ordering::Release);
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server, GuardedIo::new(stream,live)).await.map_err(|e| probe::handshake_failure(&e))?;
+    if stream.get_ref().1.alpn_protocol().is_some_and(|p| p != b"http/1.1") || !live() {
+        return Err(Failure::Tls);
+    }
+    verified.store(true, Ordering::Release);
+    let request = format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.map_err(probe::udp_io)?;
+    probe::head_status(&mut stream).await
+}
+fn no_receipt(cell: &mut CellResult, reservation: &Reservation) {
+    if reservation.policy_mismatch() {
+        cell.status = CellStatus::PolicyDenied;
+        cell.reason = Reason::TunPolicyMismatch;
+    } else {
+        cell.status = CellStatus::NotChecked;
+        cell.reason = Reason::TunCaptureUnconfirmed;
+    }
+}
+fn apply_receipt(cell: &mut CellResult, receipt: Receipt) {
+    cell.endpoint = Some(receipt.peer);
+    cell.source = Some(receipt.source);
+    cell.policy_action = Some(receipt.decision);
+    cell.actual_modification = Some(receipt.modified);
+}
+async fn execute_cell(
+    runtime: &Arc<Runtime>, registry: &Registry, column: Column,
+    cell: &mut CellResult, cancel: Arc<AtomicBool>, deadline: Instant,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(), Failure> {
+    let name = cell.domain.clone();
+    let alias = resolve_alias(registry,&name,cancel.clone(),deadline).await?;
+    if !live() { return Err(Failure::Denied); }
+    let peer = SocketAddr::new(alias,column.port());
+    let verified = AtomicBool::new(false);
+    match column {
+        Column::Tcp(_) => {
+            let socket = TcpSocket::new_v4().map_err(probe::udp_io)?;
+            routing::windows_carrier::prepare_carrier_tcp(&socket).map_err(probe::udp_io)?;
+            socket.bind(SocketAddr::new(registry.capture.source4,0)).map_err(probe::udp_io)?;
+            let local = socket.local_addr().map_err(probe::udp_io)?;
+            let registration = registry.reserve(key(registry,local,peer,Transport::Tcp),&name,Some(column),cancel,deadline)
+                .map_err(|_| Failure::Denied)?;
+            let connected = AtomicBool::new(false);
+            cell.attempts = 1;
+            let result = tcp_application(socket,peer,local,&name,&runtime.roots,live,&connected,&verified).await;
+            if let Some(receipt) = registration.0.receipt() {
+                diagnostic::apply_observation(cell,Observation {
+                    connected: connected.load(Ordering::Acquire), verified_tls: verified.load(Ordering::Acquire),
+                    transformed: receipt.modified, result,
+                },column.modifies());
+                apply_receipt(cell,receipt);
+            } else { no_receipt(cell,&registration.0); }
+        }
+        Column::Udp(_, protocol) => {
+            let socket = exclusive_udp(registry.capture.source4)?;
+            let local = socket.local_addr().map_err(probe::udp_io)?;
+            let registration = registry.reserve(key(registry,local,peer,Transport::Udp),&name,Some(column),cancel,deadline)
+                .map_err(|_| Failure::Denied)?;
+            socket.connect(peer).await.map_err(probe::udp_io)?;
+            cell.attempts = 1;
+            let result = match protocol {
+                diagnostic::Protocol::Stun => probe::captured_stun_application(&socket,live).await.map(|_| None),
+                diagnostic::Protocol::QuicV1 | diagnostic::Protocol::QuicV2 => {
+                    let version = if protocol == diagnostic::Protocol::QuicV1 {
+                        crate::quic_core::wire::Version::V1
+                    } else { crate::quic_core::wire::Version::V2 };
+                    probe::captured_h3_application(socket,local,peer,&name,version,&runtime.roots,live,|_| {
+                        verified.store(true,Ordering::Release);
+                        Ok(())
+                    }).await
+                }
+                _ => Err(Failure::Protocol),
+            };
+            if let Some(receipt) = registration.0.receipt() {
+                diagnostic::apply_udp_observation(cell,UdpObservation {
+                    received: true, verified_tls: verified.load(Ordering::Acquire),
+                    transformed: receipt.modified, rtt: None, result,
+                },column.modifies());
+                apply_receipt(cell,receipt);
+            } else { no_receipt(cell,&registration.0); }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn run_job(runtime: Arc<Runtime>, registry: Arc<Registry>, job: DiagnosticJob) {
+    let Ok(active) = runtime.snapshot() else {
+        let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN owner unavailable".into())));
+        return;
+    };
+    let context = || runtime.live() && runtime.control.matches(job.binding)
+        && job.plan.tun_authorized(job.confirmation,&active);
+    if !context() || carrier_socket::active() {
+        let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN diagnostic owner or plan changed".into())));
+        return;
+    }
+    let job_deadline = Instant::now() + JOB;
+    let mut cells = Vec::new();
+    for (column, mut cell) in job.plan.tun_cells() {
+        if cell.reason == Reason::None {
+            let start = Instant::now();
+            let deadline = (start + CELL).min(job_deadline);
+            let live = || context() && !job.cancel.load(Ordering::Acquire) && Instant::now() < deadline;
+            let result = tokio::select! {
+                biased;
+                _ = revoked(&live) => Err(Failure::Denied),
+                _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout),
+                result = execute_cell(&runtime,&registry,column,&mut cell,job.cancel.clone(),deadline,&live) => result,
+            };
+            registry.retire();
+            if !context() { diagnostic::stopped(&mut cell,Reason::ContextChanged); }
+            else if job.cancel.load(Ordering::Acquire) { diagnostic::stopped(&mut cell,Reason::Cancelled); }
+            else if Instant::now() >= job_deadline { diagnostic::stopped(&mut cell,Reason::Budget); }
+            else if result.is_err() { diagnostic::stopped(&mut cell,Reason::TunCaptureUnconfirmed); }
+            cell.duration_ms = start.elapsed().as_millis();
+        }
+        if job.updates.send(DiagnosticUpdate::Cells(vec![cell.clone()])).is_err() { return; }
+        cells.push(cell);
+    }
+    if !context() { for cell in &mut cells { cell.stale = true; } }
+    let _ = job.updates.send(DiagnosticUpdate::Done(Ok(job.plan.tun_report(cells))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn registry() -> Registry {
+        Registry::new(tun_actor::Capture {
+            interface: 7, source4: "198.18.127.1".parse().unwrap(),
+            source6: "fd54:6865:6961:ffff::1".parse().unwrap(),
+            dns4: "198.18.127.2".parse().unwrap(), dns6: "fd54:6865:6961:ffff::2".parse().unwrap(),
+        })
+    }
+    #[test]
+    fn exact_tuple_claim_is_one_shot_and_dns_requires_actual_ring_delivery() {
+        let registry = registry();
+        let tuple = key(&registry,"198.18.127.1:41000".parse().unwrap(),
+            "198.18.127.2:53".parse().unwrap(),Transport::Udp);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reg = registry.reserve(tuple,"www.youtube.com",None,cancel.clone(),Instant::now()+CELL).unwrap();
+        let mut other = tuple;
+        other.interface += 1;
+        assert!(registry.claim(other,1,None).unwrap().is_none());
+        assert!(registry.claim(tuple,0,None).is_err());
+        let claimed = registry.claim(tuple,1,None).unwrap().unwrap();
+        assert!(registry.claim(tuple,2,None).is_err());
+        assert!(claimed.dns_name("www.youtube.com"));
+        assert!(!claimed.dns_name("other.example.com"));
+        assert!(!reg.0.dns_delivered());
+        assert!(claimed.delivered(other,1).is_err());
+        assert!(claimed.delivered(tuple,2).is_err());
+        claimed.delivered(tuple,1).unwrap();
+        assert!(reg.0.dns_delivered());
+        cancel.store(true,Ordering::Release);
+        assert!(!reg.0.dns_delivered());
+        assert!(claimed.delivered(tuple,1).is_err());
+    }
+    #[test]
+    fn virtual_dns_response_requires_exact_transaction_question_and_alias_pool() {
+        let query = dns_query("www.youtube.com").unwrap();
+        let mut response = query.clone();
+        response[2..12].copy_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+        response.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,0,0,4,198,18,0,1]);
+        assert_eq!(dns_alias(&query,&response),Some("198.18.0.1".parse().unwrap()));
+        response[0] ^= 1;
+        assert!(dns_alias(&query,&response).is_none());
+        response[0] ^= 1;
+        let n = response.len();
+        response[n-4..].copy_from_slice(&[1,1,1,1]);
+        assert!(dns_alias(&query,&response).is_none());
+    }
+    #[test]
+    fn all_six_strategies_require_exact_native_transport_and_no_preclaimed_receipt() {
+        use crate::quic_core::wire::Version;
+        use dpi::udp::BindingStrategy;
+        let registry = registry();
+        let columns = [
+            Column::Tcp(Some(dpi::Strategy::Header)),
+            Column::Tcp(Some(dpi::Strategy::Middle)),
+            Column::Tcp(Some(dpi::Strategy::Balanced)),
+            Column::Udp(Some(UdpStrategy::Quic(Version::V1)),diagnostic::Protocol::QuicV1),
+            Column::Udp(Some(UdpStrategy::Quic(Version::V2)),diagnostic::Protocol::QuicV2),
+            Column::Udp(Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),diagnostic::Protocol::Stun),
+        ];
+        for (i,column) in columns.into_iter().enumerate() {
+            let transport = if matches!(column,Column::Tcp(_)) { Transport::Tcp } else { Transport::Udp };
+            let tuple = key(&registry,SocketAddr::new(registry.capture.source4,41000+i as u16),
+                SocketAddr::new("198.18.0.1".parse().unwrap(),column.port()),transport);
+            let reg = registry.reserve(tuple,"www.youtube.com",Some(column),Arc::new(AtomicBool::new(false)),Instant::now()+CELL).unwrap();
+            assert!(registry.claim(tuple,1,Some("wrong.example.com")).is_err());
+            let claimed = registry.claim(tuple,1,Some("www.youtube.com")).unwrap().unwrap();
+            assert!(claimed.delivered(tuple,1).is_err());
+            assert!(reg.0.receipt().is_none());
+            drop(reg);
+            assert!(!claimed.live());
+        }
+    }
+}
