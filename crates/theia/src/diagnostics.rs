@@ -261,23 +261,12 @@ fn log_directory() -> PathBuf {
     if let Some(path) = env::var_os("THEIA_TRACE_DIR").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
     }
-    #[cfg(windows)]
-    {
-        let base = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir);
-        base.join("Theia").join("logs")
-    }
-    #[cfg(not(windows))]
-    {
-        let base = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
-            })
-            .unwrap_or_else(env::temp_dir);
-        base.join("theia").join("logs")
-    }
+    // Portable builds keep diagnostics beside the running executable, never
+    // under the working directory or a hidden per-user application folder.
+    env::current_exe()
+        .ok()
+        .and_then(|image| image.parent().map(|parent| parent.join("logs")))
+        .unwrap_or_default()
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -328,6 +317,9 @@ fn private_directory(path: &Path) -> io::Result<()> {
 
 fn open_logger() -> io::Result<Logger> {
     let directory = log_directory();
+    if directory.as_os_str().is_empty() {
+        return Err(io::Error::other("cannot locate executable log directory"));
+    }
     private_directory(&directory)?;
     let level = Level::configured(env::var("THEIA_TRACE_LEVEL").ok().as_deref());
     open_logger_in(&directory, level)
@@ -533,7 +525,7 @@ pub fn trace_status() -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let result = format!("{status}\nКаталог: {display}");
+    let result = format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
     #[cfg(all(windows, target_arch = "x86_64"))]
     let result = format!("{result}\nTUN: %ProgramFiles%\\TheiaF20Logs (доступ администратора).");
     result

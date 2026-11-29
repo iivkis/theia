@@ -221,7 +221,7 @@ fn install_failure_text(code: u32) -> &'static str {
         27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
         28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
         29 => "Не удалось подтвердить завершение установки. Проверьте состояние и повторите восстановление.",
-        30 => "Обнаружена чужая, изменённая или уже завершённая установка либо журнал. Компоненты не заменены.",
+        30 => "Восстановление остановлено: установка не идентифицирована, есть чужие файлы, служба или журнал восстановления. См. этап в журнале; не удаляйте системные файлы вручную.",
         _ => "Результат установки не подтверждён.",
     }
 }
@@ -489,7 +489,19 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     } else {
         None
     };
-    let config = doc.to_toml().map_err(|_| denied())?;
+    let config = if repair {
+        // A pending installation owns its original profile. Do not require
+        // the download directory to retain the old version or exact TOML.
+        let mut original = installation::protected(&root.join("anti-dpi.toml"), false)?;
+        let mut bytes = Vec::new();
+        (&mut original).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CONFIG || parse_policy(&bytes)? != doc {
+            return Err(denied());
+        }
+        String::from_utf8(bytes).map_err(|_| denied())?
+    } else {
+        doc.to_toml().map_err(|_| denied())?
+    };
     let system = windows_mode::known_folder(&FOLDERID_System)?;
     let windows = system.parent().ok_or_else(denied)?;
     let powershell = system
@@ -801,6 +813,30 @@ fn dispatch_inner(args: &[String]) -> u32 {
                 return EXIT_CONFLICT;
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
+            let doc = if repair {
+                let root = match installation::root() {
+                    Ok(root) => root,
+                    Err(_) => return EXIT_INSTALL,
+                };
+                let original = (|| -> io::Result<Document> {
+                    let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;
+                    let mut bytes = Vec::new();
+                    (&mut file).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > MAX_CONFIG { return Err(denied()); }
+                    let doc = parse_policy(&bytes)?;
+                    doc.prepare().map_err(|_| denied())?;
+                    Ok(doc)
+                })();
+                match original {
+                    Ok(doc) => doc,
+                    Err(_) => {
+                        crate::diag!(Error, "tun_setup", "repair_original_policy_invalid");
+                        return EXIT_INSTALL;
+                    }
+                }
+            } else {
+                doc
+            };
             if let Err(error) = install(&image, actual, doc, repair) {
                 crate::diag!(
                     Error,
