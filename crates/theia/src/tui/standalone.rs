@@ -206,7 +206,7 @@ struct Draft {
     original: Document,
     expected: Option<Vec<u8>>,
     values: [String; 5],
-    flags: [bool; 4],
+    flags: [bool; 3],
     selected: usize,
     error: String,
 }
@@ -233,7 +233,6 @@ impl Draft {
             local.consent.direct_egress,
             local.consent.direct_dpi,
             local.consent.direct_dpi_stun,
-            false,
         ];
         Self {
             step: if expected.is_none() {
@@ -319,22 +318,31 @@ impl Draft {
             .filter(|s| !s.is_empty())
             .count();
         let (title, text, mut items) = match self.step {
-            SetupStep::Mode => ("Шаг 1 из 5 · Как настроить Anti-DPI?",
-                "Anti-DPI помогает проверять доступность сайтов и применять доступные способы изменения трафика.\nРаботает без VPS и ключей. Недоступные способы не используются.\n\nВыберите способ настройки. Никаких сетевых запросов или изменений Windows пока не будет.".into(),
-                vec![item('1', "Рекомендуемая · выбрать нужные сайты"), item('2', "Ручная · настроить правила позднее")]),
-            SetupStep::Domains => (if self.edit_rule.is_some() { "Изменить список сайтов" } else if self.adding_sites { "Добавить сайты для Anti-DPI" } else { "Шаг 2 из 5 · Какие сайты вам нужны?" },
+            SetupStep::Mode => ("Настройка Anti-DPI",
+                format!("Режим: {}\nСайты Anti-DPI: {domains}\nDNS: {}\nПрямой выход: {} · Anti-DPI: {}\n\nВаш публичный IP виден DNS и сайтам. При отказе Anti-DPI нет обходного прямого маршрута. Настройка не запускает сеть.",
+                    if self.original.anti_dpi.ingress_mode == crate::config::IngressMode::Tun { "TUN" } else { "Системный прокси" },
+                    if self.values[0].is_empty() { "не выбран" } else { &self.values[0] },
+                    yes(self.flags[0]), yes(self.flags[1])),
+                vec![item('1', if self.original.anti_dpi.ingress_mode == crate::config::IngressMode::Tun { "Режим · переключить на системный прокси" } else if cfg!(all(windows, target_arch = "x86_64")) { "Режим · переключить на TUN" } else { "Режим · системный прокси" }),
+                    item('2', "Выбрать сайты"),
+                    item('3', "Выбрать DNS"),
+                    item('4', if self.flags[0] { "Запретить прямой выход" } else { "Разрешить прямой выход" }),
+                    item('5', if self.flags[1] { "Выключить Anti-DPI" } else { "Разрешить Anti-DPI" }),
+                    item('6', "Сохранить настройки"),
+                    item('7', "Расширенные настройки")]),
+            SetupStep::Domains => (if self.edit_rule.is_some() { "Изменить список сайтов" } else if self.adding_sites { "Добавить сайты для Anti-DPI" } else { "Выбор сайтов" },
                 format!("Укажите сайты, для которых хотите использовать Anti-DPI. Остальные не получат это правило.\n\nВыбрано: {domains}\n{}\n\nПока это только черновик. Для продолжения нужен хотя бы один сайт.", if self.values[4].is_empty() { "Пока ничего не выбрано" } else { &self.values[4] }),
-                vec![item('1', "Выбрать сайты из каталога"), item('2', "Ввести свои сайты"), item('3', if self.edit_rule.is_some() { "Проверить изменения" } else if self.adding_sites { "Проверить новое правило" } else { "Далее · подтвердить выбранные сайты" })]),
+                vec![item('1', "Выбрать сайты из каталога"), item('2', "Ввести свои сайты"), item('3', if self.edit_rule.is_some() { "Проверить изменения" } else if self.adding_sites { "Проверить новое правило" } else { "Готово" })]),
             SetupStep::Settings => ("Настройки · Что изменить?",
                 format!("DNS: {}\nПрямой выход: {} · Anti-DPI: {} · STUN: {}\n\nВыберите только то, что хотите изменить. Правила сайтов и адреса локальных прокси сохраняются без изменений.", if self.values[0].is_empty() { "не настроен" } else { &self.values[0] }, yes(self.flags[0]), yes(self.flags[1]), yes(self.flags[2])),
                 vec![item('1', "Выбрать защищённый DNS"), item('2', "Изменить разрешения"), item('3', "Расширенные настройки · адреса прокси, STUN")]),
-            SetupStep::Dns => (if self.first_run() { if self.flags[3] { "Шаг 3 из 5 · Выберите DNS" } else { "Шаг 2 из 4 · Выберите DNS" } } else { "Настройки · Защищённый DNS" },
+            SetupStep::Dns => ("Защищённый DNS",
                 "Защищённый DNS получает адреса сайтов по шифрованному соединению.\nВыберите поставщика самостоятельно: он сможет видеть ваши DNS-запросы и публичный IP.\nCloudflare — обычное разрешение имён; Quad9 фильтрует известные вредоносные домены.\nНи один вариант не гарантирует доступность сайтов. Пока соединение не проверялось.\nБез DNS доменные операции недоступны; системный DNS не используется как запасной.".into(),
                 vec![item('1', "Cloudflare · обычный DNS без фильтра вредоносных сайтов"), item('2', "Quad9 · с фильтром известных вредоносных сайтов"), item('3', "Другой DNS · ввести параметры"), item('4', "Без DNS · подключение пока недоступно")]),
-            SetupStep::Direct => (if self.first_run() { if self.flags[3] { "Шаг 4 из 5 · Разрешить выход в интернет?" } else { "Шаг 3 из 4 · Разрешить выход в интернет?" } } else { "Разрешения 1 из 2 · Выход в интернет" },
+            SetupStep::Direct => ("Выход в интернет",
                 "Чтобы проверить сайты или подключаться к ним напрямую, требуется ваше разрешение.\nDNS-провайдер и сайты могут видеть ваш публичный IP. Anti-DPI не является VPN.\nЕсли не разрешить прямой выход, рабочий трафик не будет отправляться.\nЭто не запускает подключение. Разрешение можно изменить в настройках.".into(),
                 vec![item('1', "Пока не разрешать"), item('2', "Разрешить прямое подключение")]),
-            SetupStep::Modify => (if self.first_run() { if self.flags[3] { "Шаг 5 из 5 · Разрешить Anti-DPI?" } else { "Шаг 4 из 4 · Разрешить Anti-DPI?" } } else { "Разрешения 2 из 2 · Anti-DPI" },
+            SetupStep::Modify => ("Разрешение Anti-DPI",
                 "Разрешить изменение трафика только для сайтов, указанных в правилах.\nПри невозможности применить Anti-DPI соединение блокируется, а не отправляется напрямую.\nSTUN не включается этим шагом. Его отдельное разрешение доступно в расширенных настройках.".into(),
                 vec![item('1', "Пока не разрешать · Anti-DPI не активен"), item('2', "Разрешить Anti-DPI")]),
             SetupStep::DomainInput | SetupStep::CustomDns | SetupStep::Advanced | SetupStep::RulePick => ("", String::new(), Vec::new()),
@@ -454,16 +462,10 @@ impl Draft {
                     } else if self.adding_sites {
                         "Добавить свои сайты"
                     } else {
-                        "Шаг 2 из 5 · Свои сайты"
-                    }
-                } else if self.first_run() {
-                    if self.flags[3] {
-                        "Шаг 3 из 5 · Другой DNS"
-                    } else {
-                        "Шаг 2 из 4 · Другой DNS"
+                        "Свои сайты"
                     }
                 } else {
-                    "Настройки · Другой DNS"
+                    "Другой DNS"
                 },
             );
             return;
@@ -605,7 +607,7 @@ impl Draft {
                 bootstrap,
             })
         };
-        if self.first_run() && self.flags[3] {
+        if self.first_run() && !self.values[4].trim().is_empty() {
             let domains = self.domain_values()?;
             local.rules = vec![crate::routing::Rule {
                 name: "Выбранные домены".into(),
@@ -1645,8 +1647,6 @@ impl Panel {
                 Dns => {
                     if !draft.first_run() {
                         Settings
-                    } else if draft.flags[3] {
-                        Domains
                     } else {
                         Mode
                     }
@@ -1654,7 +1654,7 @@ impl Panel {
                 CustomDns => Dns,
                 Direct => {
                     if draft.first_run() {
-                        Dns
+                        Mode
                     } else {
                         Settings
                     }
@@ -1703,7 +1703,7 @@ impl Panel {
                 KeyCode::Enter if draft.step == DomainInput => match draft.domain_values() {
                     Ok(_) => {
                         draft.input_backup = None;
-                        draft.move_to(Domains);
+                        draft.move_to(if draft.first_run() { Mode } else { Domains });
                     }
                     Err(error) => draft.error = error,
                 },
@@ -1721,7 +1721,7 @@ impl Panel {
                                     self.preview_draft(draft);
                                     return;
                                 }
-                                draft.move_to(Direct);
+                                draft.move_to(Mode);
                             }
                             Err(error) => draft.error = format!("Проверьте параметры DNS: {error}"),
                         }
@@ -1769,13 +1769,33 @@ impl Panel {
             (Settings, Some(KeyCode::Char('2'))) => draft.move_to(Direct),
             (Settings, Some(KeyCode::Char('3'))) => draft.move_to(Advanced),
             (Mode, Some(KeyCode::Char('1'))) => {
-                draft.flags[3] = true;
-                draft.move_to(Domains);
+                if cfg!(all(windows, target_arch = "x86_64")) {
+                    draft.original.anti_dpi.ingress_mode = if draft.original.anti_dpi.ingress_mode == crate::config::IngressMode::Tun {
+                        crate::config::IngressMode::SystemProxy
+                    } else { crate::config::IngressMode::Tun };
+                }
             }
-            (Mode, Some(KeyCode::Char('2'))) => {
-                draft.flags[3] = false;
-                draft.move_to(Dns);
+            (Mode, Some(KeyCode::Char('2'))) => draft.move_to(Domains),
+            (Mode, Some(KeyCode::Char('3'))) => draft.move_to(Dns),
+            (Mode, Some(KeyCode::Char('4'))) => {
+                draft.flags[0] = !draft.flags[0];
+                if !draft.flags[0] { draft.flags[1] = false; draft.flags[2] = false; }
+                draft.error.clear();
             }
+            (Mode, Some(KeyCode::Char('5'))) => {
+                if draft.flags[0] {
+                    draft.flags[1] = !draft.flags[1];
+                    if !draft.flags[1] { draft.flags[2] = false; }
+                    draft.error.clear();
+                } else {
+                    draft.error = "Сначала разрешите прямой выход в сеть.".into();
+                }
+            }
+            (Mode, Some(KeyCode::Char('6'))) => {
+                self.preview_draft(draft);
+                return;
+            }
+            (Mode, Some(KeyCode::Char('7'))) => draft.move_to(Advanced),
             (Domains, Some(KeyCode::Char('1'))) => {
                 self.setup_catalogue_return = Some((
                     std::mem::take(&mut self.selected),
@@ -1818,7 +1838,7 @@ impl Panel {
                         self.preview_draft(draft);
                         return;
                     }
-                    Ok(_) => draft.move_to(Dns),
+                    Ok(_) => draft.move_to(Mode),
                     Err(error) => draft.error = error,
                 }
             }
@@ -1838,7 +1858,7 @@ impl Panel {
                     self.preview_draft(draft);
                     return;
                 }
-                draft.move_to(Direct);
+                draft.move_to(Mode);
             }
             (Dns, Some(KeyCode::Char('3'))) => {
                 draft.input_backup = Some(draft.values.clone());
@@ -1851,7 +1871,7 @@ impl Panel {
                     self.preview_draft(draft);
                     return;
                 }
-                draft.move_to(Direct);
+                draft.move_to(Mode);
             }
             (Direct, Some(KeyCode::Char('1'))) => {
                 draft.flags[0] = false;
@@ -1887,7 +1907,12 @@ impl Panel {
         }
         match code {
             KeyCode::Esc => {
-                self.draft = Some(Draft::new(draft.original, draft.expected));
+                if draft.first_run() {
+                    draft.move_to(SetupStep::Mode);
+                    self.draft = Some(draft);
+                } else {
+                    self.draft = Some(Draft::new(draft.original, draft.expected));
+                }
                 return;
             }
             KeyCode::Up | KeyCode::BackTab => draft.selected = draft.selected.saturating_sub(1),
@@ -2727,7 +2752,7 @@ impl Panel {
                     draft.values[4] = hosts.into_iter().collect::<Vec<_>>().join(", ");
                     draft.error.clear();
                 }
-                draft.move_to(SetupStep::Domains);
+                draft.move_to(if draft.first_run() { SetupStep::Mode } else { SetupStep::Domains });
                 if let Some((selected, filter, row, offset)) = self.setup_catalogue_return.take() {
                     self.selected = selected;
                     self.filter = filter;
@@ -3493,7 +3518,7 @@ impl Panel {
         {
             "Добавить сайты · Каталог"
         } else {
-            "Шаг 2 из 5 · Выберите сайты"
+            "Выберите сайты"
         };
         let header = format!("{title}\nОтмечено в каталоге: {} из 64 · Поиск: {}\nПопулярные сервисы с ограничениями. Выбор не запускает сеть.", self.selected.len(), if self.filter.is_empty() { "нет" } else { &self.filter });
         frame.render_widget(
@@ -4238,6 +4263,7 @@ mod tests {
         };
         let mut panel = Panel::new(path.clone()).unwrap();
         capture("anti-dpi-first-run", &mut panel);
+        panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap();
         capture("anti-dpi-setup-domains", &mut panel);
         panel.key(KeyCode::Enter).unwrap();
@@ -4254,26 +4280,22 @@ mod tests {
         capture("anti-dpi-setup-custom-dns", &mut panel);
         panel.key(KeyCode::Esc).unwrap();
         panel.key(KeyCode::Enter).unwrap();
+        for _ in 0..3 { panel.key(KeyCode::Down).unwrap(); }
         capture("anti-dpi-setup-direct", &mut panel);
-        panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap();
+        panel.key(KeyCode::Down).unwrap();
         capture("anti-dpi-setup-modify", &mut panel);
+        panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap();
         assert!(panel.review.is_some());
         capture("anti-dpi-first-run-preview", &mut panel);
         assert!(!path.exists());
         assert!(panel.worker.is_none());
         panel.key(KeyCode::Esc).unwrap();
-        while panel.draft.is_some() {
-            panel.key(KeyCode::Esc).unwrap();
-        }
+        while panel.draft.is_some() { panel.key(KeyCode::Esc).unwrap(); }
         panel.create_config();
-        panel.key(KeyCode::Down).unwrap();
-        panel.key(KeyCode::Enter).unwrap();
         capture("anti-dpi-setup-manual", &mut panel);
-        while panel.draft.is_some() {
-            panel.key(KeyCode::Esc).unwrap();
-        }
+        while panel.draft.is_some() { panel.key(KeyCode::Esc).unwrap(); }
         assert!(!path.exists());
         std::fs::write(
             &path,
@@ -4683,11 +4705,14 @@ mod tests {
         let prior = panel.catalog.entries()[0].hostname.clone();
         panel.selected.insert(prior.clone());
         panel.filter = "prior".into();
-        panel.key(KeyCode::Enter).unwrap(); // recommended
+        panel.key(KeyCode::Down).unwrap();
+        panel.key(KeyCode::Enter).unwrap(); // sites
         panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap(); // custom sites
         panel.draft.as_mut().unwrap().paste("example.org");
         panel.key(KeyCode::Enter).unwrap();
+        panel.key(KeyCode::Down).unwrap();
+        panel.key(KeyCode::Enter).unwrap(); // sites again
         panel.key(KeyCode::Enter).unwrap(); // catalogue
         panel.key(KeyCode::Char(' ')).unwrap();
         panel.key(KeyCode::Enter).unwrap();
@@ -4778,30 +4803,29 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
-        assert_eq!(panel.draft.as_ref().unwrap().flags, [false; 4]);
-        panel.key(KeyCode::F(5)).unwrap(); // cannot skip choices
+        assert_eq!(panel.draft.as_ref().unwrap().flags, [false; 3]);
+        panel.key(KeyCode::F(5)).unwrap();
         assert!(panel.review.is_none());
-        panel.key(KeyCode::Enter).unwrap(); // recommended
+        panel.key(KeyCode::Down).unwrap();
+        panel.key(KeyCode::Enter).unwrap(); // sites
         panel.key(KeyCode::Down).unwrap();
         panel.key(KeyCode::Enter).unwrap(); // own domains
         panel.draft.as_mut().unwrap().paste("example.org");
-        panel.key(KeyCode::Enter).unwrap();
-        panel.key(KeyCode::Down).unwrap();
-        panel.key(KeyCode::Down).unwrap();
-        panel.key(KeyCode::Enter).unwrap(); // continue with explicit domain
+        panel.key(KeyCode::Enter).unwrap(); // returns to compact settings
+        assert!(panel.draft.as_ref().unwrap().step == SetupStep::Mode);
         assert!(panel.draft.as_ref().unwrap().values[0].is_empty());
-        panel.key(KeyCode::Enter).unwrap(); // explicit Cloudflare choice
-        assert_eq!(
-            panel.draft.as_ref().unwrap().values[0],
-            "cloudflare-dns.com"
-        );
-        panel.key(KeyCode::Down).unwrap(); // highlighting permission does not grant it
-        assert!(!panel.draft.as_ref().unwrap().flags[0]);
-        panel.key(KeyCode::Up).unwrap();
-        panel.key(KeyCode::Enter).unwrap(); // deny, preview
+        panel.key(KeyCode::Down).unwrap();
+        panel.key(KeyCode::Down).unwrap();
+        panel.key(KeyCode::Enter).unwrap(); // DNS
+        panel.key(KeyCode::Enter).unwrap(); // explicit Cloudflare
+        assert_eq!(panel.draft.as_ref().unwrap().values[0], "cloudflare-dns.com");
+        for _ in 0..3 { panel.key(KeyCode::Down).unwrap(); }
+        assert!(!panel.draft.as_ref().unwrap().flags[0]); // focus does not grant consent
+        for _ in 0..2 { panel.key(KeyCode::Down).unwrap(); }
+        panel.key(KeyCode::Enter).unwrap(); // review, no network
         assert!(matches!(panel.review, Some(Review::Save(_, _))));
         assert!(!path.exists());
-        panel.key(KeyCode::Enter).unwrap();
+        panel.key(KeyCode::Enter).unwrap(); // cancel default
         assert!(panel.draft.is_some());
         assert!(!path.exists());
         panel.key(KeyCode::Enter).unwrap();
