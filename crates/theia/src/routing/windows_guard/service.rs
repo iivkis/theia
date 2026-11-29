@@ -247,7 +247,7 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
 /// Atomically create machine trace files with the same explicit admin/SYSTEM
 /// security as the non-inheriting protected directory. A default process
 /// DACL would otherwise make interactive and LocalSystem traces incompatible.
-pub(crate) fn machine_trace_file(path: &std::path::Path, lock: bool) -> io::Result<std::fs::File> {
+pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::{
         Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
@@ -284,6 +284,7 @@ pub(crate) fn machine_trace_file(path: &std::path::Path, lock: bool) -> io::Resu
     if !crate::bounded_input::regular_file(&file.metadata()?) {
         return Err(denied());
     }
+    installation::verify_file_acl(&file)?;
     Ok(file)
 }
 
@@ -508,6 +509,48 @@ fn run_operation(
             }
         }
     })
+}
+
+/// Classify state by the fixed installed root or ledger, never by a
+/// user-supplied filename or the identity of the current process. The
+/// canonical Program Files directory is known even before installation.
+pub(crate) fn machine_state_parent(path: &std::path::Path) -> io::Result<Option<std::fs::File>> {
+    let root = installation::root()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let actual = std::fs::canonicalize(parent)?;
+    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?
+        .join("TheiaF20");
+    let ledger = expected.join("ledger");
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    };
+    if !same(&actual, &expected) && !same(&actual, &ledger) {
+        return Ok(None);
+    }
+    let _root = installation::protected(&root, true)?;
+    // Reject reparse ancestry even when canonicalization reaches our root.
+    installation::protected(&std::path::absolute(parent)?, true).map(Some)
+}
+
+/// Read protected state with its exact ACL checked on the actual handle.
+/// Keep the directory pin and bound the read, without weakening per-user ACLs.
+pub(crate) fn read_machine_state(
+    path: &std::path::Path,
+    limit: u64,
+) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+    let Some(_parent) = machine_state_parent(path)? else { return Ok(None) };
+    let file = installation::protected(&std::path::absolute(path)?, false)?;
+    if file.metadata()?.len() > limit {
+        return Err(denied());
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(limit.checked_add(1).ok_or_else(denied)?).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(denied());
+    }
+    Ok(Some(bytes))
 }
 
 /// Only the exact installed machine policy may be edited with a machine ACL.
