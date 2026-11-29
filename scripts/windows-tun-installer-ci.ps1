@@ -98,6 +98,31 @@ function Assert-ProtectedTraceFiles([string]$Directory) {
         $read.Dispose()
     }
 }
+function Assert-MachineStateFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected machine state object.'
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if (!$acl.AreAccessRulesProtected -or $sd.Owner.Value -ne 'S-1-5-32-544' -or
+        $sd.Group.Value -ne 'S-1-5-32-544') { throw 'Unexpected machine state ownership.' }
+    Assert-AdminDacl $sd @(0x10000000, 0x001f01ff) 'machine state'
+    $read = [IO.File]::Open($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $read.Dispose()
+}
+function Assert-MachineStateInventory {
+    $files = @(Get-ChildItem -LiteralPath $root -Force -File | Where-Object {
+        $_.Name -match '^\.anti-dpi-floor-[0-9a-f]{64}\.tun\.toml$' -or
+        $_.Name -match '^\..+\.theia\.lock$'
+    })
+    $files += @(Get-ChildItem -LiteralPath (Join-Path $root 'ledger') -Force -File)
+    if ($files.Count -lt 6) { throw 'Missing policy or ledger state inventory.' }
+    foreach ($item in $files) {
+        if ($item.Name -match '\.tmp$') { throw 'Unexpected leftover state temporary file.' }
+        Assert-MachineStateFile $item.FullName
+    }
+}
 function Assert-Complete([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
@@ -345,6 +370,7 @@ try {
         !(Test-Path -LiteralPath $ledgerSlot -PathType Leaf)) {
         throw 'Native publication did not create its durable ledger and policy floor.'
     }
+    Assert-MachineStateInventory
     $floorHash = Hash $floors[0].FullName
     $ledgerHash = Hash $ledgerFloor
     $slotHash = Hash $ledgerSlot
@@ -374,6 +400,7 @@ try {
     $result = Invoke-InstalledCli ('anti-dpi tun-recover --confirm '+('0'*64))
     if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
     Assert-NoCapture
+    Assert-MachineStateInventory
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E passed.'
 } catch {

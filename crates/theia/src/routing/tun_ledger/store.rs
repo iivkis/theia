@@ -58,7 +58,7 @@ impl Floor {
 
 fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, StoreError> {
     match fs::symlink_metadata(path) {
-        Ok(_) => bounded_input::read(path, limit, true, true)
+        Ok(_) => bounded_input::read_state(path, limit)
             .map(|bytes| Some(bytes.to_vec()))
             .map_err(|_| StoreError::RecoveryRequired),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

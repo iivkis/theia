@@ -122,6 +122,19 @@ pub(crate) fn read(
     Ok(contents)
 }
 
+/// Durable local state is private to the user outside the fixed machine
+/// installation, and protected by the exact admin/SYSTEM ACL inside it.
+pub(crate) fn read_state(path: &Path, limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+    if !explicit_file_path(path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(bytes) = crate::routing::windows_guard::service::read_machine_state(path, limit)? {
+        return Ok(bytes);
+    }
+    read(path, limit, true, true)
+}
+
 #[cfg(all(test, windows))]
 pub(crate) fn write_test_private(path: &Path, data: impl AsRef<[u8]>) {
     use std::io::Write;
@@ -311,10 +324,14 @@ mod tests {
         file.write_all(b"abcd").unwrap();
         drop(file);
         assert_eq!(read(&path, 4, true, true).unwrap().as_slice(), b"abcd");
-        let broad = dir.0.join("broad");
+        assert_eq!(read_state(&path, 4).unwrap().as_slice(), b"abcd");
+        let broad = dir.0.join(".anti-dpi-floor-fixture.tun.toml");
         crate::client_import::test_broad_file(&broad).unwrap();
         assert!(read(&broad, 4, true, false).is_ok());
         assert!(read(&broad, 4, true, true).is_err());
+        // A machine-looking name outside the fixed protected directory
+        // does not change the required user-private ACL.
+        assert!(read_state(&broad, 4).is_err());
     }
 
     #[cfg(target_os = "linux")]

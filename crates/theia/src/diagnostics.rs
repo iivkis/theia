@@ -431,7 +431,7 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     let file = if protected {
-        crate::routing::windows_guard::service::machine_trace_file(path, true)?
+        crate::routing::windows_guard::service::machine_file(path, true)?
     } else {
         options.open(path)?
     };
@@ -782,7 +782,7 @@ impl RotatingFile {
 fn new_file(path: &Path, protected: bool) -> io::Result<fs::File> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if protected {
-        return crate::routing::windows_guard::service::machine_trace_file(path, false);
+        return crate::routing::windows_guard::service::machine_file(path, false);
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let _ = protected;

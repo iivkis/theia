@@ -160,6 +160,12 @@ pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
     {
         return Err(denied());
     }
+    verify_file_acl(&file)?;
+    Ok(file)
+}
+
+/// Check the actual opened handle, not a second pathname lookup.
+pub(super) fn verify_file_acl(file: &File) -> io::Result<()> {
     let mut descriptor = Security(ptr::null_mut());
     let (mut owner, mut group): (PSID, PSID) = (ptr::null_mut(), ptr::null_mut());
     let mut acl: *mut ACL = ptr::null_mut();
@@ -181,7 +187,7 @@ pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
     if !exact_admin_acl(descriptor.0, owner, group, acl, FILE_ALL_ACCESS) {
         return Err(denied());
     }
-    Ok(file)
+    Ok(())
 }
 
 pub(super) struct ServiceHandle(SC_HANDLE);
