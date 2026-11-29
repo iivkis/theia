@@ -1,6 +1,8 @@
 # Automated native lifecycle smoke, deliberately outside the controlling
 # machine. The VM must have an isolated test network, the official archive,
-# a prepared TUN policy and an independently controlled TCP peer.
+# a prepared TUN policy and an independently controlled dual-stack peer.
+# Route peer targets through the isolated physical gateway, not an on-link
+# subnet that would override TUN's defaults. No external network uplink.
 # No GitHub hosted runner's own networking is ever changed by this script.
 [CmdletBinding()]
 param(
@@ -84,7 +86,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
             $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($PhysicalInterfaceIndex) } else { $PhysicalInterfaceIndex }
             $socket.SetSocketOption($level, [Net.Sockets.SocketOptionName]31, [int]$index)
-            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $index) {
+            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $PhysicalInterfaceIndex) {
                 throw 'Physical socket pin readback failed.'
             }
         }
@@ -94,7 +96,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             try {
                 if ($pending.AsyncWaitHandle.WaitOne(1500)) {
                     $socket.EndConnect($pending)
-                    if ($Phase -eq 'connected' -and !$Physical) {
+                    if ($Phase -in @('connected','reconnected') -and !$Physical) {
                         $wanted = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.1') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::1') }
                         if (!$socket.LocalEndPoint.Address.Equals($wanted)) { throw 'Application did not select TUN source.' }
                     }
