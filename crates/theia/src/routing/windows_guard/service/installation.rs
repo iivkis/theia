@@ -38,6 +38,17 @@ const DIR: &str = "TheiaF20";
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
+// QueryServiceConfigW and QueryServiceObjectSecurity accept at most 8 KiB,
+// not 8192 machine words. Keep native alignment without exceeding the RPC
+// byte limit (including on x64).
+const SCM_QUERY_MAX_BYTES: usize = 8 * 1024;
+type ScmQueryBuffer = [usize; SCM_QUERY_MAX_BYTES / std::mem::size_of::<usize>()];
+
+fn scm_query_buffer() -> ScmQueryBuffer {
+    [0; SCM_QUERY_MAX_BYTES / std::mem::size_of::<usize>()]
+}
+
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -213,7 +224,7 @@ impl ServiceHandle {
     fn verify(&self, image: &Path) -> io::Result<()> {
         // Fixed bounded SCM buffers. Pointers returned in QUERY_SERVICE_CONFIG
         // must be inside the allocation and NUL terminated.
-        let mut buffer = vec![0usize; 8192];
+        let mut buffer = scm_query_buffer();
         let size = std::mem::size_of_val(buffer.as_slice()) as u32;
         let mut needed = 0;
         let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
@@ -261,7 +272,7 @@ impl ServiceHandle {
             );
             return Err(denied());
         }
-        let mut descriptor = vec![0usize; 8192];
+        let mut descriptor = scm_query_buffer();
         let bytes = std::mem::size_of_val(descriptor.as_slice()) as u32;
         let sd = descriptor.as_mut_ptr().cast();
         if unsafe { QueryServiceObjectSecurity(self.0, SECURITY_INFO, sd, bytes, &mut needed) } == 0
@@ -455,6 +466,14 @@ impl Installed {
 mod setup_tests {
     use super::super::SetupIssue;
     use super::*;
+    #[test]
+    fn scm_queries_use_aligned_buffers_within_native_byte_limit() {
+        let buffer = scm_query_buffer();
+        assert_eq!(std::mem::size_of_val(&buffer), 8192);
+        assert!(std::mem::align_of_val(&buffer) >= std::mem::align_of::<QUERY_SERVICE_CONFIGW>());
+        assert!(read_wide(&buffer, ptr::null()).is_err());
+    }
+
     #[test]
     fn missing_or_incomplete_layout_is_not_reported_as_ready() {
         struct Scratch(PathBuf);
