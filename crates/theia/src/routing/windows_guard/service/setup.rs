@@ -117,11 +117,15 @@ impl Plan {
     }
 
     fn prepare_operation(path: &Path, repair: bool) -> io::Result<Self> {
+        crate::diag!(Info, "tun_setup", "review_started", "repair" = Value::Flag(repair));
         let path = crate::anti_dpi::authority::canonical_config_path(path).map_err(|_| denied())?;
+        crate::diag!(Info, "tun_setup", "review_path_verified");
         let (_, bytes) = read_pinned(&path, MAX_CONFIG)?;
         parse_policy(&bytes)?.prepare().map_err(|_| denied())?;
+        crate::diag!(Info, "tun_setup", "review_policy_verified");
         let image = std::env::current_exe()?;
         let (_, exe) = read_pinned(&image, MAX_IMAGE)?;
+        crate::diag!(Info, "tun_setup", "review_image_verified");
         Ok(Self {
             path,
             policy: hash(&bytes),
@@ -701,16 +705,20 @@ fn dispatch_inner(args: &[String]) -> u32 {
                 return EXIT_CHANGED;
             }
             let Ok(doc) = parse_policy(&policy) else {
+                crate::diag!(Error, "tun_setup", "helper_policy_invalid");
                 return EXIT_CHANGED;
             };
+            crate::diag!(Info, "tun_setup", "helper_policy_verified");
             // Exclusive lease prevents cooperating Proxy/TUN activation
             // until setup is fully published. Do not clear existing intent.
             let Ok(_lease) = windows_mode::ModeLease::machine() else {
                 return EXIT_CONFLICT;
             };
             if setup_allowed(repair).is_err() {
+                crate::diag!(Warn, "tun_setup", "setup_conflict");
                 return EXIT_CONFLICT;
             }
+            crate::diag!(Info, "tun_setup", "setup_admitted");
             if let Err(error) = install(&image, actual, doc, repair) {
                 crate::diag!(Error, "tun_setup", "install_failed",
                     "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
@@ -902,6 +910,10 @@ param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
 if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
     $TheiaExe -ne 'literal test value' -or !$RepairOnly -or !$DeferFinalize -or
     !$ConfirmInstall -or !$DownloadWintun -or $Confirm) { throw 'Incorrect loader arguments' }
+[Console]::WriteLine('THEIA_SETUP_PHASE 27')
+[Console]::WriteLine('THEIA_SETUP_NATIVE 27 5')
+[Console]::WriteLine('THEIA_SETUP_ERROR 27 7 -2147024891 42')
+[Console]::WriteLine('untrusted fixture content')
 $e = [Exception]::new('fixture')
 $e.Data['TheiaSetupExit'] = 27
 throw $e
@@ -921,7 +933,7 @@ throw $e
             .current_dir(&system)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -930,7 +942,14 @@ throw $e
             writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
             writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
         }
-        assert_eq!(child.wait().unwrap().code(), Some(27));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(27));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
+        assert_eq!(events, vec![
+            SetupTrace::Phase(27), SetupTrace::Native(27, 5),
+            SetupTrace::Failure(27, 7, -2147024891, 42),
+        ]);
     }
 
     #[test]

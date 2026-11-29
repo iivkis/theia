@@ -264,6 +264,7 @@ fn open_logger_in(directory: &Path, level: Level) -> io::Result<Logger> {
         .as_nanos();
     let name = format!("theia-{}-{stamp}.trace.log", std::process::id());
     let mut sink = RotatingFile::new(directory.join(name), SEGMENT_BYTES)?;
+    sink.write(&format!("unix_ms={} pid={} level=INFO component=diagnostics event=trace_opened version={}\n", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), std::process::id(), crate::version()))?;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let lost = dropped.clone();
