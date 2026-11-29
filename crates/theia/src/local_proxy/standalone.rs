@@ -44,6 +44,9 @@ use tokio::{
 #[path = "standalone/tun_actor.rs"]
 #[allow(dead_code)] // Machine owner supplies the concrete protected OS scope.
 mod tun_actor;
+#[cfg(target_arch = "x86_64")]
+#[path = "standalone/tun_diagnostic.rs"]
+mod tun_diagnostic;
 
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
@@ -244,6 +247,8 @@ impl Runtime {
             pins,
             decision,
             active: active.clone(),
+            #[cfg(target_arch = "x86_64")]
+            diagnostic: None,
         };
         if !target.live(self) {
             return Err(denied());
@@ -258,14 +263,23 @@ struct Target {
     pins: Option<dns::Pins>,
     decision: Decision,
     active: Arc<Active>,
+    #[cfg(target_arch = "x86_64")]
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 
 impl Target {
+    fn diagnostic_live(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        { self.diagnostic.as_ref().is_none_or(|lease| lease.live()) }
+        #[cfg(not(target_arch = "x86_64"))]
+        { true }
+    }
     fn live(&self, runtime: &Runtime) -> bool {
         runtime.live()
             && self.active.live()
             && self.pins.as_ref().is_none_or(dns::Pins::current)
             && network_scope::observe(self.peer) == Some(self.scope)
+            && self.diagnostic_live()
     }
 }
 
@@ -418,6 +432,7 @@ struct NativeTarget {
     key: FlowKey,
     incarnation: u64,
     address: Address,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 #[cfg(target_arch = "x86_64")]
 impl NativeTarget {
@@ -448,6 +463,7 @@ impl NativeTarget {
             key,
             incarnation,
             address,
+            diagnostic: None,
         })
     }
 }
@@ -600,10 +616,14 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: T,
     ready: tokio::sync::oneshot::Sender<NativeTcpPermit>,
 ) -> Result<(), ClientError> {
+    if target.diagnostic.is_some() {
+        return tun_diagnostic::relay_tcp(runtime, target, stream, ready).await;
+    }
     let NativeTarget {
         key,
         incarnation,
         address,
+        diagnostic: _,
     } = target;
     if key.transport != Transport::Tcp || !runtime.native_tun || !carrier_socket::active() {
         return Err(denied());
@@ -705,6 +725,7 @@ struct PreparedVirtualDns {
     active: Arc<Active>,
     verdict: routing::tun_ledger::dns::Verdict,
     pins: Option<dns::Pins>,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -719,6 +740,7 @@ impl PreparedVirtualDns {
                 .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
             && self.active.document().anti_dpi.consent.direct_egress
             && self.pins.as_ref().is_none_or(dns::Pins::current)
+            && self.diagnostic.as_ref().is_none_or(|lease| lease.live())
     }
 
     #[allow(dead_code)]
@@ -827,6 +849,7 @@ async fn prepare_virtual_dns(
     incarnation: u64,
     resolver: IpAddr,
     bytes: Vec<u8>,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 ) -> Result<PreparedVirtualDns, ClientError> {
     use routing::tun_ledger::{
         dns::{self as wire, Verdict},
@@ -862,6 +885,7 @@ async fn prepare_virtual_dns(
         active,
         verdict: Verdict::Unavailable,
         pins: None,
+        diagnostic,
     };
     let query = if tcp {
         let Some(length) = result.bytes.get(..2) else {
@@ -878,11 +902,22 @@ async fn prepare_virtual_dns(
     let Some((name, family)) = wire::resolution_question(query) else {
         return Ok(result); // FORMERR/NOTIMP produced without any network operation.
     };
+    if result.diagnostic.as_ref().is_some_and(|lease| !lease.dns_name(&name)) {
+        return Err(denied());
+    }
     if result.active.policy().classify_domain(&name) == Decision::Drop {
         result.verdict = Verdict::Refused;
         return Ok(result);
     }
-    if let Ok(pins) = runtime.resolve_pins(&result.active, &name).await {
+    let pins = {
+        let live = || result.live();
+        tokio::select! {
+            biased;
+            _ = revoked(&live) => return Err(denied()),
+            pins = runtime.resolve_pins(&result.active, &name) => pins,
+        }
+    };
+    if let Ok(pins) = pins {
         let consent = &result.active.document().anti_dpi.consent;
         let permitted = pins.decision() == Decision::Pass
             || (pins.decision() == Decision::Modify && consent.direct_dpi);
@@ -1224,10 +1259,14 @@ async fn relay_tun_udp(
     queued: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<NativeDatagram>,
 ) -> Result<(), ClientError> {
+    if target.diagnostic.is_some() {
+        return tun_diagnostic::relay_udp(runtime, target, queued, output).await;
+    }
     let NativeTarget {
         key,
         incarnation,
         address,
+        diagnostic: _,
     } = target;
     if key.transport != Transport::Udp
         || !runtime.native_tun
@@ -1804,6 +1843,7 @@ pub(crate) async fn run_owned_tun(
         let monitor = registrar.clone();
         let guard: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || monitor.verify_live().is_ok());
+        let (diagnostics, diagnostic_rx) = mpsc::channel(1);
         let serving = tun_actor::serve_wintun(
             active,
             expected,
@@ -1813,6 +1853,7 @@ pub(crate) async fn run_owned_tun(
             &mut store,
             registrar,
             guard,
+            diagnostic_rx,
         );
         tokio::pin!(serving);
         let mut explicit_release = false;
@@ -1838,7 +1879,12 @@ pub(crate) async fn run_owned_tun(
                             let _ = reply.send(Err("Disconnect and review the new TUN policy before Apply".into()));
                         }
                         Some(Command::Diagnose(job)) => {
-                            let _ = job.updates.send(DiagnosticUpdate::Done(Err("Owned diagnostics are unavailable during TUN capture".into())));
+                            if !control.matches(job.binding) || !control.ready() {
+                                let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN owner changed".into())));
+                            } else if let Err(error) = diagnostics.try_send(job) {
+                                let job = error.into_inner();
+                                let _ = job.updates.send(DiagnosticUpdate::Done(Err("TUN diagnostic queue busy or closed".into())));
+                            }
                         }
                         None => {
                             control.disconnect();

@@ -158,10 +158,12 @@ impl Column {
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn modifies(self) -> bool {
         matches!(self, Self::Tcp(Some(_)) | Self::Udp(Some(_), _))
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn port(self) -> u16 {
         if self.protocol() == Protocol::Stun { 3478 } else { 443 }
     }
