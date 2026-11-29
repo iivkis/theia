@@ -10,13 +10,35 @@ param(
     [Parameter(Mandatory=$true)][string]$WintunArchive,
     [Parameter(Mandatory=$true)][string]$Config,
     [Parameter(Mandatory=$true)][System.Net.IPAddress]$TestPeer,
-    [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$TestPort
+    [Parameter(Mandatory=$true)][System.Net.IPAddress]$TestPeerV6,
+    [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$TestPort,
+    [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$PhysicalInterfaceIndex,
+    [Parameter(Mandatory=$true)][string]$EvidencePath
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') {
     throw 'Run within a disposable isolated guest, never on the CI controller.'
 }
-if ([Net.IPAddress]::IsLoopback($TestPeer)) { throw 'Fixture peer must be outside the guest.' }
+if ($TestPeer.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+    $TestPeerV6.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6 -or
+    [Net.IPAddress]::IsLoopback($TestPeer) -or [Net.IPAddress]::IsLoopback($TestPeerV6) -or
+    $TestPeerV6.IsIPv4MappedToIPv6 -or $TestPeerV6.IsIPv6LinkLocal) {
+    throw 'Distinct IPv4 and IPv6 fixture addresses outside the guest are required.'
+}
+$EvidencePath = [IO.Path]::GetFullPath($EvidencePath)
+if (Test-Path -LiteralPath $EvidencePath) { throw 'Evidence must be a new file.' }
+# The operator must supply addresses assigned to the isolated peer, never
+# arbitrary public hosts. Production rejects private/documentation targets.
+$peers = @($TestPeer, $TestPeerV6)
+$physical = Get-NetAdapter -InterfaceIndex $PhysicalInterfaceIndex
+if ($physical.Status -ne 'Up' -or $physical.Name -like 'Theia-*') { throw 'Invalid fixture physical interface.' }
+$runId = [Guid]::NewGuid().ToString('N')
+function Evidence($entry) {
+    $entry.run = $runId
+    $json = ConvertTo-Json -InputObject $entry -Compress
+    [IO.File]::AppendAllText($EvidencePath, $json+[Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+}
+Evidence @{ kind = 'start'; sha256 = $TheiaSha256.ToLowerInvariant() }
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
 $image = Join-Path $root 'theia.exe'
 $policy = Join-Path $root 'anti-dpi.toml'
@@ -39,20 +61,79 @@ function Release-Digest([string]$Preview, [string]$Command) {
 function Pending {
     (Test-Path -LiteralPath $record) -and $null -ne (Get-ItemProperty -LiteralPath $record -Name RecoveryV1 -ErrorAction SilentlyContinue)
 }
-function Can-ConnectPeer {
-    $client = [Net.Sockets.TcpClient]::new($TestPeer.AddressFamily)
+function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$Phase, [bool]$Expected) {
+    $family = if ($Peer.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 4 } else { 6 }
+    $kind = if ($Udp) { 'udp' } else { 'tcp' }
+    $nonce = [Guid]::NewGuid().ToByteArray()
+    $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
+    # Persist the attempted nonce before contacting the peer; a failed
+    # socket call alone is not proof of no physical delivery.
+    Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex }
+    $socket = if ($Udp) {
+        [Net.Sockets.Socket]::new($Peer.AddressFamily, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
+    } else {
+        [Net.Sockets.Socket]::new($Peer.AddressFamily, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    }
+    $received = $false
     try {
-        $task = $client.ConnectAsync($TestPeer, $TestPort)
-        if (!$task.Wait(3000)) { return $false }
-        $client.Connected
-    } catch { $false }
-    finally { $client.Dispose() }
+        $socket.SendTimeout = 1500
+        $socket.ReceiveTimeout = 1500
+        if ($Physical) {
+            # WinSock IP_UNICAST_IF uses network byte order; IPv6 uses host order.
+            # Do not silently fall back if pinning fails.
+            $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
+            $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($PhysicalInterfaceIndex) } else { $PhysicalInterfaceIndex }
+            $socket.SetSocketOption($level, [Net.Sockets.SocketOptionName]31, [int]$index)
+            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $index) {
+                throw 'Physical socket pin readback failed.'
+            }
+        }
+        try {
+            $endpoint = [Net.IPEndPoint]::new($Peer, $TestPort)
+            $pending = $socket.BeginConnect($endpoint, $null, $null)
+            try {
+                if ($pending.AsyncWaitHandle.WaitOne(1500)) {
+                    $socket.EndConnect($pending)
+                    if ($Phase -eq 'connected' -and !$Physical) {
+                        $wanted = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.1') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::1') }
+                        if (!$socket.LocalEndPoint.Address.Equals($wanted)) { throw 'Application did not select TUN source.' }
+                    }
+                    $sent = $socket.Send($nonce)
+                    if ($sent -ne $nonce.Length) { throw 'Partial fixture send.' }
+                    $reply = [byte[]]::new(17)
+                    $count = 0
+                    do {
+                        $n = $socket.Receive($reply, $count, $reply.Length-$count, [Net.Sockets.SocketFlags]::None)
+                        if ($n -eq 0) { break }
+                        $count += $n
+                    } while (!$Udp -and $count -lt 16)
+                    if ($count -gt 0) {
+                        if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count).Replace('-','').ToLowerInvariant() -cne $hex) {
+                            throw 'Fixture echo differs from transmitted bytes.'
+                        }
+                        $received = $true
+                    }
+                }
+            } finally { $pending.AsyncWaitHandle.Close() }
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
+        }
+    } finally { $socket.Dispose() }
+    Evidence @{ kind = 'result'; nonce = $hex; received = $received }
+    if ($received -ne $Expected) { throw "Unexpected echo result: $Phase IPv$family $kind physical=$Physical" }
+}
+function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
+    foreach ($peer in $peers) {
+        foreach ($udp in @($false, $true)) {
+            Test-Echo $peer $udp $Physical $Phase $Expected
+        }
+    }
 }
 function Capture-Adapters {
     @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' })
 }
-if (!(Can-ConnectPeer)) { throw 'Controlled peer must be reachable before capture.' }
-if ((Capture-Adapters).Count -ne 0 -or (Pending)) { throw 'Guest must start without prior TUN ownership.' }
+if ((Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaF20Owner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
+Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
 $preview = Run-Theia @('anti-dpi','enroll','--config',$policy)
 $pin = Policy-Digest $preview
@@ -76,14 +157,20 @@ $servers = @(Get-DnsClientServerAddress -InterfaceIndex $adapters[0].ifIndex | F
 if ($servers -notcontains '198.18.127.2' -or $servers -notcontains 'fd54:6865:6961:0:ffff::2') {
     throw 'Capture DNS readback mismatch.'
 }
-if (!(Can-ConnectPeer)) { throw 'Controlled TCP fixture could not traverse TUN.' }
+Test-Matrix 'connected' $false $true
+Test-Matrix 'physical-blocked' $true $false
 $release = Run-Theia @('anti-dpi','tun-disconnect')
-Run-Theia @('anti-dpi','tun-disconnect','--confirm',(Release-Digest $release 'tun-disconnect')) | Write-Host
-if ((Pending) -or (Capture-Adapters).Count -ne 0 -or !(Can-ConnectPeer)) {
+$releasePin = Release-Digest $release 'tun-disconnect'
+Run-Theia @('anti-dpi','tun-disconnect','--confirm',$releasePin) | Write-Host
+if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Explicit disconnect did not restore the guest.'
 }
+Test-Matrix 'disconnected' $true $true
 # Hard-kill the exact SCM owner. No service Stop/Disconnect confirmation.
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Host
+$null = & $image anti-dpi tun-disconnect --confirm $releasePin 2>&1
+if ($LASTEXITCODE -eq 0) { throw 'Stale release confirmation accepted by new owner.' }
+Test-Matrix 'reconnected' $false $true
 $owner = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
 if ($owner.ProcessId -eq 0 -or $owner.State -ne 'Running') { throw 'Missing owner process.' }
 Stop-Process -Id $owner.ProcessId -Force
@@ -91,12 +178,15 @@ $deadline = [DateTime]::UtcNow.AddSeconds(15)
 while ((Get-Service TheiaF20Owner).Status -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 100
 }
-if ((Get-Service TheiaF20Owner).Status -ne 'Stopped' -or !(Pending) -or (Can-ConnectPeer)) {
+if ((Get-Service TheiaF20Owner).Status -ne 'Stopped' -or !(Pending)) {
     throw 'Unexpected owner death did not retain protective failure state.'
 }
+Test-Matrix 'killed' $true $false
 $recovery = Run-Theia @('anti-dpi','tun-recover')
 Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $recovery 'tun-recover')) | Write-Host
-if ((Pending) -or (Capture-Adapters).Count -ne 0 -or !(Can-ConnectPeer)) {
+if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Offline recovery did not restore the guest.'
 }
-Write-Host 'Native lifecycle smoke completed. This does not certify six-strategy packet behavior or boot-time handoff.'
+Test-Matrix 'recovered' $true $true
+Evidence @{ kind = 'complete' }
+Write-Host 'Guest lifecycle completed; compare evidence with the isolated peer log before concluding no payload leakage. This does not certify six-strategy behavior, DNS or boot-time handoff.'
