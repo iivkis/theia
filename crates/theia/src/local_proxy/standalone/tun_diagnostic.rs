@@ -533,12 +533,6 @@ pub(super) async fn relay_udp(
         _ = revoked(&live) => return Err(denied()),
         data = queued.recv() => data.ok_or_else(denied)?,
     };
-    let parts = udp_first(column, &native.address, &first)?;
-    let stun = column.protocol() == diagnostic::Protocol::Stun;
-    let mut transactions = BindingTransactions::default();
-    if stun && !transactions.admit(&first) {
-        return Err(denied());
-    }
     let (origin, _admission) = udp_origin(&target, &live).await?;
     let registrar = carrier_socket::capture_registrar().ok_or_else(denied)?;
     let mut sink = UdpDown::Tun {
@@ -547,6 +541,36 @@ pub(super) async fn relay_udp(
         output,
         registrar,
     };
+    if let Column::Udp(Some(strategy), _) = column {
+        let Address::Dns(name) = &native.address else { return Err(denied()); };
+        // Same first-flight and receive deadlines as production Modify.
+        let check = || if live() { Ok(()) } else { Err(denied()) };
+        let emitted = || reservation.emitted(native.incarnation, &target, true);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
+        let down = async {
+            while let Some(data) = rx.recv().await {
+                sink.send(&runtime, &target, &flow, None, &native.address, column.port(), &data).await?;
+            }
+            Ok(())
+        };
+        return tokio::select! {
+            biased;
+            _ = revoked(&live) => Err(denied()),
+            result = async {
+                tokio::try_join!(
+                    udp_relay::relay_diagnostic_modify(&origin, name, strategy, first, queued, tx, &flow, &check, &emitted),
+                    down,
+                )?;
+                Ok(())
+            } => result,
+        };
+    }
+    let parts = udp_first(column, &native.address, &first)?;
+    let stun = column.protocol() == diagnostic::Protocol::Stun;
+    let mut transactions = BindingTransactions::default();
+    if stun && !transactions.admit(&first) {
+        return Err(denied());
+    }
     flow.commit(action)?;
     for part in &parts {
         send_udp(&origin, part, None, &live, None).await?;

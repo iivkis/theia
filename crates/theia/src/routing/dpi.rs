@@ -43,7 +43,7 @@ use std::{
 pub(crate) use strategy::Strategy;
 use strategy::{Key, Lease, Verdict};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::timeout,
 };
@@ -1687,6 +1687,7 @@ pub(crate) fn test_hello() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     #[test]
     fn deferred_fallback_cannot_reuse_revoked_policy() {
         let engine = Arc::new(Engine::default());
