@@ -23,6 +23,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Stable process result codes: never expose arbitrary exception text to the UI.
 $phase = 20
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 try {
 if (!$ConfirmInstall) { throw 'Explicit installation confirmation required.' }
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess -or
@@ -177,6 +178,7 @@ Assert-BytesHash $exeBytes $TheiaSha256
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
 if ($ExpectedRoot -and $root -ine $ExpectedRoot) { throw 'Protected installation path mismatch.' }
 $phase = 30
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $repair = Test-Path -LiteralPath $root
 if ($repair -ne [bool]$RepairOnly) { throw 'Installation state differs from the confirmed operation.' }
 $markerName = 'setup-pending'
@@ -195,14 +197,18 @@ if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journ
 }
 if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
 $phase = 21
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $archiveBytes = if ($DownloadWintun) { Fetch-PinnedWintun } else { Read-Bounded (Resolve-Leaf $WintunArchive) 32MB }
 $phase = 22
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 Assert-BytesHash $archiveBytes $official
 # Recheck after the network wait. An unknown existing root is never reused.
 $phase = 30
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 if ($repair -ne (Test-Path -LiteralPath $root) -or (!$repair -and (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue))) { throw 'Installation changed during preparation.' }
 if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
 $phase = 23
+try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $stage = $root + '.setup-' + [Guid]::NewGuid().ToString('N')
 if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
 [void][IO.Directory]::CreateDirectory($stage, (New-ProtectedAcl $true))
@@ -256,10 +262,12 @@ try {
         } finally { $input.Dispose(); $memory.Dispose() }
     } finally { $reader.Dispose() }
     $phase = 24
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     if ((Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') {
         throw 'Wintun Authenticode validation failed.'
     }
     $phase = 23
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     Remove-Item -LiteralPath $zip -Force
     [void][IO.Directory]::CreateDirectory((Join-Path $stage 'ledger'), (New-ProtectedAcl $true))
     $random = [byte[]]::new(32)
@@ -274,6 +282,7 @@ try {
     Write-Protected (Join-Path $stage $markerName) $markerBytes
     if ($repair) {
         $phase = 30
+        try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
         # Compare against a freshly verified pinned package. Never replace
         # the original lineage, policy, ledger or any installation file.
         Assert-ProtectedEntry $root $true
@@ -311,13 +320,17 @@ try {
         $published = $true
     }
     $phase = 25
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     $image = Join-Path $root 'theia.exe'
     $policy = Join-Path $root 'anti-dpi.toml'
     # Validate only after copying and verifying the exact executable/config.
     & $image anti-dpi validate --config $policy
-    if ($LASTEXITCODE -ne 0) { throw 'Invalid standalone configuration.' }
+    $nativeExit = $LASTEXITCODE
+    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    if ($nativeExit -ne 0) { throw 'Invalid standalone configuration.' }
     $binary = '"'+$image+'" anti-dpi tun-owner-service'
     $phase = 26
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
     if (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
         if (!$repair) { throw 'Service appeared during setup.' }
@@ -327,12 +340,19 @@ try {
     }
     $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
     $phase = 27
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     & $sc sidtype TheiaF20Owner unrestricted
-    if ($LASTEXITCODE -ne 0) { throw 'Service SID setup failed.' }
+    $nativeExit = $LASTEXITCODE
+    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    if ($nativeExit -ne 0) { throw 'Service SID setup failed.' }
     $phase = 28
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     & $sc sdset TheiaF20Owner 'O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)'
-    if ($LASTEXITCODE -ne 0) { throw 'Service ACL setup failed.' }
+    $nativeExit = $LASTEXITCODE
+    try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
+    if ($nativeExit -ne 0) { throw 'Service ACL setup failed.' }
     $phase = 29
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     Assert-RepairService $binary
     # The embedded helper retains the marker until native SCM, ACL and
     # package readback succeeds. Offline setup also leaves it on any error.
@@ -371,6 +391,15 @@ try {
     }
 }
 } catch {
-    $_.Exception.Data['TheiaSetupExit'] = $phase
+    # Only numeric metadata crosses the privileged diagnostics boundary.
+    # Never emit exception messages, paths, command arguments or file contents.
+    $failure = $_
+    try {
+        $category = [int]$failure.CategoryInfo.Category
+        $hresult = [int]$failure.Exception.HResult
+        $line = [int]$failure.InvocationInfo.ScriptLineNumber
+        [Console]::WriteLine("THEIA_SETUP_ERROR $phase $category $hresult $line")
+    } catch { }
+    $failure.Exception.Data['TheiaSetupExit'] = $phase
     throw
 }

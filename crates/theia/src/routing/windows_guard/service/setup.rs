@@ -6,7 +6,7 @@ use super::{
     digest, hex,
     installation::{self, ServiceHandle},
 };
-use crate::{anti_dpi::Document, config::IngressMode, routing::geodata, windows_mode};
+use crate::{anti_dpi::Document, config::IngressMode, diagnostics::{self, Value}, routing::geodata, windows_mode};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -36,7 +36,7 @@ use windows_sys::Win32::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
         Services::SERVICE_STOPPED,
         Threading::{
-            GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
+            GetExitCodeProcess, GetProcessId, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW,
         },
     },
     UI::Shell::{
@@ -117,11 +117,15 @@ impl Plan {
     }
 
     fn prepare_operation(path: &Path, repair: bool) -> io::Result<Self> {
+        crate::diag!(Info, "tun_setup", "review_started", "repair" = Value::Flag(repair));
         let path = crate::anti_dpi::authority::canonical_config_path(path).map_err(|_| denied())?;
+        crate::diag!(Info, "tun_setup", "review_path_verified");
         let (_, bytes) = read_pinned(&path, MAX_CONFIG)?;
         parse_policy(&bytes)?.prepare().map_err(|_| denied())?;
+        crate::diag!(Info, "tun_setup", "review_policy_verified");
         let image = std::env::current_exe()?;
         let (_, exe) = read_pinned(&image, MAX_IMAGE)?;
+        crate::diag!(Info, "tun_setup", "review_image_verified");
         Ok(Self {
             path,
             policy: hash(&bytes),
@@ -155,13 +159,26 @@ impl Plan {
             hex(self.policy),
             hex(self.image_hash)
         );
-        match run(&self.image, &args)? {
+        let operation = diagnostics::next_id();
+        crate::diag!(Info, "tun_setup", "elevation_requested",
+            "operation" = Value::Count(operation), "repair" = Value::Flag(self.repair));
+        let code = match run(&self.image, &args) {
+            Ok(code) => code,
+            Err(error) => {
+                crate::diag!(Warn, "tun_setup", "elevation_failed",
+                    "operation" = Value::Count(operation));
+                return Err(error);
+            }
+        };
+        crate::diag!(Info, "tun_setup", "helper_exited",
+            "operation" = Value::Count(operation), "exit_code" = Value::Count(u64::from(code)));
+        match code {
             0 => Ok("TUN установлен. Служба остановлена; подключение и применение настроек выполняются отдельно.".into()),
             EXIT_CHANGED => Err(changed()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
-            code @ 20..=30 => Err(install_failure_text(code).into()),
+            code @ 20..=30 => Err(format!("{} Код: {code}. Журнал установки: %ProgramFiles%\\TheiaF20Logs (администратор).", install_failure_text(code))),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
@@ -173,7 +190,7 @@ fn install_failure_text(code: u32) -> &'static str {
         22 => "Контрольная сумма архива Wintun не совпала. Установка отклонена; не используйте неподтверждённый архив.",
         23 => "Не удалось подготовить защищённые файлы. Проверьте свободное место и состояние установки.",
         24 => "Подпись Wintun не подтверждена. Проверьте доверие Windows; не отключайте проверку подписи.",
-        25 => "Установленная конфигурация не прошла проверку. Восстановите точный исходный профиль перед повтором.",
+        25 => "Сбой запуска или проверки установленной конфигурации. Подробности в журнале; исходный профиль не изменяйте.",
         26 => "Не удалось создать или идентифицировать службу TheiaF20Owner. Повторите восстановление с исходной конфигурацией.",
         27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
         28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
@@ -253,8 +270,10 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let code = io::Error::last_os_error().raw_os_error();
+        crate::diag!(Warn, "tun_setup", "uac_failed", "os_code" = Value::Count(u64::from(code.unwrap_or(0) as u32)));
         return Err(
-            if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            if code == Some(ERROR_CANCELLED as i32) {
                 "Запрос UAC отменён. Операция не запускалась.".into()
             } else {
                 "Не удалось получить права администратора.".into()
@@ -266,6 +285,9 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         return Err("Запуск установки не подтверждён.".into());
     }
     let process = Process(handle);
+    // SAFETY: process handle is owned until this scope exits.
+    let helper_pid = unsafe { GetProcessId(process.0) };
+    crate::diag!(Info, "tun_setup", "helper_spawned", "child_pid" = Value::Count(u64::from(helper_pid)));
     // The TUI already runs this on its management worker. Keep the operation
     // pending until the elevated helper exits, rather than permitting a
     // second operation while the first still owns the setup lease.
@@ -353,6 +375,59 @@ fn encoded_script() -> String {
     )
 }
 
+// The PowerShell child can emit arbitrary native output. Retain only the
+// small typed protocol, never forward raw stdout/stderr to the trace.
+#[derive(Debug, PartialEq, Eq)]
+enum SetupTrace {
+    Phase(u32),
+    Native(u32, i32),
+    Failure(u32, u32, i32, u32),
+}
+
+fn setup_trace(line: &str) -> Option<SetupTrace> {
+    let mut fields = line.split_ascii_whitespace();
+    let tag = fields.next()?;
+    let phase: u32 = fields.next()?.parse().ok()?;
+    if !(20..=30).contains(&phase) {
+        return None;
+    }
+    let event = match tag {
+        "THEIA_SETUP_PHASE" => SetupTrace::Phase(phase),
+        "THEIA_SETUP_NATIVE" => SetupTrace::Native(phase, fields.next()?.parse().ok()?),
+        "THEIA_SETUP_ERROR" => SetupTrace::Failure(
+            phase, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?,
+            fields.next()?.parse().ok()?,
+        ),
+        _ => return None,
+    };
+    fields.next().is_none().then_some(event)
+}
+
+fn record_setup_trace(output: &[u8]) {
+    for line in output.split(|byte| *byte == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else { continue };
+        match setup_trace(line) {
+            Some(SetupTrace::Phase(phase)) => {
+                crate::diag!(Info, "tun_setup", "installer_phase",
+                    "phase" = Value::Count(u64::from(phase)));
+            }
+            Some(SetupTrace::Native(phase, code)) => {
+                crate::diag!(Info, "tun_setup", "native_exit",
+                    "phase" = Value::Count(u64::from(phase)),
+                    "exit_code" = Value::Count(u64::from(code as u32)));
+            }
+            Some(SetupTrace::Failure(phase, category, hresult, line)) => {
+                crate::diag!(Error, "tun_setup", "installer_exception",
+                    "phase" = Value::Count(u64::from(phase)),
+                    "category" = Value::Count(u64::from(category)),
+                    "hresult" = Value::Count(u64::from(hresult as u32)),
+                    "script_line" = Value::Count(u64::from(line)));
+            }
+            None => {}
+        }
+    }
+}
+
 fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
@@ -402,14 +477,57 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         .env("THEIA_SETUP_CONFIG_SHA", hex(hash(config.as_bytes())))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // The validator inherits only this verified protected trace path.
+    // If it is unavailable, do not fall back to a user-writable directory.
+    match super::protected_trace_directory() {
+        Ok(path) => { command.env("THEIA_TRACE_DIR", path); }
+        Err(_) => { command.env("THEIA_TRACE_OFF", "1"); }
+    }
     if let Some(pair) = &pair {
         command
             .env("THEIA_SETUP_SITE_SHA", hex(pair.manifest().geosite_sha256))
             .env("THEIA_SETUP_IP_SHA", hex(pair.manifest().geoip_sha256));
     }
+    crate::diag!(Info, "tun_setup", "installer_spawn", "repair" = Value::Flag(repair));
     let mut child = command.spawn()?;
+    crate::diag!(Info, "tun_setup", "installer_spawned", "child_pid" = Value::Count(u64::from(child.id())));
+    let stdout = child.stdout.take().ok_or_else(denied)?;
+    // Drain concurrently with the input pipe, with bounded memory. Process
+    // complete lines as they arrive so a later installer crash keeps evidence.
+    let reader = std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut chunk = [0u8; 4096];
+        let mut line = Vec::with_capacity(256);
+        let mut oversized = false;
+        loop {
+            let count = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(_) => {
+                    crate::diag!(Warn, "tun_setup", "installer_trace_read_failed");
+                    break;
+                }
+            };
+            for &byte in &chunk[..count] {
+                if byte == b'\n' {
+                    if !oversized {
+                        record_setup_trace(&line);
+                    }
+                    line.clear();
+                    oversized = false;
+                } else if line.len() < 256 {
+                    line.push(byte);
+                } else {
+                    oversized = true;
+                }
+            }
+        }
+        if !oversized {
+            record_setup_trace(&line);
+        }
+    });
     let written = (|| -> io::Result<()> {
         let mut input = child.stdin.take().ok_or_else(denied)?;
         writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes()))?;
@@ -420,7 +538,14 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         }
         Ok(())
     })();
-    let status = child.wait()?;
+    let status = child.wait();
+    if reader.join().is_err() {
+        crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
+    }
+    let status = status?;
+    crate::diag!(Info, "tun_setup", "installer_exit",
+        "success" = Value::Flag(status.success()),
+        "exit_code" = Value::Count(u64::from(status.code().unwrap_or(-1) as u32)));
     if !status.success() {
         let code = status
             .code()
@@ -429,7 +554,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
+    crate::diag!(Info, "tun_setup", "native_readback_started");
     verify_installed(Some(image_hash)).map_err(|_| io::Error::other(InstallFailure(29)))?;
+    crate::diag!(Info, "tun_setup", "native_readback_completed");
     if windows_mode::recovery_pending()?
         || ServiceHandle::open_for_status()?.status()?.dwCurrentState != SERVICE_STOPPED
     {
@@ -539,6 +666,19 @@ pub(crate) fn launch_open() -> Result<String, String> {
 // Only exact private helper forms are accepted by main, before CLI/runtime
 // startup. No installer path, URL, shell code or destination is accepted.
 pub fn dispatch(args: &[String]) -> u32 {
+    super::init_diagnostics();
+    let started = std::time::Instant::now();
+    crate::diag!(Info, "tun_setup", "elevated_helper_started",
+        "repair" = Value::Flag(args.first().is_some_and(|verb| verb == "tun-setup-repair")));
+    let code = dispatch_inner(args);
+    crate::diag!(Info, "tun_setup", "elevated_helper_finished",
+        "exit_code" = Value::Count(u64::from(code)),
+        "duration_ms" = Value::Count(started.elapsed().as_millis() as u64));
+    diagnostics::flush();
+    code
+}
+
+fn dispatch_inner(args: &[String]) -> u32 {
     let image = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return EXIT_CHANGED,
@@ -571,17 +711,23 @@ pub fn dispatch(args: &[String]) -> u32 {
                 return EXIT_CHANGED;
             }
             let Ok(doc) = parse_policy(&policy) else {
+                crate::diag!(Error, "tun_setup", "helper_policy_invalid");
                 return EXIT_CHANGED;
             };
+            crate::diag!(Info, "tun_setup", "helper_policy_verified");
             // Exclusive lease prevents cooperating Proxy/TUN activation
             // until setup is fully published. Do not clear existing intent.
             let Ok(_lease) = windows_mode::ModeLease::machine() else {
                 return EXIT_CONFLICT;
             };
             if setup_allowed(repair).is_err() {
+                crate::diag!(Warn, "tun_setup", "setup_conflict");
                 return EXIT_CONFLICT;
             }
+            crate::diag!(Info, "tun_setup", "setup_admitted");
             if let Err(error) = install(&image, actual, doc, repair) {
+                crate::diag!(Error, "tun_setup", "install_failed",
+                    "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
                 return error
                     .get_ref()
                     .and_then(|source| source.downcast_ref::<InstallFailure>())
@@ -660,6 +806,20 @@ mod tests {
         assert!(plan
             .launch_with(|_, _| panic!("changed image elevated"))
             .is_err());
+    }
+
+    #[test]
+    fn installer_trace_accepts_only_typed_fields() {
+        assert_eq!(setup_trace("THEIA_SETUP_PHASE 25"), Some(SetupTrace::Phase(25)));
+        assert_eq!(setup_trace("THEIA_SETUP_NATIVE 25 -1"), Some(SetupTrace::Native(25, -1)));
+        assert_eq!(setup_trace("THEIA_SETUP_ERROR 25 7 -2147024891 317"),
+            Some(SetupTrace::Failure(25, 7, -2147024891, 317)));
+        for line in [
+            "secret=example", "THEIA_SETUP_PHASE 31", "THEIA_SETUP_PHASE 25 secret",
+            "THEIA_SETUP_ERROR 25 7 path 317", "THEIA_SETUP_NATIVE 25 0 secret",
+        ] {
+            assert_eq!(setup_trace(line), None);
+        }
     }
 
     #[test]
@@ -756,6 +916,10 @@ param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
 if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
     $TheiaExe -ne 'literal test value' -or !$RepairOnly -or !$DeferFinalize -or
     !$ConfirmInstall -or !$DownloadWintun -or $Confirm) { throw 'Incorrect loader arguments' }
+[Console]::WriteLine('THEIA_SETUP_PHASE 27')
+[Console]::WriteLine('THEIA_SETUP_NATIVE 27 5')
+[Console]::WriteLine('THEIA_SETUP_ERROR 27 7 -2147024891 42')
+[Console]::WriteLine('untrusted fixture content')
 $e = [Exception]::new('fixture')
 $e.Data['TheiaSetupExit'] = 27
 throw $e
@@ -775,7 +939,7 @@ throw $e
             .current_dir(&system)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -784,7 +948,14 @@ throw $e
             writeln!(input, "{}", STANDARD.encode(fixture)).unwrap();
             writeln!(input, "{}", STANDARD.encode("fixture-policy")).unwrap();
         }
-        assert_eq!(child.wait().unwrap().code(), Some(27));
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(27));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let events: Vec<_> = stdout.lines().filter_map(setup_trace).collect();
+        assert_eq!(events, vec![
+            SetupTrace::Phase(27), SetupTrace::Native(27, 5),
+            SetupTrace::Failure(27, 7, -2147024891, 42),
+        ]);
     }
 
     #[test]
