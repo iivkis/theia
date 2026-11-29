@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reuse hosted Rust only if it matches the trusted specification compiler."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
@@ -73,6 +74,25 @@ def prepare(expected, components):
     print(f"Verified Rust {release} ({commit}) with {', '.join(components) or 'base tools'}")
 
 
+def prepare_native(expected, components, terminal=False):
+    if not terminal:
+        prepare(expected, components)
+        return
+    if "llvm-tools-preview" not in components:
+        raise ValueError("terminal provisioning requires coverage toolchain")
+    # Independent operations: neither changes the other's toolchain/cache.
+    # Both must finish successfully before Cargo or any native test starts.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        packages = pool.submit(
+            subprocess.run,
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+             "--no-input", "pyte==0.8.2", "pywinpty==3.0.5"],
+            check=True,
+        )
+        prepare(expected, components)
+        packages.result()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["record", "prepare"])
@@ -84,8 +104,11 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"release={release}\ncommit={commit}\n")
     else:
-        prepare((os.environ["CI_RUST_RELEASE"], os.environ["CI_RUST_COMMIT"]),
-                args.component)
+        terminal = os.environ.get("CI_PREPARE_WINDOWS_TERMINAL", "false")
+        if terminal not in ("true", "false"):
+            raise ValueError("invalid terminal provisioning flag")
+        prepare_native((os.environ["CI_RUST_RELEASE"], os.environ["CI_RUST_COMMIT"]),
+                       args.component, terminal == "true")
 
 
 if __name__ == "__main__":

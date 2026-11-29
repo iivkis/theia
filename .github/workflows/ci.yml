@@ -555,10 +555,14 @@ jobs:
         with:
           ref: ${{ needs.specification.outputs.tested_sha }}
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Select exact verified native Rust toolchain
         env:
           CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
           CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
+          CI_PREPARE_WINDOWS_TERMINAL: ${{ runner.os == 'Windows' && matrix.shard == 3 }}
         run: python scripts/ci-rust-toolchain.py prepare --component llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
@@ -585,14 +589,11 @@ jobs:
         with:
           path: ~/.cargo/registry/index
           key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Install pinned Linux terminal test dependencies
         if: runner.os == 'Linux' && (matrix.shard == 2 || matrix.shard == 3)
         run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2
       - name: Install pinned Windows terminal test dependencies
-        if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 3 || matrix.shard == 4)
+        if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 4)
         run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2 pywinpty==3.0.5
       - name: Install native eBPF linker dependency (Linux)
         if: runner.os == 'Linux'
