@@ -77,7 +77,7 @@ pub(crate) fn tun_floor_absent(path: &Path) -> Result<bool, ConfigError> {
 
 fn load_floor(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => crate::bounded_input::read(path, 4096, true, true)
+        Ok(_) => crate::bounded_input::read_state(path, 4096)
             .map(|b| Some(b.to_vec()))
             .map_err(|_| invalid("anti_dpi.floor", "unsafe or unreadable revision floor")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
