@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 -m compileall -q scripts tests
           python3 -m unittest discover -s tests/ci -p 'test_f14_*.py'
+          python3 -m unittest discover -s tests/ci -p 'test_f20_owner_peer.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
       - name: Test required CI DAG and native E2E contract
