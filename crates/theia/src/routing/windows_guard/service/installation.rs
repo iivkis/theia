@@ -80,14 +80,11 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
             Err(error) => return Err(SetupIssue::from_layout_error(error)),
         }
     }
+    let missing = if pending { SetupIssue::IncompleteInstallation } else { SetupIssue::InvalidInstallation };
     for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
-        entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
+        entry(&root.join(name), false, missing)?;
     }
-    entry(
-        &root.join("ledger"),
-        true,
-        SetupIssue::IncompleteInstallation,
-    )
+    entry(&root.join("ledger"), true, missing)
 }
 
 pub(super) fn setup_policy(path: &Path) -> io::Result<()> {
@@ -422,11 +419,11 @@ mod setup_tests {
         let root = dir.0.join("TheiaF20");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
         std::fs::create_dir(&root).unwrap();
-        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
         for file in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
             std::fs::write(root.join(file), b"fixture").unwrap();
         }
-        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
         std::fs::create_dir(root.join("ledger")).unwrap();
         assert!(layout_at(&root).is_ok());
         std::fs::write(root.join("setup-pending"), b"theia-f20-setup-v1").unwrap();

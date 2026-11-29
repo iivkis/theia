@@ -184,15 +184,19 @@ if ($repair -ne [bool]$RepairOnly) { throw 'Installation state differs from the 
 $markerName = 'setup-pending'
 $markerBytes = [Text.Encoding]::ASCII.GetBytes('theia-f20-setup-v1')
 if ($repair) {
+    $phase = 31
+    try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
     Assert-ProtectedEntry $root $true
     $marker = Join-Path $root $markerName
     Assert-ProtectedEntry $marker $false
     if ([Text.Encoding]::ASCII.GetString((Read-Bounded $marker 64)) -cne 'theia-f20-setup-v1') { throw 'Unknown setup marker.' }
 } elseif (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
+    $phase = 36
     throw 'Existing service without a protected setup transaction.'
 }
 $journal = 'HKLM:\SOFTWARE\TheiaF20MachineGuardV1'
 if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) {
+    $phase = 33
     throw 'Pending machine recovery. No installation changes made.'
 }
 if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
@@ -206,7 +210,7 @@ Assert-BytesHash $archiveBytes $official
 $phase = 30
 try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 if ($repair -ne (Test-Path -LiteralPath $root) -or (!$repair -and (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue))) { throw 'Installation changed during preparation.' }
-if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
+if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { $phase = 33; throw 'Pending machine recovery.' }
 $phase = 23
 try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $stage = $root + '.setup-' + [Guid]::NewGuid().ToString('N')
@@ -281,10 +285,12 @@ try {
     # The config's protected GeoData path already names the final root.
     Write-Protected (Join-Path $stage $markerName) $markerBytes
     if ($repair) {
-        $phase = 30
+        $phase = 31
         try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
-        # Compare against a freshly verified pinned package. Never replace
-        # the original lineage, policy, ledger or any installation file.
+        # Compare against a freshly verified pinned package. Preserve the
+        # original lineage, policy, ledger, driver and license. A pending
+        # pre-activation installation may receive the new pinned EXE only
+        # after all protected inventory checks below succeed.
         Assert-ProtectedEntry $root $true
         $files = @('theia.exe','anti-dpi.toml','wintun.dll','LICENSE-Wintun.txt',$markerName)
         $names = $files + @('install.toml','ledger')
@@ -293,18 +299,25 @@ try {
         foreach ($name in $files) {
             $existing = Join-Path $root $name
             Assert-ProtectedEntry $existing $false
-            Assert-Hash $existing (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash
+            if ($name -ne 'theia.exe') {
+                $phase = if ($name -eq 'anti-dpi.toml') { 32 } elseif ($name -eq $markerName) { 31 } else { 35 }
+                Assert-Hash $existing (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash
+                $phase = 31
+            }
         }
+        $phase = 35
         $manifestPath = Join-Path $root 'install.toml'
         Assert-ProtectedEntry $manifestPath $false
         $oldManifest = [Text.Encoding]::UTF8.GetString((Read-Bounded $manifestPath 4096))
         if ($oldManifest -cnotmatch ('\Aversion = 1\r?\ndll_sha256 = "'+$dllHash+'"\r?\nlineage = "[0-9a-f]{64}"\r?\n\z')) {
             throw 'Installation manifest does not match the pinned driver.'
         }
+        $phase = 34
         $ledgerPath = Join-Path $root 'ledger'
         Assert-ProtectedEntry $ledgerPath $true
         Assert-ExactNames $ledgerPath @()
         if ($hasGeoBytes) {
+            $phase = 32
             $geoNames = @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))
             $existingGeo = Join-Path $root 'geodata'
             Assert-ProtectedEntry $existingGeo $true
@@ -315,6 +328,26 @@ try {
                 Assert-Hash $existing (Get-FileHash -LiteralPath (Join-Path $geoRoot $name) -Algorithm SHA256).Hash
             }
         }
+        # The marker, exact ACLs, exact package, empty ledger and absent
+        # recovery intent establish a never-activated setup transaction.
+        # Do not replace a completed or active installation, or a foreign SCM
+        # service. A replacement is atomic and keeps the original marker.
+        $existingImage = Join-Path $root 'theia.exe'
+        $expectedBinary = '"'+$existingImage+'" anti-dpi tun-owner-service'
+        $phase = 36
+        if (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
+            Assert-RepairService $expectedBinary
+        }
+        if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) {
+            throw 'Pending machine recovery.'
+        }
+        $phase = 37
+        if ((Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash -ine $TheiaSha256) {
+            [IO.File]::Replace($image, $existingImage, $null)
+            Assert-ProtectedEntry $existingImage $false
+            Assert-Hash $existingImage $TheiaSha256
+            try { [Console]::WriteLine("THEIA_SETUP_NATIVE 37 0") } catch { }
+        }
     } else {
         [IO.Directory]::Move($stage, $root)
         $published = $true
@@ -324,14 +357,24 @@ try {
     $image = Join-Path $root 'theia.exe'
     $policy = Join-Path $root 'anti-dpi.toml'
     # Validate only after copying and verifying the exact executable/config.
-    & $image anti-dpi validate --config $policy
-    $nativeExit = $LASTEXITCODE
+    # Do not let PowerShell 5.1 reinterpret a diagnostic stderr warning
+    # as a terminating configuration failure. Judge the actual exit code.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $image
+    $start.Arguments = 'anti-dpi validate --config "'+$policy+'"'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $validator = [Diagnostics.Process]::Start($start)
+    try {
+        $validator.WaitForExit()
+        $nativeExit = $validator.ExitCode
+    } finally { $validator.Dispose() }
     try { [Console]::WriteLine("THEIA_SETUP_NATIVE $phase $nativeExit") } catch { }
     if ($nativeExit -ne 0) { throw 'Invalid standalone configuration.' }
     $binary = '"'+$image+'" anti-dpi tun-owner-service'
     $phase = 26
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
-    if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { throw 'Pending machine recovery.' }
+    if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journal -Name RecoveryV1 -ErrorAction SilentlyContinue)) { $phase = 33; throw 'Pending machine recovery.' }
     if (Get-Service -Name TheiaF20Owner -ErrorAction SilentlyContinue) {
         if (!$repair) { throw 'Service appeared during setup.' }
         Assert-RepairService $binary

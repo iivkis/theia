@@ -68,6 +68,8 @@ pub(super) fn digest(s: &str) -> Option<[u8; 32]> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Connect,
+    ConnectReviewed,
+    ConnectNew,
     Enroll,
     Apply,
 }
@@ -77,6 +79,8 @@ fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
         [action, expected] => {
             let action = match action.as_str() {
                 "connect" => Operation::Connect,
+                "connect-reviewed" => Operation::ConnectReviewed,
+                "connect-new" => Operation::ConnectNew,
                 "enroll" => Operation::Enroll,
                 "apply" => Operation::Apply,
                 _ => return Err(denied()),
@@ -172,6 +176,8 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         };
         let label = match action {
             Operation::Connect => "connect",
+            Operation::ConnectReviewed => "connect-reviewed",
+            Operation::ConnectNew => "connect-new",
             Operation::Enroll => "enroll",
             Operation::Apply => "apply",
         };
@@ -198,8 +204,9 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let _ = report(handle, SERVICE_STOPPED, failed);
 }
 
-// A separate protected sibling keeps diagnostic files out of the installation
-// inventory and recovery ledger. No environment-controlled directory is used.
+// Before installation there is no protected executable directory; keep
+// bootstrap diagnostics separate from the pending inventory. Once installed,
+// the machine logger lives beside the installed executable as well.
 fn protected_trace_directory() -> io::Result<PathBuf> {
     let root = installation::root()?;
     let parent = root.parent().ok_or_else(denied)?;
@@ -212,7 +219,13 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
             return Err(denied());
         }
     }
-    let path = parent.join("TheiaF20Logs");
+    let path = if installation::layout_at(&root).is_ok() {
+        let _root = installation::protected(&root, true)?;
+        let _image = installation::protected(&root.join("theia.exe"), false)?;
+        root.join("logs")
+    } else {
+        parent.join("TheiaF20Logs")
+    };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
     let attrs = SECURITY_ATTRIBUTES {
@@ -233,16 +246,42 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
 
 /// Read only the fixed, verified machine trace directory. Export never
 /// requests elevation, creates an installation, or uses caller paths.
-pub(crate) fn export_machine_trace() -> io::Result<PathBuf> {
+pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
     let root = installation::root()?;
-    let directory = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
-    // Retain the verified directory handle for the duration of the export.
-    let _pin = installation::protected(&directory, true)?;
-    diagnostics::export_from(&directory)
+    let bootstrap = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
+    let mut exports = Vec::new();
+    let mut last_error = None;
+    for directory in [root.join("logs"), bootstrap] {
+        // Retain the verified directory handle for the duration of the export.
+        match installation::protected(&directory, true).and_then(|_pin| {
+            diagnostics::export_from(&directory)
+        }) {
+            Ok(path) => exports.push(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if exports.is_empty() {
+        return Err(last_error.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
+    }
+    Ok(exports)
 }
 
 pub fn init_diagnostics() {
     diagnostics::init_protected(protected_trace_directory().ok().as_deref());
+}
+
+/// The installed executable must not create an unverified log directory
+/// with its interactive token. Use the same fixed machine location as SCM.
+pub fn init_installed_diagnostics() -> bool {
+    let installed = installation::root().and_then(|root| std::fs::canonicalize(root.join("theia.exe")));
+    let actual = std::env::current_exe().and_then(std::fs::canonicalize);
+    if matches!((actual, installed), (Ok(actual), Ok(installed)) if actual == installed) {
+        init_diagnostics();
+        true
+    } else {
+        false
+    }
 }
 
 pub fn dispatch() -> io::Result<()> {
@@ -303,6 +342,33 @@ fn run_operation(
             let _store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
             candidate.apply(expected).map_err(|_| denied())?;
             return Ok(());
+        }
+        Operation::ConnectReviewed | Operation::ConnectNew => {
+            // The one reviewed Connect authorizes publication of exactly
+            // this saved digest. Never recreate a missing ledger/floor for
+            // an existing lineage; new enrollment must positively prove
+            // no previous ledger and no policy floor under machine lease.
+            let settings = &candidate.document().anti_dpi;
+            if !settings.consent.direct_egress || settings.resolver.is_none() || STOP.load(Ordering::Acquire) {
+                return Err(denied());
+            }
+            let _mode = crate::windows_mode::ModeLease::machine()?;
+            let journal = super::journal::MachineJournal::acquire()?;
+            if journal.read()?.is_some() {
+                return Err(denied());
+            }
+            if action == Operation::ConnectNew {
+                if !crate::anti_dpi::authority::tun_floor_absent(candidate.path()).map_err(|_| denied())?
+                    || std::fs::read_dir(&installed.ledger)?.next().is_some()
+                {
+                    return Err(denied());
+                }
+                let _store = io_stage("tun_service", "enroll_ledger", || Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
+                io_stage("tun_service", "enroll_policy", || candidate.enroll(expected).map_err(|_| denied()))?;
+            } else {
+                let _store = io_stage("tun_service", "verify_ledger", || Store::open(&installed.ledger, installed.lineage).map_err(|_| denied()))?;
+                io_stage("tun_service", "apply_policy", || candidate.apply(expected).map_err(|_| denied()))?;
+            }
         }
         Operation::Connect => {}
     }
@@ -480,6 +546,15 @@ fn startable_service() -> io::Result<ServiceHandle> {
 }
 
 pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
+    connect_operation(candidate, expected, "connect").await
+}
+
+/// TUI-only composition of explicitly reviewed publication and connection.
+pub(crate) async fn connect_reviewed(candidate: Candidate, expected: [u8; 32], enroll: bool) -> io::Result<String> {
+    connect_operation(candidate, expected, if enroll { "connect-new" } else { "connect-reviewed" }).await
+}
+
+async fn connect_operation(candidate: Candidate, expected: [u8; 32], operation: &'static str) -> io::Result<String> {
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
@@ -492,7 +567,7 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
     let service = startable_service()?;
     let state = service.status()?;
     if state.dwCurrentState == SERVICE_STOPPED {
-        service.start("connect", expected)?;
+        service.start(operation, expected)?;
     } else if state.dwCurrentState != SERVICE_RUNNING
         && state.dwCurrentState != SERVICE_START_PENDING
     {
@@ -677,6 +752,9 @@ mod tests {
             operation(&["connect".into(), pin.clone()]).unwrap(),
             Some((Operation::Connect, [7; 32]))
         );
+        assert_eq!(operation(&["connect-reviewed".into(), pin.clone()]).unwrap(), Some((Operation::ConnectReviewed, [7; 32])));
+        assert_eq!(operation(&["connect-new".into(), pin.clone()]).unwrap(), Some((Operation::ConnectNew, [7; 32])));
+        assert!(operation(&["connect-new".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["connect".into(), pin.clone(), "C:\\foreign".into()]).is_err());
         assert!(operation(&["connect".into(), "00".repeat(32)]).is_err());
         assert!(operation(&["release".into(), pin]).is_err());

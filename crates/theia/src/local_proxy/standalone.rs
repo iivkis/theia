@@ -1752,7 +1752,7 @@ async fn serve(
 /// release of the shared owner. No fake SmartTheia profile or carrier.
 pub(crate) async fn run(candidate: Candidate, expected: [u8; 32]) -> Result<(), ClientError> {
     let (control, commands) = Control::channel().map_err(|_| ClientError::Configuration)?;
-    run_controlled(candidate, expected, control, commands, None).await
+    run_controlled(candidate, expected, control, commands, None, None).await
 }
 
 pub(crate) async fn run_controlled(
@@ -1761,8 +1761,9 @@ pub(crate) async fn run_controlled(
     control: Arc<Control>,
     commands: mpsc::Receiver<Command>,
     review: Option<crate::windows_system_proxy::ApplyReview>,
+    publish: Option<bool>,
 ) -> Result<(), ClientError> {
-    let outcome = run_inner(candidate, expected, control.clone(), commands, review).await;
+    let outcome = run_inner(candidate, expected, control.clone(), commands, review, publish).await;
     control.set_phase(if outcome.is_ok() {
         Phase::Stopped
     } else {
@@ -1809,6 +1810,7 @@ async fn run_inner(
     control: Arc<Control>,
     mut commands: mpsc::Receiver<Command>,
     review: Option<crate::windows_system_proxy::ApplyReview>,
+    publish: Option<bool>,
 ) -> Result<(), ClientError> {
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != crate::config::IngressMode::SystemProxy
@@ -1817,6 +1819,20 @@ async fn run_inner(
     }
     let reservation = crate::windows_system_proxy::ReservedProxy::acquire()
         .map_err(|_| ClientError::SystemProxy)?;
+    let settings = &candidate.document().anti_dpi;
+    if !settings.consent.direct_egress || settings.resolver.is_none() {
+        return Err(ClientError::Configuration);
+    }
+    // Publish only while the real WinINet owner reservation is held.
+    // CLI Connect still requires prior application; TUI explicitly reviews
+    // the same policy and OS scope in its single Connect confirmation.
+    if let Some(enroll) = publish {
+        if enroll && candidate.floor_absent().map_err(|_| ClientError::Configuration)? {
+            candidate.enroll(expected)
+        } else {
+            candidate.apply(expected)
+        }.map_err(|_| ClientError::Configuration)?;
+    }
     let control_path = candidate.path().to_path_buf();
     let active = candidate
         .activate()

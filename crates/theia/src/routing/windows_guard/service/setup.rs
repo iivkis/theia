@@ -2,6 +2,9 @@
 //! mutable downloaded script or a shell command derived from configuration.
 //! The fixed elevated entry copies a pinned snapshot and installs only the
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
+mod broker;
+pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
+
 use super::{
     digest, hex,
     installation::{self, ServiceHandle},
@@ -199,12 +202,12 @@ impl Plan {
             "exit_code" = Value::Count(u64::from(code))
         );
         match code {
-            0 => Ok("TUN установлен. Служба остановлена; подключение и применение настроек выполняются отдельно.".into()),
+            0 => Ok("TUN готов. Откройте защищённую панель и нажмите «Подключить».".into()),
             EXIT_CHANGED => Err(changed()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
-            code @ 20..=30 => Err(format!("{} Код: {code}. Журнал установки: %ProgramFiles%\\TheiaF20Logs (администратор).", install_failure_text(code))),
+            code @ 20..=37 => Err(format!("{} Код: {code}. Журнал: logs рядом с программой. Системные подробности доступны в экспорте журналов.", install_failure_text(code))),
             _ => Err("Результат установки не подтверждён. Проверьте состояние TUN.".into()),
         }
     }
@@ -221,7 +224,14 @@ fn install_failure_text(code: u32) -> &'static str {
         27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
         28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
         29 => "Не удалось подтвердить завершение установки. Проверьте состояние и повторите восстановление.",
-        30 => "Обнаружена чужая, изменённая или уже завершённая установка либо журнал. Компоненты не заменены.",
+        30 => "Состояние установки изменилось после подтверждения. Повторите проверку.",
+        31 => "Незавершённая установка не подтверждена: маркер, ACL или состав файлов не совпадает.",
+        32 => "Установленный профиль не совпал с проверенной копией. Настройки не заменены.",
+        33 => "Обнаружен незавершённый сетевой сеанс. Сначала выполните восстановление сети TUN.",
+        34 => "Обнаружено состояние DNS ledger предыдущей активации. Требуется восстановление; оно не сброшено.",
+        35 => "Установленный драйвер, лицензия или manifest не совпадает с проверенным пакетом.",
+        36 => "Существующая служба TUN не соответствует ожидаемой остановленной службе. Она не изменена.",
+        37 => "Не удалось атомарно обновить EXE незавершённой установки. Закройте старый экземпляр и повторите восстановление.",
         _ => "Результат установки не подтверждён.",
     }
 }
@@ -274,7 +284,7 @@ impl Drop for Com {
         unsafe { CoUninitialize() };
     }
 }
-fn elevate(image: &Path, args: &str) -> Result<u32, String> {
+fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
     let system = windows_mode::known_folder(&FOLDERID_System)
         .map_err(|_| "Не удалось определить системный каталог.".to_owned())?;
     let verb = wide(OsStr::new("runas"));
@@ -322,9 +332,12 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
         "helper_spawned",
         "child_pid" = Value::Count(u64::from(helper_pid))
     );
-    // The TUI already runs this on its management worker. Keep the operation
-    // pending until the elevated helper exits, rather than permitting a
-    // second operation while the first still owns the setup lease.
+    Ok(process)
+}
+
+fn elevate(image: &Path, args: &str) -> Result<u32, String> {
+    let process = spawn_elevated(image, args)?;
+    // Keep the operation pending until the elevated helper exits.
     if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
         return Err(
             "Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into(),
@@ -339,18 +352,18 @@ fn elevate(image: &Path, args: &str) -> Result<u32, String> {
 
 fn setup_allowed(repair: bool) -> io::Result<()> {
     if windows_mode::recovery_pending()? {
-        return Err(denied());
+        return Err(io::Error::other(InstallFailure(33)));
     }
     let root = installation::root()?;
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !repair => {}
         Ok(_) if repair => {
-            let _directory = installation::protected(&root, true)?;
-            let mut marker = installation::protected(&root.join("setup-pending"), false)?;
+            let _directory = installation::protected(&root, true).map_err(|_| io::Error::other(InstallFailure(31)))?;
+            let mut marker = installation::protected(&root.join("setup-pending"), false).map_err(|_| io::Error::other(InstallFailure(31)))?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
             if bytes != b"theia-f20-setup-v1" {
-                return Err(denied());
+                return Err(io::Error::other(InstallFailure(31)));
             }
             // The installer independently compares every component and
             // verifies any existing service before touching its metadata.
@@ -394,7 +407,7 @@ try {
     exit 0
 } catch {
     $code = $_.Exception.Data['TheiaSetupExit']
-    if ($code -is [int] -and $code -ge 20 -and $code -le 30) { exit $code }
+    if ($code -is [int] -and $code -ge 20 -and $code -le 37) { exit $code }
     exit 20
 }
 "#;
@@ -422,7 +435,7 @@ fn setup_trace(line: &str) -> Option<SetupTrace> {
     let mut fields = line.split_ascii_whitespace();
     let tag = fields.next()?;
     let phase: u32 = fields.next()?.parse().ok()?;
-    if !(20..=30).contains(&phase) {
+    if !(20..=37).contains(&phase) {
         return None;
     }
     let event = match tag {
@@ -484,12 +497,32 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
             .and_then(|store| store.load_pinned(&data.manifest, &doc.anti_dpi.rules))
             .map_err(|_| denied())?;
-        data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
+        if repair {
+            let expected = root.join("geodata");
+            let _directory = installation::protected(&expected, true)?;
+            if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                return Err(io::Error::other(InstallFailure(32)));
+            }
+        } else {
+            data.directory = root.join("geodata").to_str().ok_or_else(denied)?.to_owned();
+        }
         Some(pair)
     } else {
         None
     };
-    let config = doc.to_toml().map_err(|_| denied())?;
+    let config = if repair {
+        // A pending installation owns its original profile. Do not require
+        // the download directory to retain the old version or exact TOML.
+        let mut original = installation::protected(&root.join("anti-dpi.toml"), false)?;
+        let mut bytes = Vec::new();
+        (&mut original).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CONFIG || parse_policy(&bytes)? != doc {
+            return Err(denied());
+        }
+        String::from_utf8(bytes).map_err(|_| denied())?
+    } else {
+        doc.to_toml().map_err(|_| denied())?
+    };
     let system = windows_mode::known_folder(&FOLDERID_System)?;
     let windows = system.parent().ok_or_else(denied)?;
     let powershell = system
@@ -618,7 +651,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let code = status
             .code()
             .and_then(|code| u32::try_from(code).ok())
-            .filter(|code| (20..=30).contains(code));
+            .filter(|code| (20..=37).contains(code));
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
@@ -719,16 +752,7 @@ pub(crate) fn first_publication(path: &Path) -> bool {
     installation::setup_policy(path).is_ok()
         && matches!(windows_mode::recovery_pending(), Ok(false))
         && crate::anti_dpi::authority::tun_floor_absent(path).unwrap_or(false)
-}
-
-pub(crate) fn launch_open() -> Result<String, String> {
-    let image = std::env::current_exe().map_err(|_| changed())?;
-    let (_pin, bytes) = read_pinned(&image, MAX_IMAGE).map_err(|_| changed())?;
-    let args = format!("anti-dpi tun-setup-open {}", hex(hash(&bytes)));
-    match elevate(&image, &args)? {
-        0 => Ok("Защищённая панель TUN открыта.".into()),
-        _ => Err("Не удалось открыть защищённую установку. Проверьте её состояние.".into()),
-    }
+        && installation::root().and_then(|root| std::fs::read_dir(root.join("ledger"))).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 // Only exact private helper forms are accepted by main, before CLI/runtime
@@ -755,6 +779,9 @@ pub fn dispatch(args: &[String]) -> u32 {
 }
 
 fn dispatch_inner(args: &[String]) -> u32 {
+    if args.first().is_some_and(|verb| verb == "tun-ui-session") {
+        return broker::dispatch(&args[1..]);
+    }
     let image = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return EXIT_CHANGED,
@@ -796,11 +823,44 @@ fn dispatch_inner(args: &[String]) -> u32 {
             let Ok(_lease) = windows_mode::ModeLease::machine() else {
                 return EXIT_CONFLICT;
             };
-            if setup_allowed(repair).is_err() {
+            if let Err(error) = setup_allowed(repair) {
                 crate::diag!(Warn, "tun_setup", "setup_conflict");
-                return EXIT_CONFLICT;
+                return error.get_ref().and_then(|source| source.downcast_ref::<InstallFailure>()).map_or(EXIT_CONFLICT, |failure| failure.0);
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
+            let doc = if repair {
+                let root = match installation::root() {
+                    Ok(root) => root,
+                    Err(_) => return EXIT_INSTALL,
+                };
+                let original = (|| -> io::Result<Document> {
+                    let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;
+                    let mut bytes = Vec::new();
+                    (&mut file).take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > MAX_CONFIG { return Err(denied()); }
+                    let doc = parse_policy(&bytes)?;
+                    if let Some(data) = &doc.anti_dpi.geodata {
+                        let expected = root.join("geodata");
+                        let _directory = installation::protected(&expected, true)?;
+                        if std::fs::canonicalize(&data.directory)? != std::fs::canonicalize(&expected)? {
+                            return Err(io::Error::other(InstallFailure(32)));
+                        }
+                        let _site = installation::protected(&expected.join(format!("{}-geosite.dat", hex(data.manifest.geosite_sha256))), false)?;
+                        let _ip = installation::protected(&expected.join(format!("{}-geoip-lite.dat", hex(data.manifest.geoip_sha256))), false)?;
+                    }
+                    doc.prepare().map_err(|_| denied())?;
+                    Ok(doc)
+                })();
+                match original {
+                    Ok(doc) => doc,
+                    Err(_) => {
+                        crate::diag!(Error, "tun_setup", "repair_original_policy_invalid");
+                        return EXIT_INSTALL;
+                    }
+                }
+            } else {
+                doc
+            };
             if let Err(error) = install(&image, actual, doc, repair) {
                 crate::diag!(
                     Error,
@@ -904,7 +964,7 @@ mod tests {
         );
         for line in [
             "secret=example",
-            "THEIA_SETUP_PHASE 31",
+            "THEIA_SETUP_PHASE 38",
             "THEIA_SETUP_PHASE 25 secret",
             "THEIA_SETUP_ERROR 25 7 path 317",
             "THEIA_SETUP_NATIVE 25 0 secret",
@@ -915,8 +975,8 @@ mod tests {
 
     #[test]
     fn installer_failure_codes_are_distinct() {
-        let messages: std::collections::BTreeSet<_> = (20..=30).map(install_failure_text).collect();
-        assert_eq!(messages.len(), 11);
+        let messages: std::collections::BTreeSet<_> = (20..=37).map(install_failure_text).collect();
+        assert_eq!(messages.len(), 18);
         assert!(install_failure_text(21).contains("wintun.net"));
         assert!(install_failure_text(22).contains("Контрольная сумма"));
         assert!(install_failure_text(24).contains("Подпись"));
