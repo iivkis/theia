@@ -1020,6 +1020,7 @@ struct Panel {
     report_only: bool,
     report_hosts: BTreeSet<String>,
     diagnostic_menu: bool,
+    strategy_details: bool,
     row: usize,
     offset: usize,
     filter: String,
@@ -1115,6 +1116,7 @@ impl Panel {
             report_only: false,
             report_hosts: BTreeSet::new(),
             diagnostic_menu: false,
+            strategy_details: false,
             row: 0,
             offset: 0,
             filter: String::new(),
@@ -1213,6 +1215,9 @@ impl Panel {
             }
         }
         self.report_only = !self.report_hosts.is_empty();
+        self.strategy_details = false;
+        self.group = 0;
+        self.column = 0;
         self.row = 0;
         self.offset = 0;
         self.filter.clear();
@@ -2190,9 +2195,8 @@ impl Panel {
         if self.report_only {
             let mut items = vec![
                 item('j', "Объяснить выбранный результат"),
+                item('y', if self.strategy_details { "Краткие результаты" } else { "Подробные результаты стратегий" }),
                 item('v', "Вернуться к каталогу сайтов"),
-                item('[', "Предыдущий протокол"),
-                item(']', "Следующий протокол"),
                 item(
                     'g',
                     match self.diagnostic_path {
@@ -2201,8 +2205,11 @@ impl Panel {
                     },
                 ),
             ];
+            if self.strategy_details {
+                items.extend([item('[', "Предыдущий протокол"), item(']', "Следующий протокол")]);
+            }
             if self.selected_recommendation().is_some() {
-                items.push(item('u', "Подготовить правило Anti-DPI для сайта"));
+                items.push(item('u', "Добавить сайт в Anti-DPI"));
             }
             if !self.results.is_empty() {
                 items.extend([
@@ -2532,6 +2539,9 @@ impl Panel {
                                 self.results.clear();
                                 self.report_hosts = self.selected.clone();
                                 self.report_only = true;
+                                self.strategy_details = false;
+                                self.group = 0;
+                                self.column = 0;
                                 self.filter.clear();
                                 self.row = 0;
                                 self.offset = 0;
@@ -2550,6 +2560,9 @@ impl Panel {
                                 self.results.clear();
                                 self.report_hosts = self.selected.clone();
                                 self.report_only = true;
+                                self.strategy_details = false;
+                                self.group = 0;
+                                self.column = 0;
                                 self.filter.clear();
                                 self.row = 0;
                                 self.offset = 0;
@@ -3018,12 +3031,20 @@ impl Panel {
                     self.notice = "Сначала штатно отключите собственную сессию.".into();
                 }
             }
+            KeyCode::Char('y') if self.page == DIAGNOSTICS && self.report_only => {
+                self.strategy_details = !self.strategy_details;
+                self.group = 0;
+                self.column = 0;
+            }
             KeyCode::Char('g') if self.page == DIAGNOSTICS => self.switch_diagnostic_path(),
             KeyCode::Char('v') if self.page == DIAGNOSTICS => {
                 if self.report_hosts.is_empty() {
                     self.notice = "Сначала выберите сайты и запустите проверку.".into();
                 } else {
                     self.report_only = !self.report_only;
+                    self.strategy_details = false;
+                    self.group = 0;
+                    self.column = 0;
                     self.filter.clear();
                     self.row = 0;
                     self.offset = 0;
@@ -3050,10 +3071,12 @@ impl Panel {
                 self.column = (self.column + 1).min(if self.group == 0 { 3 } else { 1 })
             }
             KeyCode::Char('[') if self.page == DIAGNOSTICS => {
+                self.strategy_details = true;
                 self.group = self.group.saturating_sub(1);
                 self.column = 0;
             }
             KeyCode::Char(']') if self.page == DIAGNOSTICS => {
+                self.strategy_details = true;
                 self.group = (self.group + 1).min(3);
                 self.column = 0;
             }
@@ -3506,9 +3529,61 @@ impl Panel {
         frame.render_widget(Paragraph::new("Ограничения сервисов не доказывают блокировку каждого адреса. Правила не меняются.").style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), regions[2]);
     }
 
+    // Compare only the TCP/HTTPS group in the ordinary view. Keep the
+    // other protocol/version baselines separate in the strategy matrix.
+    fn summary_pair(&self, host: &str) -> (Option<&CellResult>, Option<&CellResult>) {
+        let direct = self.results.get(&(host.to_owned(), "direct"));
+        let Some(base) = direct.filter(|c| {
+            !c.stale && c.attempts == 1 && c.actual_modification == Some(false)
+                && c.endpoint.is_some() && c.source.is_some()
+                && matches!(c.policy_action, Some(crate::anti_dpi::Decision::Pass | crate::anti_dpi::Decision::Modify))
+        }) else { return (direct, None) };
+        let compared = ["tcp_header", "tcp_middle", "tcp_balanced"].into_iter()
+            .filter_map(|id| self.results.get(&(host.to_owned(), id)))
+            .filter(|c| !c.stale && c.protocol == base.protocol && c.path == base.path
+                && c.endpoint == base.endpoint && c.source == base.source
+                && c.policy_action == base.policy_action && c.attempts == 1
+                && c.actual_modification == Some(true))
+            .min_by_key(|c| (c.status != CellStatus::Available, c.duration_ms, c.strategy_id));
+        (direct, compared)
+    }
+
+    fn draw_diagnostic_summary(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        use ratatui::widgets::Cell;
+        let parts = Layout::vertical([Constraint::Length(3), Constraint::Min(2), Constraint::Length(2)]).split(area);
+        let progress = self.worker.as_ref().map_or_else(|| "Последняя проверка".to_owned(), |w| format!("Проверка: {} / {}", self.results.len(), w.total));
+        let header = format!("{progress} · {}\nHTTPS (TCP) · результаты других протоколов в подробностях", self.diagnostic_path.label());
+        frame.render_widget(Paragraph::new(header).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[0]);
+        let height = usize::from(parts[1].height.saturating_sub(1)).max(1);
+        let len = self.visible().len();
+        self.row = self.row.min(len.saturating_sub(1));
+        self.offset = self.offset.min(self.row);
+        if self.row >= self.offset + height {
+            self.offset = self.row + 1 - height;
+        }
+        let rows = self.visible().into_iter().enumerate().skip(self.offset).take(height).map(|(i, entry)| {
+            let (direct, compared) = self.summary_pair(&entry.hostname);
+            let name = entry.hostname.as_str();
+            let with = compared.map_or("Нет сравнения", |c| status_long(c.status));
+            Row::new(vec![
+                Cell::from(name),
+                Cell::from(direct.map_or("Не проверено", |c| if c.stale { "Устарело" } else { status_long(c.status) })).style(Style::default().fg(cell_color(direct))),
+                Cell::from(with).style(Style::default().fg(cell_color(compared))),
+            ]).style(Style::default().fg(TEXT).bg(if i == self.row { FOCUS } else { SURFACE }))
+        }).collect::<Vec<_>>();
+        frame.render_widget(Table::new(rows, [Constraint::Min(16), Constraint::Length(17), Constraint::Length(19)])
+            .header(Row::new(["Сайт", "Без Anti-DPI", "С Anti-DPI"]).style(Style::default().fg(ACCENT))), parts[1]);
+        let hint = if self.worker.is_some() { "Esc — остановить проверку" } else if self.selected_recommendation().is_some() { "Есть подходящий способ · Tab — действия · y — стратегии" } else { "Tab — действия · y — стратегии · Enter — подробности" };
+        frame.render_widget(Paragraph::new(hint).style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), parts[2]);
+    }
+
     fn draw_diagnostics(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if !self.report_only {
             self.draw_diagnostic_catalogue(frame, area);
+            return;
+        }
+        if !self.strategy_details {
+            self.draw_diagnostic_summary(frame, area);
             return;
         }
         use ratatui::widgets::Cell;
@@ -3958,7 +4033,11 @@ impl Panel {
                 "Esc отменить · ↑ ↓ строки · ← → ячейки · [ ] протокол · F7 детали".into()
             } else {
                 if self.report_only {
-                    "↑ ↓ сайты · ← → ячейки · Enter объяснить · Tab действия · F2 разделы".into()
+                    if self.strategy_details {
+                        "↑ ↓ сайты · ← → ячейки · Tab действия · y сводка · F2 разделы".into()
+                    } else {
+                        "↑ ↓ сайты · Enter подробнее · Tab действия · y стратегии · F2 разделы".into()
+                    }
                 } else {
                     "↑ ↓ сайты · Пробел отметить · Enter проверить · Tab действия · F2 разделы"
                         .into()
@@ -4309,7 +4388,11 @@ mod tests {
         panel.row = 0;
         panel.offset = 0;
         panel.notice = "СИНТЕТИЧЕСКИЙ ОФЛАЙН-ПРИМЕР · сеть не проверялась".into();
+        capture("state-anti-dpi-diagnostic-summary", &mut panel);
+        panel.key(KeyCode::Char('y')).unwrap();
+        assert!(panel.strategy_details);
         capture("state-anti-dpi-diagnostic-report", &mut panel);
+        panel.key(KeyCode::Char('y')).unwrap();
         panel.key(KeyCode::Tab).unwrap();
         capture("state-anti-dpi-report-actions", &mut panel);
         panel.key(KeyCode::Esc).unwrap();
@@ -4342,6 +4425,7 @@ mod tests {
         panel.details = true;
         capture("state-anti-dpi-diagnostic-cell", &mut panel);
         panel.details = false;
+        panel.strategy_details = true;
         panel.group = 1;
         capture("state-anti-dpi-diagnostic-quic", &mut panel);
         panel.group = 0;
@@ -4373,6 +4457,23 @@ mod tests {
         capture("anti-dpi-routing-delete-preview", &mut panel);
         panel.key(KeyCode::Esc).unwrap();
         assert_eq!(Document::read(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn four_sections_render_at_common_terminal_sizes_without_network() {
+        let path = std::env::temp_dir().join(format!("theia-f20-four-sections-{}", std::process::id())).join("anti-dpi.toml");
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.key(KeyCode::Esc).unwrap();
+        for page in 0..SECTIONS.len() {
+            panel.open_page(page);
+            for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| panel.draw(frame)).unwrap();
+                assert!(terminal.backend().buffer().content().iter().any(|cell| cell.symbol() != " "));
+            }
+        }
+        assert!(panel.worker.is_none());
+        assert!(!path.exists());
     }
 
     #[test]
