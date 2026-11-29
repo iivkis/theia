@@ -1,5 +1,7 @@
 import importlib.util
 from pathlib import Path
+import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock
 
@@ -40,6 +42,28 @@ class CoverageTuiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tui.run({"RUNNER_OS": "Windows"}, execute)
             self.assertEqual(execute.call_count, 1)
+
+    def test_debug_override_is_local_and_does_not_change_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with tui.lightweight_windows_debug_info(root):
+                config = tomllib.loads((root / ".cargo/config.toml").read_text())
+                self.assertEqual(config, {"profile": {
+                    "dev": {"package": {"theia": {"debug": 0}}},
+                    "test": {"package": {"theia": {"debug": 0}}},
+                }})
+            self.assertFalse((root / ".cargo").exists())
+
+    def test_debug_override_never_overwrites_existing_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / ".cargo/config.toml"
+            config.parent.mkdir()
+            config.write_text("original")
+            with self.assertRaises(FileExistsError):
+                with tui.lightweight_windows_debug_info(root):
+                    self.fail("unexpected overwrite")
+            self.assertEqual(config.read_text(), "original")
 
     def test_linux_runs_once(self):
         execute = Mock(return_value=(0, OK))

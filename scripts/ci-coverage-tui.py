@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the exact instrumented TUI test; retry only offline resolution misses."""
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -44,6 +46,33 @@ def invoke(env):
         return proc.wait(), ANSI.sub("", "".join(retained)) if size <= 1_000_000 else ""
 
 
+@contextmanager
+def lightweight_windows_debug_info(root):
+    # Source-based LLVM coverage uses embedded region/counter maps, not PDB
+    # line tables. Only the uncached first-party crate in the critical
+    # Windows TUI shard is changed; dependency fingerprints and all release
+    # settings stay unchanged. Never overwrite an existing Cargo config.
+    directory = root / ".cargo"
+    created = not directory.exists()
+    directory.mkdir(exist_ok=True)
+    path = directory / "config.toml"
+    try:
+        if (directory / "config").exists():
+            raise ValueError("unexpected existing Cargo config")
+        with path.open("x", encoding="utf-8") as config:
+            config.write("[profile.dev.package.theia]\n"
+                         "debug = 0\n"
+                         "[profile.test.package.theia]\n"
+                         "debug = 0\n")
+        try:
+            yield
+        finally:
+            path.unlink()
+    finally:
+        if created:
+            directory.rmdir()
+
+
 def run(env, execute=invoke):
     env = dict(env)
     if env.get("RUNNER_OS") == "Windows":
@@ -59,6 +88,10 @@ def run(env, execute=invoke):
 
 if __name__ == "__main__":
     try:
-        run(os.environ)
+        if os.environ.get("RUNNER_OS") == "Windows":
+            with lightweight_windows_debug_info(Path.cwd()):
+                run(os.environ)
+        else:
+            run(os.environ)
     except (OSError, ValueError) as error:
         sys.exit(str(error))
