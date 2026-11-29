@@ -274,7 +274,7 @@ jobs:
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows'
         shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe"
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
