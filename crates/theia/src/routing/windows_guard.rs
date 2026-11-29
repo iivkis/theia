@@ -817,7 +817,7 @@ mod tests {
                 assert_eq!(protocol.conditionValue.r#type, FWP_UINT8);
                 assert_eq!(
                     protocol.conditionValue.Anonymous.uint8,
-                    if index % 2 == 0 { 6 } else { 17 }
+                    if index.is_multiple_of(2) { 6 } else { 17 }
                 );
                 if count == 2 {
                     let loopback = conditions
