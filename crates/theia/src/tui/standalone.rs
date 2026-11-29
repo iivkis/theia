@@ -631,7 +631,7 @@ fn plain_summary(doc: &Document) -> String {
         .iter()
         .filter(|r| r.action == crate::routing::Action::DirectDpi)
         .count();
-    format!("Что будет после сохранения?\n• Настройки будут записаны только после подтверждения.\n• Для работы нужно отдельно применить правила и подключить прокси.\n• Правил Anti-DPI: {modify}. Выход в интернет: {}. Anti-DPI: {}.\n• DNS: {}. Публичный IP виден получателям при выходе в сеть.\n• Если Anti-DPI не сработает, соответствующее соединение будет заблокировано.\n\nТочные параметры и порядок правил:", yes(local.consent.direct_egress), yes(local.consent.direct_dpi), local.resolver.as_ref().map_or("не настроен", |r| r.hostname.as_str()))
+    format!("Что будет после сохранения?\n• Настройки будут записаны только после подтверждения.\n• Подключение использует сохранённые настройки. При активной сессии изменения требуют применения.\n• Правил Anti-DPI: {modify}. Выход в интернет: {}. Anti-DPI: {}.\n• DNS: {}. Публичный IP виден получателям при выходе в сеть.\n• Если Anti-DPI не сработает, соответствующее соединение будет заблокировано.\n\nТочные параметры и порядок правил:", yes(local.consent.direct_egress), yes(local.consent.direct_dpi), local.resolver.as_ref().map_or("не настроен", |r| r.hostname.as_str()))
 }
 
 fn policy_text(doc: &Document) -> String {
@@ -2035,7 +2035,7 @@ impl Panel {
                         ));
                     }
                 }
-                actions.push(item('d', "Проверить сайты без подключения"));
+                actions.push(item('d', "Проверить сайты"));
                 actions.push(item('l', "Журналы и диагностика ошибок"));
                 let recovery = {
                     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2047,9 +2047,19 @@ impl Panel {
                         false
                     }
                 };
-                if cfg!(windows) && !self.owner_active() && !self.selected_tun() && !recovery {
-                    actions.push(item('v', "Проверить и восстановить системный прокси"));
+                #[cfg(windows)]
+                if !self.owner_active() && !self.selected_tun() && !recovery
+                    && matches!(self.os_observation, Some(crate::windows_system_proxy::ObservedProxy::Journal(
+                        crate::windows_system_proxy::ProxyStatus::PendingOwned |
+                        crate::windows_system_proxy::ProxyStatus::PendingConflict |
+                        crate::windows_system_proxy::ProxyStatus::PendingAlreadyRestored
+                    )))
+                {
+                    actions.retain(|a| !matches!(a.key, 'p' | 'e' | 'a'));
+                    actions.insert(0, item('v', "Восстановить сеть"));
                 }
+                #[cfg(not(windows))]
+                let _ = recovery;
                 actions
             }
             ROUTING => {
@@ -2058,9 +2068,6 @@ impl Panel {
                         item('w', "Добавить сайты"),
                         item('r', "Расширенные правила"),
                     ];
-                    if self.owner_active() {
-                        items.push(item('a', "Применить изменения"));
-                    }
                     if !Draft::simple_rule_indices(&doc).is_empty() {
                         items.insert(1, item('m', "Изменить выбранные сайты"));
                     }
@@ -2074,14 +2081,11 @@ impl Panel {
                 }
             }
             SETTINGS => {
-                let mut items = vec![
+                let items = vec![
                     item('t', "Настроить DNS и разрешения"),
                     item('l', "Экспорт журналов"),
                     item('o', "Открыть папку журналов"),
                 ];
-                if self.owner_active() {
-                    items.push(item('a', "Применить изменения"));
-                }
                 items
             },
             _ => Vec::new(),
@@ -2433,7 +2437,7 @@ impl Panel {
                                 }
                                 match next.save(&self.path, draft.expected.as_deref()) {
                                     Ok(()) => {
-                                        self.notice = "Файл сохранён. Политика ещё не применена; подключения не запускались.".into();
+                                        self.notice = "Настройки сохранены. Сеть не запускалась.".into();
                                         self.applied_revision = None;
                                         self.newly_saved = draft.first_run() || self.newly_saved;
                                         self.mark_stale();
@@ -2807,6 +2811,9 @@ impl Panel {
         let code = if self.page != DIAGNOSTICS {
             let actions = self.actions();
             match tui_widgets::action_key(&actions, &mut self.action, code) {
+                Some(KeyCode::Char(key)) if key != 'q' && !actions.iter().any(|a| a.key == key) => {
+                    return Ok(false);
+                }
                 Some(code) => code,
                 None => return Ok(false),
             }
@@ -3793,6 +3800,16 @@ impl Panel {
         let Some(entry) = visible.get(self.row) else {
             return "Нет выбранной строки".into();
         };
+        if self.report_only && !self.strategy_details {
+            let (direct, modified) = self.summary_pair(&entry.hostname);
+            let describe = |cell: Option<&CellResult>| cell.map_or_else(
+                || "Нет сопоставимого результата".to_owned(),
+                |c| format!("{} · {}\n{}", if c.stale { "Устарело" } else { status_long(c.status) }, reason(c.reason), cell_explanation(c)),
+            );
+            return format!("{} · HTTPS (TCP)\n\nБез Anti-DPI:\n{}\n\nС Anti-DPI:\n{}\n\n{}",
+                entry.hostname, describe(direct), describe(modified),
+                if self.selected_recommendation().is_some() { "В меню действий можно добавить сайт в Anti-DPI." } else { "Подробная матрица доступна в меню действий." });
+        }
         let cols = self.columns();
         let id = cols.get(self.column).copied().flatten();
         let name = id.map_or("Прямой контроль (UDP)", column_label);
@@ -3831,6 +3848,29 @@ impl Panel {
             "\n\nИстория каталога (не результат текущей проверки):\n{provenance}"
         ));
         text
+    }
+
+    /// Clicking a section only moves the workspace focus. Never invoke
+    /// setup, network operations or a review confirmation from navigation.
+    fn mouse_navigation(&mut self, x: u16, y: u16, area: Rect) {
+        if self.draft.is_some() || self.catalogue_draft.is_some() || self.review.is_some()
+            || self.trace_result.is_some() || self.routing.is_some() || self.help || self.details
+            || self.editing.is_some() || self.worker.is_some() {
+            return;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.tun_task.is_some() { return; }
+        #[cfg(windows)]
+        if self.apply_reply.is_some() { return; }
+        if area.width < 40 || area.height < 14 { return; }
+        let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(6), Constraint::Length(3)]).split(area);
+        let nav = workspace_columns(parts[1]).map(|[nav, _, _]| nav).or_else(|| self.navigation.then_some(parts[1]));
+        if let Some(nav) = nav {
+            if x > nav.x && x < nav.right().saturating_sub(1) && y > nav.y && y < nav.bottom().saturating_sub(1) {
+                let page = usize::from(y - nav.y - 1);
+                if page < SECTIONS.len() { self.open_page(page); }
+            }
+        }
     }
 
     fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -3886,7 +3926,7 @@ impl Panel {
             footer = "Enter / Esc закрыть".into();
         } else if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
-                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nНастройки и правила сохраняются отдельно от применения.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — журналы Theia.", true);
+                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nСохранённые настройки применяются при подключении.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — журналы Theia.", true);
             footer = "Esc закрыть · F1 справка".into();
         } else if let Some(review) = &self.review {
             let (title, text, label) = match review {
@@ -4106,6 +4146,10 @@ pub(super) fn run_in(
                     } else if panel.key(code)? {
                         return Ok(());
                     }
+                }
+                Event::Mouse(mouse) if mouse.kind == event::MouseEventKind::Down(event::MouseButton::Left) => {
+                    let area = terminal.size()?;
+                    panel.mouse_navigation(mouse.column, mouse.row, Rect::new(0, 0, area.width, area.height));
                 }
                 Event::Paste(value) => {
                     if let Some(draft) = &mut panel.draft {
@@ -4471,6 +4515,17 @@ mod tests {
                 terminal.draw(|frame| panel.draw(frame)).unwrap();
                 assert!(terminal.backend().buffer().content().iter().any(|cell| cell.symbol() != " "));
             }
+        }
+        assert!(panel.worker.is_none());
+        assert!(!path.exists());
+        panel.open_page(CONNECTION);
+        panel.key(KeyCode::Char('p')).unwrap(); // hidden connect shortcut
+        assert!(panel.review.is_none());
+        let area = Rect::new(0, 0, 160, 50);
+        let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(6), Constraint::Length(3)]).split(area);
+        if let Some([nav, _, _]) = workspace_columns(parts[1]) {
+            panel.mouse_navigation(nav.x + 1, nav.y + 1 + ROUTING as u16, area);
+            assert_eq!(panel.page, ROUTING);
         }
         assert!(panel.worker.is_none());
         assert!(!path.exists());
