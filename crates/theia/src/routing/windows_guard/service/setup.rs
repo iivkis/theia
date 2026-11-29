@@ -39,7 +39,8 @@ use windows_sys::Win32::{
         CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0,
     },
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     },
     System::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -220,6 +221,13 @@ fn install_status(code: u32) -> Option<(u32, Option<u32>)> {
     }
     let phase = (code >> 16) & 0xff;
     let os = code & 0xffff;
+    if (1..=7).contains(&phase) {
+        match code >> 24 {
+            0x55 if os != 0 => return Some((37, Some(os))),
+            0x56 => return Some((37, None)),
+            _ => {}
+        }
+    }
     (code >> 24 == 0x54 && (20..=37).contains(&phase) && os != 0).then_some((phase, Some(os)))
 }
 
@@ -234,15 +242,41 @@ fn install_status_message(code: u32) -> Option<String> {
             "os_code" = Value::Count(u64::from(os))
         );
     }
+    let repair_step = match code >> 24 {
+        0x55 | 0x56 => Some((code >> 16) & 0xff),
+        _ => None,
+    };
+    if let Some(step) = repair_step {
+        crate::diag!(
+            Error,
+            "tun_setup",
+            "repair_step_failed",
+            "step" = Value::Count(u64::from(step)),
+            "category" = Value::Count(u64::from(if os.is_none() { code & 0xffff } else { 0 }))
+        );
+    }
     let detail = match (phase, os) {
         (37, Some(32 | 33)) => "EXE занят другим процессом. Закройте другие экземпляры Theia и повторите восстановление.",
         (37, Some(5)) => "Windows отказала в замене EXE. Проверьте права и блокировку файла защитным ПО; не отключайте защиту.",
         (37, Some(112)) => "Недостаточно места для атомарного обновления EXE.",
         _ => install_failure_text(phase),
     };
+    let step = repair_step.map_or_else(String::new, |step| {
+        let name = match step {
+            1 => "чтение исходного EXE",
+            2 => "защищённая резервная копия",
+            3 => "атомарная замена",
+            4 => "проверка ACL нового EXE",
+            5 => "проверка SHA-256 нового EXE",
+            6 => "проверка резервной копии",
+            7 => "удаление резервной копии",
+            _ => "неизвестный этап",
+        };
+        format!(" Этап {step}: {name}.")
+    });
     Some(match os {
-        Some(os) => format!("{detail} Код: {phase}, Windows: {os}."),
-        None => format!("{detail} Код: {phase}."),
+        Some(os) => format!("{detail} Код: {phase}, Windows: {os}.{step}"),
+        None => format!("{detail} Код: {phase}.{step}"),
     })
 }
 
@@ -432,6 +466,7 @@ try {
         DownloadWintun = $true
         RepairOnly = ($env:THEIA_SETUP_REPAIR -eq '1')
         DeferFinalize = $true
+        NativeReplace = $true
         ConfirmInstall = $true
         Confirm = $false
     }
@@ -447,6 +482,18 @@ try {
     $code = $_.Exception.Data['TheiaSetupExit']
     if ($code -is [int] -and $code -ge 20 -and $code -le 37) {
         $hr = $_.Exception.Data['TheiaSetupHResult']
+        $step = $_.Exception.Data['TheiaSetupRepairStep']
+        $native = $_.Exception.Data['TheiaSetupWin32']
+        if ($code -eq 37 -and $step -is [int] -and $step -ge 1 -and $step -le 7) {
+            if ($native -is [int] -and $native -gt 0 -and $native -le 65535) {
+                exit (0x55000000 -bor ($step -shl 16) -bor $native)
+            }
+            if ($hr -is [int] -and ($hr -shr 16) -eq -32761 -and ($hr -band 65535) -ne 0) {
+                exit (0x55000000 -bor ($step -shl 16) -bor ($hr -band 65535))
+            }
+            $category = [int]$_.Exception.Data['TheiaSetupCategory']
+            exit (0x56000000 -bor ($step -shl 16) -bor ($category -band 65535))
+        }
         if ($hr -is [int] -and ($hr -shr 16) -eq -32761 -and ($hr -band 65535) -ne 0) {
             # Tagged Win32 error: phase in bits 16..23 and OS code in low 16.
             exit (0x54000000 -bor ($code -shl 16) -bor ($hr -band 65535))
@@ -472,6 +519,7 @@ fn encoded_script() -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum SetupTrace {
     Phase(u32),
+    RepairStep(u32),
     Native(u32, i32),
     Failure(u32, u32, i32, u32),
 }
@@ -480,6 +528,10 @@ fn setup_trace(line: &str) -> Option<SetupTrace> {
     let mut fields = line.split_ascii_whitespace();
     let tag = fields.next()?;
     let phase: u32 = fields.next()?.parse().ok()?;
+    if tag == "THEIA_SETUP_REPAIR_STEP" {
+        return ((1..=7).contains(&phase) && fields.next().is_none())
+            .then_some(SetupTrace::RepairStep(phase));
+    }
     if !(20..=37).contains(&phase) {
         return None;
     }
@@ -511,6 +563,14 @@ fn record_setup_trace(output: &[u8]) {
                     "phase" = Value::Count(u64::from(phase))
                 );
             }
+            Some(SetupTrace::RepairStep(step)) => {
+                crate::diag!(
+                    Info,
+                    "tun_setup",
+                    "repair_step",
+                    "step" = Value::Count(u64::from(step))
+                );
+            }
             Some(SetupTrace::Native(phase, code)) => {
                 crate::diag!(
                     Info,
@@ -532,6 +592,123 @@ fn record_setup_trace(output: &[u8]) {
                 );
             }
             None => {}
+        }
+    }
+}
+
+// The embedded child may request one native rename only after checking
+// the pending transaction and writing a protected backup. Paths are derived
+// from the fixed Program Files root, never supplied by a caller.
+fn swap_request(line: &[u8]) -> Option<(&str, [u8; 32], [u8; 32])> {
+    let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+    if fields.next()? != "THEIA_SETUP_SWAP" {
+        return None;
+    }
+    let stage = fields.next()?;
+    if stage.len() != 32 || !stage.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let old = digest(fields.next()?)?;
+    let new = digest(fields.next()?)?;
+    fields.next().is_none().then_some((stage, old, new))
+}
+
+fn protected_image_hash(path: &Path) -> io::Result<[u8; 32]> {
+    let file = installation::protected(path, false)?;
+    let len = file.metadata()?.len();
+    if len == 0 || len > MAX_IMAGE {
+        return Err(denied());
+    }
+    let mut bytes = Vec::new();
+    (&file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(denied());
+    }
+    Ok(hash(&bytes))
+}
+
+fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: NUL-terminated paths live throughout the call. No COPY_ALLOWED:
+    // replacement must be a same-volume native rename.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) -> io::Result<()> {
+    if new != expected || old == new {
+        return Err(denied());
+    }
+    setup_allowed(true)?;
+    let root = installation::root()?;
+    let stage = root.parent().ok_or_else(denied)?.join(format!("TheiaF20.setup-{stage}"));
+    let _root = installation::protected(&root, true)?;
+    let _stage = installation::protected(&stage, true)?;
+    let ledger = root.join("ledger");
+    let _ledger = installation::protected(&ledger, true)?;
+    if std::fs::read_dir(&ledger)?.next().is_some() {
+        return Err(denied());
+    }
+    let source = stage.join("theia.exe");
+    let destination = root.join("theia.exe");
+    let backup = stage.join("previous-theia.exe");
+    if protected_image_hash(&source)? != new
+        || protected_image_hash(&destination)? != old
+        || protected_image_hash(&backup)? != old
+        || windows_mode::recovery_pending()?
+    {
+        return Err(denied());
+    }
+    // Hash handles are closed before rename. Both directories retain verified
+    // administrator-only ACLs; the calling thread retains the machine lease.
+    atomic_image_rename(&source, &destination)
+}
+
+#[derive(Default)]
+struct RepairEvidence {
+    step: u32,
+    category: u32,
+    os: Option<u32>,
+}
+
+impl RepairEvidence {
+    fn observe(&mut self, line: &[u8]) {
+        match std::str::from_utf8(line).ok().and_then(setup_trace) {
+            Some(SetupTrace::RepairStep(step)) => {
+                self.step = step;
+                self.category = 0;
+                self.os = None;
+            }
+            Some(SetupTrace::Failure(37, category, hresult, _)) => {
+                self.category = category;
+                let hr = hresult as u32;
+                if self.os.is_none() && hr >> 16 == 0x8007 && hr & 0xffff != 0 {
+                    self.os = Some(hr & 0xffff);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn refine_exit(&self, code: u32) -> u32 {
+        if install_status(code).is_none_or(|(phase, _)| phase != 37)
+            || !(1..=7).contains(&self.step)
+            || matches!(code >> 24, 0x55 | 0x56)
+        {
+            return code;
+        }
+        match self.os.or_else(|| install_status(code).and_then(|(_, os)| os)) {
+            Some(os) => 0x55000000 | (self.step << 16) | os,
+            None => 0x56000000 | (self.step << 16) | (self.category & 0xffff),
         }
     }
 }
@@ -640,8 +817,13 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     let stdout = child.stdout.take().ok_or_else(denied)?;
     // Drain concurrently with the input pipe, with bounded memory. Process
     // complete lines as they arrive so a later installer crash keeps evidence.
+    // Keep the private stdin open until the single swap request. A channel
+    // hands ownership to the reader only after all initial inputs were sent.
+    let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
         let mut stdout = stdout;
+        let mut evidence = RepairEvidence::default();
+        let mut swap_attempted = false;
         let mut chunk = [0u8; 4096];
         let mut line = Vec::with_capacity(256);
         let mut oversized = false;
@@ -656,8 +838,44 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
             };
             for &byte in &chunk[..count] {
                 if byte == b'\n' {
-                    if !oversized {
+                    if !oversized && line.starts_with(b"THEIA_SETUP_SWAP") {
+                        if !swap_attempted {
+                            swap_attempted = true;
+                            let result = if repair {
+                                swap_request(&line)
+                                    .ok_or_else(denied)
+                                    .and_then(|(stage, old, new)| native_swap(stage, old, new, image_hash))
+                            } else {
+                                Err(denied())
+                            };
+                            let code = result.err().map_or(0, |error| {
+                                error.raw_os_error().filter(|code| (1..=65535).contains(code)).unwrap_or(-1)
+                            });
+                            evidence.step = 3;
+                            evidence.os = u32::try_from(code).ok().filter(|code| *code != 0);
+                            crate::diag!(
+                                Info,
+                                "tun_setup",
+                                "native_image_swap",
+                                "os_code" = Value::Count(u64::from(code as u32))
+                            );
+                            if let Ok(mut input) = input_receiver.recv() {
+                                let _ = writeln!(input, "THEIA_SETUP_SWAP_RESULT {code}");
+                                let _ = input.flush();
+                            }
+                            // The response closes stdin; duplicate requests
+                            // cannot authorize another mutation and read EOF.
+                        }
+                    } else if !oversized {
+                        evidence.observe(&line);
                         record_setup_trace(&line);
+                    } else if line.starts_with(b"THEIA_SETUP_SWAP") && !swap_attempted {
+                        swap_attempted = true;
+                        // Reject oversized requests and close stdin, never
+                        // leave the child waiting for an ignored request.
+                        if let Ok(input) = input_receiver.recv() {
+                            drop(input);
+                        }
                     }
                     line.clear();
                     oversized = false;
@@ -669,8 +887,10 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
             }
         }
         if !oversized {
+            evidence.observe(&line);
             record_setup_trace(&line);
         }
+        evidence
     });
     let written = (|| -> io::Result<()> {
         let mut input = child.stdin.take().ok_or_else(denied)?;
@@ -680,12 +900,15 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
             writeln!(input, "{}", STANDARD.encode(pair.geosite()))?;
             writeln!(input, "{}", STANDARD.encode(pair.geoip()))?;
         }
+        input_sender.send(input).map_err(|_| denied())?;
         Ok(())
     })();
+    drop(input_sender);
     let status = child.wait();
-    if reader.join().is_err() {
+    let evidence = reader.join().unwrap_or_else(|_| {
         crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
-    }
+        RepairEvidence::default()
+    });
     let status = status?;
     crate::diag!(
         Info,
@@ -698,6 +921,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let code = status
             .code()
             .and_then(|code| u32::try_from(code).ok())
+            .map(|code| evidence.refine_exit(code))
             .filter(|code| install_status(*code).is_some());
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
@@ -1052,6 +1276,62 @@ mod tests {
     }
 
     #[test]
+    fn native_swap_requests_are_bounded_and_repair_steps_survive_exit() {
+        let old = "1".repeat(64);
+        let new = "2".repeat(64);
+        let stage = "a".repeat(32);
+        let request = format!("THEIA_SETUP_SWAP {stage} {old} {new}");
+        assert_eq!(swap_request(request.as_bytes()), Some((stage.as_str(), [0x11; 32], [0x22; 32])));
+        for invalid in [
+            format!("THEIA_SETUP_SWAP ../{stage} {old} {new}"),
+            format!("{request} extra"),
+            format!("THEIA_SETUP_SWAP {stage} bad {new}"),
+        ] {
+            assert!(swap_request(invalid.as_bytes()).is_none());
+        }
+        assert_eq!(install_status(0x55030020), Some((37, Some(32))));
+        assert_eq!(install_status(0x56040007), Some((37, None)));
+        assert!(install_status_message(0x56040007).unwrap().contains("Этап 4"));
+        assert_eq!(install_status(0x55080020), None);
+        let mut evidence = RepairEvidence::default();
+        evidence.observe(b"THEIA_SETUP_REPAIR_STEP 4");
+        evidence.observe(b"THEIA_SETUP_ERROR 37 7 -2146233087 42");
+        assert_eq!(evidence.refine_exit(37), 0x56040007);
+        evidence.observe(b"THEIA_SETUP_REPAIR_STEP 3");
+        evidence.observe(b"THEIA_SETUP_ERROR 37 7 -2147024864 43");
+        assert_eq!(evidence.refine_exit(37), 0x55030020);
+        assert_eq!(evidence.refine_exit(25), 25);
+        assert_eq!(evidence.refine_exit(0x56040007), 0x56040007);
+    }
+
+    #[test]
+    fn native_atomic_rename_preserves_backup_and_refuses_locked_image() {
+        let path = std::env::temp_dir().join(format!("theia-native-swap-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(path);
+        let old = root.0.join("old.exe");
+        let new = root.0.join("new.exe");
+        let backup = root.0.join("backup.exe");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        std::fs::write(&backup, b"old").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&old).unwrap();
+        assert!(atomic_image_rename(&new, &old).is_err());
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        drop(locked);
+        atomic_image_rename(&new, &old).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+        assert!(!new.exists());
+    }
+
+    #[test]
     fn installer_failure_codes_are_distinct() {
         let messages: std::collections::BTreeSet<_> = (20..=37).map(install_failure_text).collect();
         assert_eq!(messages.len(), 18);
@@ -1163,10 +1443,10 @@ try {
         // standing in for installation. No filesystem/network/SCM mutation.
         let fixture = r#"
 param($TheiaExe,$TheiaSha256,$ExpectedRoot,$ConfigSha256,$ConfigBytes,
-    $DownloadWintun,$RepairOnly,$DeferFinalize,$ConfirmInstall,$Confirm)
+    $DownloadWintun,$RepairOnly,$DeferFinalize,$NativeReplace,$ConfirmInstall,$Confirm)
 if ([Text.Encoding]::UTF8.GetString($ConfigBytes) -ne 'fixture-policy' -or
     $TheiaExe -ne 'literal test value' -or !$RepairOnly -or !$DeferFinalize -or
-    !$ConfirmInstall -or !$DownloadWintun -or $Confirm) { throw 'Incorrect loader arguments' }
+    !$NativeReplace -or !$ConfirmInstall -or !$DownloadWintun -or $Confirm) { throw 'Incorrect loader arguments' }
 [Console]::WriteLine('THEIA_SETUP_PHASE 27')
 [Console]::WriteLine('THEIA_SETUP_NATIVE 27 5')
 [Console]::WriteLine('THEIA_SETUP_ERROR 27 7 -2147024891 42')
