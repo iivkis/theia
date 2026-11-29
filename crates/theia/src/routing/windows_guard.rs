@@ -8,6 +8,7 @@ pub mod journal;
 mod link_control;
 pub mod owner;
 mod permit;
+mod continuity;
 pub mod recovery;
 pub mod registrar;
 pub mod service;

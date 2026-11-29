@@ -6,7 +6,7 @@ use super::{
     journal::{encode, CaptureIdentity, MachineJournal, Phase, Record},
     observe, release, Observation,
 };
-use crate::routing::wintun::{capture::OwnedCapture, device};
+use crate::routing::wintun::{capture::OwnedCapture, device::{self, DeviceKind}};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -16,20 +16,20 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Review {
     Ready { guard: Observation, phase: Phase },
-    CapturePresent { capture: Option<CaptureIdentity> },
+    CapturePresent { capture: Option<CaptureIdentity>, kind: DeviceKind },
     Conflict,
 }
 fn classify(
     guard: Observation,
     capture: Option<CaptureIdentity>,
-    device_present: bool,
+    kind: Option<DeviceKind>,
     phase: Phase,
 ) -> Review {
-    if guard == Observation::Conflict || (capture.is_some() && !device_present) {
+    if guard == Observation::Conflict || (capture.is_some() && kind != Some(DeviceKind::Installed)) {
         Review::Conflict
-    } else if device_present {
+    } else if let Some(kind) = kind {
         if guard == Observation::Exact && phase == Phase::Pending {
-            Review::CapturePresent { capture }
+            Review::CapturePresent { capture, kind }
         } else {
             // Never mutate capture with absent/untrusted protection or
             // after the durable release marker has been written.
@@ -45,13 +45,14 @@ fn snapshot(record: &Record) -> io::Result<Review> {
     let capture = record.live_capture()?;
     let guid = record.adapter_guid();
     let present = device::present(&guid)?;
-    let review = classify(guard, capture, present, record.phase());
-    if matches!(review, Review::CapturePresent { .. }) {
-        device::verify_owned(&guid)?;
-    }
+    if present && (guard != Observation::Exact || record.phase() != Phase::Pending) { return Ok(Review::Conflict); }
+    let allow_stub = capture.is_none() && record.may_recover_stub();
+    let kind = if present { Some(device::verify_recovery(&guid, allow_stub)?) } else { None };
+    let review = classify(guard, capture, kind, record.phase());
     if observe(record.guard())? != guard
         || record.live_capture()? != capture
         || device::present(&guid)? != present
+        || kind.is_some_and(|expected| device::verify_recovery(&guid, allow_stub).ok() != Some(expected))
     {
         return Err(denied());
     }
@@ -77,8 +78,8 @@ fn confirmation(record: &Record, review: Review) -> io::Result<[u8; 32]> {
                 },
             ]);
         }
-        Review::CapturePresent { capture } => {
-            hash.update([1, u8::from(capture.is_some())]);
+        Review::CapturePresent { capture, kind } => {
+            hash.update([1, u8::from(capture.is_some()), match kind { DeviceKind::Installed => 1, DeviceKind::Stub => 2 }]);
             if let Some(identity) = capture {
                 hash.update(identity.luid.to_be_bytes());
                 hash.update(identity.index.to_be_bytes());
@@ -102,6 +103,7 @@ pub(super) fn cleanup_capture(
     journal: &MachineJournal,
     record: &Record,
     capture: Option<CaptureIdentity>,
+    kind: DeviceKind,
 ) -> io::Result<()> {
     let guard = || {
         matches!(journal.read(), Ok(Some(ref current)) if current == record)
@@ -111,7 +113,8 @@ pub(super) fn cleanup_capture(
     if !guard() || record.live_capture()? != capture {
         return Err(denied());
     }
-    device::verify_owned(&guid)?;
+    let allow_stub = capture.is_none() && record.may_recover_stub();
+    if device::verify_recovery(&guid, allow_stub)? != kind { return Err(denied()); }
     if let Some(identity) = capture {
         let owned = OwnedCapture::for_recovery(guid, identity.luid, identity.index)?;
         owned.cleanup(guard)?;
@@ -126,7 +129,16 @@ pub(super) fn cleanup_capture(
         if current.is_some() && current != capture {
             return Err(denied());
         }
-        device::remove_owned(&guid, guard)?;
+        device::remove_owned(&guid, kind, || {
+            if !guard() { return false; }
+            match record.live_capture() {
+                Ok(None) => true,
+                Ok(Some(identity)) if Some(identity) == capture && kind == DeviceKind::Installed =>
+                    OwnedCapture::for_recovery(guid, identity.luid, identity.index)
+                        .and_then(|owned| owned.verify_cleaned()).is_ok(),
+                _ => false,
+            }
+        })?;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -147,7 +159,7 @@ pub(super) fn cleanup_capture(
 // grant native capabilities. Every operation must be verified by its owner.
 trait RecoverySteps {
     fn verify(&mut self, review: Review) -> io::Result<()>;
-    fn cleanup(&mut self, capture: Option<CaptureIdentity>) -> io::Result<()>;
+    fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()>;
     fn confirm_absent(&mut self) -> io::Result<()>;
     fn authorize(&mut self) -> io::Result<()>;
     fn release(&mut self) -> io::Result<()>;
@@ -159,8 +171,8 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
         return Err(denied());
     }
     steps.verify(review)?;
-    if let Review::CapturePresent { capture } = review {
-        steps.cleanup(capture)?;
+    if let Review::CapturePresent { capture, kind } = review {
+        steps.cleanup(capture, kind)?;
     }
     steps.confirm_absent()?;
     steps.authorize()?;
@@ -183,8 +195,8 @@ impl RecoverySteps for NativeRecovery<'_> {
         Ok(())
     }
 
-    fn cleanup(&mut self, capture: Option<CaptureIdentity>) -> io::Result<()> {
-        cleanup_capture(self.journal, &self.record, capture)
+    fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
+        cleanup_capture(self.journal, &self.record, capture, kind)
     }
 
     fn confirm_absent(&mut self) -> io::Result<()> {
@@ -237,7 +249,8 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
     let Some(confirm) = confirm else {
         let message = match review {
             Review::Ready { .. } => "Recorded interface and PnP device absent. Explicit release removes only exact owned WFP objects.",
-            Review::CapturePresent { .. } => "Recorded Wintun device present. Explicit recovery cleans only exact owned capture settings and device under the Guard before releasing protection.",
+            Review::CapturePresent { kind: DeviceKind::Stub, .. } => "Recorded incomplete Wintun creation stub present. Explicit recovery removes only the positively identified stub under the Guard.",
+            Review::CapturePresent { kind: DeviceKind::Installed, .. } => "Recorded Wintun device present. Explicit recovery cleans only exact owned capture settings and device under the Guard before releasing protection.",
             Review::Conflict => return Err(denied()),
         };
         return Ok(format!("{message} Subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", hex(digest)));
@@ -274,14 +287,14 @@ mod tests {
                                 Review::Conflict
                             } else if pnp {
                                 if phase == Phase::Pending && guard == Observation::Exact {
-                                    Review::CapturePresent { capture }
+                                    Review::CapturePresent { capture, kind: DeviceKind::Installed }
                                 } else {
                                     Review::Conflict
                                 }
                             } else {
                                 Review::Ready { guard, phase }
                             };
-                        assert_eq!(classify(guard, capture, pnp, phase), expected);
+                        assert_eq!(classify(guard, capture, pnp.then_some(DeviceKind::Installed), phase), expected);
                     }
                 }
             }
@@ -291,13 +304,19 @@ mod tests {
     #[test]
     fn phantom_device_is_not_release_ready() {
         assert_eq!(
-            classify(Observation::Exact, None, true, Phase::Pending),
-            Review::CapturePresent { capture: None }
+            classify(Observation::Exact, None, Some(DeviceKind::Installed), Phase::Pending),
+            Review::CapturePresent { capture: None, kind: DeviceKind::Installed }
         );
         assert_eq!(
-            classify(Observation::Absent, None, true, Phase::Pending),
+            classify(Observation::Absent, None, Some(DeviceKind::Installed), Phase::Pending),
             Review::Conflict
         );
+    }
+    #[test]
+    fn creation_stub_cannot_be_confused_with_a_live_or_released_capture() {
+        assert_eq!(classify(Observation::Exact, None, Some(DeviceKind::Stub), Phase::Pending), Review::CapturePresent { capture: None, kind: DeviceKind::Stub });
+        assert_eq!(classify(Observation::Exact, Some(CaptureIdentity { luid: 7, index: 8 }), Some(DeviceKind::Stub), Phase::Pending), Review::Conflict);
+        assert_eq!(classify(Observation::Exact, None, Some(DeviceKind::Stub), Phase::ReleaseAuthorized), Review::Conflict);
     }
     #[derive(Default)]
     struct Faults {
@@ -321,7 +340,7 @@ mod tests {
         fn verify(&mut self, _: Review) -> io::Result<()> {
             self.step("verify")
         }
-        fn cleanup(&mut self, _: Option<CaptureIdentity>) -> io::Result<()> {
+        fn cleanup(&mut self, _: Option<CaptureIdentity>, _: DeviceKind) -> io::Result<()> {
             self.step("cleanup")
         }
         fn confirm_absent(&mut self) -> io::Result<()> {
@@ -342,6 +361,7 @@ mod tests {
     fn production_recovery_sequence_stops_at_every_uncertain_step() {
         let review = Review::CapturePresent {
             capture: Some(CaptureIdentity { luid: 7, index: 8 }),
+            kind: DeviceKind::Installed,
         };
         let expected = [
             "verify",

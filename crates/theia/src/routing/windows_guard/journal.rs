@@ -263,6 +263,9 @@ impl Record {
     pub(super) fn recorded_capture_matches(&self, luid: u64, index: u32) -> bool {
         self.capture == Some(CaptureIdentity { luid, index })
     }
+    pub(super) fn may_recover_stub(&self) -> bool {
+        self.phase == Phase::Pending && self.capture.is_none()
+    }
     pub fn policy_digest(&self) -> [u8; 32] {
         self.policy_digest
     }

@@ -251,6 +251,7 @@ struct DnsJob {
     reply: Option<NativeDnsReply>,
     written: usize,
     finished: bool,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 impl Drop for DnsJob {
     fn drop(&mut self) {
@@ -320,7 +321,7 @@ impl DnsJob {
         if let Some(query) = query {
             self.task = Some(tokio::spawn(carrier_socket::scope(
                 Some(registrar.clone()),
-                prepare_virtual_dns(runtime.clone(), key, id.incarnation(), self.resolver, query),
+                prepare_virtual_dns(runtime.clone(), key, id.incarnation(), self.resolver, query, self.diagnostic.clone()),
             )));
         }
         Ok(())
@@ -337,11 +338,13 @@ struct Job {
     active: Arc<Active>,
     last: Instant,
     kind: Kind,
+    diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
 impl Job {
     fn live(&self, runtime: &Runtime) -> bool {
         runtime.live()
             && self.active.live()
+            && self.diagnostic.as_ref().is_none_or(|lease| lease.live())
             && runtime
                 .snapshot()
                 .is_ok_and(|current| Arc::ptr_eq(&current, &self.active))
@@ -422,11 +425,16 @@ struct Actor<'a, R> {
     jobs: HashMap<FlowId, Job>,
     started: Instant,
     retired: bool,
+    diagnostic_rx: mpsc::Receiver<crate::anti_dpi::session::Job>,
+    diagnostic_worker: Option<JoinHandle<()>>,
+    diagnostic_registry: Arc<tun_diagnostic::Registry>,
 }
 // Cancellation of the entire actor must revoke admission before its jobs
 // are dropped. Persistent Guard ownership remains with the platform owner.
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
+        self.diagnostic_registry.retire();
+        if let Some(worker) = &self.diagnostic_worker { worker.abort(); }
         self.runtime.revoke();
         if !self.retired {
             let _ = self.registrar.retire();
@@ -443,7 +451,9 @@ impl<R: PacketRing> Actor<'_, R> {
         if !active.live() || !active.document().anti_dpi.consent.direct_egress {
             return Err(denied());
         }
+        let diagnostic;
         let kind = if key.destination.port() == 53 {
+            diagnostic = self.diagnostic_registry.claim(key, id.incarnation(), None)?;
             let resolver = self.capture.resolver(key).ok_or_else(denied)?;
             self.stack.admit(id).map_err(stack_error)?;
             Kind::Dns(DnsJob {
@@ -453,13 +463,17 @@ impl<R: PacketRing> Actor<'_, R> {
                 reply: None,
                 written: 0,
                 finished: false,
+                diagnostic: diagnostic.clone(),
             })
         } else {
             // No DNS address may be resolved/dialed as an ordinary literal.
             if [self.capture.dns4, self.capture.dns6].contains(&key.destination.ip()) {
                 return Err(denied());
             }
-            let target = NativeTarget::resolve(self.store, key, id.incarnation())?;
+            let mut target = NativeTarget::resolve(self.store, key, id.incarnation())?;
+            let name = match &target.address { Address::Dns(name) => Some(name.as_str()), _ => None };
+            diagnostic = self.diagnostic_registry.claim(key, id.incarnation(), name)?;
+            target.diagnostic = diagnostic.clone();
             match key.transport {
                 Transport::Tcp => {
                     let (pipe, relay) = tokio::io::duplex(PIPE);
@@ -505,6 +519,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 active,
                 last: Instant::now(),
                 kind,
+                diagnostic,
             },
         );
         Ok(())
@@ -519,6 +534,22 @@ impl<R: PacketRing> Actor<'_, R> {
         self.stack.reap(id).map_err(stack_error)
     }
 
+    fn diagnostics(&mut self) {
+        if self.diagnostic_worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            // A finished task has already dropped its application sockets.
+            let _ = self.diagnostic_worker.take();
+        }
+        if let Ok(job) = self.diagnostic_rx.try_recv() {
+            if self.diagnostic_worker.is_some() {
+                let _ = job.updates.send(DiagnosticUpdate::Done(Err("A TUN diagnostic job is already running".into())));
+            } else {
+                self.diagnostic_worker = Some(tokio::spawn(tun_diagnostic::run_job(
+                    self.runtime.clone(), self.diagnostic_registry.clone(), job,
+                )));
+            }
+        }
+    }
+
     async fn tick(&mut self) -> Result<(), ClientError> {
         // A silent/idle ring must not mask policy loss or a DNS/route
         // change. WFP is checked separately by Runtime before egress.
@@ -531,6 +562,7 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             self.capture_checked = Instant::now();
         }
+        self.diagnostics();
         let mut frame = [0; MTU];
         for _ in 0..WORK {
             if !self.runtime.live() {
@@ -654,7 +686,15 @@ impl<R: PacketRing> Actor<'_, R> {
                 break;
             } // exact ticket and UDP receipt retained
             self.stack.commit_output(ticket).map_err(stack_error)?;
-            self.jobs.get_mut(&flow).ok_or_else(denied)?.sent();
+            let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
+            if let Some(lease) = &job.diagnostic {
+                let actual = native_reply_meta(job.key, &packet)?;
+                if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err() {
+                    self.retire(flow).await?;
+                    continue;
+                }
+            }
+            job.sent();
         }
         // Normal TCP completion: only free after all stack output/ACKs
         // have drained. Revocation paths explicitly clear pending output.
@@ -683,6 +723,11 @@ impl<R: PacketRing> Actor<'_, R> {
                 break Err(error);
             }
         };
+        self.diagnostic_registry.retire();
+        let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
+            worker.abort();
+            timeout(Duration::from_secs(2), worker).await.map(|_| ()).map_err(|_| ClientError::Timeout)
+        } else { Ok(()) };
         self.runtime.revoke();
         let revoked = self.registrar.retire().map_err(|_| denied());
         self.retired = revoked.is_ok();
@@ -712,7 +757,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
             }
         }
-        result.and(revoked).and(cleanup)
+        result.and(diagnostic_cleanup).and(revoked).and(cleanup)
     }
 }
 
@@ -728,6 +773,7 @@ pub(super) async fn serve_wintun(
     store: &mut Store,
     registrar: Arc<dyn carrier_socket::Registrar>,
     guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    diagnostic_rx: mpsc::Receiver<crate::anti_dpi::session::Job>,
 ) -> Result<(), ClientError> {
     use crate::routing::wintun::capture::{DNS4, DNS6, SOURCE4, SOURCE6};
     if !guard() {
@@ -752,6 +798,7 @@ pub(super) async fn serve_wintun(
         registrar,
         guard,
         &capture_live,
+        diagnostic_rx,
     )
     .await
 }
@@ -771,6 +818,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
     registrar: Arc<dyn carrier_socket::Registrar>,
     guard: Arc<dyn Fn() -> bool + Send + Sync>,
     capture_live: &dyn Fn() -> bool,
+    diagnostic_rx: mpsc::Receiver<crate::anti_dpi::session::Job>,
 ) -> Result<(), ClientError> {
     if !capture_live()
         || active.policy().digest() != expected
@@ -834,6 +882,9 @@ pub(super) async fn serve_owned<R: PacketRing>(
         jobs: HashMap::new(),
         started: Instant::now(),
         retired: false,
+        diagnostic_rx,
+        diagnostic_worker: None,
+        diagnostic_registry: Arc::new(tun_diagnostic::Registry::new(capture)),
     }
     .run()
     .await;

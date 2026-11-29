@@ -44,6 +44,59 @@ fn wide(s: &str) -> Vec<u16> {
 pub(super) fn root() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR))
 }
+
+/// Read-only setup inventory. This is not a permission grant or readiness
+/// check: the protected service still independently pins every component.
+pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
+    layout(root, false)
+}
+pub(super) fn layout_for_setup(root: &Path) -> Result<(), super::SetupIssue> {
+    layout(root, true)
+}
+fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
+    use super::SetupIssue;
+    fn entry(path: &Path, directory: bool, missing: SetupIssue) -> Result<(), SetupIssue> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => missing,
+            io::ErrorKind::PermissionDenied => SetupIssue::Administrator,
+            _ => SetupIssue::InvalidInstallation,
+        })?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(SetupIssue::InvalidInstallation);
+        }
+        Ok(())
+    }
+    entry(root, true, SetupIssue::MissingInstallation)?;
+    let marker = root.join("setup-pending");
+    if pending {
+        entry(&marker, false, SetupIssue::IncompleteInstallation)?;
+    } else {
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SetupIssue::from_layout_error(error)),
+        }
+    }
+    for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+        entry(&root.join(name), false, SetupIssue::IncompleteInstallation)?;
+    }
+    entry(&root.join("ledger"), true, SetupIssue::IncompleteInstallation)
+}
+
+pub(super) fn setup_policy(path: &Path) -> io::Result<()> {
+    use super::SetupIssue;
+    let root = root()?;
+    layout_at(&root).map_err(SetupIssue::error)?;
+    let expected = std::fs::canonicalize(root.join("anti-dpi.toml"))
+        .map_err(|error| SetupIssue::from_layout_error(error).error())?;
+    let actual = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound { SetupIssue::WrongPolicy.error() }
+        else { SetupIssue::from_layout_error(error).error() }
+    })?;
+    if actual != expected { return Err(SetupIssue::WrongPolicy.error()); }
+    Ok(())
+}
 fn command(image: &Path) -> io::Result<std::ffi::OsString> {
     let path = image.as_os_str();
     if path.encode_wide().any(|c| c == 0 || c == u16::from(b'"')) {
@@ -252,6 +305,12 @@ struct Manifest {
     lineage: String,
 }
 
+pub(super) fn parse_manifest(text: &str) -> io::Result<([u8; 32], [u8; 32])> {
+    let manifest: Manifest = toml::from_str(text).map_err(|_| denied())?;
+    if manifest.version != 1 { return Err(denied()); }
+    Ok((digest(&manifest.dll_sha256).ok_or_else(denied)?, digest(&manifest.lineage).ok_or_else(denied)?))
+}
+
 pub(super) struct Installed {
     pub image: PathBuf,
     pub dll: PathBuf,
@@ -267,6 +326,7 @@ pub(super) struct Installed {
 impl Installed {
     pub(super) fn verify_current() -> io::Result<Self> {
         let root = root()?;
+        layout_at(&root).map_err(super::SetupIssue::error)?;
         let directory = protected(&root, true)?;
         let image = root.join("theia.exe");
         let image_file = protected(&image, false)?;
@@ -291,16 +351,13 @@ impl Installed {
         if text.len() > 4096 {
             return Err(denied());
         }
-        let manifest: Manifest = toml::from_str(&text).map_err(|_| denied())?;
-        if manifest.version != 1 {
-            return Err(denied());
-        }
+        let (dll_sha256, lineage) = parse_manifest(&text)?;
         Ok(Self {
             image,
             dll,
             ledger,
-            dll_sha256: digest(&manifest.dll_sha256).ok_or_else(denied)?,
-            lineage: digest(&manifest.lineage).ok_or_else(denied)?,
+            dll_sha256,
+            lineage,
             root,
             _directory: directory,
             _image: image_file,
@@ -323,5 +380,41 @@ impl Installed {
             }
         }
         Candidate::read(&path).map_err(|_| denied())
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use super::super::SetupIssue;
+    #[test]
+    fn missing_or_incomplete_layout_is_not_reported_as_ready() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("theia-f20-layout-{}-{unique}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let root = dir.0.join("TheiaF20");
+        assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        for file in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+            std::fs::write(root.join(file), b"fixture").unwrap();
+        }
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        std::fs::create_dir(root.join("ledger")).unwrap();
+        assert!(layout_at(&root).is_ok());
+        std::fs::write(root.join("setup-pending"), b"theia-f20-setup-v1").unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
+        assert!(layout_for_setup(&root).is_ok());
+        std::fs::remove_file(root.join("setup-pending")).unwrap();
+        assert_eq!(layout_for_setup(&root), Err(SetupIssue::IncompleteInstallation));
+        std::fs::remove_file(root.join("wintun.dll")).unwrap();
+        std::fs::create_dir(root.join("wintun.dll")).unwrap();
+        assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
     }
 }

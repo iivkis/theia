@@ -38,7 +38,7 @@ pub(super) fn confirm(binding: Binding) -> [u8; 32] {
     h.update(binding.digest);
     h.finalize().into()
 }
-fn parse_binding(instance: &str, revision: &str, policy: &str) -> Option<Binding> {
+pub(super) fn parse_binding(instance: &str, revision: &str, policy: &str) -> Option<Binding> {
     if revision.starts_with('0')
         || revision.is_empty()
         || !revision.bytes().all(|b| b.is_ascii_digit())
@@ -51,7 +51,7 @@ fn parse_binding(instance: &str, revision: &str, policy: &str) -> Option<Binding
         digest: digest(policy)?,
     })
 }
-fn create_named(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+pub(super) fn create_named(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     let sddl: Vec<u16> = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"
         .encode_utf16()
         .chain([0])
@@ -189,12 +189,12 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<String> {
+pub(super) fn verified_client(service: &ServiceHandle, name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     let before = service.status()?;
     if before.dwCurrentState != SERVICE_RUNNING || before.dwProcessId == 0 {
         return Err(denied());
     }
-    let mut client = ClientOptions::new().open(NAME)?;
+    let client = ClientOptions::new().open(name)?;
     let mut server_pid = 0;
     if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut server_pid) } == 0
         || server_pid != before.dwProcessId
@@ -205,6 +205,11 @@ pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<
     if after.dwProcessId != server_pid || after.dwCurrentState != SERVICE_RUNNING {
         return Err(denied());
     }
+    Ok(client)
+}
+
+pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<String> {
+    let mut client = verified_client(service, NAME)?;
     timeout(TIMEOUT, async {
         write_line(&mut client, request).await?;
         read_line(&mut client).await

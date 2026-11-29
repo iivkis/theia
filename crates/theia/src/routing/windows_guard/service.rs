@@ -3,6 +3,8 @@
 //! No arbitrary path, route, socket, executable or filter IPC.
 mod installation;
 mod pipe;
+mod diagnostic_pipe;
+pub mod setup;
 use super::{denied, owner::MachineOwner};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},
@@ -257,11 +259,14 @@ fn run_operation(
         .build()?;
     runtime.block_on(async {
         let server = pipe::Server::bind(control.clone())?;
+        let diagnostics = diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml"))?;
         let owner = unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls)? };
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();
         tokio::pin!(serving);
+        let diagnostic_serving = diagnostics.serve();
+        tokio::pin!(diagnostic_serving);
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         let mut running = false;
         let mut stopping = false;
@@ -269,6 +274,11 @@ fn run_operation(
             tokio::select! {
                 biased;
                 result = &mut work => return result.map_err(|_| denied()),
+                result = &mut diagnostic_serving => {
+                    control.disconnect();
+                    let _ = result;
+                    return Err(denied());
+                }
                 result = &mut serving => {
                     control.disconnect();
                     let _ = result;
@@ -320,12 +330,55 @@ pub(crate) fn machine_policy_lease(
     Ok(Some((lease, directory)))
 }
 
-fn installed_candidate(candidate: &Candidate) -> io::Result<()> {
-    let path = installation::root()?.join("anti-dpi.toml");
-    if std::fs::canonicalize(candidate.path())? != std::fs::canonicalize(&path)? {
-        return Err(denied());
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SetupIssue {
+    MissingInstallation,
+    IncompleteInstallation,
+    WrongPolicy,
+    Administrator,
+    MissingService,
+    InvalidInstallation,
+}
+impl std::fmt::Display for SetupIssue {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::MissingInstallation => "Install the protected TUN service and Wintun first",
+            Self::IncompleteInstallation => "Protected TUN installation is incomplete; repair it before connecting",
+            Self::WrongPolicy => "Open the installed Program Files\\TheiaF20\\anti-dpi.toml policy",
+            Self::Administrator => "Open the TUN management panel as administrator",
+            Self::MissingService => "TheiaF20Owner is not installed; repair the protected installation",
+            Self::InvalidInstallation => "Protected TUN installation or service configuration could not be verified",
+        })
     }
-    Ok(())
+}
+impl std::error::Error for SetupIssue {}
+impl SetupIssue {
+    pub(super) fn error(self) -> io::Error { io::Error::other(self) }
+    pub(super) fn from_layout_error(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::IncompleteInstallation,
+            io::ErrorKind::PermissionDenied => Self::Administrator,
+            _ => Self::InvalidInstallation,
+        }
+    }
+    pub(crate) fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+    fn from_service_error(error: &io::Error) -> Self {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST};
+        match error.raw_os_error() {
+            Some(code) if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 => Self::MissingService,
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => Self::Administrator,
+            _ => Self::InvalidInstallation,
+        }
+    }
+}
+
+fn installed_candidate(candidate: &Candidate) -> io::Result<()> {
+    installation::setup_policy(candidate.path())
+}
+fn startable_service() -> io::Result<ServiceHandle> {
+    ServiceHandle::open_for_start().map_err(|error| SetupIssue::from_service_error(&error).error())
 }
 
 pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<String> {
@@ -338,7 +391,7 @@ pub async fn connect(candidate: Candidate, expected: [u8; 32]) -> io::Result<Str
     // The service independently reads the fixed protected installation.
     installed_candidate(&candidate)?;
     // Only LocalSystem verifies the protected applied floor.
-    let service = ServiceHandle::open_for_start()?;
+    let service = startable_service()?;
     let state = service.status()?;
     if state.dwCurrentState == SERVICE_STOPPED {
         service.start("connect", expected)?;
@@ -373,7 +426,7 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
         return Err(denied());
     }
     installed_candidate(&candidate)?;
-    let service = ServiceHandle::open_for_start()?;
+    let service = startable_service()?;
     if service.status()?.dwCurrentState != SERVICE_STOPPED {
         return Err(denied());
     }
@@ -392,6 +445,8 @@ pub async fn publish(candidate: Candidate, expected: [u8; 32], enroll: bool) -> 
     Err(io::ErrorKind::TimedOut.into())
 }
 
+pub(crate) use diagnostic_pipe::{binding_digest as diagnostic_confirmation, diagnostic_binding, run_diagnostic};
+
 pub(crate) async fn release_preview() -> io::Result<[u8; 32]> {
     let service = ServiceHandle::open_for_status()?;
     let status = pipe::query(&service, "status").await?;
@@ -406,7 +461,7 @@ pub async fn disconnect(confirm: Option<[u8; 32]>) -> io::Result<String> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UiState {
-    Unavailable,
+    Unavailable(SetupIssue),
     Disconnected,
     Preparing,
     Connected,
@@ -422,18 +477,21 @@ impl UiState {
         )
     }
 }
-pub(crate) async fn ui_state() -> UiState {
+pub(crate) async fn ui_state(path: &std::path::Path) -> UiState {
     let pending = match crate::windows_mode::recovery_pending() {
         Ok(value) => value,
         Err(_) => return UiState::Unknown,
     };
     let service = match ServiceHandle::open_for_status() {
         Ok(service) => service,
-        Err(_) => {
+        Err(error) => {
             return if pending {
                 UiState::Recovery
             } else {
-                UiState::Unavailable
+                let issue = installation::setup_policy(path).err()
+                    .as_ref().and_then(SetupIssue::from_error)
+                    .unwrap_or_else(|| SetupIssue::from_service_error(&error));
+                UiState::Unavailable(issue)
             }
         }
     };
@@ -457,7 +515,10 @@ pub(crate) async fn ui_state() -> UiState {
         SERVICE_START_PENDING => UiState::Preparing,
         SERVICE_STOP_PENDING => UiState::Stopping,
         SERVICE_STOPPED if pending => UiState::Recovery,
-        SERVICE_STOPPED => UiState::Disconnected,
+        SERVICE_STOPPED => match installation::setup_policy(path) {
+            Ok(()) => UiState::Disconnected,
+            Err(error) => UiState::Unavailable(SetupIssue::from_error(&error).unwrap_or(SetupIssue::InvalidInstallation)),
+        },
         _ => UiState::Unknown,
     }
 }
@@ -485,6 +546,15 @@ pub async fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn setup_issues_are_distinct_from_recovery_and_os_errors() {
+        for issue in [SetupIssue::MissingInstallation, SetupIssue::IncompleteInstallation, SetupIssue::WrongPolicy, SetupIssue::Administrator, SetupIssue::MissingService, SetupIssue::InvalidInstallation] {
+            assert_eq!(SetupIssue::from_error(&issue.error()), Some(issue));
+            assert!(!UiState::Unavailable(issue).busy());
+        }
+        assert!(UiState::Recovery.busy());
+        assert_eq!(SetupIssue::from_error(&io::Error::from_raw_os_error(3)), None);
+    }
     #[test]
     fn scm_never_autoconnects_or_accepts_unbounded_parameters() {
         assert_eq!(operation(&[]).unwrap(), None);
