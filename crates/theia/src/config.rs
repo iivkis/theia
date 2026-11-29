@@ -761,6 +761,12 @@ impl WriteFailure {
 }
 
 pub(crate) fn editor_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(mut bytes) = crate::routing::windows_guard::service::read_machine_state(path, MAX_BYTES as u64)
+        .map_err(|_| ConfigError::new("config", "unsafe protected machine state"))?
+    {
+        return Ok(std::mem::take(&mut *bytes));
+    }
     let mut bytes = crate::bounded_input::read(path, MAX_BYTES as u64, false, false)
         .map_err(|_| ConfigError::new("config", "missing or unsafe configuration file"))?;
     Ok(std::mem::take(&mut *bytes))
@@ -799,6 +805,16 @@ pub(crate) fn editor_lock(path: &Path) -> Result<fs::File, ConfigError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let _machine_parent = crate::routing::windows_guard::service::machine_state_parent(&path)
+        .map_err(|_| error())?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let file = if _machine_parent.is_some() {
+        crate::routing::windows_guard::service::machine_file(&path, true)
+    } else {
+        options.open(&path)
+    }.map_err(|_| error())?;
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
     let file = options.open(path).map_err(|_| error())?;
     let meta = file.metadata().map_err(|_| error())?;
     if !crate::bounded_input::regular_file(&meta) || meta.len() != 0 {
@@ -899,8 +915,11 @@ fn atomic_write_bytes(
         .file_name()
         .ok_or_else(|| ConfigError::new("config", "destination file name is missing"))?;
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let machine_policy = crate::routing::windows_guard::service::machine_policy_lease(path)
+    let _machine_policy = crate::routing::windows_guard::service::machine_policy_lease(path)
         .map_err(|_| ConfigError::new("config", "protected TUN policy busy or unsafe"))?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let machine_parent = crate::routing::windows_guard::service::machine_state_parent(path)
+        .map_err(|_| ConfigError::new("config", "protected machine directory unsafe"))?;
     let mut pending = None;
     for _ in 0..16 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -909,8 +928,8 @@ fn atomic_write_bytes(
         temp_name.push(format!(".{}.{}.tmp", std::process::id(), sequence));
         let temp = parent.join(temp_name);
         #[cfg(all(windows, target_arch = "x86_64"))]
-        let opened = if machine_policy.is_some() {
-            crate::client_import::new_machine_file(&temp)
+        let opened = if machine_parent.is_some() {
+            crate::routing::windows_guard::service::machine_file(&temp, false)
         } else {
             crate::client_import::new_private_file(&temp)
         };
