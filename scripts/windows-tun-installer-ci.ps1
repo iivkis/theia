@@ -172,7 +172,7 @@ function Write-PendingMarker([string]$Contents = 'theia-f20-setup-v1') {
         $file.Flush($true)
     } finally { $file.Dispose() }
 }
-$publicationAttempted = $false
+$ownerOperationAttempted = $false
 try {
     $Image = (Resolve-Path -LiteralPath $Image).Path
     Copy-Item -LiteralPath $Image -Destination $old
@@ -268,6 +268,10 @@ try {
         throw 'Installed CLI did not expose a reviewed policy digest.'
     }
     $pin = $Matches[1]
+    # Even a rejected Connect could leave durable state if a regression
+    # violates its preconditions. Never tear down the installation after
+    # invoking a production owner operation on this disposable runner.
+    $ownerOperationAttempted = $true
     $before = @(OwnerTraceNames)
     $result = Invoke-InstalledCli ('anti-dpi connect '+$arg+' --confirm '+$pin)
     if ($result.Code -eq 0) { throw 'Unenrolled policy connected.' }
@@ -278,9 +282,6 @@ try {
     }
 
     Write-Host 'Native owner E2E: publish policy through real LocalSystem service'
-    # Publication creates protected durable state. Retain it for runner
-    # disposal rather than bypassing production ownership or recovery.
-    $publicationAttempted = $true
     $before = @(OwnerTraceNames)
     $result = Invoke-InstalledCli ('anti-dpi enroll '+$arg+' --confirm '+$pin)
     if ($result.Code -ne 0) { throw "Native enrollment failed: $($result.Code)" }
@@ -335,7 +336,7 @@ try {
     }
     # A publication or uncertain operation can leave durable state. Never
     # remove that installation or its service outside production recovery.
-    if (!$publicationAttempted) {
+    if (!$ownerOperationAttempted -and !(Test-Path -LiteralPath $journal)) {
     # Preflight excluded foreign state; never start the service or remove the
     # machine recovery journal. Runner disposal handles unexpected leftovers.
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
