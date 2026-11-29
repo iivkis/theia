@@ -1160,6 +1160,16 @@ fn dispatch_inner(args: &[String]) -> u32 {
     if args.first().is_some_and(|verb| verb == "tun-ui-session") {
         return broker::dispatch(&args[1..]);
     }
+    if args == ["tun-setup-scm-security"] {
+        return match ServiceHandle::finalize_setup_security() {
+            Ok(()) => 0,
+            Err(error) => {
+                crate::diag!(Error, "tun_setup", "scm_security_finalize_failed",
+                    "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                28
+            }
+        };
+    }
     let image = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return EXIT_CHANGED,
