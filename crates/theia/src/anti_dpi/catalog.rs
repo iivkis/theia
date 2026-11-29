@@ -187,6 +187,7 @@ impl Catalog {
         let mut quic_v1 = normalized_set(&overlay.quic_v1)?;
         let mut quic_v2 = normalized_set(&overlay.quic_v2)?;
         let mut stun = normalized_set(&overlay.stun)?;
+        let mut stun_only = BTreeSet::new();
         let mut entries = BTreeMap::new();
         for line in BUILTIN
             .lines()
@@ -277,6 +278,10 @@ impl Catalog {
                 "quic-v1" => { quic_v1.insert(host.to_owned()); }
                 "quic-v2" => { quic_v2.insert(host.to_owned()); }
                 "stun-binding" => { stun.insert(host.to_owned()); }
+                "stun-binding-only" => {
+                    stun.insert(host.to_owned());
+                    stun_only.insert(host.to_owned());
+                }
                 _ => return Err(invalid("catalog.endpoint", "unknown embedded capability")),
             }
         }
@@ -296,6 +301,9 @@ impl Catalog {
                 .into_iter()
                 .map(|(hostname, provenance)| {
                     let mut endpoint = EndpointMetadata::default();
+                    if stun_only.contains(&hostname) {
+                        endpoint.tcp_https = EndpointSupport::Unknown;
+                    }
                     if quic_v1.contains(&hostname) {
                         endpoint.quic_v1 = EndpointSupport::QuicH3Candidate;
                     }
@@ -465,6 +473,7 @@ mod tests {
         let catalog = Catalog::build(&Overlay::default()).unwrap();
         let entry = catalog.entries().iter().find(|e| e.hostname == "stun.fbsbx.com").unwrap();
         assert_eq!(entry.endpoint.stun, EndpointSupport::StunBindingCandidate);
+        assert_eq!(entry.endpoint.tcp_https, EndpointSupport::Unknown);
         assert_eq!(entry.endpoint.quic_v1, EndpointSupport::Unknown);
         assert_eq!(entry.endpoint.quic_v2, EndpointSupport::Unknown);
     }

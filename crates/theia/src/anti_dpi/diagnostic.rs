@@ -158,7 +158,7 @@ impl Column {
 
     fn supported(self, endpoint: &EndpointMetadata) -> bool {
         match self.protocol() {
-            Protocol::TcpHttps => true,
+            Protocol::TcpHttps => endpoint.tcp_https == EndpointSupport::HttpsHeadCandidate,
             Protocol::QuicV1 => endpoint.quic_v1 == EndpointSupport::QuicH3Candidate,
             Protocol::QuicV2 => endpoint.quic_v2 == EndpointSupport::QuicH3Candidate,
             Protocol::Stun => endpoint.stun == EndpointSupport::StunBindingCandidate,
@@ -454,8 +454,9 @@ impl Plan {
 
     fn target_text(&self, host: &str) -> String {
         let endpoint = &self.endpoints[host];
-        let mut text = format!("{host}: TCP 443 HEAD /");
+        let mut text = format!("{host}:");
         for (protocol, label) in [
+            (Protocol::TcpHttps, "TCP 443 HEAD /"),
             (Protocol::QuicV1, "QUIC v1 UDP 443 HEAD /"),
             (Protocol::QuicV2, "QUIC v2 UDP 443 HEAD /"),
             (Protocol::Stun, "STUN UDP 3478 Binding"),
@@ -467,8 +468,13 @@ impl Plan {
                         .reason(endpoint, self.document.anti_dpi.consent.direct_dpi_stun)
                         .is_none()
             }) {
-                let _ = write!(text, "; {label}");
+                let _ = write!(text, " {label};");
             }
+        }
+        if text.ends_with(':') {
+            text.push_str(" no eligible probes");
+        } else {
+            text.pop();
         }
         text
     }
@@ -980,6 +986,9 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
                 stopped(cell, reason);
             }
         }
+        return cells;
+    }
+    if columns.iter().all(|column| column.reason(endpoint, stun_allowed).is_some()) {
         return cells;
     }
     let live = || state.live();
