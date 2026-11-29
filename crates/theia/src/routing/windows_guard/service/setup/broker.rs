@@ -70,7 +70,7 @@ impl Default for BrokerView {
     }
 }
 
-enum Request { Release([u8; 32]), Apply([u8; 32], [u8; 32]) }
+enum Request { Release([u8; 32]), Apply([u8; 32], [u8; 32]), Recover([u8; 32]) }
 pub(crate) struct Broker {
     view: Arc<Mutex<BrokerView>>,
     requests: mpsc::SyncSender<Request>,
@@ -104,7 +104,8 @@ impl Broker {
     pub(crate) fn finished(&self) -> bool { self.thread.is_finished() }
     fn request(&self, pin: [u8; 32], request: Request) -> Result<(), String> {
         let state = self.snapshot();
-        if state.state != UiState::Connected || state.release != Some(pin)
+        let required = if matches!(&request, Request::Recover(_)) { UiState::Recovery } else { UiState::Connected };
+        if state.state != required || state.release != Some(pin)
             || self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err("Состояние TUN изменилось или операция уже выполняется.".into());
         }
@@ -116,6 +117,9 @@ impl Broker {
     }
     pub(crate) fn disconnect(&self, pin: [u8; 32]) -> Result<(), String> {
         self.request(pin, Request::Release(pin))
+    }
+    pub(crate) fn recover(&self, pin: [u8; 32]) -> Result<(), String> {
+        self.request(pin, Request::Recover(pin))
     }
     pub(crate) fn apply(&self, pin: [u8; 32], path: &Path, reviewed: &Document) -> Result<(), String> {
         let (_, bytes) = read_pinned(path, MAX_CONFIG).map_err(|_| "Не удалось проверить сохранённые настройки.".to_owned())?;
@@ -182,6 +186,7 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         ["state", "preparing"] => Ok((UiState::Preparing, None, None)),
         ["state", "stopping"] => Ok((UiState::Stopping, None, None)),
         ["state", "recovery"] => Ok((UiState::Recovery, None, None)),
+        ["state", "recovery", pin] => Ok((UiState::Recovery, Some(digest(pin).ok_or_else(denied)?), None)),
         ["state", "unknown"] => Ok((UiState::Unknown, None, None)),
         _ => Err(denied()),
     }
@@ -225,6 +230,7 @@ fn parent(plan: BrokerPlan, view: &Mutex<BrokerView>, receiver: mpsc::Receiver<R
             let (command, wait) = match receiver.try_recv() {
                 Ok(Request::Release(pin)) => (format!("release {}", hex(pin)), OP_WAIT),
                 Ok(Request::Apply(pin, policy)) => (format!("apply {} {}", hex(pin), hex(policy)), OP_WAIT),
+                Ok(Request::Recover(pin)) => (format!("recover {}", hex(pin)), OP_WAIT),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
                 Err(mpsc::TryRecvError::Empty) => ("status".into(), IO_WAIT),
             };
@@ -273,7 +279,11 @@ async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
         UiState::Disconnected => "state disconnected".into(),
         UiState::Preparing => "state preparing".into(),
         UiState::Stopping => "state stopping".into(),
-        UiState::Recovery => "state recovery".into(),
+        UiState::Recovery => {
+            let pin = crate::routing::windows_guard::recovery::review_or_release(None).ok()
+                .and_then(|preview| service::recovery_confirmation(&preview));
+            pin.map_or_else(|| "state recovery".into(), |pin| format!("state recovery {}", hex(pin)))
+        },
         _ => "state unknown".into(),
     }
 }
@@ -327,6 +337,9 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid) };
     if handle.is_null() { return EXIT_CHANGED; }
     let parent = Process(handle);
+    if !crate::windows_control::process_user_sid(parent.0).is_ok_and(|actual| actual == *sid) {
+        return EXIT_CHANGED;
+    }
     let Ok(runtime) = runtime() else { return EXIT_INSTALL; };
     runtime.block_on(async {
         let Ok(mut server) = create_server(&name(nonce), sid) else { return EXIT_INSTALL; };
@@ -356,6 +369,9 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             };
             let normalized = protected_source(&doc, &installed, policy.parent().ok_or(EXIT_INSTALL)?).map_err(|_| 38u32)?;
             let state = service::ui_state(&policy).await;
+            if state == UiState::Recovery {
+                return Ok((policy, None));
+            }
             if normalized != installed {
                 // A portable editor can update an already installed, stopped
                 // profile, but only within the same non-rollback lineage.
@@ -376,10 +392,10 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             let handle = installation::ServiceHandle::open_for_status().map_err(|_| EXIT_INSTALL)?;
             let binding = pipe::query(&handle, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).ok_or(39u32)?;
             if binding.digest != live.digest() { return Err(38); }
-            Ok::<_, u32>((policy, binding))
+            Ok::<_, u32>((policy, Some(binding)))
         }.await;
         let (policy, binding) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
-        let mut owned = Some(binding);
+        let mut owned = binding;
         if write_line(&mut server, &state_line(&policy, owned).await).await.is_err() { return EXIT_CHANGED; }
         loop {
             if unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return 0; }
@@ -390,6 +406,15 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 ["release", pin] => match digest(pin) {
                     Some(pin) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
                         if service::disconnect(Some(pin)).await.is_ok() {
+                            owned = None;
+                            state_line(&policy, owned).await
+                        } else { "error 40".into() }
+                    }
+                    _ => "error 40".into(),
+                },
+                ["recover", pin] => match digest(pin) {
+                    Some(pin) if service::ui_state(&policy).await == UiState::Recovery => {
+                        if crate::routing::windows_guard::recovery::review_or_release(Some(pin)).is_ok() {
                             owned = None;
                             state_line(&policy, owned).await
                         } else { "error 40".into() }

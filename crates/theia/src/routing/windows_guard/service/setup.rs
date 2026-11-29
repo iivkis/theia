@@ -755,16 +755,6 @@ pub(crate) fn first_publication(path: &Path) -> bool {
         && installation::root().and_then(|root| std::fs::read_dir(root.join("ledger"))).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-pub(crate) fn launch_open() -> Result<String, String> {
-    let image = std::env::current_exe().map_err(|_| changed())?;
-    let (_pin, bytes) = read_pinned(&image, MAX_IMAGE).map_err(|_| changed())?;
-    let args = format!("anti-dpi tun-setup-open {}", hex(hash(&bytes)));
-    match elevate(&image, &args)? {
-        0 => Ok("Защищённая панель TUN открыта.".into()),
-        _ => Err("Не удалось открыть защищённую установку. Проверьте её состояние.".into()),
-    }
-}
-
 // Only exact private helper forms are accepted by main, before CLI/runtime
 // startup. No installer path, URL, shell code or destination is accepted.
 pub fn dispatch(args: &[String]) -> u32 {

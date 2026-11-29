@@ -2709,7 +2709,7 @@ impl Panel {
                                             let apply = Candidate::read(&self.path)
                                                 .and_then(|candidate| {
                                                     if candidate.document() != &next {
-                                                        return Err(crate::anti_dpi::invalid("anti_dpi", "saved policy changed before publication"));
+                                                        return Err(crate::config::ConfigError::new("anti_dpi", "saved policy changed before publication"));
                                                     }
                                                     session.control.apply_bound(binding, candidate)
                                                 });
@@ -2908,6 +2908,16 @@ impl Panel {
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunRecover(pin, _) => {
+                                if let Some(broker) = &self.broker {
+                                    match broker.recover(pin) {
+                                        Ok(()) => {
+                                            self.tun_state = TunState::Stopping;
+                                            self.notice = "Восстановление сети…".into();
+                                        }
+                                        Err(error) => self.notice = error,
+                                    }
+                                    return Ok(false);
+                                }
                                 self.start_tun(move || {
                                     TunResult::Action(
                                         crate::routing::windows_guard::recovery::review_or_release(
@@ -3291,6 +3301,19 @@ impl Panel {
                 if self.session.is_none()
                     && (self.selected_tun() || self.tun_state == TunState::Recovery)
                 {
+                    if let Some(broker) = &self.broker {
+                        let view = broker.snapshot();
+                        if view.state == TunState::Recovery {
+                            if let Some(pin) = view.release {
+                                self.review = Some(Review::TunRecover(pin, "Восстановить сеть по проверенному журналу: остановить принадлежащие Theia потоки, восстановить маршруты и DNS, снять собственный Guard последним. Чужие объекты не изменяются.".into()));
+                                self.review_scroll = 0;
+                                self.confirm_selected = false;
+                            } else {
+                                self.notice = "Безопасное восстановление не подтверждено. Подробности в журналах.".into();
+                            }
+                            return Ok(false);
+                        }
+                    }
                     self.start_tun(|| {
                         TunResult::RecoveryPreview(
                             crate::routing::windows_guard::recovery::review_or_release(None)
