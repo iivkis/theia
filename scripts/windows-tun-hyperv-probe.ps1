@@ -7,7 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
-    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/main') {
+    $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/main' -or
+    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') {
     throw 'Probe requires an explicitly dispatched main workflow on a disposable hosted runner.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -54,8 +55,8 @@ try {
     }
     $null = Get-VMHost
     $report.host_available = $true
-    if ((Get-VM -Name $name -ErrorAction SilentlyContinue) -or
-        (Get-VMSwitch -Name $name -ErrorAction SilentlyContinue) -or
+    if ((Get-VM | Where-Object { $_.Name -ceq $name }) -or
+        (Get-VMSwitch | Where-Object { $_.Name -ceq $name }) -or
         (Test-Path -LiteralPath $work)) {
         throw 'Unexpected probe resource collision.'
     }
@@ -100,7 +101,7 @@ try {
     # Never touch pre-existing guests, virtual switches, host routes, or WFP.
     if ($vmCreated) {
         try {
-            $remaining = Get-VM -Name $name -ErrorAction SilentlyContinue
+            $remaining = Get-VM | Where-Object { $_.Name -ceq $name }
             if ($null -ne $remaining) {
                 if ($remaining.State -ne 'Off') { Stop-VM -VM $remaining -TurnOff -Force }
                 Remove-VM -VM $remaining -Force
@@ -109,7 +110,7 @@ try {
     }
     if ($switchCreated) {
         try {
-            $remainingSwitch = Get-VMSwitch -Name $name -ErrorAction SilentlyContinue
+            $remainingSwitch = Get-VMSwitch | Where-Object { $_.Name -ceq $name }
             if ($null -ne $remainingSwitch) { Remove-VMSwitch -VMSwitch $remainingSwitch -Force }
         } catch { $report.cleanup_errors += "Switch: $($_.Exception.Message)" }
     }
@@ -117,10 +118,10 @@ try {
         if ($vmCreated -or $switchCreated) {
             if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
         }
-        if ($vmCreated -and (Get-VM -Name $name -ErrorAction SilentlyContinue)) {
+        if ($vmCreated -and (Get-VM | Where-Object { $_.Name -ceq $name })) {
             throw 'Probe VM still exists.'
         }
-        if ($switchCreated -and (Get-VMSwitch -Name $name -ErrorAction SilentlyContinue)) {
+        if ($switchCreated -and (Get-VMSwitch | Where-Object { $_.Name -ceq $name })) {
             throw 'Probe switch still exists.'
         }
     } catch { $report.cleanup_errors += "Readback: $($_.Exception.Message)" }
