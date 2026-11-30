@@ -1,6 +1,12 @@
 name: Extended research and post-MVP acceptance
 
 on:
+  # Revalidate only when the isolated host probe changes on main.
+  # No ordinary main or dev commits start this extended diagnostic.
+  push:
+    branches: [main]
+    paths:
+      - scripts/windows-tun-hyperv-probe.ps1
   workflow_dispatch:
     inputs:
       tun_hyperv_probe:
@@ -11,13 +17,14 @@ on:
 permissions:
   contents: read
 
-# Independent, explicitly requested diagnostics. Never gate ordinary MVP CI.
+# Independent diagnostics, explicitly requested or triggered by a probe change.
+# Never gate ordinary MVP CI.
 cache-mode: read
 
 jobs:
   tun-hyperv-probe:
     name: F-20 isolated Hyper-V capability (diskless)
-    if: inputs.tun_hyperv_probe
+    if: github.event_name == 'push' || inputs.tun_hyperv_probe
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -43,7 +50,7 @@ jobs:
           retention-days: 7
 
   specification:
-    if: "!inputs.tun_hyperv_probe"
+    if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -683,7 +690,7 @@ jobs:
 
   extended-gate:
     needs: [specification, m0-1-api-spike, m0-1-windows-spike, native-performance, f19-performance, m3-4-btls-spike, m3-4e-btls-production-feature, browser-e2e, f15-driver-build, f15-kernel, release-profile]
-    if: always() && !inputs.tun_hyperv_probe
+    if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe
     runs-on: ubuntu-latest
     steps:
       - name: Require every requested extended job
