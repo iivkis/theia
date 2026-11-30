@@ -17,7 +17,7 @@ cache-mode: read
 jobs:
   tun-hyperv-probe:
     name: F-20 isolated Hyper-V capability (diskless)
-    if: inputs.tun_hyperv_probe && github.ref == 'refs/heads/main'
+    if: inputs.tun_hyperv_probe
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
