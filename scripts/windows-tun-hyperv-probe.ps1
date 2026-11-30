@@ -8,8 +8,8 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/main' -or
-    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') {
-    throw 'Probe requires an explicitly dispatched main workflow on a disposable hosted runner.'
+    $env:GITHUB_EVENT_NAME -notin @('workflow_dispatch','push')) {
+    throw 'Probe requires an extended main workflow on a disposable hosted runner.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
