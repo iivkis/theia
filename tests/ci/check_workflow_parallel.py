@@ -48,7 +48,8 @@ deferred = {"m0-1-api-spike", "m0-1-windows-spike", "native-performance",
             "f19-performance", "m3-4-btls-spike", "m3-4e-btls-production-feature",
             "browser-e2e", "f15-driver-build", "f15-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
-require(jobs(extended) == deferred | {"specification", "extended-gate"}, "extended inventory changed")
+require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe"},
+        "extended inventory changed")
 require(needs("ci-gate") == expected_set(job("ci-gate")) == mandatory, "MVP gate must require all jobs")
 require(needs("extended-gate", extended) == expected_set(job("extended-gate", extended))
         == deferred | {"specification"}, "extended gate must require all jobs")
@@ -60,10 +61,45 @@ require(needs("f14-cross-host") == {"specification", "f14-build"}, "cross-host m
 require(needs("coverage-gate") == {"specification"}, "coverage preparation must overlap native jobs")
 for name in deferred:
     require(needs(name, extended) == {"specification"}, "extended jobs must run independently")
-for source, trigger in ((workflow, "pull_request:\n    branches: [main]\n    types: [closed]"),
-                        (extended, "workflow_dispatch:")):
+def trigger_contract(source):
     match = re.search(r"(?ms)^on:\n(.*?)(?=^[a-z])", source)
-    require(match is not None and match.group(1).strip() == trigger, "workflow trigger drift")
+    require(match is not None, "missing workflow trigger")
+    return "\n".join(line for line in match.group(1).splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")).strip()
+
+
+require(trigger_contract(workflow) == "pull_request:\n    branches: [main]\n    types: [closed]",
+        "ordinary workflow trigger drift")
+require(trigger_contract(extended) == (
+    "push:\n    branches: [main]\n    paths:\n"
+    "      - scripts/windows-tun-hyperv-probe.ps1\n"
+    "  workflow_dispatch:\n    inputs:\n      tun_hyperv_probe:\n"
+    '        description: "Only probe isolated Hyper-V capability on windows-2025 (no Windows image or TUN)"\n'
+    "        type: boolean\n        default: false"
+), "extended trigger must isolate probe changes on main and explicit dispatch")
+probe = job("tun-hyperv-probe", extended)
+contains(probe, "if: github.event_name == 'push' || inputs.tun_hyperv_probe",
+         "runs-on: windows-2025", "timeout-minutes: 5", "persist-credentials: false",
+         "ref: ${{ github.sha }}", "$env:GITHUB_REF -ne 'refs/heads/main'",
+         "(git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA",
+         "windows-tun-hyperv-probe.ps1", "-TestedSha $env:GITHUB_SHA",
+         "path: tun-hyperv-probe.json", "if-no-files-found: error")
+require("needs:" not in probe and "cargo " not in probe and "wintun.dll" not in probe,
+        "host capability probe must remain independent of native product runs")
+contains(job("specification", extended),
+         "if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe")
+contains(job("extended-gate", extended),
+         "if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe")
+probe_script = (ROOT / "scripts/windows-tun-hyperv-probe.ps1").read_text(encoding="utf-8")
+contains(probe_script, "'github-hosted'", "'refs/heads/main'", "New-VMSwitch -Name $name -SwitchType Private",
+         "Get-VMNetworkAdapter -ManagementOS", "-NoVHD", "Get-VMHardDiskDrive",
+         "diskless_vm_running", "windows_guest_booted = $false",
+         "powershell_direct_verified = $false", "tun_tested = $false",
+         "Remove-VM -VM $remaining -Force", "Remove-VMSwitch -VMSwitch $remainingSwitch -Force",
+         "throw $primaryError", "cleanup_complete")
+require("tun-hyperv-probe" not in workflow and "-SwitchType External" not in probe_script
+        and "-SwitchType Internal" not in probe_script and "Install-WindowsFeature" not in probe_script,
+        "no host network mutation or extra mandatory CI job")
 dev_merge = ("github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev'"
              " && github.event.pull_request.head.repo.full_name == github.repository")
 spec, gate = job("specification"), job("ci-gate")
