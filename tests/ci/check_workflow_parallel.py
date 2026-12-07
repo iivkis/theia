@@ -48,7 +48,7 @@ deferred = {"m0-1-api-spike", "m0-1-windows-spike", "native-performance",
             "f19-performance", "m3-4-btls-spike", "m3-4e-btls-production-feature",
             "browser-e2e", "f15-driver-build", "f15-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
-require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe"},
+require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},
         "extended inventory changed")
 require(needs("ci-gate") == expected_set(job("ci-gate")) == mandatory, "MVP gate must require all jobs")
 require(needs("extended-gate", extended) == expected_set(job("extended-gate", extended))
@@ -73,8 +73,12 @@ require(trigger_contract(workflow) == "pull_request:\n    branches: [main]\n    
 require(trigger_contract(extended) == (
     "push:\n    branches: [main]\n    paths:\n"
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
+    "      - scripts/windows-tun-hyperv-guest.ps1\n"
     "  workflow_dispatch:\n    inputs:\n      tun_hyperv_probe:\n"
     '        description: "Only probe isolated Hyper-V capability on windows-2025 (no Windows image or TUN)"\n'
+    "        type: boolean\n        default: false\n"
+    "      tun_hyperv_guest:\n"
+    '        description: "Boot a verified isolated Windows 11 guest and check PowerShell Direct (no TUN)"\n'
     "        type: boolean\n        default: false"
 ), "extended trigger must isolate probe changes on main and explicit dispatch")
 probe = job("tun-hyperv-probe", extended)
@@ -87,9 +91,9 @@ contains(probe, "if: github.event_name == 'push' || inputs.tun_hyperv_probe",
 require("needs:" not in probe and "cargo " not in probe and "wintun.dll" not in probe,
         "host capability probe must remain independent of native product runs")
 contains(job("specification", extended),
-         "if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe")
+         "if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest")
 contains(job("extended-gate", extended),
-         "if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe")
+         "if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest")
 probe_script = (ROOT / "scripts/windows-tun-hyperv-probe.ps1").read_text(encoding="utf-8")
 contains(probe_script, "'github-hosted'", "'refs/heads/main'", "New-VMSwitch -Name $name -SwitchType Private",
          "Get-VMNetworkAdapter -ManagementOS", "-NoVHD", "Get-VMHardDiskDrive",
@@ -99,6 +103,33 @@ contains(probe_script, "'github-hosted'", "'refs/heads/main'", "New-VMSwitch -Na
          "throw $primaryError", "cleanup_complete")
 require("tun-hyperv-probe" not in workflow and "-SwitchType External" not in probe_script
         and "-SwitchType Internal" not in probe_script and "Install-WindowsFeature" not in probe_script,
+        "no host network mutation or extra mandatory CI job")
+guest = job("tun-hyperv-guest", extended)
+contains(guest, "if: github.event_name == 'push' || inputs.tun_hyperv_guest",
+         "runs-on: windows-2025", "timeout-minutes: 45", "persist-credentials: false",
+         "ref: ${{ github.sha }}", "$env:GITHUB_REF -ne 'refs/heads/main'",
+         "(git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA",
+         "windows-tun-hyperv-guest.ps1", "-TestedSha $env:GITHUB_SHA",
+         "path: tun-hyperv-guest.json", "if-no-files-found: error")
+require("needs:" not in guest and "cargo " not in guest and "wintun.dll" not in guest,
+        "guest infrastructure probe must remain independent of native product runs")
+guest_script = (ROOT / "scripts/windows-tun-hyperv-guest.ps1").read_text(encoding="utf-8")
+contains(guest_script, "'github-hosted'", "'refs/heads/main'",
+         "Get-FileHash -LiteralPath $iso -Algorithm SHA256", "ISO SHA-256 mismatch",
+         "Mount-VHD -Path $vhd -Passthru", "$disk.IsBoot -or $disk.IsSystem",
+         "Initialize-Disk -InputObject $disk", "/s $efiRoot /f UEFI",
+         "New-VMSwitch -Name $name -SwitchType Private", "Get-VMNetworkAdapter -ManagementOS",
+         "Set-VMFirmware -VM $vm -EnableSecureBoot On", "Enable-VMTPM",
+         "Invoke-Command -VMId $id", "Wait-Job -Job $job -Timeout 660",
+         "$reply[0].nonce -cne $nonce", "tun_tested = $false",
+         "Remove-VM -VM $remaining -Force", "Remove-VMSwitch -VMSwitch $remainingSwitch -Force",
+         "cleanup_complete")
+require(guest_script.index("ISO SHA-256 mismatch") < guest_script.index("Mount-DiskImage"),
+        "guest ISO must be verified before mounting")
+require(guest_script.index("Refusing to initialize unexpected disk") < guest_script.index("Initialize-Disk"),
+        "only a new non-system guest disk may be initialized")
+require("tun-hyperv-guest" not in workflow and "-SwitchType External" not in guest_script
+        and "-SwitchType Internal" not in guest_script and "Install-WindowsFeature" not in guest_script,
         "no host network mutation or extra mandatory CI job")
 dev_merge = ("github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev'"
              " && github.event.pull_request.head.repo.full_name == github.repository")

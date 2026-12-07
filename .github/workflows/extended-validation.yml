@@ -1,16 +1,21 @@
 name: Extended research and post-MVP acceptance
 
 on:
-  # Revalidate only when the isolated host probe changes on main.
+  # Revalidate only when an isolated Hyper-V probe changes on main.
   # No ordinary main or dev commits start this extended diagnostic.
   push:
     branches: [main]
     paths:
       - scripts/windows-tun-hyperv-probe.ps1
+      - scripts/windows-tun-hyperv-guest.ps1
   workflow_dispatch:
     inputs:
       tun_hyperv_probe:
         description: "Only probe isolated Hyper-V capability on windows-2025 (no Windows image or TUN)"
+        type: boolean
+        default: false
+      tun_hyperv_guest:
+        description: "Boot a verified isolated Windows 11 guest and check PowerShell Direct (no TUN)"
         type: boolean
         default: false
 
@@ -49,8 +54,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  tun-hyperv-guest:
+    name: F-20 isolated Windows guest and PowerShell Direct
+    if: github.event_name == 'push' || inputs.tun_hyperv_guest
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Boot verified Windows 11 on exact main source
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or
+              (git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
+            throw 'Wrong immutable main source.'
+          }
+          & .\scripts\windows-tun-hyperv-guest.ps1 -EvidencePath (Join-Path $env:GITHUB_WORKSPACE 'tun-hyperv-guest.json') -TestedSha $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tun-hyperv-guest
+          path: tun-hyperv-guest.json
+          if-no-files-found: error
+          retention-days: 7
+
   specification:
-    if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe
+    if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -690,7 +722,7 @@ jobs:
 
   extended-gate:
     needs: [specification, m0-1-api-spike, m0-1-windows-spike, native-performance, f19-performance, m3-4-btls-spike, m3-4e-btls-production-feature, browser-e2e, f15-driver-build, f15-kernel, release-profile]
-    if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe
+    if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
     runs-on: ubuntu-latest
     steps:
       - name: Require every requested extended job
