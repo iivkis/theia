@@ -46,7 +46,7 @@ class CoverageTuiTests(unittest.TestCase):
     def test_debug_override_is_local_and_does_not_change_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with tui.lightweight_windows_debug_info(root):
+            with tui.lightweight_tui_debug_info(root):
                 config = tomllib.loads((root / ".cargo/config.toml").read_text())
                 self.assertEqual(config, {"profile": {
                     "dev": {"package": {"theia": {"debug": 0}}},
@@ -61,7 +61,7 @@ class CoverageTuiTests(unittest.TestCase):
             config.parent.mkdir()
             config.write_text("original")
             with self.assertRaises(FileExistsError):
-                with tui.lightweight_windows_debug_info(root):
+                with tui.lightweight_tui_debug_info(root):
                     self.fail("unexpected overwrite")
             self.assertEqual(config.read_text(), "original")
 
