@@ -20,7 +20,7 @@ mod standalone;
 mod system_proxy;
 
 /// Explicit development standalone Pass/Drop session. Not a complete Anti-DPI release.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub async fn run_standalone(
     candidate: crate::anti_dpi::authority::Candidate,
     expected: [u8; 32],
@@ -30,7 +30,7 @@ pub async fn run_standalone(
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use standalone::run_owned_tun;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) async fn run_standalone_controlled(
     candidate: crate::anti_dpi::authority::Candidate,
     expected: [u8; 32],
@@ -59,7 +59,7 @@ pub use native::LabStunPermit;
 pub use native::NativeIngress;
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 use native::NativeOwner;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) use system_proxy::SystemProxySession;
 
 use crate::{
@@ -752,7 +752,7 @@ impl Carrier {
             || ips.len() > 64
             || !ips.contains(&address.ip())
             || !ips.iter().all(|ip| {
-                crate::server::allowed_destination(*ip, false)
+                crate::net::address::allowed_destination(*ip, false)
                     && policy.classify(
                         crate::routing::Evidence::Known(name),
                         crate::routing::Evidence::Known(*ip),
@@ -1141,7 +1141,7 @@ impl ProxyTunnel {
                             observed
                                 .store(tunnel.open_code(), std::sync::atomic::Ordering::Relaxed);
                         }
-                        let local = crate::reality_tcp::Prefixed::new(client, prefix.into());
+                        let local = crate::net::guarded_io::Prefixed::new(client, prefix.into());
                         crate::traffic::dpi_fallback_open();
                         match tunnel {
                             Self::H2(tunnel) => tunnel.relay_guarded(local, flow).await,
@@ -1157,6 +1157,7 @@ impl ProxyTunnel {
     }
 }
 
+#[cfg(feature = "client-runtime")]
 pub async fn run_file(config_path: &Path) -> Result<(), ClientError> {
     Box::pin(run_file_inner(config_path)).await
 }
@@ -1164,7 +1165,7 @@ pub async fn run_file(config_path: &Path) -> Result<(), ClientError> {
 /// Windows-only, explicitly confirmed user WinINet proxy operation. The
 /// settings are touched ONLY after strict client/TLS preflight and BOTH local
 /// loopback TCP listeners are bound, never on plain client run or server run.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub async fn run_file_with_system_proxy(config_path: &Path) -> Result<(), ClientError> {
     use sha2::{Digest, Sha256};
     let raw = zeroize::Zeroizing::new(
@@ -1182,6 +1183,7 @@ pub async fn run_file_with_system_proxy(config_path: &Path) -> Result<(), Client
     }
 }
 
+#[cfg(feature = "client-runtime")]
 async fn run_file_inner(config_path: &Path) -> Result<(), ClientError> {
     crate::diag!(Info, "client.proxy", "config_read_begin");
     let raw = zeroize::Zeroizing::new(

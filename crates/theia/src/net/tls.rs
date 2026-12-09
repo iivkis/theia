@@ -1,7 +1,20 @@
 //! Shared verified TLS configuration primitives. Identity and trust anchors
 //! are chosen by callers, never inferred from the peer or mixed between modes.
 use rustls::{ClientConfig, ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+use super::error::ServerError;
+
+pub(crate) const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn pem_data(
+    reference: &str,
+    private_key: bool,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, ServerError> {
+    let path = reference.strip_prefix("file:").ok_or(ServerError::Config)?;
+    crate::bounded_input::read(Path::new(path), MAX_PEM_BYTES, true, private_key)
+        .map_err(|_| ServerError::Config)
+}
+
 
 pub(crate) fn client_tls13_builder(
 ) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error> {

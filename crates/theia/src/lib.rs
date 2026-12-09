@@ -19,17 +19,20 @@ pub mod client_import;
 pub mod config;
 mod connection_pool;
 pub mod descriptor;
+#[cfg(feature = "client-runtime")]
 pub mod descriptor_cli;
 pub mod diagnostics;
 pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
 pub mod h3_client;
+#[cfg(feature = "server-runtime")]
 pub mod h3_server;
 pub mod identity_data;
 pub mod identity_publication;
 pub mod identity_tls;
 pub mod invite;
+#[cfg(feature = "server-runtime")]
 pub mod live_auth;
 pub mod local_proxy;
 pub mod management;
@@ -48,31 +51,41 @@ extern crate self as theia;
 #[cfg(test)]
 #[path = "../tests/support/quinn_reference.rs"]
 pub(crate) mod quinn_reference;
+#[cfg(feature = "server-runtime")]
 pub(crate) mod quota;
 pub mod reality_admission;
 pub mod reality_bootstrap;
 mod reality_checkpoint;
 pub mod reality_cli;
 pub mod reality_config;
+#[cfg(feature = "server-runtime")]
 pub mod reality_generation;
+#[cfg(feature = "server-runtime")]
 mod reality_live;
 pub mod reality_provision;
+#[cfg(feature = "server-runtime")]
 pub mod reality_quic;
 mod reality_quic_wire;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 mod reality_root_history;
+#[cfg(feature = "server-runtime")]
 pub mod reality_tcp;
+#[cfg(feature = "server-runtime")]
 pub mod reference_cli;
 pub mod reference_health;
+#[cfg(feature = "server-runtime")]
 pub mod reference_maintenance;
 mod relay_batch;
 mod relay_liveness;
+#[cfg(feature = "server-runtime")]
 pub mod reload_preflight;
+#[cfg(feature = "server-runtime")]
 pub mod restart_guard;
 pub mod routing;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod runtime_generation;
 pub mod security_profile;
+#[cfg(feature = "server-runtime")]
 pub mod server;
 #[cfg(test)]
 #[path = "../tests/support/shared_port.rs"]
@@ -99,7 +112,7 @@ pub(crate) mod tui_runtime;
 mod tui_server_process;
 mod tui_share;
 mod tui_staged_material;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) mod tui_system_proxy;
 mod tui_widgets;
 mod udp_metadata;
@@ -119,6 +132,16 @@ use std::path::Path;
 pub enum Role {
     Server,
     Client,
+}
+
+impl Role {
+    /// Whether this role's operations are compiled into the current profile.
+    pub(crate) const fn compiled(self) -> bool {
+        match self {
+            Self::Server => cfg!(feature = "server-runtime"),
+            Self::Client => cfg!(feature = "client-runtime"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -171,7 +194,9 @@ pub enum Command {
         anonymous: bool,
         owned: bool,
     },
+    #[cfg(feature = "client-runtime")]
     Trust(descriptor_cli::Command),
+    #[cfg(feature = "server-runtime")]
     Reference(reference_cli::Command),
     Reality(reality_cli::Command),
     Tui {
@@ -323,9 +348,9 @@ pub enum CliError {
     Trust(descriptor::Error),
     Reference(reference_health::Error),
     Reality(reality_bootstrap::Error),
-    Server(server::ServerError),
+    Server(net::error::ServerError),
     Management(management::ManagementError),
-    Client(client::ClientError),
+    Client(net::error::ClientError),
     #[cfg(target_os = "windows")]
     SystemProxy(windows_system_proxy::ProxyError),
     Tui(&'static str),
@@ -550,9 +575,13 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         ["anti-dpi", "preflight", "--config", path] => Ok(Command::AntiDpiPreflight {
             config: config_path(path)?,
         }),
+        #[cfg(feature = "client-runtime")]
         ["trust", "--help" | "-h"] => Ok(Command::Help(Some("trust"))),
+        #[cfg(feature = "client-runtime")]
         ["trust", rest @ ..] => descriptor_cli::parse(rest).map(Command::Trust),
+        #[cfg(feature = "server-runtime")]
         ["reference", "--help" | "-h"] => Ok(Command::Help(Some("reference"))),
+        #[cfg(feature = "server-runtime")]
         ["reference", rest @ ..] => reference_cli::parse(rest).map(Command::Reference),
         ["reality", "--help" | "-h"] => Ok(Command::Help(Some("reality"))),
         ["reality", rest @ ..] => reality_cli::parse(rest).map(Command::Reality),
@@ -868,7 +897,9 @@ pub fn help(topic: Option<&str>) -> Result<&'static str, CliError> {
             Ok("Usage: theia client run --config <path> [--system-proxy --confirm]\ntheia client status\ntheia client lifecycle\ntheia client disconnect --expected-revision N --sha256 HEX --instance HEX --confirm\ntheia client reload --check --expected-revision N --sha256 HEX\ntheia client reload --apply --expected-revision N --sha256 HEX --confirm\ntheia client windivert --check --directory DIR --dll-sha256 HEX --sys-sha256 HEX [--install-lab --confirm]\ntheia client windivert --loopback-lab --directory DIR --dll-sha256 HEX --sys-sha256 HEX --confirm\ntheia client windivert --scope-drop-lab --directory DIR --dll-sha256 HEX --sys-sha256 HEX --interface-index N --seconds 1..30 --confirm-block (isolated local console only; drops all outbound IP on interface)\ntheia client windivert --redirect-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --targets IP:PORT[,IP:PORT] --seconds 5..120 --confirm-isolated\ntheia client windivert --tcp-relay-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --target IP:PORT --confirm\ntheia client windivert --udp-relay-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --target IP:PORT [--flows 1..8] --confirm\ntheia client windivert --interface-redirect-lab --config PATH --directory DIR --dll-sha256 HEX --sys-sha256 HEX --capture-interface N --carrier-interface N --seconds 5..120 --confirm-isolated-two-interface\ntheia client linux --host-redirect-lab --config PATH --port N --confirm-disposable-local-console\ntheia client linux --host-guard-rearm --confirm-disposable-host\ntheia client linux --host-guard-recover --confirm-disposable-local-console\ntheia client proxy --status\ntheia client proxy --recover --confirm\nWindows only: explicitly opt in to user WinINet HTTP(S) proxy after binding local HTTP/SOCKS5 listeners. Saved ingress_mode=system_proxy alone never starts a connection. Snapshot+durable journal, conditional restore on Ctrl+C/normal stop, explicit CAS recovery after crash. Never overwrites foreign proxy changes. CLI flags and TUI import alone never apply OS changes.")
         }
         Some("anti-dpi") => Ok("Usage: theia anti-dpi validate --config <path> | theia anti-dpi preflight --config <path> | theia anti-dpi catalog [--overlay <path>] | theia anti-dpi diagnose --config PATH [--overlay PATH] --domains HOST[,HOST] [--confirm HEX] [--anonymous]\nCommands: tui [--config PATH]; tun-disconnect [--confirm HEX] (explicit TUN scope release); tun-recover [--confirm HEX] (elevated offline recovery; explicit scope release); status --config PATH; live-apply/disconnect require exact --instance HEX --revision N --policy HEX (live-apply also --confirm HEX); enroll/apply/connect --config PATH [--confirm HEX]. Enroll/Apply are offline; Connect requires an applied policy and explicit consent. Windows development Pass/Modify/Drop; experimental standalone Modify requires explicit consent. Validation, catalogue and unconfirmed diagnostic preview are offline. Use all to select the entire enabled catalogue within limits. Confirm the exact preview digest to run bounded Windows diagnostics without altering OS proxy settings. Use diagnose-owned instead of diagnose to use the current owner via IPC; uses the owner's fixed overlay and binds confirmation to its instance/revision. No VPS; experimental standalone strategies do not constitute independent acceptance."),
+        #[cfg(feature = "client-runtime")]
         Some("trust") => Ok(descriptor_cli::HELP),
+        #[cfg(feature = "server-runtime")]
         Some("reference") => Ok(reference_cli::HELP),
         Some("reality") => Ok(reality_cli::HELP),
         Some("config") => {

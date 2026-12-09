@@ -7,6 +7,51 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Preserve every byte consumed by first-flight inspection, including
+/// incomplete records, data beyond the first handshake and malformed TLS.
+/// Normal TLS or the relay sees the original byte stream exactly once.
+pub struct Prefixed<T> {
+    inner: T,
+    prefix: bytes::Bytes,
+}
+
+impl<T> Prefixed<T> {
+    pub(crate) fn new(inner: T, prefix: bytes::Bytes) -> Self {
+        Self { inner, prefix }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Prefixed<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let count = out.remaining().min(self.prefix.len());
+            out.put_slice(&self.prefix.split_to(count));
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, out)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, input)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub(crate) struct GuardedIo<'a, T> {
     inner: T,
     live: &'a (dyn Fn() -> bool + Sync),
@@ -123,6 +168,21 @@ pub(crate) async fn revoked(live: &(dyn Fn() -> bool + Sync)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prefixed_transport_replays_exact_bytes_once_and_delegates_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut peer, stream) = tokio::io::duplex(128);
+        peer.write_all(b"tail").await.unwrap();
+        let mut replay = Prefixed::new(stream, bytes::Bytes::from_static(b"head"));
+        let mut observed = [0; 8];
+        replay.read_exact(&mut observed).await.unwrap();
+        assert_eq!(&observed, b"headtail");
+        replay.write_all(b"reply").await.unwrap();
+        let mut response = [0; 5];
+        peer.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"reply");
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

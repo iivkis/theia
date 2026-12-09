@@ -4,6 +4,45 @@ use crate::protocol::ErrorCode;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerError {
+    Config,
+    Io,
+    TcpControllerUnavailable,
+    Tls,
+    Http2,
+    Protocol,
+    TimedOut,
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let description = match self {
+            Self::Config => "server configuration or TLS identity invalid",
+            Self::Io => "server network or file operation failed",
+            Self::TcpControllerUnavailable => "TCP BBR/CUBIC controller unavailable",
+            Self::Tls => "TLS handshake or certificate failed",
+            Self::Http2 => "HTTP/2 session closed or flow control failed",
+            Self::Protocol => "SmartTheia protocol violation",
+            Self::TimedOut => "server operation timed out",
+        };
+        f.write_str(description)
+    }
+}
+impl std::error::Error for ServerError {}
+
+pub(crate) const fn server_error_kind(error: ServerError) -> &'static str {
+    match error {
+        ServerError::Config => "configuration",
+        ServerError::Io => "io",
+        ServerError::TcpControllerUnavailable => "tcp_controller_unavailable",
+        ServerError::Tls => "tls",
+        ServerError::Http2 => "h2",
+        ServerError::Protocol => "protocol",
+        ServerError::TimedOut => "timeout",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientError {
     Configuration,
     Io,
@@ -143,6 +182,21 @@ pub(crate) fn endpoint_unavailable(error: ClientError) -> Option<EndpointUnavail
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_transport_error_aliases_keep_stable_classification() {
+        let server = ServerError::Tls;
+        let client: crate::client::ClientError = ClientError::Tls;
+        assert_eq!(server_error_kind(server), "tls");
+        #[cfg(feature = "server-runtime")]
+        {
+            let public: crate::server::ServerError = server;
+            assert_eq!(crate::server::error_kind(public), "tls");
+        }
+        assert_eq!(error_kind(&client), "tls");
+        assert_eq!(server.to_string(), "TLS handshake or certificate failed");
+        assert_eq!(client.to_string(), "TLS identity or ALPN verification failed");
+    }
+
     #[test]
     fn ambiguous_and_security_failures_are_not_availability_evidence() {
         for error in [

@@ -1750,11 +1750,13 @@ async fn serve(
 /// Windows WinINet lifecycle. The two listeners are reserved before apply,
 /// both retained through CAS restore, and bounded flow cleanup precedes
 /// release of the shared owner. No fake SmartTheia profile or carrier.
+#[cfg(feature = "client-runtime")]
 pub(crate) async fn run(candidate: Candidate, expected: [u8; 32]) -> Result<(), ClientError> {
     let (control, commands) = Control::channel().map_err(|_| ClientError::Configuration)?;
     run_controlled(candidate, expected, control, commands, None, None).await
 }
 
+#[cfg(feature = "client-runtime")]
 pub(crate) async fn run_controlled(
     candidate: Candidate,
     expected: [u8; 32],
@@ -1812,6 +1814,7 @@ async fn diagnostic(runtime: Arc<Runtime>, job: Job) {
     let _ = job.updates.send(DiagnosticUpdate::Done(result));
 }
 
+#[cfg(feature = "client-runtime")]
 async fn run_inner(
     candidate: Candidate,
     expected: [u8; 32],

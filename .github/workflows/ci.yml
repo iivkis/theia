@@ -293,6 +293,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
+      # Type-check each actual MVP profile after publishing the dual-role
+      # regression artifacts. No additional CI job or coverage exclusion.
+      - name: Compile-check isolated Linux server profile
+        if: runner.os == 'Linux'
+        run: cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server
+      - name: Compile-check isolated Windows client profile
+        if: runner.os == 'Windows'
+        run: cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4

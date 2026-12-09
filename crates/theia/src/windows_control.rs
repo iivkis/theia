@@ -2,15 +2,15 @@
 //! SID with an explicit protected DACL. No default pipe ACL, no admin TCP.
 #![cfg(target_os = "windows")]
 
-use crate::{
-    live_auth::LiveAuthorization,
-    management::{self, ManagementError, StatusCommand, StatusReply},
-    reload_preflight::ReloadPreflight,
-};
+use crate::management::{self, ManagementError, StatusCommand, StatusReply};
+#[cfg(feature = "server-runtime")]
+use crate::{live_auth::LiveAuthorization, reload_preflight::ReloadPreflight};
+#[cfg(feature = "server-runtime")]
+use tokio::sync::mpsc;
 use std::{ffi::c_void, mem::size_of, ptr::null_mut, sync::Arc, time::Duration};
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    sync::{mpsc, Semaphore},
+    sync::Semaphore,
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -184,12 +184,19 @@ fn create_instance(name: &str, first: bool) -> Result<NamedPipeServer, Managemen
 pub struct WindowsServer {
     name: String,
     current: NamedPipeServer,
+    #[cfg(feature = "server-runtime")]
     inbounds: usize,
+    #[cfg(feature = "server-runtime")]
     preflight: Option<Arc<ReloadPreflight>>,
+    #[cfg(feature = "server-runtime")]
     live: Option<Arc<LiveAuthorization>>,
+    #[cfg(feature = "server-runtime")]
     runtime: Option<Arc<crate::runtime_generation::State>>,
+    #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
+    #[cfg(feature = "client-runtime")]
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
+    #[cfg(feature = "client-runtime")]
     standalone: Option<Arc<crate::anti_dpi::ipc::Endpoint>>,
 }
 
@@ -201,6 +208,7 @@ impl WindowsServer {
         Self::bind_name(pipe_name(id)?, inbounds)
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn bind_standalone(
         path: std::path::PathBuf,
         control: Arc<crate::anti_dpi::session::Control>,
@@ -216,16 +224,24 @@ impl WindowsServer {
         Ok(Self {
             name,
             current,
+            #[cfg(feature = "server-runtime")]
             inbounds,
+            #[cfg(feature = "server-runtime")]
             preflight: None,
+            #[cfg(feature = "server-runtime")]
             live: None,
+            #[cfg(feature = "server-runtime")]
             runtime: None,
+            #[cfg(feature = "server-runtime")]
             restarts: None,
+            #[cfg(feature = "client-runtime")]
             client: None,
+            #[cfg(feature = "client-runtime")]
             standalone: None,
         })
     }
 
+    #[cfg(feature = "server-runtime")]
     pub fn from_environment(inbounds: usize) -> Result<Option<Self>, ManagementError> {
         let Some(raw) = std::env::var_os("THEIA_CONTROL_PIPE") else {
             return Ok(None);
@@ -236,25 +252,30 @@ impl WindowsServer {
         Self::bind(&id, inbounds).map(Some)
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_preflight(mut self, preflight: Arc<ReloadPreflight>) -> Self {
         self.preflight = Some(preflight);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_live_authorization(mut self, live: Arc<LiveAuthorization>) -> Self {
         self.live = Some(live);
         self
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn with_client(mut self, client: Arc<crate::local_proxy::ClientRuntime>) -> Self {
         self.client = Some(client);
         self
     }
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_runtime(mut self, state: Arc<crate::runtime_generation::State>) -> Self {
         self.runtime = Some(state);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_supervisor(
         mut self,
         state: Arc<crate::runtime_generation::State>,
@@ -281,24 +302,38 @@ impl WindowsServer {
                 .map_err(|_| ManagementError::Io)?;
             let fresh = create_instance(&self.name, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
+            #[cfg(feature = "server-runtime")]
             let inbounds = self.inbounds;
+            #[cfg(feature = "server-runtime")]
             let preflight = self.preflight.clone();
+            #[cfg(feature = "server-runtime")]
             let live = self.live.clone();
+            #[cfg(feature = "server-runtime")]
             let runtime = self.runtime.clone();
+            #[cfg(feature = "server-runtime")]
             let restarts = self.restarts.clone();
+            #[cfg(feature = "client-runtime")]
             let client = self.client.clone();
+            #[cfg(feature = "client-runtime")]
             let standalone = self.standalone.clone();
             tasks.spawn(async move {
                 let _permit = permit;
+                #[cfg(feature = "client-runtime")]
                 if let Some(endpoint) = standalone {
                     let _ = endpoint.handle(stream).await;
-                } else if let Some(client) = client {
+                    return;
+                }
+                #[cfg(feature = "client-runtime")]
+                if let Some(client) = client {
                     let _ = timeout(
                         management::CLIENT_TIMEOUT,
                         management::handle_client(stream, client),
                     )
                     .await;
-                } else {
+                    return;
+                }
+                #[cfg(feature = "server-runtime")]
+                {
                     let _ = timeout(
                         management::IO_TIMEOUT,
                         management::handle_internal(
@@ -307,6 +342,9 @@ impl WindowsServer {
                     )
                     .await;
                 }
+                // Refuse an ownerless pipe without running a foreign dispatcher.
+                #[cfg(not(feature = "server-runtime"))]
+                drop(stream);
             });
             while tasks.try_join_next().is_some() {}
         }
@@ -323,6 +361,9 @@ fn standalone_name() -> Result<String, ManagementError> {
 /// Reuse the same SID-derived local-only pipe and busy timeout, but keep
 /// standalone wire commands completely separate from SmartTheia.
 pub(crate) async fn query_standalone(request: &str) -> Result<String, ManagementError> {
+    if !crate::Role::Client.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = standalone_name()?;
     timeout(management::CLIENT_TIMEOUT, async {
         loop {
@@ -340,6 +381,9 @@ pub(crate) async fn query_standalone(request: &str) -> Result<String, Management
 }
 
 pub(crate) async fn query_standalone_report(request: &str) -> Result<String, ManagementError> {
+    if !crate::Role::Client.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = standalone_name()?;
     let stream = timeout(management::CLIENT_TIMEOUT, async {
         loop {
@@ -369,6 +413,9 @@ pub(crate) async fn query_client_pipe(
     id: &str,
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
+    if command.role() != crate::Role::Client {
+        return Err(ManagementError::Unsupported);
+    }
     query_pipe_timeout(id, command, management::CLIENT_TIMEOUT).await
 }
 async fn query_pipe_timeout(
@@ -376,6 +423,9 @@ async fn query_pipe_timeout(
     command: StatusCommand,
     limit: Duration,
 ) -> Result<StatusReply, ManagementError> {
+    if !command.role().compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = pipe_name(id)?;
     timeout(limit, async {
         loop {
@@ -393,6 +443,9 @@ async fn query_pipe_timeout(
 }
 
 pub async fn query_environment(command: StatusCommand) -> Result<StatusReply, ManagementError> {
+    if command.role() != crate::Role::Server || !crate::Role::Server.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let id = std::env::var_os("THEIA_CONTROL_PIPE")
         .ok_or(ManagementError::NotConfigured)?
         .into_string()
@@ -539,6 +592,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn private_named_pipe_is_first_instance_and_standalone_has_no_apply() {
         let id = id();
@@ -574,5 +628,24 @@ mod tests {
             Err(ManagementError::Unsupported)
         );
         task.abort();
+    }
+}
+
+#[cfg(all(test, feature = "client-runtime", not(feature = "server-runtime")))]
+mod client_profile_ipc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ownerless_client_pipe_cannot_report_server_health() {
+        let id = format!("profile{}", std::process::id());
+        let transport = WindowsServer::bind(&id, 1).unwrap();
+        let task = tokio::spawn(transport.serve());
+        let stream = ClientOptions::new().open(&pipe_name(&id).unwrap()).unwrap();
+        let reply = timeout(management::IO_TIMEOUT, management::exchange(stream, StatusCommand::Health))
+            .await
+            .expect("ownerless transport must close without acknowledging");
+        assert!(reply.is_err());
+        task.abort();
+        let _ = task.await;
     }
 }

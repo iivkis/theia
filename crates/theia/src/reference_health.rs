@@ -213,7 +213,7 @@ fn public_address(ip: IpAddr) -> bool {
     // Reject mapped forms and share the stricter tunnel destination filter.
     normalize(ip) == ip
         && crate::camouflage_discovery::plausible_public_address(ip)
-        && crate::server::allowed_destination(ip, false)
+        && crate::net::address::allowed_destination(ip, false)
 }
 
 pub fn digest(raw: &str) -> [u8; 32] {

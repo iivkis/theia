@@ -1,12 +1,18 @@
 //! Offline, explicit provisioning commands. Never run a listener or alter
 //! the current client/server config. Confidential links are file-only.
 use crate::{
-    config::{self, Transport, XhttpMode},
-    descriptor::{ClientPolicy, Scope},
-    identity_tls::Identity,
-    reality_bootstrap::{self as bootstrap, Error, Invitation, Profile},
+    config,
+    reality_bootstrap::{self as bootstrap, Error, Invitation},
     reality_config, reference_health, CliError,
 };
+#[cfg(feature = "client-runtime")]
+use crate::{
+    config::{Transport, XhttpMode},
+    descriptor::ClientPolicy,
+    reality_bootstrap::Profile,
+};
+#[cfg(feature = "server-runtime")]
+use crate::{descriptor::Scope, identity_tls::Identity};
 use std::path::Path;
 
 pub const HELP: &str = "REALITY provisioning candidate; runtime UNCHANGED. All paths absolute.\n\
@@ -50,6 +56,7 @@ Identity SHA-256 must be obtained independently. Import never changes active pro
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    #[cfg(feature = "client-runtime")]
     CredentialRefresh {
         config: String,
         id: String,
@@ -65,36 +72,43 @@ pub enum Command {
         request: reality_config::Request,
         approval: Option<[u8; 32]>,
     },
+    #[cfg(feature = "server-runtime")]
     ProvisionPreview {
         health: String,
     },
+    #[cfg(feature = "server-runtime")]
     ProvisionInspect {
         health: String,
         bundle: String,
         digest: [u8; 32],
         identity: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     ProvisionApply {
         health: String,
         output: String,
         digest: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     Admission {
         inbound: String,
         endpoint: String,
         key: String,
         create: bool,
     },
+    #[cfg(feature = "server-runtime")]
     Identity {
         inbound: String,
         endpoint: String,
         key: String,
     },
+    #[cfg(feature = "server-runtime")]
     NewDescriptor {
         health: String,
         key: String,
         output: String,
     },
+    #[cfg(feature = "server-runtime")]
     Refresh {
         health: String,
         key: String,
@@ -102,12 +116,14 @@ pub enum Command {
         output: String,
         digest: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     Public {
         health: String,
         key: String,
         descriptor: String,
         output: String,
     },
+    #[cfg(feature = "server-runtime")]
     Issued {
         health: String,
         key: String,
@@ -118,9 +134,11 @@ pub enum Command {
         admission: String,
         output: String,
     },
+    #[cfg(feature = "client-runtime")]
     Preview {
         invitation: String,
     },
+    #[cfg(feature = "client-runtime")]
     Import {
         invitation: String,
         admission: String,
@@ -130,22 +148,27 @@ pub enum Command {
         identity: [u8; 32],
         token_ref: Option<String>,
     },
+    #[cfg(feature = "client-runtime")]
     Inspect {
         profile: String,
     },
+    #[cfg(feature = "client-runtime")]
     PromotionPreview {
         profile: String,
         descriptor: String,
     },
+    #[cfg(feature = "client-runtime")]
     PromotionApply {
         profile: String,
         descriptor: String,
         approval: bootstrap::PromotionApproval,
     },
+    #[cfg(feature = "client-runtime")]
     RecoveryPreview {
         profile: String,
         descriptor: String,
     },
+    #[cfg(feature = "client-runtime")]
     RecoveryApply {
         profile: String,
         descriptor: String,
@@ -154,39 +177,47 @@ pub enum Command {
         digest: [u8; 32],
         identity: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     PublishNew {
         health: String,
         key: String,
         publication: String,
     },
+    #[cfg(feature = "server-runtime")]
     PublishStatus {
         publication: String,
     },
+    #[cfg(feature = "server-runtime")]
     PublishRefresh {
         health: String,
         publication: String,
         digest: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     FailoverPreview {
         health: String,
         publication: String,
     },
+    #[cfg(feature = "server-runtime")]
     FailoverApply {
         health: String,
         publication: String,
         approval: crate::identity_publication::FailoverApproval,
     },
+    #[cfg(feature = "server-runtime")]
     RotationStage {
         publication: String,
         next_key: String,
         digest: [u8; 32],
         identity: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     RotationPromote {
         publication: String,
         digest: [u8; 32],
         identity: [u8; 32],
     },
+    #[cfg(feature = "server-runtime")]
     PublishExport {
         publication: String,
         output: String,
@@ -224,6 +255,7 @@ fn registration_approval(kind: &str, tail: &[&str]) -> Result<Option<[u8; 32]>, 
 
 pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
     Ok(match args {
+        #[cfg(feature = "client-runtime")]
         [kind @ ("credential-refresh-preview" | "credential-refresh-save"), "--config", c, "--id", id, "--invitation", i, tail @ ..]
             if config::valid_id(id) =>
         {
@@ -247,6 +279,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 id: (*id).to_owned(),
             }
         }
+        #[cfg(feature = "server-runtime")]
         [kind @ ("register-server-preview" | "register-server-save"), "--config", c, "--health", h, "--bundle", b, "--health-sha256", d, "--identity-sha256", i, "--listen", listen, "--grants", grants, tail @ ..] =>
         {
             let listen: std::net::SocketAddr =
@@ -271,6 +304,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 approval: registration_approval(kind, tail)?,
             }
         }
+        #[cfg(feature = "client-runtime")]
         [kind @ ("register-client-preview" | "register-client-save"), "--config", c, "--profile", p, "--identity-sha256", i, "--id", id, tail @ ..]
             if config::valid_id(id) =>
         {
@@ -284,6 +318,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 approval: registration_approval(kind, tail)?,
             }
         }
+        #[cfg(feature = "client-runtime")]
         [kind @ ("reenroll-preview" | "reenroll-save"), "--config", c, "--profile", p, "--identity-sha256", i, "--id", id, tail @ ..]
             if config::valid_id(id) =>
         {
@@ -304,7 +339,9 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 approval,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["provision-preview", "--health", h] => Command::ProvisionPreview { health: path(h)? },
+        #[cfg(feature = "server-runtime")]
         ["provision-inspect", "--health", h, "--bundle", b, "--health-sha256", d, "--identity-sha256", i] => {
             Command::ProvisionInspect {
                 health: path(h)?,
@@ -313,6 +350,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 identity: hash(i)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["provision-apply", "--health", h, "--output", o, "--health-sha256", d, "--confirm"] => {
             Command::ProvisionApply {
                 health: path(h)?,
@@ -320,6 +358,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 digest: hash(d)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["admission-new", "--inbound", i, "--endpoint", e, "--key", k, "--confirm"]
             if config::valid_id(i) && config::valid_remote(e) =>
         {
@@ -330,6 +369,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 create: true,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["admission-check", "--inbound", i, "--endpoint", e, "--key", k]
             if config::valid_id(i) && config::valid_remote(e) =>
         {
@@ -340,6 +380,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 create: false,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["identity-new", "--inbound", i, "--endpoint", e, "--key", k, "--confirm"]
             if config::valid_id(i) && config::valid_remote(e) =>
         {
@@ -349,6 +390,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 key: path(k)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["descriptor-new", "--health", h, "--key", k, "--output", o, "--confirm"] => {
             Command::NewDescriptor {
                 health: path(h)?,
@@ -356,6 +398,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 output: path(o)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["descriptor-refresh", "--health", h, "--key", k, "--previous", p, "--output", o, "--sha256", d, "--confirm"] => {
             Command::Refresh {
                 health: path(h)?,
@@ -365,6 +408,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 digest: hash(d)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["invite-public", "--health", h, "--key", k, "--descriptor", d, "--output", o, "--confirm"] => {
             Command::Public {
                 health: path(h)?,
@@ -373,6 +417,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 output: path(o)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["invite-issued", "--health", h, "--key", k, "--descriptor", d, "--server", s, "--user", u, "--token-file", t, "--admission", a, "--output", o, "--confirm"]
             if config::valid_id(u) =>
         {
@@ -387,9 +432,11 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 output: path(o)?,
             }
         }
+        #[cfg(feature = "client-runtime")]
         ["preview-import", "--invitation", i] => Command::Preview {
             invitation: path(i)?,
         },
+        #[cfg(feature = "client-runtime")]
         ["import", "--invitation", i, "--admission", a, "--profile", p, "--trust", t, "--sha256", d, "--identity-sha256", k, "--confirm"] => {
             Command::Import {
                 invitation: path(i)?,
@@ -401,6 +448,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 token_ref: None,
             }
         }
+        #[cfg(feature = "client-runtime")]
         ["import", "--invitation", i, "--admission", a, "--profile", p, "--trust", t, "--sha256", d, "--identity-sha256", k, "--token-ref", r, "--confirm"]
             if config::valid_secret_ref(r) =>
         {
@@ -414,11 +462,14 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 token_ref: Some((*r).to_owned()),
             }
         }
+        #[cfg(feature = "client-runtime")]
         ["inspect", "--profile", p] => Command::Inspect { profile: path(p)? },
+        #[cfg(feature = "client-runtime")]
         ["promotion-preview", "--profile", p, "--descriptor", d] => Command::PromotionPreview {
             profile: path(p)?,
             descriptor: path(d)?,
         },
+        #[cfg(feature = "client-runtime")]
         ["promotion-apply", "--profile", p, "--descriptor", d, "--expected-revision", r, "--snapshot-sha256", s, "--sha256", h, "--identity-sha256", i, "--confirm"] => {
             Command::PromotionApply {
                 profile: path(p)?,
@@ -431,10 +482,12 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 },
             }
         }
+        #[cfg(feature = "client-runtime")]
         ["recovery-preview", "--profile", p, "--descriptor", d] => Command::RecoveryPreview {
             profile: path(p)?,
             descriptor: path(d)?,
         },
+        #[cfg(feature = "client-runtime")]
         ["recovery-apply", "--profile", p, "--descriptor", d, "--expected-revision", r, "--snapshot-sha256", s, "--sha256", h, "--identity-sha256", i, "--confirm"] => {
             Command::RecoveryApply {
                 profile: path(p)?,
@@ -445,6 +498,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 identity: hash(i)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["publish-new", "--health", h, "--key", k, "--publication", p, "--confirm"] => {
             Command::PublishNew {
                 health: path(h)?,
@@ -452,9 +506,11 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 publication: path(p)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["publish-status", "--publication", p] => Command::PublishStatus {
             publication: path(p)?,
         },
+        #[cfg(feature = "server-runtime")]
         ["publish-refresh", "--health", h, "--publication", p, "--sha256", d, "--confirm"] => {
             Command::PublishRefresh {
                 health: path(h)?,
@@ -462,10 +518,12 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 digest: hash(d)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["failover-preview", "--health", h, "--publication", p] => Command::FailoverPreview {
             health: path(h)?,
             publication: path(p)?,
         },
+        #[cfg(feature = "server-runtime")]
         ["failover-apply", "--health", h, "--publication", p, "--sha256", d, "--health-sha256", e, "--reference", r, "--confirm-recovery-plan"] =>
         {
             let selected_reference = match *r {
@@ -484,6 +542,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 },
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["rotation-stage", "--publication", p, "--next-key", k, "--sha256", d, "--identity-sha256", i, "--confirm"] => {
             Command::RotationStage {
                 publication: path(p)?,
@@ -492,6 +551,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 identity: hash(i)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         ["rotation-promote", "--publication", p, "--sha256", d, "--identity-sha256", i, "--confirm"] => {
             Command::RotationPromote {
                 publication: path(p)?,
@@ -499,6 +559,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
                 identity: hash(i)?,
             }
         }
+        #[cfg(feature = "server-runtime")]
         [kind @ ("publish-export" | "successor-export"), "--publication", p, "--output", o, "--confirm"] => {
             Command::PublishExport {
                 publication: path(p)?,
@@ -510,6 +571,7 @@ pub(crate) fn parse(args: &[&str]) -> Result<Command, CliError> {
     })
 }
 
+#[cfg(feature = "server-runtime")]
 fn material(health: &str, key: &str) -> Result<(reference_health::State, Identity), Error> {
     let state = reference_health::Store::new(Path::new(health))
         .map_err(|_| Error::Health)?
@@ -523,6 +585,7 @@ fn material(health: &str, key: &str) -> Result<(reference_health::State, Identit
     Ok((state, identity))
 }
 
+#[cfg(feature = "server-runtime")]
 fn publish(output: &str, raw: &str) -> Result<String, Error> {
     bootstrap::create_text(Path::new(output), raw)?;
     Ok(format!(
@@ -531,6 +594,7 @@ fn publish(output: &str, raw: &str) -> Result<String, Error> {
     ))
 }
 
+#[cfg(feature = "server-runtime")]
 fn publication_status(
     publication: &crate::identity_publication::Publication,
     now: u64,
@@ -553,8 +617,17 @@ pub fn run(command: Command) -> Result<String, Error> {
 }
 
 pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result<String, Error> {
+    // Registration is the only shared command carrying role-specific material.
+    // Reject a directly constructed foreign request before opening any file.
+    if let Command::RegisterConfig { request, .. } = &command {
+        let request_role = request.role();
+        if !request_role.compiled() || role.is_some_and(|role| role != request_role) {
+            return Err(Error::Format);
+        }
+    }
     let now = reference_health::unix_now().map_err(|_| Error::Clock)?;
     match command {
+        #[cfg(feature = "client-runtime")]
         Command::CredentialRefresh {
             config,
             id,
@@ -598,6 +671,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 ))
             }
         }
+        #[cfg(feature = "server-runtime")]
         Command::ProvisionInspect {
             health,
             bundle,
@@ -617,6 +691,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             )?;
             Ok(format!("Initial bundle verified; runtime UNCHANGED\nidentity_sha256={}\npublication_sha256={}", hex(record.identity_sha256), hex(record.publication_sha256)))
         }
+        #[cfg(feature = "server-runtime")]
         Command::ProvisionPreview { health } => {
             let state = reference_health::Store::new(Path::new(&health))
                 .map_err(|_| Error::Health)?
@@ -625,6 +700,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             let preview = crate::reality_provision::preview(&state, now)?;
             Ok(format!("Initial provisioning preview; runtime UNCHANGED\nhealth_sha256={}\nplan_sha256={}\n{}", hex(preview.health_sha256), hex(preview.plan_sha256), state.plan().preview().map_err(|_| Error::Health)?))
         }
+        #[cfg(feature = "server-runtime")]
         Command::ProvisionApply {
             health,
             output,
@@ -637,6 +713,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             let record = crate::reality_provision::create(&state, digest, Path::new(&output), now)?;
             Ok(format!("Private candidate bundle created; runtime UNCHANGED\nidentity_sha256={}\npublication_sha256={}", hex(record.identity_sha256), hex(record.publication_sha256)))
         }
+        #[cfg(feature = "server-runtime")]
         Command::Admission {
             inbound,
             endpoint,
@@ -660,6 +737,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 Ok("Private admission material matches inbound scope; runtime UNCHANGED".into())
             }
         }
+        #[cfg(feature = "client-runtime")]
         Command::PromotionPreview {
             profile,
             descriptor,
@@ -676,6 +754,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 hex(preview.next_identity_sha256), hex(preview.snapshot_sha256),
                 hex(preview.document_sha256), preview.overlap_ends_at))
         }
+        #[cfg(feature = "client-runtime")]
         Command::PromotionApply {
             profile,
             descriptor,
@@ -690,6 +769,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             profile.promote(&raw, approval, now)?;
             Ok("Identity trust promoted; credentials, profile and runtime UNCHANGED".into())
         }
+        #[cfg(feature = "client-runtime")]
         Command::RecoveryPreview {
             profile,
             descriptor,
@@ -704,6 +784,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             Ok(format!("Offline recovery preview; runtime UNCHANGED\nexpected_revision={}\nnext_revision={}\ncurrent_expired={}\nreference_changed={}\nsnapshot_sha256={}\ndocument_sha256={}\nidentity_sha256={}\nConfirm the fingerprint independently. This cannot recover a compromised or retired identity.",
                 preview.expected_revision, preview.next_revision, preview.current_expired, preview.reference_changed, hex(preview.snapshot_sha256), hex(preview.document_sha256), hex(preview.identity_sha256)))
         }
+        #[cfg(feature = "client-runtime")]
         Command::RecoveryApply {
             profile,
             descriptor,
@@ -730,6 +811,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             )?;
             Ok("Trust snapshot recovered; profile, credentials and runtime UNCHANGED".into())
         }
+        #[cfg(feature = "server-runtime")]
         Command::PublishNew {
             health,
             key,
@@ -744,10 +826,12 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             publication.initialize(&state, Path::new(&key), now)?;
             publication_status(&publication, now)
         }
+        #[cfg(feature = "server-runtime")]
         Command::PublishStatus { publication } => publication_status(
             &crate::identity_publication::Publication::new(Path::new(&publication))?,
             now,
         ),
+        #[cfg(feature = "server-runtime")]
         Command::PublishRefresh {
             health,
             publication,
@@ -762,6 +846,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             publication.refresh(&state, digest, now)?;
             publication_status(&publication, now)
         }
+        #[cfg(feature = "server-runtime")]
         Command::FailoverPreview {
             health,
             publication,
@@ -776,6 +861,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             Ok(format!("Offline failover preview; runtime UNCHANGED\ncurrent_reference={}\nselected_reference={}\nnext_revision={}\npublication_sha256={}\nhealth_sha256={}\nRequires explicit confirmed recovery plan for all existing clients; export the updated signed document and distribute it through authenticated recovery. Evidence must be at most 60s old.",
                 preview.current_reference, preview.selected_reference, preview.next_revision, hex(preview.publication_sha256), hex(preview.health_sha256)))
         }
+        #[cfg(feature = "server-runtime")]
         Command::FailoverApply {
             health,
             publication,
@@ -790,6 +876,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             publication.apply_failover(&state, approval, now)?;
             publication_status(&publication, now)
         }
+        #[cfg(feature = "server-runtime")]
         Command::RotationStage {
             publication,
             next_key,
@@ -801,6 +888,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             publication.begin_rotation(Path::new(&next_key), digest, identity, now)?;
             publication_status(&publication, now)
         }
+        #[cfg(feature = "server-runtime")]
         Command::RotationPromote {
             publication,
             digest,
@@ -811,6 +899,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             publication.promote(digest, identity, now)?;
             publication_status(&publication, now)
         }
+        #[cfg(feature = "server-runtime")]
         Command::PublishExport {
             publication,
             output,
@@ -828,6 +917,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 },
             )
         }
+        #[cfg(feature = "server-runtime")]
         Command::Identity {
             inbound,
             endpoint,
@@ -844,6 +934,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 hex(bootstrap::fingerprint(identity.public_key()))
             ))
         }
+        #[cfg(feature = "server-runtime")]
         Command::NewDescriptor {
             health,
             key,
@@ -855,6 +946,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 &bootstrap::initial_descriptor(&state, &identity, now)?,
             )
         }
+        #[cfg(feature = "server-runtime")]
         Command::Refresh {
             health,
             key,
@@ -873,6 +965,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 &bootstrap::refresh_descriptor(&state, &identity, &old, now)?,
             )
         }
+        #[cfg(feature = "server-runtime")]
         Command::Public {
             health,
             key,
@@ -889,6 +982,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             let invite = Invitation::public(&identity, &raw, now)?;
             publish(&output, &invite.encode()?)
         }
+        #[cfg(feature = "server-runtime")]
         Command::Issued {
             health,
             key,
@@ -935,6 +1029,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             }
             publish(&output, &encoded)
         }
+        #[cfg(feature = "client-runtime")]
         Command::Preview { invitation } => {
             let uri = bootstrap::read_text(Path::new(&invitation), bootstrap::MAX_URI, true)?;
             let invite = Invitation::decode(&uri, now)?;
@@ -944,6 +1039,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
                 hex(bootstrap::digest(&uri))
             ))
         }
+        #[cfg(feature = "client-runtime")]
         Command::Import {
             invitation,
             admission,
@@ -975,6 +1071,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
             )?;
             Ok("Enrollment saved; runtime UNCHANGED".into())
         }
+        #[cfg(feature = "client-runtime")]
         Command::Inspect { profile } => {
             let value = Profile::read(Path::new(&profile))?.load(now)?;
             let d = value.descriptor();
@@ -985,7 +1082,7 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client-runtime", feature = "server-runtime"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -1652,5 +1749,42 @@ mod tests {
             "--confirm"
         ])
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_profile_accepts_only_its_reality_command_families() {
+        let path = if cfg!(windows) { r"C:\missing" } else { "/missing" };
+        assert_eq!(
+            parse(&["provision-preview", "--health", path]).is_ok(),
+            cfg!(feature = "server-runtime")
+        );
+        assert_eq!(
+            parse(&["preview-import", "--invitation", path]).is_ok(),
+            cfg!(feature = "client-runtime")
+        );
+        assert!(parse(&["registered-status", "--config", path, "--id", "sample"]).is_ok());
+    }
+
+    #[test]
+    fn directly_constructed_foreign_registration_is_rejected_before_io() {
+        let request = reality_config::Request::Client(reality_config::ClientRequest {
+            enrollment: "must-not-be-read".into(),
+            identity_sha256: [0; 32],
+            id: "sample".into(),
+        });
+        let result = run_product(
+            Command::RegisterConfig {
+                config: "must-not-be-read".into(),
+                request,
+                approval: None,
+            },
+            Some(crate::Role::Server),
+        );
+        assert!(matches!(result, Err(Error::Format)));
     }
 }

@@ -12,7 +12,6 @@ use http::{header, Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt,
     io::BufReader,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -33,7 +32,8 @@ use tokio_rustls::TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
+#[cfg(test)]
+use crate::net::tls::MAX_PEM_BYTES;
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_ATTEMPTS: u32 = 120;
 const MAX_TRACKED_PEERS: usize = 4096;
@@ -74,44 +74,9 @@ impl PeerBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerError {
-    Config,
-    Io,
-    TcpControllerUnavailable,
-    Tls,
-    Http2,
-    Protocol,
-    TimedOut,
-}
-
-impl fmt::Display for ServerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let description = match self {
-            Self::Config => "server configuration or TLS identity invalid",
-            Self::Io => "server network or file operation failed",
-            Self::TcpControllerUnavailable => "TCP BBR/CUBIC controller unavailable",
-            Self::Tls => "TLS handshake or certificate failed",
-            Self::Http2 => "HTTP/2 session closed or flow control failed",
-            Self::Protocol => "SmartTheia protocol violation",
-            Self::TimedOut => "server operation timed out",
-        };
-        f.write_str(description)
-    }
-}
-impl std::error::Error for ServerError {}
-
-pub(crate) const fn error_kind(error: ServerError) -> &'static str {
-    match error {
-        ServerError::Config => "configuration",
-        ServerError::Io => "io",
-        ServerError::TcpControllerUnavailable => "tcp_controller_unavailable",
-        ServerError::Tls => "tls",
-        ServerError::Http2 => "h2",
-        ServerError::Protocol => "protocol",
-        ServerError::TimedOut => "timeout",
-    }
-}
+// Keep the existing public error API; error classification is shared infrastructure.
+pub(crate) use crate::net::error::server_error_kind as error_kind;
+pub use crate::net::error::ServerError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailure {
@@ -1902,14 +1867,7 @@ async fn relay_tcp(
     state.finish().map_err(|_| ServerError::Protocol)
 }
 
-pub(crate) fn pem_data(
-    reference: &str,
-    private_key: bool,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, ServerError> {
-    let path = reference.strip_prefix("file:").ok_or(ServerError::Config)?;
-    crate::bounded_input::read(Path::new(path), MAX_PEM_BYTES, true, private_key)
-        .map_err(|_| ServerError::Config)
-}
+pub(crate) use crate::net::tls::pem_data;
 
 fn check_certificate_name(
     leaf: &rustls::pki_types::CertificateDer<'_>,
@@ -2111,6 +2069,7 @@ fn tls_acceptor(
 }
 
 /// Prepare all TCP and UDP listeners and TLS identity before launching tasks.
+#[cfg(feature = "server-runtime")]
 pub async fn run_file(config_path: &Path) -> Result<(), ServerError> {
     crate::diag!(Info, "server", "config_read_begin");
     let parsed = config::read_file(config_path).map_err(|_| ServerError::Config)?;
@@ -3182,6 +3141,7 @@ fn saved_server_bytes(
 /// Explicitly owned TUI runtime. No process-wide signals, elevation or new
 /// administrative ports; use the same supervisor and strict local IPC.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(feature = "server-runtime")]
 pub(crate) async fn run_tui_file(
     path: &Path,
     expected: [u8; 32],
@@ -3212,6 +3172,7 @@ pub(crate) async fn run_tui_file(
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(feature = "server-runtime")]
 async fn run_supervised_file(
     document: ServerDocument,
     config_path: &Path,
@@ -3656,6 +3617,7 @@ async fn run_supervised_file(
     }
 }
 
+#[cfg(feature = "server-runtime")]
 fn has_reality(document: &ServerDocument) -> bool {
     document.server.inbounds.iter().any(|i| {
         i.security_mode == crate::security_profile::SecurityMode::SmartReality
@@ -3668,6 +3630,7 @@ fn has_reality(document: &ServerDocument) -> bool {
 /// The current REALITY generation is immutable; ordinary own-TLS hot
 /// replacement cannot mutate it. Management is status-only in this mode.
 #[cfg(all(test, not(any(target_os = "linux", target_os = "windows"))))]
+#[cfg(feature = "server-runtime")]
 pub(crate) async fn run_reality_document_with_ready(
     document: ServerDocument,
     started: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3675,6 +3638,7 @@ pub(crate) async fn run_reality_document_with_ready(
     run_reality_document_inner(document, started, None).await
 }
 
+#[cfg(feature = "server-runtime")]
 async fn run_reality_document_inner(
     document: ServerDocument,
     started: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3917,10 +3881,12 @@ async fn run_reality_document_inner(
     result
 }
 
+#[cfg(feature = "server-runtime")]
 pub async fn run_document(document: ServerDocument) -> Result<(), ServerError> {
     run_document_with_config(document, None).await
 }
 
+#[cfg(feature = "server-runtime")]
 async fn run_document_with_config(
     document: ServerDocument,
     config_path: Option<&Path>,
@@ -4125,7 +4091,7 @@ async fn relay_udp(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server-runtime"))]
 mod hardening_tests {
     use super::*;
 

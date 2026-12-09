@@ -17,7 +17,7 @@ use std::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::{sync::Arc, time::Duration};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -269,6 +269,38 @@ pub enum StatusReply {
 }
 
 impl StatusCommand {
+    /// The wire schema stays shared, but a product may only issue commands
+    /// owned by its compiled runtime. Exhaustive matching makes a new verb
+    /// choose an owner rather than silently inheriting network permission.
+    pub(crate) const fn role(self) -> crate::Role {
+        match self {
+            Self::ClientStatus
+            | Self::ClientLifecycle
+            | Self::ClientDisconnect { .. }
+            | Self::ClientPreview { .. }
+            | Self::ClientApply { .. } => crate::Role::Client,
+            Self::Health
+            | Self::Status
+            | Self::Reload
+            | Self::CheckReload
+            | Self::CheckRestart
+            | Self::CheckTlsRollback
+            | Self::CheckAuthRollback
+            | Self::ApplyAuthRollback { .. }
+            | Self::CheckRestartRollback
+            | Self::ApplyRestartRollback { .. }
+            | Self::CheckRestartBound { .. }
+            | Self::AccessStatus { .. }
+            | Self::RealityStatus { .. }
+            | Self::ApplyTlsRollback { .. }
+            | Self::CheckQuota
+            | Self::ApplyQuotaBound { .. }
+            | Self::ApplyRestartBound { .. }
+            | Self::ApplyReload { .. }
+            | Self::ApplyReloadBound { .. } => crate::Role::Server,
+        }
+    }
+
     pub fn reality_status(id: &str, manifest: [u8; 32]) -> Result<Self, ManagementError> {
         if !crate::config::valid_id(id) || manifest == [0; 32] {
             return Err(ManagementError::InvalidReply);
@@ -317,11 +349,17 @@ pub struct StatusServer {
     path: PathBuf,
     device: u64,
     inode: u64,
+    #[cfg(feature = "server-runtime")]
     inbounds: usize,
+    #[cfg(feature = "server-runtime")]
     preflight: Option<Arc<crate::reload_preflight::ReloadPreflight>>,
+    #[cfg(feature = "server-runtime")]
     live: Option<Arc<crate::live_auth::LiveAuthorization>>,
+    #[cfg(feature = "server-runtime")]
     runtime: Option<Arc<crate::runtime_generation::State>>,
+    #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
+    #[cfg(feature = "client-runtime")]
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
 }
 
@@ -348,15 +386,22 @@ impl StatusServer {
             path,
             device: metadata.dev(),
             inode: metadata.ino(),
+            #[cfg(feature = "server-runtime")]
             inbounds,
+            #[cfg(feature = "server-runtime")]
             preflight: None,
+            #[cfg(feature = "server-runtime")]
             live: None,
+            #[cfg(feature = "server-runtime")]
             runtime: None,
+            #[cfg(feature = "server-runtime")]
             restarts: None,
+            #[cfg(feature = "client-runtime")]
             client: None,
         })
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_preflight(
         mut self,
         preflight: Arc<crate::reload_preflight::ReloadPreflight>,
@@ -367,6 +412,7 @@ impl StatusServer {
 
     /// Without both the running authorization controller and exact config
     /// preflight, Apply remains unavailable (including test-only sockets).
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_live_authorization(
         mut self,
         live: Arc<crate::live_auth::LiveAuthorization>,
@@ -375,15 +421,18 @@ impl StatusServer {
         self
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn with_client(mut self, client: Arc<crate::local_proxy::ClientRuntime>) -> Self {
         self.client = Some(client);
         self
     }
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_runtime(mut self, state: Arc<crate::runtime_generation::State>) -> Self {
         self.runtime = Some(state);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_supervisor(
         mut self,
         state: Arc<crate::runtime_generation::State>,
@@ -396,6 +445,7 @@ impl StatusServer {
 
     /// If the operator did not explicitly provision THEIA_CONTROL_DIR, the
     /// existing server continues without management IPC (no secret fallback).
+    #[cfg(feature = "server-runtime")]
     pub fn from_environment(inbounds: usize) -> Result<Option<Self>, ManagementError> {
         let Some(directory) = std::env::var_os("THEIA_CONTROL_DIR") else {
             return Ok(None);
@@ -417,20 +467,34 @@ impl StatusServer {
                 accepted = self.listener.accept() => {
                     let (stream, _) = accepted.map_err(|_| ManagementError::Io)?;
                     if let Ok(permit) = concurrency.clone().try_acquire_owned() {
+                        #[cfg(feature = "server-runtime")]
                         let inbounds = self.inbounds;
+                        #[cfg(feature = "server-runtime")]
                         let preflight = self.preflight.clone();
+                        #[cfg(feature = "server-runtime")]
                         let live = self.live.clone();
+                        #[cfg(feature = "server-runtime")]
                         let runtime = self.runtime.clone();
+                        #[cfg(feature = "server-runtime")]
                         let restarts = self.restarts.clone();
+                        #[cfg(feature = "client-runtime")]
                         let client=self.client.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             // Only the live supervisor owns generation commits.
+                            #[cfg(feature = "client-runtime")]
                             if let Some(client)=client{
                                 let _=timeout(CLIENT_TIMEOUT,handle_client(stream,client)).await;
-                            }else{
+                                return;
+                            }
+                            #[cfg(feature = "server-runtime")]
+                            {
                                 let _=timeout(IO_TIMEOUT,handle_internal(stream,inbounds,preflight,live,runtime,restarts)).await;
                             }
+                            // No server command parser exists in the client-only build.
+                            // A transport without a client owner cannot acknowledge a request.
+                            #[cfg(not(feature = "server-runtime"))]
+                            drop(stream);
                         });
                     }
                     // Over budget: close socket immediately, never build a
@@ -455,7 +519,7 @@ impl Drop for StatusServer {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) async fn handle_internal<S>(
     mut stream: S,
     mut inbounds: usize,
@@ -1090,7 +1154,7 @@ fn parse_disconnect(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "client-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) async fn handle_client<S>(
     mut stream: S,
     client: Arc<crate::local_proxy::ClientRuntime>,
@@ -1905,6 +1969,9 @@ pub async fn query_in(
     directory: &Path,
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
+    if !command.role().compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let path = endpoint_path(directory)?;
     timeout(IO_TIMEOUT, async {
         let stream = UnixStream::connect(&path)
@@ -1916,7 +1983,7 @@ pub async fn query_in(
     .map_err(|_| ManagementError::TimedOut)?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "client-runtime", target_os = "linux"))]
 pub(crate) fn client_server(
     client: Arc<crate::local_proxy::ClientRuntime>,
 ) -> Result<Option<StatusServer>, ManagementError> {
@@ -1925,7 +1992,7 @@ pub(crate) fn client_server(
     };
     StatusServer::bind_in(Path::new(&directory), 1).map(|s| Some(s.with_client(client)))
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "client-runtime", target_os = "windows"))]
 pub(crate) fn client_server(
     client: Arc<crate::local_proxy::ClientRuntime>,
 ) -> Result<Option<crate::windows_control::WindowsServer>, ManagementError> {
@@ -1941,14 +2008,7 @@ pub(crate) fn client_server(
 pub async fn query_client_environment(
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
-    if !matches!(
-        command,
-        StatusCommand::ClientStatus
-            | StatusCommand::ClientLifecycle
-            | StatusCommand::ClientDisconnect { .. }
-            | StatusCommand::ClientPreview { .. }
-            | StatusCommand::ClientApply { .. }
-    ) {
+    if command.role() != crate::Role::Client || !crate::Role::Client.compiled() {
         return Err(ManagementError::Unsupported);
     }
     #[cfg(target_os = "linux")]
@@ -1978,6 +2038,9 @@ pub async fn query_client_environment(
 }
 
 pub async fn query_environment(command: StatusCommand) -> Result<StatusReply, ManagementError> {
+    if !crate::Role::Server.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let kind = match command {
         StatusCommand::ClientStatus
         | StatusCommand::ClientLifecycle
@@ -2060,6 +2123,7 @@ mod tls_rollback_protocol_tests {
         }
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn standalone_native_ipc_never_exposes_rollback_or_acknowledges_apply() {
         for command in [
@@ -2611,6 +2675,7 @@ mod strict_wire_matrix_tests {
         }
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn standalone_server_refuses_mutation_and_unknown_reality_scope() {
         for (command, expected) in [
@@ -2852,5 +2917,87 @@ mod strict_wire_matrix_tests {
         let (client, server) = tokio::io::duplex(1024);
         drop(server);
         assert_eq!(exchange(client, C::Health).await, Err(ManagementError::Io));
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "client-runtime", not(feature = "server-runtime")))]
+mod client_profile_ipc_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[tokio::test]
+    async fn ownerless_client_transport_cannot_report_server_health() {
+        let directory = std::env::temp_dir().join(
+            crate::tui_editor::generated_id("theia-client-ipc-profile").unwrap(),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let transport = StatusServer::bind_in(&directory, 1).unwrap();
+        let task = tokio::spawn(transport.serve());
+        let stream = UnixStream::connect(endpoint_path(&directory).unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(IO_TIMEOUT, exchange(stream, StatusCommand::Health))
+            .await
+            .expect("ownerless transport must close without acknowledging");
+        assert!(reply.is_err());
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod product_command_tests {
+    use super::*;
+    use crate::Role;
+
+    #[test]
+    fn management_wire_commands_have_explicit_owners() {
+        assert_eq!(StatusCommand::ClientStatus.role(), Role::Client);
+        assert_eq!(StatusCommand::ClientLifecycle.role(), Role::Client);
+        assert_eq!(StatusCommand::ClientApply {
+            expected_revision: 1, candidate_sha256: [1; 32],
+        }.role(), Role::Client);
+        assert_eq!(StatusCommand::Health.role(), Role::Server);
+        assert_eq!(StatusCommand::ApplyReload {
+            expected_revision: 1,
+        }.role(), Role::Server);
+        assert_eq!(StatusCommand::CheckTlsRollback.role(), Role::Server);
+    }
+
+    #[tokio::test]
+    async fn role_queries_reject_foreign_commands_before_endpoint_lookup() {
+        assert_eq!(query_client_environment(StatusCommand::Health).await,
+                   Err(ManagementError::Unsupported));
+        assert_eq!(query_environment(StatusCommand::ClientStatus).await,
+                   Err(ManagementError::Unsupported));
+        if !Role::Server.compiled() {
+            assert_eq!(query_environment(StatusCommand::Health).await,
+                       Err(ManagementError::Unsupported));
+        }
+        if !Role::Client.compiled() {
+            assert_eq!(query_client_environment(StatusCommand::ClientStatus).await,
+                       Err(ManagementError::Unsupported));
+        }
+        #[cfg(target_os = "linux")]
+        for (role, command) in [(Role::Server, StatusCommand::Health),
+                                (Role::Client, StatusCommand::ClientStatus)] {
+            if !role.compiled() {
+                assert_eq!(query_in(Path::new("not-an-endpoint"), command).await,
+                           Err(ManagementError::Unsupported));
+            }
+        }
+        #[cfg(windows)]
+        for (role, command) in [(Role::Server, StatusCommand::Health),
+                                (Role::Client, StatusCommand::ClientStatus)] {
+            if !role.compiled() {
+                assert_eq!(crate::windows_control::query_pipe("invalid/id", command).await,
+                           Err(ManagementError::Unsupported));
+            }
+        }
     }
 }

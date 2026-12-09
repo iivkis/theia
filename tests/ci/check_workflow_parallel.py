@@ -242,6 +242,13 @@ contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+contains(f14, "Compile-check isolated Linux server profile\n        if: runner.os == 'Linux'",
+         "cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server",
+         "Compile-check isolated Windows client profile\n        if: runner.os == 'Windows'",
+         "cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client")
+require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)")
+        < f14.index("Compile-check isolated Windows client profile"),
+        "preserve mandatory installer and early artifact publication")
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
          "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",
@@ -350,7 +357,8 @@ require({entry["filter"]: entry["priority"] for entry in profile["overrides"]} =
 for term in ("run_f13_observations.py f13-observations", "run_native_quic_comparison.py",
              "native_binary_performance_comparison", "comparison_records_all_controller_scenarios_ci_only",
              "drivers/windows/windivert/test-package.ps1", "scripts/f15-kernel-tests.py",
-             "cargo build --workspace --release --locked"):
+             "cargo build --locked -p theia --release --no-default-features --features server-runtime --bin theia-server",
+             "cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client"):
     require(term not in workflow, "deferred work returned to critical path: " + term)
     contains(extended, term)
 contains(job("f15-kernel", extended), "sudo -n unshare -n true", "f15-coverage-build.json --coverage",

@@ -34,7 +34,7 @@ pub(crate) fn packet_test_quic_hello(name: &str) -> Vec<u8> {
 }
 
 use crate::net::probe::{self, ProbeScheduler};
-use crate::{client::ClientError, network_scope};
+use crate::{net::error::ClientError, network_scope};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -638,7 +638,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }
@@ -849,7 +849,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }
@@ -949,7 +949,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }
