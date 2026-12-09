@@ -4785,7 +4785,7 @@ mod hardening_tests {
                     .with_stream_up(split)
                     .unwrap()
                     .with_connection_pool();
-                let tunnel = client.open(address.clone(), target_port).await.unwrap();
+                let tunnel = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
                 let (mut upstream, _) = target.accept().await.unwrap();
                 let echo = tokio::spawn(async move {
                     let (mut read, mut write) = upstream.split();
@@ -4813,7 +4813,7 @@ mod hardening_tests {
                                 };
                                 let prepare_us = prepare_start.elapsed().as_micros();
                                 let start = Instant::now();
-                                let opened = client.open(address.clone(), target_port).await.unwrap();
+                                let opened = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
                                 let hit = opened.used_pre_admission();
                                 assert!(!hit || ready, "unexpected slot hit without preparation");
                                 let open_us = start.elapsed().as_micros();
@@ -4855,7 +4855,7 @@ mod hardening_tests {
                 }
                 // A prepared stream has no target and must not dial upstream.
                 assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
-                let second = client.open(address.clone(), target_port).await.unwrap();
+                let second = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
                 assert!(second.used_pre_admission(), "the real OPEN must use the prepared stream");
                 assert!(!client.slot_ready(), "cached admission was consumed exactly once");
                 let (second_upstream, _) = target.accept().await.unwrap();
@@ -4870,7 +4870,7 @@ mod hardening_tests {
                 // Allow the native GOAWAY control exchange to be driven;
                 // new admission must fail while the old tunnel still works.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(client.open(address.clone(), target_port).await.is_err());
+                assert!(Box::pin(client.open(address.clone(), target_port)).await.is_err());
                 assert!(timeout(Duration::from_millis(50), target.accept())
                     .await
                     .is_err());
@@ -4908,11 +4908,13 @@ mod hardening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn production_generation_drain_preserves_admitted_h2_h3_tunnels() {
         timeout(Duration::from_secs(15), async {
+            // Keep the four independent, large transport futures out of the
+            // join state stored on the native test thread's stack.
             tokio::join!(
-                production_listener_drain(false, false, 0, false),
-                production_listener_drain(false, true, 0, false),
-                production_listener_drain(true, false, 0, false),
-                production_listener_drain(true, true, 0, false),
+                Box::pin(production_listener_drain(false, false, 0, false)),
+                Box::pin(production_listener_drain(false, true, 0, false)),
+                Box::pin(production_listener_drain(true, false, 0, false)),
+                Box::pin(production_listener_drain(true, true, 0, false)),
             );
         })
         .await
@@ -4935,7 +4937,7 @@ mod hardening_tests {
         timeout(Duration::from_secs(1200), async {
             for h3 in [false, true] {
                 for split in [false, true] {
-                    production_listener_drain(h3, split, samples, bulk).await;
+                    Box::pin(production_listener_drain(h3, split, samples, bulk)).await;
                 }
             }
         })
