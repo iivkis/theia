@@ -338,7 +338,7 @@ pub enum CliError {
     Trust(descriptor::Error),
     Reference(reference_health::Error),
     Reality(reality_bootstrap::Error),
-    Server(server::ServerError),
+    Server(net::error::ServerError),
     Management(management::ManagementError),
     Client(client::ClientError),
     #[cfg(target_os = "windows")]

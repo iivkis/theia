@@ -638,7 +638,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }
@@ -849,7 +849,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }
@@ -949,7 +949,7 @@ impl Engine {
         if ips.len() > 64
             || !ips
                 .iter()
-                .all(|ip| crate::server::allowed_destination(*ip, false))
+                .all(|ip| crate::net::address::allowed_destination(*ip, false))
         {
             return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
         }

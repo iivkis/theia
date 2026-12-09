@@ -1431,7 +1431,7 @@ impl NativeIngress {
             || key.destination.port() != 3478
             || key.source.port() == 0
             || key.source.is_ipv4() != key.destination.is_ipv4()
-            || !crate::server::allowed_destination(key.destination.ip(), false)
+            || !crate::net::address::allowed_destination(key.destination.ip(), false)
         {
             return Err(denied());
         }
@@ -2214,7 +2214,7 @@ impl NativeIngress {
         let mut prefix = Vec::new();
         if cache.dpi.enabled()
             && matches!(key.destination.port(), 443 | 8443)
-            && crate::server::allowed_destination(key.destination.ip(), false)
+            && crate::net::address::allowed_destination(key.destination.ip(), false)
         {
             let (bytes, hint) = dpi::read_tcp_hint(&mut stream).await?;
             prefix = bytes;
@@ -2571,7 +2571,7 @@ impl NativeIngress {
         cache.policy.check_policy(digest)?;
         if !cache.dpi.enabled()
             || key.transport != Transport::Udp
-            || !crate::server::allowed_destination(key.destination.ip(), false)
+            || !crate::net::address::allowed_destination(key.destination.ip(), false)
         {
             return Ok(None);
         }
@@ -2974,7 +2974,7 @@ impl NativeIngress {
         if key.transport != Transport::Udp
             || key.destination.port() != 443
             || subsequent.max_capacity() > crate::udp_relay::QUEUE
-            || !crate::server::allowed_destination(key.destination.ip(), false)
+            || !crate::net::address::allowed_destination(key.destination.ip(), false)
         {
             return Err(denied());
         }

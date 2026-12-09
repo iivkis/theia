@@ -752,7 +752,7 @@ impl Carrier {
             || ips.len() > 64
             || !ips.contains(&address.ip())
             || !ips.iter().all(|ip| {
-                crate::server::allowed_destination(*ip, false)
+                crate::net::address::allowed_destination(*ip, false)
                     && policy.classify(
                         crate::routing::Evidence::Known(name),
                         crate::routing::Evidence::Known(*ip),

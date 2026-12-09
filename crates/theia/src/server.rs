@@ -12,7 +12,6 @@ use http::{header, Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt,
     io::BufReader,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -74,44 +73,9 @@ impl PeerBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerError {
-    Config,
-    Io,
-    TcpControllerUnavailable,
-    Tls,
-    Http2,
-    Protocol,
-    TimedOut,
-}
-
-impl fmt::Display for ServerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let description = match self {
-            Self::Config => "server configuration or TLS identity invalid",
-            Self::Io => "server network or file operation failed",
-            Self::TcpControllerUnavailable => "TCP BBR/CUBIC controller unavailable",
-            Self::Tls => "TLS handshake or certificate failed",
-            Self::Http2 => "HTTP/2 session closed or flow control failed",
-            Self::Protocol => "SmartTheia protocol violation",
-            Self::TimedOut => "server operation timed out",
-        };
-        f.write_str(description)
-    }
-}
-impl std::error::Error for ServerError {}
-
-pub(crate) const fn error_kind(error: ServerError) -> &'static str {
-    match error {
-        ServerError::Config => "configuration",
-        ServerError::Io => "io",
-        ServerError::TcpControllerUnavailable => "tcp_controller_unavailable",
-        ServerError::Tls => "tls",
-        ServerError::Http2 => "h2",
-        ServerError::Protocol => "protocol",
-        ServerError::TimedOut => "timeout",
-    }
-}
+// Keep the existing public error API; error classification is shared infrastructure.
+pub(crate) use crate::net::error::server_error_kind as error_kind;
+pub use crate::net::error::ServerError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailure {
