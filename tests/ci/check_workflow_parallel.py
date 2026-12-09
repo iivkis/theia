@@ -357,7 +357,8 @@ require({entry["filter"]: entry["priority"] for entry in profile["overrides"]} =
 for term in ("run_f13_observations.py f13-observations", "run_native_quic_comparison.py",
              "native_binary_performance_comparison", "comparison_records_all_controller_scenarios_ci_only",
              "drivers/windows/windivert/test-package.ps1", "scripts/f15-kernel-tests.py",
-             "cargo build --workspace --release --locked"):
+             "cargo build --locked -p theia --release --no-default-features --features server-runtime --bin theia-server",
+             "cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client"):
     require(term not in workflow, "deferred work returned to critical path: " + term)
     contains(extended, term)
 contains(job("f15-kernel", extended), "sudo -n unshare -n true", "f15-coverage-build.json --coverage",
