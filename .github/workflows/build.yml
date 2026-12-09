@@ -1,0 +1,268 @@
+name: Release binaries (build)
+
+on:
+  push:
+    branches: [build, build/releases]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release / ${{ matrix.target }}
+    if: github.ref == 'refs/heads/build' || github.ref == 'refs/heads/build/releases'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep the Linux ABI baseline explicit: Ubuntu 22.04 ships glibc 2.35.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: theia-server
+            features: server-runtime
+            executable: theia-server
+            artifact: theia-server
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: theia-client
+            features: client-runtime
+            executable: theia-client.exe
+            artifact: theia-client.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_BIN: ${{ matrix.binary }}
+      RELEASE_FEATURES: ${{ matrix.features }}
+      RELEASE_EXE: ${{ matrix.executable }}
+      RELEASE_ARTIFACT: ${{ matrix.artifact }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify immutable build revision
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) {
+            throw 'Checkout differs from requested build SHA'
+          }
+          if ($env:GITHUB_REF -notin @('refs/heads/build', 'refs/heads/build/releases')) {
+            throw 'Release build is restricted to build branch'
+          }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        id: deps-cache
+        with:
+          key: release-build-v2-${{ matrix.os }}-${{ matrix.target }}
+          cache-workspace-crates: false
+          cache-bin: false
+      - name: Verify MVP dependency graph
+        run: |
+          $graph = @(cargo tree --locked -p theia --no-default-features --features $env:RELEASE_FEATURES --target $env:RELEASE_TARGET -e normal,build --prefix none)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve locked MVP dependency graph' }
+          if ($graph -match '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v') {
+            throw 'Experimental BoringSSL dependency is present in the MVP distribution'
+          }
+          if ($env:RELEASE_BIN -eq 'theia-server' -and $graph -match '^(png|quircs|smoltcp) v') { throw 'Client-only dependency in Linux server graph' }
+          if ($env:RELEASE_BIN -eq 'theia-client') {
+            foreach ($dep in @('png', 'quircs', 'smoltcp')) {
+              if (!($graph -match "^$dep v")) { throw "Required client dependency missing: $dep" }
+            }
+          }
+          "MVP feature graph: $env:RELEASE_FEATURES; no experimental BoringSSL or native ingress labs." >> $env:GITHUB_STEP_SUMMARY
+          "Dependency cache hit: ${{ steps.deps-cache.outputs.cache-hit }}" >> $env:GITHUB_STEP_SUMMARY
+      - name: Compile optimized native binary
+        run: |
+          $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo build --locked --release --no-default-features --features $env:RELEASE_FEATURES --bin $env:RELEASE_BIN --target $env:RELEASE_TARGET --timings
+          $code = $LASTEXITCODE
+          $clock.Stop()
+          "MVP optimized compilation seconds: $([math]::Round($clock.Elapsed.TotalSeconds, 2))" >> $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { throw 'Release compilation failed' }
+      - name: Verify excluded laboratory commands and retained MVP CLI
+        run: |
+          $exe = (Resolve-Path (Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_EXE)).Path
+          $out = Join-Path $env:RUNNER_TEMP 'theia-mvp-smoke-out.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'theia-mvp-smoke-err.txt'
+          $role = if ($env:RELEASE_BIN -eq 'theia-server') { 'server' } else { 'client' }
+          $foreign = if ($role -eq 'server') { 'client' } else { 'server' }
+          $foreignProcess = Start-Process -FilePath $exe -ArgumentList @($foreign, '--help') -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow
+          if ($foreignProcess.ExitCode -ne 2) { throw 'Foreign command accepted by product' }
+          $helpProcess = Start-Process -FilePath $exe -ArgumentList @($role, '--help') -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow
+          $help = Get-Content -LiteralPath $out -Raw
+          if ($helpProcess.ExitCode -ne 0 -or $help -notmatch "$env:RELEASE_BIN $role") { throw 'Product-specific help is missing' }
+          if ($role -eq 'server') { exit 0 }
+          if ($help -notmatch '--system-proxy' -or $help -match 'client (windivert|linux)') {
+            throw "MVP client help does not match the feature boundary (exit=$($helpProcess.ExitCode)): $help"
+          }
+          foreach ($lab in @('linux', 'windivert')) {
+            $process = Start-Process -FilePath $exe -ArgumentList @('client', $lab, '--check') -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow
+            $result = Get-Content -LiteralPath $err -Raw
+            if ($process.ExitCode -ne 3 -or $result -notmatch 'excluded from MVP build') {
+              throw "Experimental command did not refuse safely: $lab (exit=$($process.ExitCode)): $result"
+            }
+            Write-Host "Verified safe refusal: $lab (exit=$($process.ExitCode))"
+          }
+          exit 0
+      - name: Upload compilation timing report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: timings-${{ matrix.artifact }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Verify Linux ABI and older distribution startup
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="target/$RELEASE_TARGET/release/$RELEASE_EXE"
+          readelf --version-info --wide "$exe" > "$RUNNER_TEMP/theia-symbol-versions.txt"
+          python3 - "$RUNNER_TEMP/theia-symbol-versions.txt" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text()
+          versions = set(re.findall(r'\bGLIBC_(\d+(?:\.\d+)+)\b', text))
+          if not versions:
+              raise SystemExit("Expected GNU libc version requirements in Linux binary")
+          maximum = max(versions, key=lambda v: tuple(map(int, v.split("."))))
+          if tuple(map(int, maximum.split("."))) > (2, 35):
+              raise SystemExit(f"Linux ABI regression: GLIBC_{maximum} exceeds 2.35")
+          print(f"Maximum required glibc symbol version: {maximum}")
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"Maximum required GLIBC symbol version: {maximum}\n")
+          PY
+          for image in ubuntu:22.04 debian:12-slim; do
+            docker run --rm --network none \
+              --mount "type=bind,src=$(realpath "$exe"),dst=/theia-server,readonly" \
+              "$image" /theia-server --version
+            printf 'Linux startup smoke test passed: %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Verify and stage standalone executable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path "target/$env:RELEASE_TARGET/release" $env:RELEASE_EXE
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Binary missing' }
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch ('^'+$env:RELEASE_BIN+' ')) { throw 'Release executable cannot report its product version' }
+          $rust = rustc -Vv
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiler' }
+          $cargo = cargo -V
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify Cargo' }
+          if ($env:RELEASE_ARTIFACT.Length -gt 32 -or $env:RELEASE_ARTIFACT -notmatch '^[a-z0-9.-]+$') {
+            throw 'Invalid artifact name'
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'theia-dist'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          $binary = Join-Path $stage $env:RELEASE_ARTIFACT
+          Copy-Item -LiteralPath $exe -Destination $binary
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
+          $originalDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          if ($digest -ne $originalDigest) { throw 'Staged binary differs from compiled binary' }
+          "### ${{ matrix.target }} release-profile build" >> $env:GITHUB_STEP_SUMMARY
+          "Source: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+          "Branch: $env:GITHUB_REF_NAME" >> $env:GITHUB_STEP_SUMMARY
+          "Run: $env:GITHUB_RUN_ID / attempt $env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_STEP_SUMMARY
+          "Binary: $env:RELEASE_ARTIFACT" >> $env:GITHUB_STEP_SUMMARY
+          "Version: $($version -join '; ')" >> $env:GITHUB_STEP_SUMMARY
+          "Binary SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
+          "Cargo: $cargo" >> $env:GITHUB_STEP_SUMMARY
+          "Compiler:" >> $env:GITHUB_STEP_SUMMARY
+          '~~~text' >> $env:GITHUB_STEP_SUMMARY
+          $rust >> $env:GITHUB_STEP_SUMMARY
+          '~~~' >> $env:GITHUB_STEP_SUMMARY
+          "Experimental build only; acceptance and stable release publication are not performed here." >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload raw executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/theia-dist/${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+
+  publish:
+    name: Publish experimental GitHub pre-release
+    needs: release
+    if: success() && (github.ref == 'refs/heads/build' || github.ref == 'refs/heads/build/releases')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download Linux executable from this run
+        uses: actions/download-artifact@v8
+        with:
+          name: theia-server
+          path: ${{ runner.temp }}/release-assets
+          digest-mismatch: error
+      - name: Download Windows executable from this run
+        uses: actions/download-artifact@v8
+        with:
+          name: theia-client.exe
+          path: ${{ runner.temp }}/release-assets
+          digest-mismatch: error
+      - name: Verify and publish both binaries together
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSET_DIR: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          cd "$ASSET_DIR"
+          test -s theia-server
+          test -s theia-client.exe
+          python3 - <<'PY'
+          from pathlib import Path
+          for name, magic in (("theia-server", b"\x7fELF"),
+                              ("theia-client.exe", b"MZ")):
+              path = Path(name)
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Not a standalone file: {name}")
+              with path.open("rb") as f:
+                  if f.read(len(magic)) != magic:
+                      raise SystemExit(f"Unexpected executable format: {name}")
+          PY
+          sha256sum theia-server theia-client.exe > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          tag="dev-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          notes="$(mktemp)"
+          trap 'rm -f "$notes"' EXIT
+          printf '%s\n' \
+            'Experimental MVP-only development build. Optional native ingress laboratories and experimental BoringSSL backend are not compiled. Not a stable release or a release acceptance result.' \
+            '' \
+            "Source commit: $GITHUB_SHA" \
+            "Source branch: $GITHUB_REF_NAME" \
+            "Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '' \
+            'Assets: Linux x64 Theia Server and Windows x64 Theia Client, plus SHA256SUMS.' \
+            'Linux: glibc ABI ceiling 2.35; startup checked on Ubuntu 22.04 and Debian 12.' \
+            'On Linux, run chmod +x theia-server after downloading if needed.' \
+            'Dev configuration and key formats may change without backward compatibility.' \
+            > "$notes"
+          # gh creates a draft, uploads all assets, then publishes it.
+          # Unique per-run/attempt tag: never overwrite a prior release.
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "Theia dev ${GITHUB_SHA:0:12} (build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT)" \
+            --notes-file "$notes" \
+            --prerelease --latest=false \
+            theia-server theia-client.exe SHA256SUMS
+          printf 'Published experimental pre-release: %s/%s/releases/tag/%s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$tag" >> "$GITHUB_STEP_SUMMARY"

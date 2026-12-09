@@ -110,6 +110,7 @@ mod tests {
         assert!(qr_svg("invalid").is_err());
     }
 
+    #[cfg(feature = "client-runtime")]
     #[test]
     fn confidential_own_tls_qr_roundtrip_keeps_anchor_and_bearer() {
         let server =
@@ -139,6 +140,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "client-runtime")]
     #[test]
     fn protected_qr_export_is_complete_and_create_new() {
         let crate::config::Config::Client(doc) =

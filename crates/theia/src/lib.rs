@@ -21,6 +21,7 @@ mod connection_pool;
 pub mod descriptor;
 pub mod descriptor_cli;
 pub mod diagnostics;
+pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
 pub mod h3_client;
@@ -37,6 +38,8 @@ mod network_scope;
 mod own_tls;
 mod padding;
 pub mod protocol;
+pub mod product;
+#[cfg(feature = "client-runtime")]
 mod qr_import;
 pub mod quic_core;
 pub mod quic_transport;

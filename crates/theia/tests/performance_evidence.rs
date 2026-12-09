@@ -36,7 +36,8 @@ fn measure(comparison: bool) {
     let key = scratch.0.join("key.pem");
     fs::write(&cert, certificate.cert.pem()).unwrap();
     private_pem::write_new_key(&key, certificate.key_pair.serialize_pem());
-    let binary = env!("CARGO_BIN_EXE_theia");
+    let binary = env!("CARGO_BIN_EXE_theia-server");
+    let client = env!("CARGO_BIN_EXE_theia-client");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/benchmark/run_loopback_performance.py");
     let baseline = if comparison {
@@ -44,6 +45,7 @@ fn measure(comparison: bool) {
     } else {
         binary.to_owned()
     };
+    let baseline_client = if comparison { baseline.as_str() } else { client };
     let baseline_sha = if comparison {
         std::env::var("THEIA_PERF_BASELINE_SHA").expect("exact reference SHA")
     } else {
@@ -53,6 +55,7 @@ fn measure(comparison: bool) {
     command
         .arg(script)
         .args(["--baseline", &baseline, "--candidate", binary])
+        .args(["--baseline-client", baseline_client, "--candidate-client", client])
         .args([
             "--baseline-revision",
             &baseline_sha,

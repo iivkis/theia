@@ -67,7 +67,7 @@ async fn health_and_status_reflect_real_running_socket_without_reloading() {
     // Verify the compiled executable, not just the library protocol.
     let cli_dir = dir.clone();
     let cli = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_theia"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_theia-server"))
             .args(["server", "status"])
             .env("THEIA_CONTROL_DIR", cli_dir)
             .output()

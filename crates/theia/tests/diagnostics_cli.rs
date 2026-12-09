@@ -31,7 +31,7 @@ fn trace_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn invoke(dir: &PathBuf, args: &[&str], disabled: bool) -> std::process::Output {
-    let mut process = Command::new(env!("CARGO_BIN_EXE_theia"));
+    let mut process = Command::new(env!("CARGO_BIN_EXE_theia-client"));
     process
         .args(args)
         .env("THEIA_TRACE_DIR", dir)
@@ -116,7 +116,7 @@ fn concurrent_cli_startup_shares_new_private_directory_without_stderr() {
     assert!(!root.exists());
     let children: Vec<_> = (0..12)
         .map(|_| {
-            Command::new(env!("CARGO_BIN_EXE_theia"))
+            Command::new(env!("CARGO_BIN_EXE_theia-client"))
                 .arg("--help")
                 .env("THEIA_TRACE_DIR", &dir)
                 .env_remove("THEIA_TRACE_OFF")
@@ -214,7 +214,7 @@ fn insecure_existing_trace_directory_warns_without_mutating_it() {
 #[test]
 fn quiet_trace_keeps_failures_and_off_overrides_detailed_mode() {
     let dir = isolated_dir();
-    let failed = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let failed = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .arg("--unknown")
         .env("THEIA_TRACE_DIR", &dir)
         .env("THEIA_TRACE_LEVEL", "warn")
@@ -232,7 +232,7 @@ fn quiet_trace_keeps_failures_and_off_overrides_detailed_mode() {
     assert!(!content.contains("level=TRACE"));
     fs::remove_dir_all(&dir).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let output = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .arg("--version")
         .env("THEIA_TRACE_DIR", &dir)
         .env("THEIA_TRACE_LEVEL", "trace")
@@ -253,7 +253,7 @@ fn default_info_and_explicit_debug_filter_real_client_preflight() {
     fs::write(&config, source).unwrap();
     for (name, debug) in [("default", false), ("debug", true), ("trace", true)] {
         let dir = root.join(name);
-        let mut process = Command::new(env!("CARGO_BIN_EXE_theia"));
+        let mut process = Command::new(env!("CARGO_BIN_EXE_theia-client"));
         process
             .args(["client", "run", "--config"])
             .arg(&config)

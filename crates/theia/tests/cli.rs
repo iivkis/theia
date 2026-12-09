@@ -1,8 +1,16 @@
 //! Black-box CLI regression tests. Run natively on Linux and Windows.
 use std::process::{Command, Output};
 
+fn binary(args: &[&str]) -> &'static str {
+    if args.first() == Some(&"server") || args.starts_with(&["tui", "--role", "server"]) {
+        env!("CARGO_BIN_EXE_theia-server")
+    } else {
+        env!("CARGO_BIN_EXE_theia-client")
+    }
+}
+
 fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_theia"))
+    Command::new(binary(args))
         .args(args)
         .output()
         .expect("theia executable must exist")
@@ -12,7 +20,7 @@ fn invoke(args: &[&str]) -> Output {
 fn help_and_version_exit_successfully() {
     let help = invoke(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("H2 server inbound"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("client, anti-dpi"));
     assert!(
         help.stderr.is_empty(),
         "successful --help must not emit diagnostics warnings: {}",
@@ -21,7 +29,7 @@ fn help_and_version_exit_successfully() {
 
     let version = invoke(&["--version"]);
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("theia 0.1.0"));
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("theia-client 0.1.0"));
 }
 
 #[test]
@@ -183,7 +191,7 @@ fn profile_consent_is_local_and_ingress_selection_is_not_activation() {
 // The binary's management dispatcher must never confuse missing IPC, rejected
 // CAS or an unrecognized receipt with a successful operation.
 fn isolated_management_command(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_theia"));
+    let mut command = Command::new(binary(args));
     command.args(args);
     for name in [
         "THEIA_CONTROL_DIR",

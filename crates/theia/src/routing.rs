@@ -39,6 +39,7 @@ pub mod snapshot;
 pub mod tun_ledger;
 #[cfg(any(windows, feature = "native-ingress-lab", test))]
 pub mod tun_lifecycle;
+#[cfg(any(feature = "client-runtime", windows))]
 pub mod tun_stack;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]
 pub mod windivert;

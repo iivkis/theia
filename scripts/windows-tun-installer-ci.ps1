@@ -127,7 +127,10 @@ function Assert-Complete([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
     }
+    # Preserve the protected service image filename for existing repair/recovery contracts.
     if ((Hash (Join-Path $root 'theia.exe')) -ne (Hash $Expected)) { throw 'Installed EXE differs from approved image.' }
+    $version = Invoke-InstalledCli '--version'
+    if ($version.Code -ne 0 -or $version.Output -cnotmatch '^theia-client ') { throw 'Installed SCM image is not the client product.' }
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
@@ -227,6 +230,8 @@ $primaryError = $null
 $cleanupErrors = [Collections.Generic.List[string]]::new()
 try {
     $Image = (Resolve-Path -LiteralPath $Image).Path
+    $version = & $Image --version
+    if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^theia-client ') { throw 'TUN fixture requires the client product image.' }
     Copy-Item -LiteralPath $Image -Destination $old
     # Valid PE overlay: exercises a real different approved image hash,
     # without building a second binary or installing a synthetic executable.

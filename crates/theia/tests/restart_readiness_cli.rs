@@ -4,7 +4,7 @@ use std::process::Command;
 
 #[test]
 fn restart_check_is_a_recognized_explicit_management_command() {
-    let binary = env!("CARGO_BIN_EXE_theia");
+    let binary = env!("CARGO_BIN_EXE_theia-server");
     let output = Command::new(binary)
         .args(["server", "restart", "--check"])
         .env_remove("THEIA_CONTROL_DIR")

@@ -238,15 +238,19 @@ class SpecContractTests(unittest.TestCase):
         self.assertTrue((ROOT / "Cargo.lock").is_file())
         package = toml("crates/theia/Cargo.toml")["package"]
         self.assertEqual(package["name"], "theia")
+        self.assertFalse(package["autobins"])
+        self.assertEqual({entry["name"] for entry in toml("crates/theia/Cargo.toml")["bin"]},
+                         {"theia-client", "theia-server"})
+        self.assertFalse((ROOT / "crates/theia/src/main.rs").exists())
         source = read("crates/theia/src/lib.rs")
         for marker in ("ServerRun", "ClientRun", "ConfigValidate", "NotImplemented",
                        "pub fn parse(", "pub fn help(", "pub fn validate_config(",
                        "CliError::InvalidArguments"):
             self.assertIn(marker, source)
         self.assertNotIn("pub fn execute(", source)
-        main = read("crates/theia/src/main.rs")
+        main = read("crates/theia/src/executable.rs")
         self.assertNotIn("Ok(command) =>", main)
-        for marker in ("server::run_file(", "local_proxy::run_file(", "tui::run(",
+        for marker in ("server::run_file(", "local_proxy::run_file(", "tui::run_product(",
                        "Ok(Command::Help(", "Ok(Command::ConfigValidate"):
             self.assertIn(marker, main)
         integration = read("crates/theia/tests/cli.rs")
@@ -286,7 +290,7 @@ class SpecContractTests(unittest.TestCase):
     def test_m21_h2_ingress_is_real_and_has_fail_closed_tests(self):
         implementation = read("crates/theia/src/server.rs")
         tests = read("crates/theia/tests/server_h2.rs")
-        binary = read("crates/theia/src/main.rs")
+        binary = read("crates/theia/src/executable.rs")
         for term in ("pub async fn serve(", "pub async fn run_file(",
                      "pub use crate::net::address::allowed_destination;", "URL_SAFE_NO_PAD", "Sha256::digest",
                      "ct_eq(", "lookup_host(", "carrier_socket::connect_plain_tcp",
@@ -358,7 +362,7 @@ class SpecContractTests(unittest.TestCase):
         implementation = read("crates/theia/src/local_proxy.rs")
         client = read("crates/theia/src/client.rs")
         tests = read("crates/theia/tests/client_h2.rs")
-        self.assertIn("local_proxy::run_file(", read("crates/theia/src/main.rs"))
+        self.assertIn("local_proxy::run_file(", read("crates/theia/src/executable.rs"))
         self.assertIn("Transport::H3 | Transport::Auto", implementation)
         self.assertIn("client.open(address, port).await", implementation)
         self.assertIn("Frame::OpenOk if state.tunnel_open()", client)

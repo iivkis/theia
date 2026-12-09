@@ -23,9 +23,9 @@ Push-Location $root
 try {
     if ((& git rev-parse HEAD).Trim() -ne $ExpectedSha -or $LASTEXITCODE -ne 0) { throw 'SHA mismatch.' }
     if (& git status --porcelain --untracked-files=no) { throw 'Tracked working tree must be clean.' }
-    cargo build --locked -p theia --bin theia
+    cargo build --locked -p theia --bin theia-client
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-    $exe = Join-Path $root 'target/debug/theia.exe'
+    $exe = Join-Path $root 'target/debug/theia-client.exe'
     function Run-Theia([string[]]$Arguments) {
         $result = & $exe @Arguments 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "theia failed: $result" }

@@ -103,6 +103,8 @@ async fn drive_terminal(
                 .arg(script)
                 .arg("--binary")
                 .arg(binary)
+                .arg("--client-binary")
+                .arg(env!("CARGO_BIN_EXE_theia-client"))
                 .arg("--config")
                 .arg(config)
                 .arg("--scenario")
@@ -208,7 +210,7 @@ async fn compiled_tui_real_terminal_needs_y_and_obeys_content_bound_cas() {
         theia::server::tls_fingerprint_file(&server_file).is_ok(),
         "TUI fixture must pass protected PEM validation and production TLS builders"
     );
-    let binary = env!("CARGO_BIN_EXE_theia");
+    let binary = env!("CARGO_BIN_EXE_theia-server");
     #[cfg(target_os = "linux")]
     let (env_key, endpoint) = ("THEIA_CONTROL_DIR", base.to_string_lossy().into_owned());
     #[cfg(target_os = "windows")]
@@ -519,7 +521,7 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
     client.client.proxy.socks5_listen = format!("127.0.0.1:{socks_port}");
     fs::write(&client_file, Config::Client(client).to_toml().unwrap()).unwrap();
     credential.commit();
-    let binary = env!("CARGO_BIN_EXE_theia");
+    let binary = env!("CARGO_BIN_EXE_theia-server");
     #[cfg(target_os = "linux")]
     let (env_key, endpoint) = ("THEIA_CONTROL_DIR", base.to_string_lossy().into_owned());
     #[cfg(target_os = "windows")]
@@ -583,6 +585,8 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
                 .args([
                     "--binary",
                     binary,
+                    "--client-binary",
+                    env!("CARGO_BIN_EXE_theia-client"),
                     "--scenario",
                     "dual-product",
                     "--revision",
@@ -645,7 +649,7 @@ async fn compiled_anti_dpi_conpty_setup_review_and_offline_ingress_switch() {
     let doc = theia::anti_dpi::Document::parse(&source).unwrap();
     fs::write(&path, doc.to_toml().unwrap()).unwrap();
     drive_terminal(
-        env!("CARGO_BIN_EXE_theia"),
+        env!("CARGO_BIN_EXE_theia-client"),
         "THEIA_CONTROL_PIPE",
         &format!("f20conpty{}", std::process::id()),
         &path,
@@ -737,7 +741,7 @@ async fn compiled_client_proxy_conpty_lifecycle() {
         theia::server::tls_fingerprint_file(&server_file).is_ok(),
         "ConPTY fixture must pass protected PEM validation and production TLS builders"
     );
-    let binary = env!("CARGO_BIN_EXE_theia");
+    let binary = env!("CARGO_BIN_EXE_theia-server");
     let pipe = format!("proxyconpty{}", std::process::id());
     drop(reservations);
     let mut running = Running(
@@ -806,7 +810,7 @@ async fn compiled_client_proxy_conpty_lifecycle() {
             Command::new("python")
                 .arg(script)
                 .arg("--binary")
-                .arg(binary)
+                .arg(env!("CARGO_BIN_EXE_theia-client"))
                 .arg("--config")
                 .arg(client_file)
                 .args(["--scenario", "client-proxy", "--revision", "1"])

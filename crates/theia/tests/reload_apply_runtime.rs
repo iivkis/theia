@@ -54,7 +54,7 @@ async fn echo_one(tcp: tokio::net::TcpStream) {
     let _ = output.shutdown().await;
 }
 fn cli(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_theia"))
+    Command::new(env!("CARGO_BIN_EXE_theia-server"))
         .args(args)
         .env("THEIA_CONTROL_DIR", dir)
         .output()
@@ -147,7 +147,7 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
         drop(tcp_reservation);
         drop(udp_reservation);
         let mut server = Running(
-            Command::new(env!("CARGO_BIN_EXE_theia"))
+            Command::new(env!("CARGO_BIN_EXE_theia-server"))
                 .args(["server", "run", "--config"])
                 .arg(&toml)
                 .env("THEIA_CONTROL_DIR", &dir)

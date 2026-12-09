@@ -62,7 +62,7 @@ impl Endpoint {
     }
 
     fn launch(&self, config: &Path) -> Running {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_theia"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_theia-server"));
         command
             .args(["server", "run", "--config"])
             .arg(config)

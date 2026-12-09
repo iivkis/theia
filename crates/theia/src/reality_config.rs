@@ -630,8 +630,23 @@ pub fn validate_client(profile: &Profile, now: u64) -> Result<crate::descriptor:
 /// Read-only status for a saved REALITY record. Distinguish valid trust,
 /// stale/unavailable reference evidence and runtime backend availability.
 pub fn registered_status(path: &Path, id: &str, now: u64) -> Result<String, Error> {
+    registered_status_for_role(path, id, now, None)
+}
+
+pub(crate) fn registered_status_for_role(
+    path: &Path,
+    id: &str,
+    now: u64,
+    role: Option<crate::Role>,
+) -> Result<String, Error> {
     path_string(path)?;
     let document = config::read_file(path).map_err(|_| Error::Format)?;
+    if role.is_some_and(|role| !matches!(
+        (role, &document),
+        (crate::Role::Client, Config::Client(_)) | (crate::Role::Server, Config::Server(_))
+    )) {
+        return Err(Error::Format);
+    }
     status_document(&document, id, now).map(|(_, details)| details)
 }
 

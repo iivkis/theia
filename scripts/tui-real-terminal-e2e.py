@@ -186,17 +186,17 @@ def revision(binary, expected):
     )
 
 
-def drive(binary, config, scenario, expected):
+def drive(binary, client_binary, config, scenario, expected):
     if scenario == "readonly":
         command = [binary, "tui", "--role", "server"]
     else:
         command = [binary, "tui", "--role", "server", "--config", config]
     if scenario == "client":
-        command = [binary, "tui", "--role", "client", "--config", config]
+        command = [client_binary, "tui", "--role", "client", "--config", config]
     tty = Terminal(command)
     try:
         if scenario == "readonly":
-            tty.wait("Для сервера")
+            tty.wait("THEIA  •  Сервер")
             since = tty.snapshot()
             tty.send("v")
             tty.wait("Версия прав доступа: " + str(expected), since=since)
@@ -449,7 +449,7 @@ def drive_client_proxy(binary, config, http_port, socks_port, echo_port):
             tty.close(expect_success=False)
 
 
-def drive_dual_product(binary, server, client, cert, admission, fingerprint,
+def drive_dual_product(binary, client_binary, server, client, cert, admission, fingerprint,
                        http_port, socks_port, echo_port):
     # Rust starts this process only after real server IPC readiness. The
     # monotonic barrier therefore cannot expire before startup + 121s.
@@ -535,11 +535,11 @@ def drive_dual_product(binary, server, client, cert, admission, fingerprint,
         os.environ["THEIA_CLIENT_CONTROL_DIR"] = str(control)
 
     def client_revision(expected):
-        out = subprocess.run([binary, "client", "status"], capture_output=True,
+        out = subprocess.run([client_binary, "client", "status"], capture_output=True,
                              text=True, timeout=3)
         return out.returncode == 0 and f"revision={expected};" in out.stdout
 
-    headless = subprocess.Popen([binary, "client", "run", "--config", str(client)],
+    headless = subprocess.Popen([client_binary, "client", "run", "--config", str(client)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
     tty = None
@@ -548,7 +548,7 @@ def drive_dual_product(binary, server, client, cert, admission, fingerprint,
         while not client_revision(1):
             assert headless.poll() is None and time.monotonic() < deadline
             time.sleep(0.05)
-        client_cmd = [binary, "tui", "--role", "client", "--config", str(client)]
+        client_cmd = [client_binary, "tui", "--role", "client", "--config", str(client)]
         tty = Terminal(client_cmd)
         tty.wait("Режим подключения")
         original = client.read_bytes()
@@ -797,6 +797,7 @@ def drive_anti_dpi_setup_review(binary, config):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--client-binary")
     parser.add_argument("--config", required=True)
     parser.add_argument("--scenario", choices=("apply", "reject", "dirty", "readonly", "client", "client-proxy", "dual-product", "anti-dpi-setup-review"), required=True)
     parser.add_argument("--revision", type=int, required=True)
@@ -809,7 +810,8 @@ def main():
     parser.add_argument("--fingerprint")
     args = parser.parse_args()
     if args.scenario == "dual-product":
-        drive_dual_product(args.binary, args.config, args.client, args.cert,
+        assert args.client_binary, "dual-product requires a distinct client executable"
+        drive_dual_product(args.binary, args.client_binary, args.config, args.client, args.cert,
                            args.admission, args.fingerprint, args.http_port,
                            args.socks_port, args.echo_port)
     elif args.scenario == "anti-dpi-setup-review":
@@ -820,7 +822,9 @@ def main():
         drive_client_proxy(args.binary, args.config, args.http_port,
                            args.socks_port, args.echo_port)
     else:
-        drive(args.binary, args.config, args.scenario, args.revision)
+        if args.scenario == "client":
+            assert args.client_binary, "client scenario requires a distinct client executable"
+        drive(args.binary, args.client_binary, args.config, args.scenario, args.revision)
     print("REAL_TUI_PTY_E2E_OK: " + args.scenario)
 
 

@@ -415,7 +415,7 @@ def trial(binary, cert, key, transport, workload, condition, revision):
                 # Keep diagnostics for failed startup of the controlled
                 # fixture, not user traffic. Files avoid pipe backpressure.
                 diagnostics = reservations.enter_context(tempfile.TemporaryFile())
-                child = subprocess.Popen([str(binary), role, "run", "--config",
+                child = subprocess.Popen([str(binary[role]), role, "run", "--config",
                                           str(directory / (role + ".toml"))],
                                          env=env, stdin=subprocess.DEVNULL,
                                          stdout=diagnostics, stderr=diagnostics)
@@ -496,8 +496,18 @@ def sha256(path):
 
 
 def run(args):
-    binary = {name: getattr(args, name).resolve(strict=True) for name in ("baseline", "candidate")}
-    digests = {name: sha256(path) for name, path in binary.items()}
+    binary = {}
+    digests = {}
+    for name in ("baseline", "candidate"):
+        server = getattr(args, name).resolve(strict=True)
+        client_arg = getattr(args, name + "_client", None)
+        client = client_arg.resolve(strict=True) if client_arg else server
+        binary[name] = dict(server=server, client=client)
+        # Preserve the legacy single-image digest for historical references;
+        # bind both role executables for split-product revisions.
+        digests[name] = (sha256(server) if server == client else
+                         hashlib.sha256(bytes.fromhex(sha256(server)) +
+                                        bytes.fromhex(sha256(client))).hexdigest())
     smoke = digests["baseline"] == digests["candidate"]
     if not smoke:
         require(args.baseline_revision != args.candidate_revision, "comparative revisions must differ")
@@ -534,6 +544,8 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("baseline", "candidate", "cert", "key", "output"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--baseline-client", type=Path)
+    p.add_argument("--candidate-client", type=Path)
     p.add_argument("--baseline-revision", required=True)
     p.add_argument("--candidate-revision", required=True)
     p.add_argument("--repetitions", type=int, default=2)
