@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# Temporary combined development harness remains until all legacy fixtures are migrated.
+[[bin]]
+name = "theia-client"
+path = "src/bin/theia-client.rs"
+
+[[bin]]
+name = "theia-server"
+path = "src/bin/theia-server.rs"
+
 [features]
 # Default developer/coverage graph retains all existing regression code.
 # MVP distributables explicitly use --no-default-features.

@@ -206,12 +206,12 @@ jobs:
           fi
       - name: Build genuine Linux server for Windows cross-OS F-14 E2E
         if: runner.os == 'Linux'
-        run: cargo build --workspace --locked --bin theia
+        run: cargo build --workspace --locked --bin theia-server
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: f14-linux-server-a${{ github.run_attempt }}
-          path: target/debug/theia
+          path: target/debug/theia-server
           if-no-files-found: error
           retention-days: 1
       - name: Stage Windows E2E binaries from Cargo JSON artifact paths
@@ -233,15 +233,15 @@ jobs:
           # Integration-test compilation normally builds the executable too.
           # Reuse only a real non-harness bin from this exact Cargo invocation.
           $bins = @($testEvents | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia' -and
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
               $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
           })
           if ($bins.Count -eq 0) {
-            $binEvents = @(cargo build --workspace --locked --bin theia --message-format=json |
+            $binEvents = @(cargo build --workspace --locked --bin theia-client --message-format=json |
               ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
             if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native Windows client' }
             $bins = @($binEvents | Where-Object {
-              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia' -and
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
                 $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
             })
           }
@@ -526,7 +526,7 @@ jobs:
       - name: Run native Windows import and real Linux H2/H3 end-to-end
         shell: pwsh
         run: |
-          python scripts/f14-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia" --windows-test "$env:RUNNER_TEMP/theia-windows/f14_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia.exe"
+          python scripts/f14-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/f14_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia.exe"
           if ($LASTEXITCODE -ne 0) { throw 'F-14 Linux/Windows cross-OS E2E failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()

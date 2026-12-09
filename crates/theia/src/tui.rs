@@ -125,6 +125,7 @@ enum Screen {
 
 #[derive(Debug, Clone, Copy)]
 struct Model {
+    product: Option<crate::product::Product>,
     selected: Role,
     home_anti_dpi: bool,
     launch_anti_dpi: bool,
@@ -133,14 +134,25 @@ struct Model {
 }
 
 impl Model {
+    #[cfg(test)]
     fn new(role: Option<Role>) -> Self {
-        let selected = role.unwrap_or(Role::Server);
+        Self::for_product(None, role)
+    }
+
+    fn for_product(product: Option<crate::product::Product>, role: Option<Role>) -> Self {
+        let role = if product == Some(crate::product::Product::Server) {
+            Some(Role::Server)
+        } else {
+            role
+        };
+        let selected = role.unwrap_or_else(|| product.map_or(Role::Server, |product| product.role()));
         let screen = match role {
             Some(Role::Server) => Screen::Server,
             Some(Role::Client) => Screen::Client,
             None => Screen::Home,
         };
         Self {
+            product,
             selected,
             home_anti_dpi: false,
             launch_anti_dpi: false,
@@ -156,6 +168,28 @@ impl Model {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
+        }
+        if let Some(product) = self.product {
+            use crate::product::Product;
+            match (product, self.screen, key.code) {
+                (Product::Server, Screen::Server, KeyCode::Esc) => return true,
+                (Product::Server, _, KeyCode::Char('2' | '3') | KeyCode::Tab | KeyCode::BackTab) => return false,
+                (Product::Client, Screen::Home, KeyCode::Up | KeyCode::Left | KeyCode::Char('1')) => {
+                    self.home_anti_dpi = false;
+                    return false;
+                }
+                (Product::Client, Screen::Home, KeyCode::Down | KeyCode::Right | KeyCode::Char('2')) => {
+                    self.home_anti_dpi = true;
+                    return false;
+                }
+                (Product::Client, Screen::Home, KeyCode::Tab | KeyCode::BackTab) => {
+                    self.home_anti_dpi = !self.home_anti_dpi;
+                    return false;
+                }
+                (Product::Client, Screen::Home, KeyCode::Esc) => return true,
+                (Product::Client, _, KeyCode::Char('1' | '2' | '3') | KeyCode::Tab | KeyCode::BackTab) => return false,
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Char('q') => true,
@@ -4025,6 +4059,15 @@ impl Interaction {
                 && event.row < r.bottom()
         };
         if model.screen == Screen::Home {
+            if model.product == Some(crate::product::Product::Client) {
+                let cards = client_home_layout(body);
+                if inside(cards[0]) {
+                    model.home_anti_dpi = false;
+                } else if inside(cards[1]) {
+                    model.home_anti_dpi = true;
+                }
+                return;
+            }
             let cards = home_layout(body);
             if inside(cards[0]) {
                 model.selected = Role::Server;
@@ -6729,6 +6772,14 @@ fn shell_layout(area: Rect) -> [Rect; 3] {
     [parts[0], parts[1], parts[2]]
 }
 
+fn client_home_layout(area: Rect) -> [Rect; 2] {
+    let mut content = centered_column(area, 64);
+    content.height = content.height.min(12);
+    let parts = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(content);
+    [parts[0], parts[1]]
+}
+
 fn home_layout(area: Rect) -> [Rect; 3] {
     let mut content = centered_column(area, 112);
     // Keep the roles side by side even in a narrow terminal so the
@@ -7392,7 +7443,11 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
                 }
             )
         }
-        _ => "THEIA  •  Локальное управление".into(),
+        _ => match model.product {
+            Some(crate::product::Product::Client) => "THEIA CLIENT".into(),
+            Some(crate::product::Product::Server) => "THEIA SERVER".into(),
+            None => "THEIA  •  Локальное управление".into(),
+        },
     };
     let (brand, status) = header.split_once("  |  ").unwrap_or((header.as_str(), ""));
     let file = interaction
@@ -7449,6 +7504,11 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
     };
     tui_widgets::shell_header(frame, parts[0], brand, status, &state);
     match model.screen {
+        Screen::Home if model.product == Some(crate::product::Product::Client) => {
+            let cards = client_home_layout(parts[1]);
+            draw_home_card(frame, cards[0], "SmartTheia", "Подключение через сервер", !model.home_anti_dpi);
+            draw_home_card(frame, cards[1], "Anti-DPI", "Подключение без сервера", model.home_anti_dpi);
+        }
         Screen::Home => {
             let cards = home_layout(parts[1]);
             if cards[0].y > parts[1].y {
@@ -8040,6 +8100,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
         "Esc назад · Shift+PgUp/PgDn прокрутка · F7 детали"
     } else {
         match model.screen {
+            Screen::Home if model.product == Some(crate::product::Product::Client) => "↑ ↓ выбор · Enter открыть · Esc выход",
             Screen::Home => "← → выбор · Enter открыть · F1 помощь · q выход",
             Screen::Help => "Shift+PgUp/PgDn или колесо: прокрутка  ·  Esc назад",
             Screen::Server | Screen::Client
@@ -9973,6 +10034,13 @@ pub fn run_anti_dpi(config_path: Option<&Path>) -> Result<(), TuiError> {
 }
 
 pub fn run(role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiError> {
+    run_product(None, role, config_path)
+}
+
+pub fn run_product(product: Option<crate::product::Product>, role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiError> {
+    if product.is_some_and(|product| role.is_some_and(|role| product.role() != role)) {
+        return Err(TuiError::Configuration("TUI role belongs to another product"));
+    }
     crate::diag!(
         Info,
         "tui",
@@ -9995,7 +10063,7 @@ pub fn run(role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiErro
     };
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let mut model = Model::new(role);
+    let mut model = Model::for_product(product, role);
     let mut interaction = Interaction::new(editor);
     if interaction.editor_for(Role::Client).is_some() {
         interaction.workspace_page = 3;
@@ -10146,6 +10214,29 @@ pub fn run(role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiErro
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn product_landing_cannot_select_foreign_role() {
+        use crate::product::Product;
+        let mut server = Model::for_product(Some(Product::Server), None);
+        assert_eq!(server.screen, Screen::Server);
+        for key in [KeyCode::Char('2'), KeyCode::Char('3'), KeyCode::Tab] {
+            assert!(!server.update(press(key)));
+            assert_eq!(server.screen, Screen::Server);
+        }
+        let mut client = Model::for_product(Some(Product::Client), None);
+        assert_eq!(client.screen, Screen::Home);
+        assert_eq!(client.selected, Role::Client);
+        assert!(!client.update(press(KeyCode::Down)));
+        assert!(client.home_anti_dpi);
+        assert!(!client.update(press(KeyCode::Enter)));
+        assert!(client.launch_anti_dpi);
+        assert!(!client.update(press(KeyCode::Up)));
+        assert!(!client.update(press(KeyCode::Enter)));
+        assert_eq!(client.screen, Screen::Client);
+        assert!(!client.update(press(KeyCode::Char('1'))));
+        assert_eq!(client.screen, Screen::Client);
+    }
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

@@ -37,6 +37,7 @@ mod network_scope;
 mod own_tls;
 mod padding;
 pub mod protocol;
+pub mod product;
 mod qr_import;
 pub mod quic_core;
 pub mod quic_transport;
