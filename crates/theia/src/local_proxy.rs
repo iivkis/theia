@@ -607,7 +607,6 @@ impl RealityClient {
     }
 }
 
-pub(crate) use crate::routing::carrier_socket::route_source;
 
 #[cfg(target_os = "windows")]
 pub(crate) use crate::routing::carrier_socket::windows_route_binding;

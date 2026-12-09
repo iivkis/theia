@@ -2173,7 +2173,7 @@ impl NativeIngress {
         let denied = || ClientError::Open(ErrorCode::PolicyDenied);
         #[cfg(target_os = "linux")]
         {
-            let source = route_source(key.destination).ok_or_else(denied)?.ip();
+            let source = crate::routing::carrier_socket::route_source(key.destination).ok_or_else(denied)?.ip();
             if source != key.source.ip() {
                 return Err(denied());
             }
