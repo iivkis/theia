@@ -7,6 +7,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 extended = (ROOT / ".github/workflows/extended-validation.yml").read_text(encoding="utf-8")
+axiom = (ROOT / ".github/workflows/axiom-native.yml").read_text(encoding="utf-8")
 
 
 def require(ok, message):
@@ -70,6 +71,18 @@ def trigger_contract(source):
 
 require(trigger_contract(workflow) == "pull_request:\n    branches: [main]\n    types: [closed]",
         "ordinary workflow trigger drift")
+require(trigger_contract(axiom).startswith("workflow_dispatch:\n    inputs:")
+        and not re.search(r"(?m)^  (push|pull_request|workflow_run|schedule):", axiom)
+        and jobs(axiom) == {"native"},
+        "Axiom research is explicit-only and independent of MVP")
+contains(axiom, "contents: read", "cache-mode: read",
+         "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+         "kind: [causal, recovery]", "rtt: [20, 100, 200]",
+         "sudo -n unshare --net -- true", "run_axiom_isolated.py",
+         "test_axiom_evidence.py")
+require("contents: write" not in axiom and "actions: write" not in axiom
+        and "continue-on-error" not in axiom and "git push" not in axiom,
+        "no privilege or publication in diagnostic workflow")
 require(trigger_contract(extended) == (
     "push:\n    branches: [main]\n    paths:\n"
     "      - scripts/windows-tun-hyperv-probe.ps1\n"

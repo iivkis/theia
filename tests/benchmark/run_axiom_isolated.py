@@ -90,7 +90,9 @@ pub fn axiom_benchmark_counters() -> (u64, u64, u64) {
             let mut repeated = 0u64;
             for id in ids {
                 let frame = self.frames.get_mut(id).expect("recorded frame");
-                repeated += u64::from(frame.axiom_sent);
+                if frame.axiom_sent {
+                    repeated += 1;
+                }
                 frame.axiom_sent = true;
                 self.queue.remove(id);
             }

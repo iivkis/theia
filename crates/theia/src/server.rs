@@ -4955,10 +4955,15 @@ mod hardening_tests {
         .expect("bounded production drain matrix");
     }
 
+    fn require_axiom_release_profile() {
+        #[cfg(debug_assertions)]
+        panic!("use a release test executable");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
     async fn axiom_native_slot_benchmark() {
-        assert!(!cfg!(debug_assertions), "use a release test executable");
+        require_axiom_release_profile();
         let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES")
             .unwrap()
             .parse()

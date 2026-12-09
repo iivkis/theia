@@ -76,6 +76,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
+          python3 -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
       - name: Require full native CI for every merge
         id: scope
         shell: bash
