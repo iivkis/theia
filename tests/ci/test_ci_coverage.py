@@ -450,6 +450,35 @@ fn maybe_live() {}
         for name in (A, B):
             self.assertRegex(message, name.replace(".", r"\.") + r": \d+:\d+")
 
+    def test_cfg_local_witness_keeps_production_moves_in_inventory(self):
+        try:
+            import tree_sitter
+            import tree_sitter_rust
+        except ImportError:
+            if os.environ.get("THEIA_COVERAGE_SYNTAX_TESTS") == "required":
+                raise
+            self.skipTest("syntax parser installed in coverage-gate")
+        source = b"""struct Prepared {
+    #[cfg(test)]
+    witness: bool,
+    state: u32,
+}
+fn finish(prepared: Prepared) -> u32 {
+    #[cfg(test)]
+    let witness = prepared.witness;
+    let state = prepared.state;
+    #[cfg(test)]
+    assert!(witness);
+    state
+}
+"""
+        excluded, lengths, zero = cov.classify_sources({A: source})
+        self.assertTrue({7, 8, 10, 11} <= excluded[A])
+        self.assertNotIn(9, excluded[A])
+        self.assertNotIn(12, excluded[A])
+        self.assertEqual(lengths[A], 13)
+        self.assertEqual(zero, set())
+
     def test_module_indexes_and_test_only_files_keep_inventory_without_fake_lines(self):
         try:
             import tree_sitter
