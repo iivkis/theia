@@ -74,7 +74,7 @@ pub(crate) fn bind_source(
     }
     let bind = match local {
         Some(local) => local,
-        None => crate::local_proxy::route_source(peer).ok_or(Error::Bind)?,
+        None => crate::routing::carrier_socket::route_source(peer).ok_or(Error::Bind)?,
     };
     if bind.ip().is_unspecified() || bind.is_ipv4() != peer.is_ipv4() {
         return Err(Error::Configuration);
