@@ -129,7 +129,9 @@ mod tui_reality_provision;
 mod tui_reality_register;
 mod tui_reality_review;
 mod tui_reality_status;
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) mod tui_runtime;
+#[cfg(any(feature = "server-runtime", test))]
 mod tui_server_process;
 mod tui_share;
 mod tui_staged_material;

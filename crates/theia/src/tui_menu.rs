@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub(crate) enum Action {
     Shortcut(KeyCode, KeyModifiers),
     Config,
+    #[cfg(any(feature = "server-runtime", test))]
     ServerProcess,
     Traffic,
     Close,
@@ -55,6 +56,7 @@ struct Group {
     title: &'static str,
     entries: &'static [Entry],
 }
+#[cfg(any(feature = "server-runtime", test))]
 const SERVER: &[Group] = &[
     Group {
         title: "Сервер и состояние",
@@ -114,6 +116,7 @@ const SERVER: &[Group] = &[
         ],
     },
 ];
+#[cfg(any(feature = "client-runtime", test))]
 const CLIENT: &[Group] = &[
     Group {
         title: "Подключение",
@@ -158,6 +161,7 @@ const CLIENT: &[Group] = &[
     },
 ];
 
+#[cfg(any(feature = "server-runtime", test))]
 const STARTUP_SERVER: &[Group] = &[
     Group {
         title: "Состояние сервера",
@@ -180,12 +184,19 @@ const STARTUP_SERVER: &[Group] = &[
         ],
     },
 ];
+#[cfg(any(feature = "client-runtime", test))]
 const STARTUP_CLIENT: &[Group] = &[Group {
     title: "Дополнительно",
     entries: &[
         always("Монитор трафика", Action::Traffic),
         always("Открыть сохранённые настройки", Action::Config),
     ],
+}];
+
+#[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+const UNAVAILABLE: &[Group] = &[Group {
+    title: "Роль недоступна",
+    entries: &[always("Закрыть", Action::Close)],
 }];
 
 pub(crate) struct Menu {
@@ -208,10 +219,16 @@ impl Menu {
 
     fn groups(&self) -> &'static [Group] {
         match (self.role, self.configured) {
+            #[cfg(any(feature = "server-runtime", test))]
             (Role::Server, true) => SERVER,
+            #[cfg(any(feature = "client-runtime", test))]
             (Role::Client, true) => CLIENT,
+            #[cfg(any(feature = "server-runtime", test))]
             (Role::Server, false) => STARTUP_SERVER,
+            #[cfg(any(feature = "client-runtime", test))]
             (Role::Client, false) => STARTUP_CLIENT,
+            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            _ => UNAVAILABLE,
         }
     }
 
@@ -281,8 +298,12 @@ impl Menu {
     #[allow(dead_code)]
     pub(crate) fn categories(role: Role) -> Vec<&'static str> {
         let groups = match role {
+            #[cfg(any(feature = "server-runtime", test))]
             Role::Server => SERVER,
+            #[cfg(any(feature = "client-runtime", test))]
             Role::Client => CLIENT,
+            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            _ => UNAVAILABLE,
         };
         groups.iter().map(|g| g.title).collect()
     }
