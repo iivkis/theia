@@ -57,10 +57,16 @@ TARGET_GROUP_MVP_JOBS = MVP_MERGED_JOBS | frozenset({
 # prerequisite inventory still includes the Windows production-feature lint.
 COMPACT_MVP_JOBS = MVP_MERGED_JOBS | frozenset({"Native prerequisite (windows-clippy)"})
 
-# Keep the historical 80% inventory for old snapshots; the current contract
-# has the same 23 jobs but a 50% production coverage threshold.
-CURRENT_MVP_JOBS = (COMPACT_MVP_JOBS - {"Production line coverage >= 80%"}
-                    | {"Production line coverage >= 50%"})
+# Preserve exact historical inventories, including the 23-job 50% matrix.
+SIX_SHARD_MVP_JOBS = (COMPACT_MVP_JOBS - {"Production line coverage >= 80%"}
+                      | {"Production line coverage >= 50%"})
+# Current matrix consolidates independent interoperability into one job
+# per OS without removing any fixture or changing the coverage threshold.
+CURRENT_MVP_JOBS = frozenset(
+    {name for name in SIX_SHARD_MVP_JOBS if not name.startswith("Coverage instrumented (")}
+    | {f"Coverage instrumented ({os_name}, shard {n}/5)"
+       for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 6)}
+)
 
 
 class EvidenceError(ValueError):
@@ -114,6 +120,8 @@ def summarize(run: dict, response: dict) -> dict:
                  and isinstance(job.get("name"), str)}
         if names == CURRENT_MVP_JOBS:
             expected_jobs = CURRENT_MVP_JOBS
+        elif names == SIX_SHARD_MVP_JOBS:
+            expected_jobs = SIX_SHARD_MVP_JOBS
         elif names == COMPACT_MVP_JOBS:
             expected_jobs = COMPACT_MVP_JOBS
         elif names == TARGET_GROUP_MVP_JOBS:

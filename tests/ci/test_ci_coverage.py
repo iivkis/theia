@@ -75,6 +75,25 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wait_cov.failed_jobs([failed, failed], 2)
 
+    def test_consolidated_five_shard_artifact_inventory(self):
+        names = sorted(wait_cov.expected_artifacts(3, 5))
+        self.assertEqual(len(names), 10)
+        records = [{"name": name, "id": n + 1, "expired": False,
+                    "workflow_run": {"id": 42}, "size_in_bytes": 100,
+                    "digest": "sha256:" + "a" * 64}
+                   for n, name in enumerate(names)]
+        self.assertEqual(wait_cov.missing_artifacts(records, 3, 5, 42), set())
+        for platform in ("Linux", "Windows"):
+            missing = f"coverage-shard-a3-{platform}-5"
+            partial = [record for record in records if record["name"] != missing]
+            self.assertEqual(wait_cov.missing_artifacts(partial, 3, 5, 42), {missing})
+            extra = {**records[0], "id": 100, "name": f"coverage-shard-a3-{platform}-6"}
+            with self.assertRaises(ValueError):
+                wait_cov.missing_artifacts(records + [extra], 3, 5, 42)
+        failed = {"name": "Coverage instrumented (windows-latest, shard 5/5)",
+                  "status": "completed", "conclusion": "failure"}
+        self.assertEqual(wait_cov.failed_jobs([failed], 5), [failed["name"]])
+
     def test_incremental_rest_download_retries_only_missing_archive(self):
         import hashlib
         import io

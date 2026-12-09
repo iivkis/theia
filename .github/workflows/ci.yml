@@ -165,16 +165,18 @@ jobs:
           printf 'Merged SHA: %s\nTested source SHA: %s\n' "$MERGED_SHA" "$FORMATTED_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   coverage-native:
-    name: Coverage instrumented (${{ matrix.os }}, shard ${{ matrix.shard }}/6)
+    name: Coverage instrumented (${{ matrix.os }}, shard ${{ matrix.shard }}/5)
     needs: specification
     cache-mode: write
     if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     strategy:
       fail-fast: false
       matrix:
-        # Create both longest replay lanes first when runner capacity is limited.
+        # Replay and independent interoperability are the longest lanes.
+        # Consolidate interop into one runner per OS to reuse the same
+        # instrumented lib and reduce competition for scarce runners.
         # Matrix ordering is a scheduling hint, not a reservation.
-        shard: [3, 1, 2, 4, 5, 6]
+        shard: [3, 5, 1, 2, 4]
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # Only the existing trusted Windows dependency-cache producer can
@@ -281,10 +283,10 @@ jobs:
             @{ target = @('--test', 'client_h2'); name = 'client_binary_chromium_socks5_over_h3'; shard = 4 },
             @{ target = @('--test', 'independent_native_tls'); name = 'native_clients_require_pki_and_exact_alpn'; shard = 5 },
             @{ target = @('--test', 'independent_native_quic'); name = 'independent_aioquic_v1_v2_bidirectional_h3'; shard = 5 },
+            @{ target = @('--test', 'independent_quic_modify'); name = 'independent_aioquic_live_modify_v1_v2'; shard = 5 },
             @{ target = @('--lib'); name = 'routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2'; shard = 5 },
-            @{ target = @('--test', 'independent_quic_modify'); name = 'independent_aioquic_live_modify_v1_v2'; shard = 6 },
-            @{ target = @('--lib'); name = 'udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2'; shard = 6 },
-            @{ target = @('--lib'); name = 'server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers'; shard = 6 }
+            @{ target = @('--lib'); name = 'udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2'; shard = 5 },
+            @{ target = @('--lib'); name = 'server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers'; shard = 5 }
           )
           $cases = @($cases | Where-Object { $_.shard -eq [int]$env:COVERAGE_SHARD })
           if ($cases.Count -eq 0) { throw 'No mandatory fixtures assigned to coverage shard' }
@@ -307,7 +309,7 @@ jobs:
       - name: Export independent LLVM file segments from the same profiles
         run: cargo llvm-cov report --json --include-build-script --output-path coverage-segments.json
       - name: Normalize exact-SHA native line evidence
-        run: python scripts/ci-coverage.py collect --lcov coverage.lcov --llvm-json coverage-segments.json --platform "${{ runner.os }}" --shard ${{ matrix.shard }} --shards 6 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage.json
+        run: python scripts/ci-coverage.py collect --lcov coverage.lcov --llvm-json coverage-segments.json --platform "${{ runner.os }}" --shard ${{ matrix.shard }} --shards 5 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage.json
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
@@ -783,12 +785,12 @@ jobs:
         env:
           THEIA_COVERAGE_SYNTAX_TESTS: "required"
         run: python -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
-      - name: Download all 12 exact-attempt artifacts by verified REST ID
+      - name: Download all 10 exact-attempt artifacts by verified REST ID
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci-wait-coverage.py --shards 6 --output coverage-shards
+        run: python scripts/ci-wait-coverage.py --shards 5 --output coverage-shards
       - name: Verify complete source inventory and union native line coverage
-        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }} --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
+        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 5 --attempt ${{ github.run_attempt }} --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -858,8 +860,8 @@ jobs:
               *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
               *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
               *(f"F-14 native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),
-              *(f"Coverage instrumented ({os_name}, shard {n}/6)"
-                for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 7)),
+              *(f"Coverage instrumented ({os_name}, shard {n}/5)"
+                for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 6)),
           }
           jobs = job_data["jobs"]
           observed = [job for job in jobs if job["name"] != "ci-gate"]
