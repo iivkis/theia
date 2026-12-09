@@ -1,6 +1,7 @@
 //! Client-only invitation import and credential replacement.
 use super::*;
-use crate::client_import::PrivateBearer;
+use crate::client_import::{self, PrivateBearer};
+use zeroize::Zeroizing;
 
 fn invitation_trust(invite: &Invitation, ca: Option<&str>) -> Result<Option<String>, &'static str> {
     if let Some(anchor) = invite.trust_reference() {
@@ -289,8 +290,4 @@ impl Editor {
         self.notice = "Credential сохранён. Старый файл не удалён; runtime не обновлён.";
         Ok(())
     }
-
-    /// Issue a new user with a cryptographically random 32-byte bearer.
-    /// A saved digest is not a bearer and cannot be re-exported later.
-    /// No invitation is revealable until the file write succeeds.
 }

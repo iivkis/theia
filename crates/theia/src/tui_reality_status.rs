@@ -145,6 +145,7 @@ impl StatusPanel {
         let digest = self.digest;
         let id = self.id.clone();
         let server = self.server;
+        #[cfg(any(feature = "server-runtime", test))]
         let server_endpoint = self.server_endpoint.clone();
         let reality = self.reality;
         #[cfg(any(feature = "client-runtime", test))]
@@ -164,7 +165,10 @@ impl StatusPanel {
                 if rotation.is_some() {
                     return Err(Error::Scope);
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 let mut details = None;
+                #[cfg(not(any(feature = "server-runtime", test)))]
+                let details = None;
                 let mut report = if reality {
                     if server {
                         #[cfg(any(feature = "server-runtime", test))]

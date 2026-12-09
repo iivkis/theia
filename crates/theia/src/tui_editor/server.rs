@@ -1,5 +1,7 @@
 //! Server-only grant mutation, credential issuance and confidential export.
 use super::*;
+use crate::{client_import, config::User};
+use zeroize::Zeroizing;
 
 pub(super) fn server_invitation(
     config: &Config,
@@ -41,6 +43,9 @@ pub(super) fn server_invitation(
 }
 
 impl Editor {
+    /// Issue a new user with a cryptographically random 32-byte bearer.
+    /// A saved digest is not a bearer and cannot be re-exported later.
+    /// No invitation is revealable until the file write succeeds.
     pub fn issue_user(&mut self, user_id: &str) -> Result<(), &'static str> {
         let result = self.try_issue_user(user_id);
         if let Err(message) = result {
