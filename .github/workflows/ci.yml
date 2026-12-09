@@ -299,14 +299,17 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > role-check.jsonl
+          if ! cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > role-check.jsonl; then
+            cat role-check.jsonl
+            exit 1
+          fi
           python3 scripts/ci-role-sources.py --role server --events role-check.jsonl
       - name: Compile-check isolated Windows client profile
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > role-check.jsonl
-          if ($LASTEXITCODE -ne 0) { throw 'Isolated client compilation failed' }
+          if ($LASTEXITCODE -ne 0) { Get-Content role-check.jsonl; throw 'Isolated client compilation failed' }
           python scripts/ci-role-sources.py --role client --events role-check.jsonl
           if ($LASTEXITCODE -ne 0) { throw 'Client source isolation failed' }
       - name: Upload sanitized trace logs on CI failure
@@ -704,7 +707,7 @@ jobs:
             @{ target = @('--test', 'independent_native_quic'); name = 'independent_aioquic_v1_v2_bidirectional_h3'; shard = 5 },
             @{ target = @('--lib'); name = 'routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2'; shard = 5 },
             @{ target = @('--test', 'independent_quic_modify'); name = 'independent_aioquic_live_modify_v1_v2'; shard = 6 },
-            @{ target = @('--lib'); name = 'udp_relay::tests::independent_quic_product_relay_v1_v2'; shard = 6 },
+            @{ target = @('--lib'); name = 'udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2'; shard = 6 },
             @{ target = @('--lib'); name = 'server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers'; shard = 6 }
           )
           $cases = @($cases | Where-Object { $_.shard -eq [int]$env:COVERAGE_SHARD })
