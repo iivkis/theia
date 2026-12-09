@@ -1056,6 +1056,7 @@ pub(crate) struct ConfigDialog {
     error: Option<&'static str>,
     loading: Option<std::sync::mpsc::Receiver<Result<crate::tui_editor::Editor, &'static str>>>,
     setup: Option<FirstSetup>,
+    #[cfg(any(feature = "server-runtime", test))]
     reality: Option<crate::tui_reality_provision::ProvisionPanel>,
     enrollment: Option<crate::tui_reality_enroll::EnrollmentPanel>,
     first_invite: Option<FirstInvite>,
@@ -1089,6 +1090,7 @@ impl ConfigDialog {
             error: None,
             loading: None,
             setup: None,
+            #[cfg(any(feature = "server-runtime", test))]
             reality: None,
             enrollment: None,
             first_invite: None,
@@ -1125,15 +1127,33 @@ impl ConfigDialog {
         }
     }
 
+    fn has_reality(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality.is_some()
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn is_server_path_form(&self) -> bool {
         self.server_path_mode.is_some()
             && self.browser.is_none()
             && self.setup.is_none()
-            && self.reality.is_none()
+            && !self.has_reality()
     }
 
     pub(crate) fn recovery_path(&self) -> Option<&std::path::Path> {
-        self.reality.as_ref().and_then(|p| p.recovery_path())
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality.as_ref().and_then(|p| p.recovery_path())
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            None
+        }
     }
 
     pub(crate) fn imported(&self) -> bool {
@@ -1203,6 +1223,7 @@ impl ConfigDialog {
             panel.paste(text);
             return;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality.as_mut() {
             panel.paste(text);
             return;
@@ -1226,6 +1247,7 @@ impl ConfigDialog {
             return (panel.review && panel.browser.is_none() && panel.reading.is_none())
                 .then_some(('y', "Сохранить профиль"));
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = &self.reality {
             return panel.confirmation_choice();
         }
@@ -1239,11 +1261,25 @@ impl ConfigDialog {
     }
 
     pub(crate) fn reality_success_first_user(&self) -> Option<&str> {
-        self.reality.as_ref().and_then(|p| p.success_first_user())
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality.as_ref().and_then(|p| p.success_first_user())
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            None
+        }
     }
 
     pub(crate) fn reality_succeeded(&self) -> bool {
-        self.reality.as_ref().is_some_and(|p| p.succeeded())
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality.as_ref().is_some_and(|p| p.succeeded())
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            false
+        }
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
@@ -1302,6 +1338,7 @@ impl ConfigDialog {
             }
             return false;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality.as_mut() {
             let succeeded = panel.succeeded();
             if panel.key(key) {
@@ -1436,6 +1473,7 @@ impl ConfigDialog {
                         self.imported = false;
                     } else { self.error = Some("Выберите новый файл настроек в существующем каталоге."); }
                 } else {
+                    #[cfg(any(feature = "server-runtime", test))]
                     match crate::tui_reality_provision::ProvisionPanel::first(
                         std::path::PathBuf::from(&self.input),
                     ) {
@@ -1444,6 +1482,10 @@ impl ConfigDialog {
                             self.error = None;
                         }
                         Err(error) => self.error = Some(error),
+                    }
+                    #[cfg(not(any(feature = "server-runtime", test)))]
+                    {
+                        self.error = Some("Серверный мастер недоступен в этом продукте.");
                     }
                 }
             }
@@ -1524,6 +1566,7 @@ impl ConfigDialog {
             }
             return result;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality.as_mut() {
             return panel.poll();
         }
@@ -1558,6 +1601,7 @@ impl ConfigDialog {
         if let Some(browser) = &self.browser {
             return Some(browser.form());
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = &self.reality {
             return panel.form();
         }
@@ -1669,9 +1713,12 @@ impl ConfigDialog {
             browser.select_field(id);
             return;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality.as_mut() {
             panel.select_field(id);
-        } else if let Some(panel) = self.enrollment.as_mut() {
+            return;
+        }
+        if let Some(panel) = self.enrollment.as_mut() {
             panel.select_field(id);
         } else if let Some(setup) = self.setup.as_mut() {
             if setup.review.is_none() && id < setup.fields.len() {
@@ -1687,13 +1734,21 @@ impl ConfigDialog {
     }
 
     pub(crate) fn reference_review(&self) -> Option<crate::tui_widgets::ReferenceReview> {
-        self.reality.as_ref()?.reference_review()
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality.as_ref()?.reference_review()
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            None
+        }
     }
 
     pub(crate) fn guide(&self) -> Option<(usize, usize, &'static str, &'static str)> {
         if let Some(panel) = &self.first_invite {
             return Some(panel.guide());
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = &self.reality {
             return panel.guide();
         }
@@ -1721,7 +1776,7 @@ impl ConfigDialog {
             "Импорт ключа Theia"
         } else if self.enrollment.is_some() {
             "Импорт REALITY"
-        } else if self.reality.is_some() {
+        } else if self.has_reality() {
             "Мастер REALITY"
         } else if self.setup.is_some() {
             "Мастер Own-TLS"
@@ -1750,6 +1805,7 @@ impl ConfigDialog {
         if let Some(panel) = &self.enrollment {
             return panel.body();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = &self.reality {
             return panel.body();
         }

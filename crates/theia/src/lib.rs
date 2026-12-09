@@ -110,6 +110,7 @@ mod tui_menu;
 pub(crate) mod tui_probe;
 mod tui_profile_diagnostics;
 mod tui_reality_enroll;
+#[cfg(any(feature = "server-runtime", test))]
 mod tui_reality_provision;
 mod tui_reality_register;
 mod tui_reality_review;

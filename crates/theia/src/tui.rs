@@ -5,6 +5,8 @@
 #[cfg(feature = "client-runtime")]
 mod standalone;
 
+#[cfg(any(feature = "server-runtime", test))]
+use crate::tui_reality_provision::ProvisionPanel;
 use crate::{
     client_import,
     invite::Invitation,
@@ -16,7 +18,6 @@ use crate::{
     tui_menu::{Action as MenuAction, ConfigDialog, FileBrowser, Menu},
     tui_probe::ProbePanel,
     tui_reality_enroll::EnrollmentPanel,
-    tui_reality_provision::ProvisionPanel,
     tui_reality_register::RegistrationPanel,
     tui_reality_status::StatusPanel,
     tui_runtime::RuntimePanel,
@@ -2759,6 +2760,7 @@ struct Interaction {
     candidate_batch: Option<CandidateBatchPanel>,
     domain: Option<DomainPanel>,
     probe: Option<ProbePanel>,
+    #[cfg(any(feature = "server-runtime", test))]
     reality_provision: Option<ProvisionPanel>,
     reality_enrollment: Option<EnrollmentPanel>,
     reality_registration: Option<RegistrationPanel>,
@@ -2818,6 +2820,7 @@ impl Interaction {
             candidate_batch: None,
             domain: None,
             probe: None,
+            #[cfg(any(feature = "server-runtime", test))]
             reality_provision: None,
             reality_enrollment: None,
             reality_registration: None,
@@ -2913,6 +2916,7 @@ impl Interaction {
             panel.paste(text);
             return;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality_provision.as_mut() {
             panel.paste(text);
             return;
@@ -3574,6 +3578,7 @@ impl Interaction {
         if let Some(p) = &self.reality_enrollment {
             return p.confirmation_choice();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(p) = &self.reality_provision {
             return p.confirmation_choice();
         }
@@ -3670,6 +3675,7 @@ impl Interaction {
         if let Some(d) = &self.config_dialog {
             return d.form();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(p) = &self.reality_provision {
             return p.form();
         }
@@ -3702,6 +3708,29 @@ impl Interaction {
             && !self.value_preview
     }
 
+    // The client product has no server provisioning state.
+    fn provision_active(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality_provision.is_some()
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            false
+        }
+    }
+
+    fn provision_guide(&self) -> Option<(usize, usize, &'static str, &'static str)> {
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.reality_provision.as_ref().and_then(|panel| panel.guide())
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            None
+        }
+    }
+
     fn workspace_visible(&self) -> bool {
         let clear = !self.value_preview
             && self.menu.is_none()
@@ -3720,7 +3749,7 @@ impl Interaction {
             && self.domain.is_none()
             && self.profile_diagnostics.is_none()
             && self.probe.is_none()
-            && self.reality_provision.is_none()
+            && !self.provision_active()
             && self.reality_enrollment.is_none()
             && self.reality_registration.is_none()
             && self.reality_status.is_none()
@@ -3956,6 +3985,7 @@ impl Interaction {
             }
             return;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality_provision.as_mut() {
             if let Some(form) = panel.form() {
                 let target = guided_form_area(body, form.fields.len());
@@ -4373,9 +4403,7 @@ impl Interaction {
             && (key.modifiers == KeyModifiers::SHIFT
                 || (key.modifiers.is_empty()
                     && (self
-                        .reality_provision
-                        .as_ref()
-                        .and_then(|p| p.guide())
+                        .provision_guide()
                         .or_else(|| self.config_dialog.as_ref().and_then(|d| d.guide()))
                         .is_some_and(|g| {
                             matches!(
@@ -4601,6 +4629,7 @@ impl Interaction {
             }
             return false;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(panel) = self.reality_provision.as_mut() {
             if key.code == KeyCode::Char('o') && key.modifiers.is_empty() {
                 if let Some(path) = panel.recovery_path().map(Path::to_path_buf) {
@@ -5480,6 +5509,7 @@ impl Interaction {
                 }
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if model.screen == Screen::Server && key.code == KeyCode::Char('w') {
                 self.reality_provision = Some(ProvisionPanel::new());
                 return false;
@@ -5541,6 +5571,7 @@ impl Interaction {
                             Err(message) => editor.error = Some(message.into()),
                         }
                     }
+                    #[cfg(any(feature = "server-runtime", test))]
                     KeyCode::Char('2') if role == Role::Server => {
                         match ProvisionPanel::bound(editor) {
                             Ok(panel) => self.reality_provision = Some(panel),
@@ -6619,6 +6650,7 @@ impl Interaction {
                 }
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if editor.role() == Role::Server && key.code == KeyCode::Char('w') {
                 if editor.dirty() {
                     editor.error = Some(
@@ -6630,6 +6662,7 @@ impl Interaction {
                 }
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if editor.role() == Role::Server && key.code == KeyCode::Char('W') {
                 if editor.dirty() {
                     editor.error =
@@ -7764,19 +7797,22 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             viewport,
             (enrollment.form(), None),
         );
-    } else if let Some(provision) = interaction.and_then(|ui| ui.reality_provision.as_ref()) {
-        if let Some(guide) = provision.guide() {
-            draw_guided(
-                frame,
-                parts[1],
-                "Мастер REALITY",
-                &provision.body(),
-                guide,
-                viewport,
-                (provision.form(), provision.reference_review()),
-            );
-        } else {
-            modal_panel!(frame, parts[1], "Мастер REALITY", &provision.body(), true);
+    } else if interaction.is_some_and(|ui| ui.provision_active()) {
+        #[cfg(any(feature = "server-runtime", test))]
+        if let Some(provision) = interaction.and_then(|ui| ui.reality_provision.as_ref()) {
+            if let Some(guide) = provision.guide() {
+                draw_guided(
+                    frame,
+                    parts[1],
+                    "Мастер REALITY",
+                    &provision.body(),
+                    guide,
+                    viewport,
+                    (provision.form(), provision.reference_review()),
+                );
+            } else {
+                modal_panel!(frame, parts[1], "Мастер REALITY", &provision.body(), true);
+            }
         }
     } else if interaction.is_some_and(|ui| {
         ui.runtime.is_some() && ui.workspace_page == 3 && ui.editor_for(Role::Server).is_some()
@@ -10152,6 +10188,7 @@ pub fn run_product(
         if let Some(batch) = interaction.candidate_batch.as_mut() {
             batch.poll();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(provision) = interaction.reality_provision.as_mut() {
             if let Some(editor) = provision.poll() {
                 interaction.editor = Some(editor);
