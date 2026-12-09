@@ -76,7 +76,7 @@ def main():
     parser.add_argument("--load", choices=("interactive", "bulk"), required=True)
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--binary", type=Path, help="Prebuilt exact-SHA release lib test from isolated matrix runner")
+    parser.add_argument("--binary", type=Path, help="Operator-supplied prebuilt release lib test; provenance is not inferred")
     args = parser.parse_args()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if revision != args.revision:
@@ -115,6 +115,7 @@ def main():
     result = dict(revision=revision, profile="release", platform=platform.platform(),
                   binary_sha256=(hashlib.sha256(args.binary.read_bytes()).hexdigest()
                                  if args.binary else None),
+                  binary_operator_supplied=bool(args.binary),
                   arrival_gaps_ms=GAPS_MS,
                   network_labels=dict(rtt_ms=args.rtt_ms, loss_pct=args.loss_pct, load=args.load),
                   network_labels_operator_supplied=True, diagnostic_only=True,

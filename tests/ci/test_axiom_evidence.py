@@ -1,4 +1,3 @@
-import importlib.util
 from pathlib import Path
 import sys
 import unittest
@@ -63,6 +62,26 @@ class AxiomEvidenceTests(unittest.TestCase):
         for bad in ("", source + "\n" + source):
             with self.assertRaises(ValueError):
                 isolated.frozen_threshold_source(bad)
+
+    def test_recovery_counter_snapshot_is_unique_and_consistent(self):
+        row = "AXIOM_RECOVERY_COUNTERS,10,3,12"
+        self.assertEqual(isolated.recovery_counters(row), dict(
+            loss_declared=10, late_original_acks=3, repeated_frame_id_transmissions=12))
+        for bad in ("", row+"\n"+row, "AXIOM_RECOVERY_COUNTERS,1,2,3"):
+            with self.assertRaises(ValueError):
+                isolated.recovery_counters(bad)
+
+    def test_instrumentation_matches_checked_out_scheduler_and_harness(self):
+        root = BENCH.parents[1]
+        source = (root / isolated.SCHEDULER_SOURCE).read_text(encoding="utf-8")
+        patched = isolated.instrument_scheduler(source)
+        self.assertIn("AXIOM_REPEAT.fetch_add", patched)
+        self.assertIn("AXIOM_LOST.fetch_add", patched)
+        self.assertIn("AXIOM_LATE.fetch_add", patched)
+        with self.assertRaises(ValueError):
+            isolated.instrument_scheduler(patched)
+        harness = (root / isolated.HARNESS_SOURCE).read_text(encoding="utf-8")
+        self.assertIn("AXIOM_RECOVERY_COUNTERS", isolated.instrument_harness(harness))
 
     def test_independent_probe_and_recovery_evidence(self):
         probe = isolated.ping_evidence("100 packets transmitted, 95 received, 5% packet loss\n"

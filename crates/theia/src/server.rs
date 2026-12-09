@@ -4821,13 +4821,17 @@ mod hardening_tests {
                         for sample in 0..samples {
                             let gap_ms = gaps[sample % gaps.len()];
                             let wait_start = Instant::now();
-                            if enabled {
-                                tokio::select! {
-                                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
-                                    _ = tokio::time::sleep(Duration::from_millis(gap_ms)) => {}
+                            let gap = Duration::from_millis(gap_ms);
+                            while wait_start.elapsed() < gap {
+                                let remaining = gap.saturating_sub(wait_start.elapsed());
+                                if enabled {
+                                    tokio::select! {
+                                        result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                                        _ = tokio::time::sleep(remaining) => {}
+                                    }
+                                } else {
+                                    tokio::time::sleep(remaining).await;
                                 }
-                            } else {
-                                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
                             }
                             let wait_us = wait_start.elapsed().as_micros();
                             let ready = enabled && client.slot_ready();
@@ -4954,6 +4958,7 @@ mod hardening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
     async fn axiom_native_slot_benchmark() {
+        assert!(!cfg!(debug_assertions), "use a release test executable");
         let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES")
             .unwrap()
             .parse()

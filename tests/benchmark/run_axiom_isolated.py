@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Opt-in native Axiom measurement; Linux, Rust, sudo/unshare, iproute2, ping, OpenSSL.
 
-One isolated network namespace per arm. No host qdisc changes, no runtime
-feature flags or MVP gates. Recovery compares the same candidate SHA with
-only the two threshold accessors frozen; it does not isolate R1/R2.
+One isolated network namespace per cell (per arm for Recovery). No host
+qdisc changes, runtime flags or MVP gates. Recovery compares instrumented
+detached worktrees of one SHA; only the two threshold accessors differ.
+It does not isolate R1/R2.
 """
 import argparse
 import hashlib
@@ -19,16 +20,18 @@ import tempfile
 import time
 
 from run_axiom_slots import parse_samples, quantile
+from contextlib import ExitStack, contextmanager
+from itertools import product
 
 LOSS_SOURCE = Path("crates/theia/src/quic_core/loss.rs")
+SCHEDULER_SOURCE = Path("crates/theia/src/quic_core/scheduler.rs")
+HARNESS_SOURCE = Path("crates/theia/tests/native_quic_network.rs")
 CAUSAL_TEST = "server::hardening_tests::axiom_native_slot_benchmark"
 RECOVERY_TEST = "native_quic_two_host_release"
 GAP_VALUES = (20, 100, 200)
 PATCHES = (
-    ("PACKET_THRESHOLD + self.packet_extra",
-     "PACKET_THRESHOLD + self.packet_extra.min(0)"),
-    ("base.saturating_add(self.time_extra.min(base / 4))",
-     "base.saturating_add(self.time_extra.min(Duration::ZERO))"),
+    ("PACKET_THRESHOLD + self.packet_extra", "PACKET_THRESHOLD"),
+    ("base.saturating_add(self.time_extra.min(base / 4))", "base"),
 )
 
 
@@ -50,12 +53,101 @@ def exact_checkout(root, revision):
         raise ValueError("tracked checkout is dirty")
 
 
-def frozen_threshold_source(source):
-    for old, new in PATCHES:
+def replace_anchors(source, patches):
+    for old, new in patches:
         if source.count(old) != 1:
             raise ValueError("threshold patch anchor drift")
         source = source.replace(old, new)
     return source
+
+
+def frozen_threshold_source(source):
+    return replace_anchors(source, PATCHES)
+
+
+def instrument_scheduler(source):
+    # This code is injected only into detached benchmark worktrees, identically
+    # in both arms. No public metric or experiment switch in product source.
+    counters = """
+static AXIOM_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AXIOM_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AXIOM_REPEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn axiom_benchmark_counters() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (AXIOM_LOST.load(Relaxed), AXIOM_LATE.load(Relaxed), AXIOM_REPEAT.load(Relaxed))
+}
+"""
+    return replace_anchors(source, (
+        ("const MAX_FRAMES: usize = 128;", counters + "\nconst MAX_FRAMES: usize = 128;"),
+        ("struct Pending {\n    bytes: Vec<u8>,\n}", "struct Pending {\n    bytes: Vec<u8>,\n    axiom_sent: bool,\n}"),
+        ("self.frames.insert(id, Pending { bytes });",
+         "self.frames.insert(id, Pending { bytes, axiom_sent: false });"),
+        ("""            self.aliases.insert(number, ids.to_vec());
+            for id in ids {
+                self.queue.remove(id);
+            }""", """            self.aliases.insert(number, ids.to_vec());
+            let mut repeated = 0u64;
+            for id in ids {
+                let frame = self.frames.get_mut(id).expect("recorded frame");
+                repeated += u64::from(frame.axiom_sent);
+                frame.axiom_sent = true;
+                self.queue.remove(id);
+            }
+            if repeated != 0 {
+                AXIOM_REPEAT.fetch_add(repeated, std::sync::atomic::Ordering::Relaxed);
+            }"""),
+        ("""    fn apply_loss(&mut self, outcome: loss::Outcome, now: Instant) -> Result<(), Error> {
+        self.path""", """    fn apply_loss(&mut self, outcome: loss::Outcome, now: Instant) -> Result<(), Error> {
+        let eligible = |p: &&Sent| p.ack_eliciting && !p.frames.contains(&FrameRef::MtuProbe);
+        let lost = outcome.lost.iter().filter(eligible).count() as u64;
+        let late = outcome.late_acknowledged.iter().filter(eligible).count() as u64;
+        if lost != 0 {
+            AXIOM_LOST.fetch_add(lost, std::sync::atomic::Ordering::Relaxed);
+        }
+        if late != 0 {
+            AXIOM_LATE.fetch_add(late, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.path"""),
+    ))
+
+
+def instrument_harness(source):
+    # The final function is the ignored native benchmark. Emit one process-
+    # level snapshot after the workload, not per-packet logging on its hot path.
+    tail = "    .await\n    .unwrap();\n}\n"
+    if not source.endswith(tail):
+        raise ValueError("benchmark counter output anchor drift")
+    return source[:-len(tail)] + """    .await
+    .unwrap();
+    let (lost, late, repeat) = theia::quic_core::scheduler::axiom_benchmark_counters();
+    println!("AXIOM_RECOVERY_COUNTERS,{lost},{late},{repeat}");
+}
+"""
+
+
+@contextmanager
+def recovery_worktree(root, revision, path, fixed, out):
+    command("git", "worktree", "add", "--detach", str(path), revision, cwd=root)
+    try:
+        exact_checkout(path, revision)
+        changes = {SCHEDULER_SOURCE: instrument_scheduler, HARNESS_SOURCE: instrument_harness}
+        if fixed:
+            changes[LOSS_SOURCE] = frozen_threshold_source
+        for relative, transform in changes.items():
+            source = path / relative
+            source.write_text(transform(source.read_text(encoding="utf-8")), encoding="utf-8")
+        observed = set(command("git", "diff", "--name-only", cwd=path).splitlines())
+        if observed != {str(p) for p in changes}:
+            raise ValueError("unexpected recovery experiment source changes")
+        patch = subprocess.check_output(["git", "diff", "--"], cwd=path)
+        out.write_bytes(patch)
+        binary = build(path, "recovery")
+        if subprocess.check_output(["git", "diff", "--"], cwd=path) != patch:
+            raise ValueError("experiment source changed during compilation")
+        yield binary, hashlib.sha256(patch).hexdigest()
+    finally:
+        command("git", "worktree", "remove", "--force", str(path), cwd=root)
 
 
 def build(root, kind):
@@ -63,6 +155,7 @@ def build(root, kind):
     selector = ["--lib"] if kind == "causal" else ["--test", target]
     output = subprocess.check_output(
         ["cargo", "test", "--locked", "-p", "theia", "--release", "--no-run",
+         "--target-dir", str(root / "target" / "axiom-native"),
          "--message-format=json", *selector], cwd=root, text=True)
     executables = []
     for line in output.splitlines():
@@ -136,11 +229,17 @@ def ping_evidence(text):
 
 
 def checked_log(binary, test, env, identity):
-    completed = subprocess.run(
-        [str(binary), test, "--ignored", "--exact", "--nocapture"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        timeout=3600, **identity)
-    return completed.returncode, completed.stdout
+    try:
+        completed = subprocess.run(
+            [str(binary), test, "--ignored", "--exact", "--nocapture"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=3600, **identity)
+        return completed.returncode, completed.stdout
+    except subprocess.TimeoutExpired as error:
+        partial = error.stdout or b""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        return -1, partial + "\nAXIOM_TIMEOUT\n"
 
 
 def recovery_pair(binary, payload, source, peer, identity):
@@ -156,6 +255,7 @@ def recovery_pair(binary, payload, source, peer, identity):
                            THEIA_BENCH_PEER=source + ":0"),
             stdout=log, stderr=subprocess.STDOUT, text=True, **identity)
         client_status, client_log, server_status = -1, "", -1
+        failure = None
         try:
             deadline = time.monotonic() + 30
             # pread does not move the file offset shared with the writer.
@@ -173,6 +273,8 @@ def recovery_pair(binary, payload, source, peer, identity):
                      THEIA_BENCH_PEER=peer + ":34371"), identity)
             if client_status == 0:
                 server_status = server.wait(timeout=30)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            failure = str(error)
         finally:
             if server.poll() is None:
                 server.kill()
@@ -180,7 +282,7 @@ def recovery_pair(binary, payload, source, peer, identity):
             log.seek(0)
             server_log = log.read()
         return dict(client_status=client_status, server_status=server_status,
-                    client_log=client_log, server_log=server_log)
+                    client_log=client_log, server_log=server_log, failure=failure)
 
 
 def inner(payload):
@@ -245,42 +347,32 @@ def recovery_samples(text, count, size):
     return rows
 
 
+def recovery_counters(text):
+    rows = re.findall(r"AXIOM_RECOVERY_COUNTERS,(\d+),(\d+),(\d+)", text)
+    if len(rows) != 1:
+        raise ValueError("missing or duplicate recovery counter snapshot")
+    lost, late, repeated = map(int, rows[0])
+    if late > lost:
+        raise ValueError("more late original ACKs than loss declarations")
+    return dict(loss_declared=lost, late_original_acks=late,
+                repeated_frame_id_transmissions=repeated)
+
+
 def summarize(rows, fields):
     return {field: {f"p{int(p*100)}": quantile([r[field] for r in rows], p)
                     for p in (0.50, 0.95, 0.99)} for field in fields}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--kind", choices=("causal", "recovery"), required=True)
-    parser.add_argument("--rtt-ms", type=int, choices=GAP_VALUES, required=True)
-    parser.add_argument("--loss-pct", type=int, choices=(0, 1, 3), required=True)
-    parser.add_argument("--jitter-ms", type=float, default=0.0)
-    parser.add_argument("--load", choices=("interactive", "bulk"), required=True)
-    parser.add_argument("--samples", type=int, default=30)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    if (platform.system() != "Linux" or os.getuid() == 0 or not 1 <= args.samples <= 100
-            or not 0 <= args.jitter_ms <= args.rtt_ms/4):
-        raise ValueError("invalid bounded isolated Linux workload (run as non-root with sudo)")
-    root = Path(command("git", "rev-parse", "--show-toplevel")).resolve()
-    exact_checkout(root, args.revision)
-    # Fail before an expensive build if the isolated network is unavailable.
-    subprocess.run(["sudo", "-n", "unshare", "--net", "--", "true"], check=True)
-    out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    payload = dict(kind=args.kind, revision=args.revision, uid=os.getuid(), gid=os.getgid(),
-                   host_ns=os.readlink("/proc/self/ns/net"), rtt_ms=args.rtt_ms,
-                   loss_pct=args.loss_pct, jitter_ms=args.jitter_ms, load=args.load,
-                   samples=args.samples)
-    candidate = build(root, args.kind)
-    exact_checkout(root, args.revision)
+def run_cell(args, payload, out, binaries, hashes):
+    out.mkdir(exist_ok=False)
     if args.kind == "causal":
+        candidate = binaries["native"]
+        if digest(candidate) != hashes["native"]:
+            raise ValueError("Causal binary changed after build")
         evidence = run_isolated(dict(payload, binary=str(candidate)), out / "causal-raw.json")
         if evidence["status"] != 0:
             raise RuntimeError("Causal native benchmark failed; raw evidence retained")
-        rows, loads = parse_samples(evidence["log"], args.samples, args.load == "bulk")
+        rows, loads = parse_samples(evidence["log"], args.samples, payload["load"] == "bulk")
         groups = []
         for (h3, split, enabled), load in sorted(loads.items()):
             group = [r for r in rows if (r["carrier"] == "h3", r["stream_up"], r["slots"])
@@ -290,58 +382,105 @@ def main():
                                hits=sum(r["hit"] for r in group),
                                ready=sum(r["ready_at_arrival"] for r in group), load=load,
                                count=len(group), metrics=summarize(group, ("open_us", "wait_us"))))
-        result = dict(binary_sha256=digest(candidate), groups=groups, samples=rows)
+        result = dict(binary_sha256=hashes["native"], groups=groups, samples=rows,
+                      cpu_s=evidence["native_child_cpu_s"])
     else:
-        # Temporary detached worktree, never a production branch or runtime
-        # switch. Hold all other source, flags and dependencies constant.
-        with tempfile.TemporaryDirectory(prefix="axiom-fixed-") as directory:
-            tmp = Path(directory)
-            fixed = tmp / "fixed"
-            command("git", "worktree", "add", "--detach", str(fixed), args.revision, cwd=root)
-            try:
-                exact_checkout(fixed, args.revision)
-                loss = fixed / LOSS_SOURCE
-                loss.write_text(frozen_threshold_source(loss.read_text(encoding="utf-8")),
-                                encoding="utf-8")
-                if command("git", "diff", "--name-only", cwd=fixed) != str(LOSS_SOURCE):
-                    raise ValueError("unexpected fixed-arm modification")
-                patch = subprocess.check_output(["git", "diff", "--", str(LOSS_SOURCE)], cwd=fixed)
-                (out / "fixed-threshold.patch").write_bytes(patch)
-                fixed_binary = build(fixed, "recovery")
-                if subprocess.check_output(["git", "diff", "--", str(LOSS_SOURCE)], cwd=fixed) != patch:
-                    raise ValueError("fixed-arm patch changed during compilation")
-                cert, key = tmp / "cert.pem", tmp / "key.pem"
-                subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
-                                "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
-                                "-subj", "/CN=benchmark.invalid", "-addext",
-                                "subjectAltName=DNS:benchmark.invalid", "-keyout", str(key),
-                                "-out", str(cert)], check=True)
-                payload.update(cert=str(cert), key=str(key),
-                               size=1024 if args.load == "interactive" else 1024*1024)
-                result = dict(patch_sha256=hashlib.sha256(patch).hexdigest(), arms={})
-                # Alternate execution order between cells, not by result.
-                arms = [("fixed", fixed_binary), ("adaptive", candidate)]
-                if (args.rtt_ms//20 + args.loss_pct + (args.load == "bulk")) % 2:
-                    arms.reverse()
-                for name, binary in arms:
-                    evidence = run_isolated(dict(payload, binary=str(binary)),
-                                            out / (name+"-raw.json"))
-                    if (evidence["client_status"] != 0 or evidence["server_status"] != 0
-                            or f"BENCH_COMPLETE,{args.samples}" not in evidence["server_log"]):
-                        raise RuntimeError("Recovery native arm failed; raw evidence retained")
-                    rows = recovery_samples(evidence["client_log"], args.samples, payload["size"])
-                    result["arms"][name] = dict(binary_sha256=digest(binary), samples=rows,
-                        metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
-                        cpu_s=evidence["native_child_cpu_s"])
-            finally:
-                command("git", "worktree", "remove", "--force", str(fixed), cwd=root)
+        payload = dict(payload, size=1024 if payload["load"] == "interactive" else 1024*1024)
+        result = dict(arms={})
+        # Alternate execution order between cells, not by result.
+        arms = ["fixed", "adaptive"]
+        if (payload["rtt_ms"]//20 + payload["loss_pct"] + (payload["load"] == "bulk")) % 2:
+            arms.reverse()
+        for name in arms:
+            binary = binaries[name]
+            if digest(binary) != hashes[name]:
+                raise ValueError("Recovery binary changed after build")
+            evidence = run_isolated(dict(payload, binary=str(binary)),
+                                    out / (name+"-raw.json"))
+            complete = re.findall(r"BENCH_COMPLETE,(\d+)", evidence["server_log"])
+            if (evidence["client_status"] != 0 or evidence["server_status"] != 0
+                    or complete != [str(args.samples)]):
+                raise RuntimeError("Recovery native arm failed; raw evidence retained")
+            rows = recovery_samples(evidence["client_log"], args.samples, payload["size"])
+            result["arms"][name] = dict(binary_sha256=hashes[name], samples=rows,
+                metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
+                cpu_s=evidence["native_child_cpu_s"],
+                client_counters=recovery_counters(evidence["client_log"]),
+                server_counters=recovery_counters(evidence["server_log"]))
     result.update(revision=args.revision, kind=args.kind, profile="release",
-                  rtt_ms=args.rtt_ms, packet_loss_pct=args.loss_pct,
-                  jitter_ms=args.jitter_ms, load=args.load, samples_per_arm=args.samples,
+                  rtt_ms=payload["rtt_ms"], packet_loss_pct=payload["loss_pct"],
+                  jitter_ms=payload["jitter_ms"], load=payload["load"], samples_per_arm=args.samples,
                   diagnostic_only=True, isolated_namespace=True,
-                  recovery_retransmissions_measured=False,
                   recovery_load="payload size, not concurrent streams" if args.kind == "recovery" else None)
     (out / "summary.json").write_text(json.dumps(result, indent=2)+"\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--kind", choices=("causal", "recovery"), required=True)
+    parser.add_argument("--rtt-ms", type=int, choices=GAP_VALUES, nargs="+", default=list(GAP_VALUES))
+    parser.add_argument("--loss-pct", type=int, choices=(0, 1, 3), nargs="+", default=[0, 1, 3])
+    parser.add_argument("--jitter-fraction", type=float, default=0.0,
+                        help="One-way netem jitter as a fraction of RTT (0..0.25)")
+    parser.add_argument("--load", choices=("interactive", "bulk"), nargs="+",
+                        default=["interactive", "bulk"])
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if (platform.system() != "Linux" or os.getuid() == 0 or not 1 <= args.samples <= 100
+            or not 0 <= args.jitter_fraction <= 0.25
+            or any(len(values) != len(set(values)) for values in
+                   (args.rtt_ms, args.loss_pct, args.load))):
+        raise ValueError("invalid bounded isolated Linux workload (run as non-root with sudo)")
+    root = Path(command("git", "rev-parse", "--show-toplevel")).resolve()
+    exact_checkout(root, args.revision)
+    # Fail before an expensive build if the isolated network is unavailable.
+    subprocess.run(["sudo", "-n", "unshare", "--net", "--", "true"], check=True)
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    base = dict(kind=args.kind, revision=args.revision, uid=os.getuid(), gid=os.getgid(),
+                host_ns=os.readlink("/proc/self/ns/net"), samples=args.samples)
+    plan = list(product(args.rtt_ms, args.loss_pct, args.load))
+    manifest = dict(revision=args.revision, kind=args.kind, profile="release", samples=args.samples,
+                    compiler=command("rustc", "-vV"), cargo=command("cargo", "--version"),
+                    host=platform.platform(), planned=plan, jitter_fraction=args.jitter_fraction,
+                    diagnostic_only=True, cells=[])
+    with ExitStack() as stack:
+        binaries = {}
+        if args.kind == "causal":
+            binaries["native"] = build(root, "causal")
+        else:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="axiom-recovery-")))
+            for name in ("adaptive", "fixed"):
+                binary, patch_hash = stack.enter_context(recovery_worktree(
+                    root, args.revision, tmp / name, name == "fixed", out / (name+".patch")))
+                binaries[name] = binary
+                manifest[name+"_patch_sha256"] = patch_hash
+            cert, key = tmp / "cert.pem", tmp / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
+                            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+                            "-subj", "/CN=benchmark.invalid", "-addext",
+                            "subjectAltName=DNS:benchmark.invalid", "-keyout", str(key),
+                            "-out", str(cert)], check=True)
+            base.update(cert=str(cert), key=str(key))
+        hashes = {name: digest(binary) for name, binary in binaries.items()}
+        manifest["binary_sha256"] = hashes
+        exact_checkout(root, args.revision)
+        for rtt, loss, load in plan:
+            label = f"rtt-{rtt}-loss-{loss}-{load}"
+            cell = out / label
+            try:
+                run_cell(args, dict(base, rtt_ms=rtt, loss_pct=loss, load=load,
+                                   jitter_ms=rtt*args.jitter_fraction), cell, binaries, hashes)
+                manifest["cells"].append(dict(name=label, status="complete"))
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                cell.mkdir(exist_ok=True)
+                (cell / "error.json").write_text(json.dumps({"error": str(error)})+"\n", encoding="utf-8")
+                manifest["cells"].append(dict(name=label, status="failed", error=str(error)))
+            (out / "matrix.json").write_text(json.dumps(manifest, indent=2)+"\n", encoding="utf-8")
+    if any(cell["status"] != "complete" for cell in manifest["cells"]):
+        raise SystemExit("incomplete native matrix; failed cells and raw logs retained")
 
 
 if __name__ == "__main__":
