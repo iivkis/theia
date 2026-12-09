@@ -56,6 +56,7 @@ pub(crate) struct GuardedIo<'a, T> {
     inner: T,
     live: &'a (dyn Fn() -> bool + Sync),
     written: Option<&'a std::sync::atomic::AtomicU64>,
+    #[cfg(any(feature = "client-runtime", windows, test))]
     first_send: Option<crate::routing::flow::FirstSend<'a>>,
 }
 
@@ -65,6 +66,7 @@ impl<'a, T> GuardedIo<'a, T> {
             inner,
             live,
             written: None,
+            #[cfg(any(feature = "client-runtime", windows, test))]
             first_send: None,
         }
     }
@@ -125,6 +127,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GuardedIo<'_, T> {
         // Reserve the action before the first attempted payload in either
         // direction, including server-first protocols. No retry/fallback
         // can change the action after a partial or uncertain write.
+        #[cfg(any(feature = "client-runtime", windows, test))]
         if !buf.is_empty() {
             if let Some(first_send) = &mut this.first_send {
                 if first_send.attempt().is_err() {

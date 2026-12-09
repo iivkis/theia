@@ -1,4 +1,6 @@
 import importlib.util
+import json
+from tempfile import TemporaryDirectory
 from copy import deepcopy
 from pathlib import Path
 import unittest
@@ -7,6 +9,11 @@ SOURCE = Path(__file__).resolve().parents[2] / "scripts" / "ci-native-targets.py
 spec = importlib.util.spec_from_file_location("ci_native_targets", SOURCE)
 native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
+
+ROLE_SOURCE = SOURCE.with_name("ci-role-sources.py")
+role_spec = importlib.util.spec_from_file_location("ci_role_sources", ROLE_SOURCE)
+role_sources = importlib.util.module_from_spec(role_spec)
+role_spec.loader.exec_module(role_sources)
 
 
 def metadata():
@@ -47,6 +54,51 @@ class NativeTargetsTests(unittest.TestCase):
                 value["packages"][0]["targets"][0]["kind"] = ["lib", "bin"]
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 native.groups(value)
+
+
+class RoleSourcesTests(unittest.TestCase):
+    def dep_text(self, role, separator="/"):
+        return "target/deps/theia-123.d: " + " ".join(
+            ("crates/theia/src/" + source).replace("/", separator)
+            for source in sorted(role_sources.REQUIRED[role])
+        )
+
+    def test_exact_required_sources_and_foreign_submodule(self):
+        for role, foreign in (("server", "udp_relay/client_relay.rs"),
+                              ("client", "reality_provision.rs")):
+            for separator in ("/", "\\"):
+                with self.subTest(role=role, separator=separator):
+                    text = self.dep_text(role, separator)
+                    self.assertEqual(role_sources.verify_sources(text, role),
+                                     role_sources.REQUIRED[role])
+                    with self.assertRaises(ValueError):
+                        role_sources.verify_sources(text + " crates/theia/src/" + foreign, role)
+            with self.assertRaises(ValueError):
+                role_sources.verify_sources("src/lib.rs", role)
+
+    def test_exact_library_artifact_rejects_wrong_role_and_missing_dep_info(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            meta = root / "libtheia-123.rmeta"
+            dep = root / "theia-123.d"
+            meta.touch()
+            dep.write_text(self.dep_text("server"), encoding="utf-8")
+            events = root / "events.jsonl"
+            event = {"reason": "compiler-artifact",
+                     "target": {"name": "theia", "kind": ["lib"],
+                                "src_path": "/repo/crates/theia/src/lib.rs"},
+                     "features": ["server-runtime"], "filenames": [str(meta)]}
+            events.write_text(json.dumps(event), encoding="utf-8")
+            self.assertEqual(role_sources.library_dep_info(events, "server"), dep)
+            with self.assertRaises(ValueError):
+                role_sources.library_dep_info(events, "client")
+            events.write_text(json.dumps(event) + "\n" + json.dumps(event), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                role_sources.library_dep_info(events, "server")
+            events.write_text(json.dumps(event), encoding="utf-8")
+            dep.unlink()
+            with self.assertRaises(ValueError):
+                role_sources.library_dep_info(events, "server")
 
 
 if __name__ == "__main__":

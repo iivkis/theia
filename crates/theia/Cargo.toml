@@ -26,7 +26,7 @@ server-runtime = []
 client-runtime = ["dep:png", "dep:quircs", "dep:smoltcp"]
 experimental-btls-h2 = ["dep:btls", "dep:tokio-btls"]
 # Post-MVP isolated platform experiments, never needed for System Proxy.
-native-ingress-lab = []
+native-ingress-lab = ["client-runtime"]
 # Explicit laboratory build; requires system libbpf development/runtime files.
 linux-ebpf-lab = ["native-ingress-lab"]
 

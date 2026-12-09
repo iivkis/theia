@@ -7,10 +7,15 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    client::{ClientError, H2Client, Tunnel},
-    descriptor::{self, Verified},
-    h3_client::{H3Client, H3Tunnel},
+    descriptor,
     identity_tls::Branch,
+    net::error::ClientError,
+};
+#[cfg(any(feature = "client-runtime", windows, test))]
+use crate::{
+    client::{H2Client, Tunnel},
+    descriptor::Verified,
+    h3_client::{H3Client, H3Tunnel},
     protocol::Address,
 };
 #[cfg(feature = "server-runtime")]
@@ -20,7 +25,9 @@ use crate::{
     identity_tls::Identity,
     server::{ServerContext, ServerError},
 };
-use std::{net::SocketAddr, sync::Arc};
+#[cfg(any(feature = "client-runtime", windows, test))]
+use std::net::SocketAddr;
+use std::sync::Arc;
 #[cfg(feature = "server-runtime")]
 use tokio::{net::TcpListener, task::JoinSet};
 #[cfg(feature = "server-runtime")]
@@ -71,6 +78,7 @@ pub(crate) fn finish_descriptor(bytes: Vec<u8>, expected: usize) -> Result<Strin
     String::from_utf8(bytes).map_err(|_| ClientError::Protocol)
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 fn now() -> Result<u64, ClientError> {
     crate::reference_health::unix_now().map_err(|_| ClientError::Configuration)
 }
@@ -239,21 +247,25 @@ impl PreparedFixture {
     }
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 enum Carrier {
     H2(H2Client),
     H3(H3Client),
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub struct FixtureClient {
     carrier: Carrier,
     value: Verified,
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub enum FixtureTunnel {
     H2(Tunnel),
     H3(Box<H3Tunnel>),
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 impl FixtureTunnel {
     pub async fn relay<S>(self, socket: S) -> Result<(), ClientError>
     where
@@ -266,6 +278,7 @@ impl FixtureTunnel {
     }
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 impl FixtureClient {
     /// Verified comes from the independent Anchor / persistent Store, not
     /// from a trust-on-first-use peer. No credentials are sent at construction.
@@ -336,6 +349,7 @@ impl FixtureClient {
 /// fixtures. Re-read the verified store before every new logical operation.
 /// A new signed revision (or explicitly promoted signer) replaces the
 /// carrier/pool as one generation; outstanding tunnels own their leases.
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub struct ManagedFixtureClient {
     remote: SocketAddr,
     branch: Branch,
@@ -344,6 +358,7 @@ pub struct ManagedFixtureClient {
     current: tokio::sync::Mutex<Option<Arc<FixtureClient>>>,
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 impl ManagedFixtureClient {
     pub fn new(
         remote: SocketAddr,
