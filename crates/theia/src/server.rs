@@ -32,7 +32,8 @@ use tokio_rustls::TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
+#[cfg(test)]
+use crate::net::tls::MAX_PEM_BYTES;
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_ATTEMPTS: u32 = 120;
 const MAX_TRACKED_PEERS: usize = 4096;
@@ -1866,14 +1867,7 @@ async fn relay_tcp(
     state.finish().map_err(|_| ServerError::Protocol)
 }
 
-pub(crate) fn pem_data(
-    reference: &str,
-    private_key: bool,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, ServerError> {
-    let path = reference.strip_prefix("file:").ok_or(ServerError::Config)?;
-    crate::bounded_input::read(Path::new(path), MAX_PEM_BYTES, true, private_key)
-        .map_err(|_| ServerError::Config)
-}
+pub(crate) use crate::net::tls::pem_data;
 
 fn check_certificate_name(
     leaf: &rustls::pki_types::CertificateDer<'_>,

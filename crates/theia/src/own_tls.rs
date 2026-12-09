@@ -36,7 +36,7 @@ impl Anchor {
     }
 
     pub(crate) fn from_server(cert_ref: &str, name: &str) -> Result<Self, Error> {
-        let pem = crate::server::pem_data(cert_ref, false).map_err(|_| invalid())?;
+        let pem = crate::net::tls::pem_data(cert_ref, false).map_err(|_| invalid())?;
         let chain = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| invalid())?;

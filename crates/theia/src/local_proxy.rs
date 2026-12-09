@@ -1141,7 +1141,7 @@ impl ProxyTunnel {
                             observed
                                 .store(tunnel.open_code(), std::sync::atomic::Ordering::Relaxed);
                         }
-                        let local = crate::reality_tcp::Prefixed::new(client, prefix.into());
+                        let local = crate::net::guarded_io::Prefixed::new(client, prefix.into());
                         crate::traffic::dpi_fallback_open();
                         match tunnel {
                             Self::H2(tunnel) => tunnel.relay_guarded(local, flow).await,

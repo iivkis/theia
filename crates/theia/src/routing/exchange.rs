@@ -281,7 +281,7 @@ pub(crate) async fn response_data(
         };
         // Do not turn the policy endpoint into a DNS oracle for restricted
         // private destinations. Explicit local direct rules need no preflight.
-        if !crate::server::allowed_destination(ip, allow_private) {
+        if !crate::net::address::allowed_destination(ip, allow_private) {
             return Err(StatusCode::FORBIDDEN);
         }
         ips.push(ip);

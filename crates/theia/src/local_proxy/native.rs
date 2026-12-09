@@ -2276,7 +2276,7 @@ impl NativeIngress {
         self.check_native_modify(key, digest)?;
         let tunnel = carrier.open(address, key.destination.port()).await?;
         self.check_native_modify(key, digest)?;
-        let stream = crate::reality_tcp::Prefixed::new(stream, prefix.into());
+        let stream = crate::net::guarded_io::Prefixed::new(stream, prefix.into());
         match tunnel {
             ProxyTunnel::H2(tunnel) => tunnel.relay_guarded(stream, Some(flow)).await,
             ProxyTunnel::H3(tunnel) => tunnel.relay_guarded(stream, Some(flow)).await,

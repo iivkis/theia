@@ -12,17 +12,14 @@ use crate::{
     server::{self, ServerContext, ServerError},
 };
 use std::{
-    io,
-    pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     sync::{watch, Semaphore},
     task::JoinSet,
@@ -45,50 +42,8 @@ pub enum Error {
     Reference,
 }
 
-/// Preserve every byte consumed by first-flight inspection, including
-/// incomplete records, data beyond the first handshake and malformed TLS.
-/// Normal TLS or the relay sees the original byte stream exactly once.
-pub struct Prefixed<T> {
-    inner: T,
-    prefix: bytes::Bytes,
-}
-
-impl<T> Prefixed<T> {
-    pub(crate) fn new(inner: T, prefix: bytes::Bytes) -> Self {
-        Self { inner, prefix }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for Prefixed<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if !self.prefix.is_empty() {
-            let count = out.remaining().min(self.prefix.len());
-            out.put_slice(&self.prefix.split_to(count));
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, out)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, input)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
+// Compatibility export for server first-flight callers.
+pub use crate::net::guarded_io::Prefixed;
 
 pub struct Inspected<T> {
     io: Prefixed<T>,
@@ -197,10 +152,7 @@ pub async fn inspect<T: AsyncRead + Unpin>(mut io: T) -> Result<Inspected<T>, Er
         }
     }
     Ok(Inspected {
-        io: Prefixed {
-            inner: io,
-            prefix: raw.into(),
-        },
+        io: Prefixed::new(io, raw.into()),
         hello: complete.then_some(hello),
     })
 }
