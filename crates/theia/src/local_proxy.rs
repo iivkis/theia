@@ -873,8 +873,13 @@ impl Carrier {
 
     async fn maintain(&self) -> Result<(), ClientError> {
         match self {
-            Self::Auto(client) => client.maintain().await,
-            _ => std::future::pending().await,
+            Self::H2(client) => client.maintain_slots().await,
+            Self::H3(client) => client.maintain_slots().await,
+            Self::Auto(client) => tokio::select! {
+                result = client.maintain() => result,
+                result = client.h2.maintain_slots() => result,
+                result = client.h3.maintain_slots() => result,
+            },
         }
     }
 }

@@ -642,7 +642,7 @@ async fn handle_request<S: CarrierStream>(
     }
 
     let (tx, rx) = stream.split();
-    relay_request(tx, rx, context, session_id).await;
+    relay_request(tx, rx, context, session_id, &permit).await;
     drop(permit);
 }
 
@@ -718,7 +718,7 @@ async fn handle_split_request<S: CarrierStream>(
     }
     let (_, rx) = up.split();
     let (tx, _) = down.split();
-    relay_request(tx, rx, context, diagnostics::next_id()).await;
+    relay_request(tx, rx, context, diagnostics::next_id(), &permit).await;
     drop(permit);
 }
 
@@ -727,10 +727,11 @@ async fn relay_request<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     mut rx: RequestStream<R, Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &crate::server::SessionPermit,
 ) {
     // The bounded handshake, dial, send and shared idle deadlines remain.
     // A progressing relay has no absolute session-age limit.
-    let result = handle_frames(&mut tx, &mut rx, context, session_id).await;
+    let result = handle_frames(&mut tx, &mut rx, context, session_id, permit).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -845,6 +846,7 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     rx: &mut RequestStream<R, Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &crate::server::SessionPermit,
 ) -> Result<(), ServerError> {
     let mut incoming = Incoming::default();
     let mut state = Session::new(Role::Server);
@@ -900,7 +902,9 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     // Dial only a shared-policy vetted address. Detect early body/EOF/reset
     // while connecting; a client is not allowed to send DATA before OPEN_OK.
     let udp = state.udp();
-    let dial = tokio::select! {
+    let dial = if !context.permit_current(permit) {
+        Err(ErrorCode::PolicyDenied)
+    } else { tokio::select! {
         biased;
         next = async {
             loop {
@@ -920,7 +924,10 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
             if udp { context.dial_udp_target(&address, port).await.map(crate::udp_relay::Target::Udp) }
             else { context.dial_target(&address, port).await.map(crate::udp_relay::Target::Tcp) }
         } => result,
-    };
+    }};
+    let dial = dial.and_then(|target| {
+        if context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+    });
     let tcp = match dial {
         Ok(tcp) => tcp,
         Err(code) => {

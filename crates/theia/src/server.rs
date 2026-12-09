@@ -136,6 +136,7 @@ impl IdentityRoutePolicy {
 }
 
 pub struct SessionPermit {
+    authorization: Arc<crate::live_auth::AuthSnapshot>,
     routing: Arc<crate::routing::exchange::Published>,
     _global: Option<OwnedSemaphorePermit>,
     _user: Option<OwnedSemaphorePermit>,
@@ -552,6 +553,20 @@ impl ServerContext {
         })
     }
 
+    /// OPEN is a new commitment even when HTTP/HELLO was admitted earlier.
+    /// Already established relays deliberately keep their existing permits.
+    pub(crate) fn permit_current(&self, permit: &SessionPermit) -> bool {
+        let _identity = match &self.identity_gate {
+            Some(gate) => match gate.read() {
+                Ok(held) if *held => Some(held),
+                _ => return false,
+            },
+            None => None,
+        };
+        self.authorization.load()
+            .is_ok_and(|current| Arc::ptr_eq(&current, &permit.authorization))
+    }
+
     pub(crate) async fn dial_target(
         &self,
         address: &Address,
@@ -771,6 +786,7 @@ impl ServerContext {
                 })
                 .ok_or(AuthFailure::Busy)?;
             return Ok(SessionPermit {
+                authorization: snapshot.clone(),
                 routing,
                 _global: None,
                 _user: None,
@@ -791,6 +807,7 @@ impl ServerContext {
             .try_acquire_owned()
             .map_err(|_| AuthFailure::Busy)?;
         Ok(SessionPermit {
+            authorization: snapshot.clone(),
             routing,
             _global: Some(global),
             _user: Some(per_user),
@@ -1404,7 +1421,7 @@ async fn handle_request(
     let outgoing = respond
         .send_response(context.pad_response(response)?, false)
         .map_err(|_| ServerError::Http2)?;
-    let result = relay_request(inbound, outgoing, &context, session_id).await;
+    let result = relay_request(inbound, outgoing, &context, session_id, &permit).await;
     drop(permit);
     result
 }
@@ -1477,6 +1494,7 @@ async fn handle_split_request(
         outgoing,
         context,
         diagnostics::next_id(),
+        &permit,
     )
     .await;
     drop(permit);
@@ -1488,10 +1506,11 @@ async fn relay_request(
     mut outgoing: h2::SendStream<Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &SessionPermit,
 ) -> Result<(), ServerError> {
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
-    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id).await;
+    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id, permit).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1598,6 +1617,7 @@ async fn handle_frames(
     outgoing: &mut h2::SendStream<Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &SessionPermit,
 ) -> Result<(), ServerError> {
     let mut decoder = IncomingFrames::default();
     let mut state = Session::new(Role::Server);
@@ -1651,7 +1671,9 @@ async fn handle_frames(
         "session" = Value::Count(session_id)
     );
     let udp = state.udp();
-    let dial = tokio::select! {
+    let dial = if !context.permit_current(permit) {
+        Err(ErrorCode::PolicyDenied)
+    } else { tokio::select! {
         biased;
         next = async {
             loop {
@@ -1674,7 +1696,10 @@ async fn handle_frames(
         _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
             return Err(ServerError::Http2);
         }
-    };
+    }};
+    let dial = dial.and_then(|target| {
+        if context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+    });
     let tcp = match dial {
         Ok(tcp) => tcp,
         Err(code) => {
