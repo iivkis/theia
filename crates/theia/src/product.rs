@@ -111,6 +111,10 @@ impl Product {
         }
         let command = parse(args)?;
         let allowed = match &command {
+            #[cfg(feature = "client-runtime")]
+            Command::Trust(..) => self == Self::Client,
+            #[cfg(feature = "server-runtime")]
+            Command::Reference(..) => self == Self::Server,
             Command::AntiDpiValidate { .. }
             | Command::AntiDpiTui { .. }
             | Command::AntiDpiStatus { .. }
@@ -123,7 +127,6 @@ impl Product {
             | Command::AntiDpiPreflight { .. }
             | Command::AntiDpiCatalog { .. }
             | Command::AntiDpiDiagnostic { .. }
-            | Command::Trust(..)
             | Command::ClientRun { .. }
             | Command::ClientRunSystemProxy { .. }
             | Command::ClientStatus
@@ -145,8 +148,7 @@ impl Product {
             | Command::ClientApply { .. }
             | Command::ClientProxyStatus
             | Command::ClientProxyRecover => self == Self::Client,
-            Command::Reference(..)
-            | Command::ServerRun { .. }
+            Command::ServerRun { .. }
             | Command::ServerStatus
             | Command::ServerCheckReload
             | Command::ServerCheckRestart
