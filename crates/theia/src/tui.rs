@@ -7,6 +7,8 @@ mod standalone;
 
 #[cfg(any(feature = "server-runtime", test))]
 use crate::tui_reality_provision::ProvisionPanel;
+#[cfg(any(feature = "client-runtime", test))]
+use crate::tui_reality_enroll::EnrollmentPanel;
 use crate::{
     client_import,
     invite::Invitation,
@@ -17,7 +19,6 @@ use crate::{
     tui_editor::{Editor, RecordAction, RecordReview},
     tui_menu::{Action as MenuAction, ConfigDialog, FileBrowser, Menu},
     tui_probe::ProbePanel,
-    tui_reality_enroll::EnrollmentPanel,
     tui_reality_register::RegistrationPanel,
     tui_reality_status::StatusPanel,
     tui_runtime::RuntimePanel,
@@ -2764,6 +2765,7 @@ struct Interaction {
     probe: Option<ProbePanel>,
     #[cfg(any(feature = "server-runtime", test))]
     reality_provision: Option<ProvisionPanel>,
+    #[cfg(any(feature = "client-runtime", test))]
     reality_enrollment: Option<EnrollmentPanel>,
     reality_registration: Option<RegistrationPanel>,
     reality_status: Option<StatusPanel>,
@@ -2825,6 +2827,7 @@ impl Interaction {
             probe: None,
             #[cfg(any(feature = "server-runtime", test))]
             reality_provision: None,
+            #[cfg(any(feature = "client-runtime", test))]
             reality_enrollment: None,
             reality_registration: None,
             reality_status: None,
@@ -2915,6 +2918,7 @@ impl Interaction {
             panel.paste(text);
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.reality_enrollment.as_mut() {
             panel.paste(text);
             return;
@@ -3579,6 +3583,7 @@ impl Interaction {
         if let Some(p) = &self.reality_registration {
             return p.confirmation_choice();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(p) = &self.reality_enrollment {
             return p.confirmation_choice();
         }
@@ -3683,6 +3688,7 @@ impl Interaction {
         if let Some(p) = &self.reality_provision {
             return p.form();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(p) = &self.reality_enrollment {
             return p.form();
         }
@@ -3708,11 +3714,22 @@ impl Interaction {
             && self.import_browser.is_none()
             && self.qr_scan.is_none()
             && self.config_dialog.is_none()
-            && self.reality_enrollment.is_none()
+            && !self.enrollment_active()
             && !self.value_preview
     }
 
     // The client product has no server provisioning state.
+    fn enrollment_active(&self) -> bool {
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.reality_enrollment.is_some()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            false
+        }
+    }
+
     fn provision_active(&self) -> bool {
         #[cfg(any(feature = "server-runtime", test))]
         {
@@ -3776,7 +3793,7 @@ impl Interaction {
             && !self.profile_diagnostics_active()
             && self.probe.is_none()
             && !self.provision_active()
-            && self.reality_enrollment.is_none()
+            && !self.enrollment_active()
             && self.reality_registration.is_none()
             && self.reality_status.is_none()
             && self.runtime.is_none()
@@ -4028,6 +4045,7 @@ impl Interaction {
             }
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.reality_enrollment.as_mut() {
             if let Some(form) = panel.form() {
                 if let Some(id) = form.hit(
@@ -4651,6 +4669,7 @@ impl Interaction {
             }
             return false;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.reality_enrollment.as_mut() {
             if panel.key(key) {
                 self.reality_enrollment = None;
@@ -6098,6 +6117,7 @@ impl Interaction {
                             return false;
                         }
                         match client_import::read_product_source(source.trim()) {
+                            #[cfg(any(feature = "client-runtime", test))]
                             Ok(client_import::ProductSource::Reality) => {
                                 let value = Zeroizing::new(source.trim().to_owned());
                                 match EnrollmentPanel::from_source(editor, value) {
@@ -6110,6 +6130,10 @@ impl Interaction {
                                         self.importing = Some(ImportFlow::Input(source));
                                     }
                                 }
+                            }
+                            #[cfg(not(any(feature = "client-runtime", test)))]
+                            Ok(client_import::ProductSource::Reality) => {
+                                editor.error = Some("Клиентский импорт недоступен в этом продукте.".into());
                             }
                             Ok(client_import::ProductSource::OwnTls(invitation)) => {
                                 editor.error = None;
@@ -7816,16 +7840,19 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
                 true
             );
         }
-    } else if let Some(enrollment) = interaction.and_then(|ui| ui.reality_enrollment.as_ref()) {
-        draw_guided(
-            frame,
-            parts[1],
-            "Импорт REALITY",
-            &enrollment.body(),
-            enrollment.guide(),
-            viewport,
-            (enrollment.form(), None),
-        );
+    } else if interaction.is_some_and(Interaction::enrollment_active) {
+        #[cfg(any(feature = "client-runtime", test))]
+        if let Some(enrollment) = interaction.and_then(|ui| ui.reality_enrollment.as_ref()) {
+            draw_guided(
+                frame,
+                parts[1],
+                "Импорт REALITY",
+                &enrollment.body(),
+                enrollment.guide(),
+                viewport,
+                (enrollment.form(), None),
+            );
+        }
     } else if interaction.is_some_and(|ui| ui.provision_active()) {
         #[cfg(any(feature = "server-runtime", test))]
         if let Some(provision) = interaction.and_then(|ui| ui.reality_provision.as_ref()) {
@@ -10224,6 +10251,7 @@ pub fn run_product(
                 interaction.editor = Some(editor);
             }
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(enrollment) = interaction.reality_enrollment.as_mut() {
             if let Some(editor) = enrollment.poll() {
                 interaction.editor = Some(editor);

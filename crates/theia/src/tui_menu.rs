@@ -709,9 +709,11 @@ impl FileBrowser {
 
 // First-run input is independent of the security mode and contains no
 // editable protocol parameters. Only the existing validated backends save.
+#[cfg(any(feature = "client-runtime", test))]
 type FirstInviteRead =
     Result<(Zeroizing<String>, crate::client_import::ProductSource), &'static str>;
 
+#[cfg(any(feature = "client-runtime", test))]
 struct FirstInvite {
     source: Zeroizing<String>,
     own: Option<crate::invite::Invitation>,
@@ -724,12 +726,14 @@ struct FirstInvite {
     reading: Option<std::sync::mpsc::Receiver<FirstInviteRead>>,
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 enum FirstInviteAction {
     Stay,
     Back,
     Save(Box<crate::invite::Invitation>, String, Option<String>),
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 impl FirstInvite {
     fn new() -> Self {
         Self {
@@ -998,6 +1002,7 @@ impl FirstInvite {
                     let (tx, rx) = std::sync::mpsc::channel();
                     let worker = std::thread::Builder::new().name("theia-first-invite".into()).spawn(move || {
                         let result = (|| {
+                            #[cfg(feature = "client-runtime")]
                             let source = if crate::qr_import::image_path(source.trim()) {
                                 crate::qr_import::scan_file(source.trim())?
                             } else { source };
@@ -1058,7 +1063,9 @@ pub(crate) struct ConfigDialog {
     setup: Option<FirstSetup>,
     #[cfg(any(feature = "server-runtime", test))]
     reality: Option<crate::tui_reality_provision::ProvisionPanel>,
+    #[cfg(any(feature = "client-runtime", test))]
     enrollment: Option<crate::tui_reality_enroll::EnrollmentPanel>,
+    #[cfg(any(feature = "client-runtime", test))]
     first_invite: Option<FirstInvite>,
     imported: bool,
     import_after_load: bool,
@@ -1092,7 +1099,9 @@ impl ConfigDialog {
             setup: None,
             #[cfg(any(feature = "server-runtime", test))]
             reality: None,
+            #[cfg(any(feature = "client-runtime", test))]
             enrollment: None,
+            #[cfg(any(feature = "client-runtime", test))]
             first_invite: None,
             imported: false,
             import_after_load: false,
@@ -1165,7 +1174,7 @@ impl ConfigDialog {
     }
 
     pub(crate) fn begin_client_import(&mut self) {
-        if self.role != Role::Client {
+        if self.role != Role::Client || !Role::Client.compiled() {
             return;
         }
         self.direct_import = true;
@@ -1215,10 +1224,12 @@ impl ConfigDialog {
         if self.reopen_only.is_some() || self.browser.is_some() {
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.first_invite.as_mut() {
             panel.paste(text);
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.enrollment.as_mut() {
             panel.paste(text);
             return;
@@ -1243,6 +1254,7 @@ impl ConfigDialog {
         if self.loading.is_some() || self.browser.is_some() {
             return None;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.first_invite {
             return (panel.review && panel.browser.is_none() && panel.reading.is_none())
                 .then_some(('y', "Сохранить профиль"));
@@ -1251,6 +1263,7 @@ impl ConfigDialog {
         if let Some(panel) = &self.reality {
             return panel.confirmation_choice();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.enrollment {
             return panel.confirmation_choice();
         }
@@ -1296,6 +1309,7 @@ impl ConfigDialog {
                 _ => false,
             };
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.first_invite.as_mut() {
             match panel.key(key) {
                 FirstInviteAction::Stay => {}
@@ -1332,6 +1346,7 @@ impl ConfigDialog {
             }
             return false;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.enrollment.as_mut() {
             if panel.key(key) {
                 self.enrollment = None;
@@ -1464,6 +1479,8 @@ impl ConfigDialog {
                 if self.input.is_empty() {
                     self.error = Some("Укажите путь нового TOML.");
                 } else if self.role == Role::Client {
+                    #[cfg(any(feature = "client-runtime", test))]
+                    {
                     let path = std::path::absolute(&self.input);
                     if path.as_ref().is_ok_and(|p| crate::bounded_input::explicit_file_path(p)
                         && matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -1472,6 +1489,11 @@ impl ConfigDialog {
                         self.error = None;
                         self.imported = false;
                     } else { self.error = Some("Выберите новый файл настроек в существующем каталоге."); }
+                    }
+                    #[cfg(not(any(feature = "client-runtime", test)))]
+                    {
+                        self.error = Some("Клиентский импорт недоступен в этом продукте.");
+                    }
                 } else {
                     #[cfg(any(feature = "server-runtime", test))]
                     match crate::tui_reality_provision::ProvisionPanel::first(
@@ -1528,6 +1550,7 @@ impl ConfigDialog {
         false
     }
     pub(crate) fn poll(&mut self) -> Option<crate::tui_editor::Editor> {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.first_invite.as_mut() {
             use std::sync::mpsc::TryRecvError;
             let result = match panel.reading.as_ref()?.try_recv() {
@@ -1559,6 +1582,7 @@ impl ConfigDialog {
             }
             return None;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.enrollment.as_mut() {
             let result = panel.poll();
             if result.is_some() {
@@ -1595,6 +1619,7 @@ impl ConfigDialog {
         if self.loading.is_some() || self.reopen_only.is_some() {
             return None;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.first_invite {
             return panel.form();
         }
@@ -1605,6 +1630,7 @@ impl ConfigDialog {
         if let Some(panel) = &self.reality {
             return panel.form();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.enrollment {
             return panel.form();
         }
@@ -1705,6 +1731,7 @@ impl ConfigDialog {
         if self.loading.is_some() {
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.first_invite.as_mut() {
             panel.select_field(id);
             return;
@@ -1718,9 +1745,12 @@ impl ConfigDialog {
             panel.select_field(id);
             return;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.enrollment.as_mut() {
             panel.select_field(id);
-        } else if let Some(setup) = self.setup.as_mut() {
+            return;
+        }
+        if let Some(setup) = self.setup.as_mut() {
             if setup.review.is_none() && id < setup.fields.len() {
                 setup.focus = id;
             }
@@ -1745,6 +1775,7 @@ impl ConfigDialog {
     }
 
     pub(crate) fn guide(&self) -> Option<(usize, usize, &'static str, &'static str)> {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.first_invite {
             return Some(panel.guide());
         }
@@ -1752,6 +1783,7 @@ impl ConfigDialog {
         if let Some(panel) = &self.reality {
             return panel.guide();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.enrollment {
             return Some(panel.guide());
         }
@@ -1772,11 +1804,15 @@ impl ConfigDialog {
         if self.browser.is_some() {
             return "Выбор файла · ↑↓ Enter Esc";
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if self.first_invite.is_some() {
-            "Импорт ключа Theia"
-        } else if self.enrollment.is_some() {
-            "Импорт REALITY"
-        } else if self.has_reality() {
+            return "Импорт ключа Theia";
+        }
+        #[cfg(any(feature = "client-runtime", test))]
+        if self.enrollment.is_some() {
+            return "Импорт REALITY";
+        }
+        if self.has_reality() {
             "Мастер REALITY"
         } else if self.setup.is_some() {
             "Мастер Own-TLS"
@@ -1799,9 +1835,11 @@ impl ConfigDialog {
                 "Проверяется существующий TOML; ничего не записывается.".into()
             };
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.first_invite {
             return panel.body(&self.input);
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = &self.enrollment {
             return panel.body();
         }

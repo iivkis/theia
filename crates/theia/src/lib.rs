@@ -112,6 +112,7 @@ mod tui_menu;
 pub(crate) mod tui_probe;
 #[cfg(any(feature = "client-runtime", test))]
 mod tui_profile_diagnostics;
+#[cfg(any(feature = "client-runtime", test))]
 mod tui_reality_enroll;
 #[cfg(any(feature = "server-runtime", test))]
 mod tui_reality_provision;
