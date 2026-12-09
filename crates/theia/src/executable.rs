@@ -53,12 +53,15 @@ pub fn main(product: Option<theia::product::Product>) {
     let args = std::env::args_os().skip(1)
         .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
         .collect::<Result<Vec<_>, _>>();
+    let foreign = product.is_some_and(|product| {
+        args.as_ref().is_ok_and(|args| product.foreign_prefix(args))
+    });
     let command = args.and_then(|args| match product {
         Some(product) => product.parse(&args),
         None => parse(&args),
     });
     // Reject foreign product commands before diagnostics, config reads or runtime setup.
-    if let (Some(product), Err(error)) = (product, &command) {
+    if let (true, Some(product), Err(error)) = (foreign, product, &command) {
         eprintln!("{}: {error}; run {} --help", product.name(), product.name());
         std::process::exit(error.clone().exit_code());
     }

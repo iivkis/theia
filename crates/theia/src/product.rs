@@ -40,6 +40,26 @@ impl Product {
         }
     }
 
+    /// Reject known foreign command namespaces before diagnostic file creation.
+    /// Malformed local or unknown syntax still uses normal diagnostic handling.
+    pub(crate) fn foreign_prefix(self, args: &[String]) -> bool {
+        match args.first().map(String::as_str) {
+            Some(topic @ ("server" | "reference" | "client" | "anti-dpi" | "trust")) =>
+                !self.allows_topic(topic),
+            Some("tui") => args.windows(2).any(|pair| {
+                pair[0] == "--role" && match self {
+                    Self::Client => pair[1] == "server",
+                    Self::Server => pair[1] == "client",
+                }
+            }),
+            Some("reality") => args.get(1).is_some_and(|verb| {
+                let other = match self { Self::Client => Self::Server, Self::Server => Self::Client };
+                other.allows_reality(verb) && !self.allows_reality(verb)
+            }),
+            _ => false,
+        }
+    }
+
     pub fn parse(self, args: &[String]) -> Result<Command, CliError> {
         let command = parse(args)?;
         let allowed = match &command {
