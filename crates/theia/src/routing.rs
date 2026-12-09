@@ -40,31 +40,27 @@ pub mod packet_modify;
 pub(crate) mod policy_lease;
 mod settings;
 pub mod snapshot;
-#[cfg(any(all(windows, feature = "client-runtime"), feature = "native-ingress-lab", test))]
+#[cfg(any(
+    all(windows, feature = "client-runtime"),
+    feature = "native-ingress-lab",
+    test
+))]
 pub mod tun_ledger;
-#[cfg(any(all(windows, feature = "client-runtime"), feature = "native-ingress-lab", test))]
+#[cfg(any(
+    all(windows, feature = "client-runtime"),
+    feature = "native-ingress-lab",
+    test
+))]
 pub mod tun_lifecycle;
 #[cfg(any(feature = "client-runtime", all(windows, test)))]
 pub mod tun_stack;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]
 pub mod windivert;
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub(crate) mod windows_carrier;
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub mod windows_guard;
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub mod wintun;
 pub use settings::Settings;
 

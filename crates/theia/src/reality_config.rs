@@ -18,14 +18,20 @@ use subtle::ConstantTimeEq;
 #[cfg(any(feature = "server-runtime", test))]
 mod server;
 #[cfg(any(feature = "server-runtime", test))]
+use server::approved_server_inbound;
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) use server::{
     first_server_candidate, registered_invitation, runtime_status_command, ExpiryReview,
     RotationReview,
 };
-#[cfg(any(feature = "server-runtime", test))]
-use server::approved_server_inbound;
 #[cfg(any(feature = "client-runtime", test))]
 mod client;
+#[cfg(feature = "client-runtime")]
+use crate::config::RealityClientBinding;
+#[cfg(feature = "server-runtime")]
+use crate::{config::RealityBinding, reference_health};
+#[cfg(any(feature = "client-runtime", test))]
+use client::approved_client_profile;
 #[cfg(any(feature = "client-runtime", test))]
 pub use client::validate_client;
 #[cfg(any(feature = "client-runtime", test))]
@@ -34,12 +40,6 @@ pub(crate) use client::{
     preview_credential_refresh, preview_credential_refresh_for_editor, save_credential_refresh,
     TrustReview,
 };
-#[cfg(any(feature = "client-runtime", test))]
-use client::approved_client_profile;
-#[cfg(feature = "server-runtime")]
-use crate::{config::RealityBinding, reference_health};
-#[cfg(feature = "client-runtime")]
-use crate::config::RealityClientBinding;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerRequest {

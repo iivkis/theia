@@ -3127,51 +3127,82 @@ impl Interaction {
     // The owner, state, worker and command handlers do not exist in client builds.
     fn owned_server_running(&self) -> bool {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.server_process.running() }
+        {
+            self.server_process.running()
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { false }
+        {
+            false
+        }
     }
 
     fn server_process_active(&self) -> bool {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.show_server_process }
+        {
+            self.show_server_process
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { false }
+        {
+            false
+        }
     }
 
     fn server_runtime_active(&self) -> bool {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.runtime.is_some() }
+        {
+            self.runtime.is_some()
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { false }
+        {
+            false
+        }
     }
 
     fn server_process_status(&self) -> &'static str {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.server_process.status() }
+        {
+            self.server_process.status()
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { "Недоступно в этом продукте" }
+        {
+            "Недоступно в этом продукте"
+        }
     }
 
     fn server_primary_action(&self) -> Option<&'static str> {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.server_process.actions().first().map(|a| a.label) }
+        {
+            self.server_process.actions().first().map(|a| a.label)
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { None }
+        {
+            None
+        }
     }
 
     fn server_last_apply(&self) -> Option<([u8; 32], &'static str, u64)> {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.last_apply }
+        {
+            self.last_apply
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { None }
+        {
+            None
+        }
     }
 
     fn server_access_label(&self, editor: &Editor, id: &str) -> Option<String> {
         #[cfg(any(feature = "server-runtime", test))]
-        { self.access_observation.as_ref().and_then(|o| o.label(editor, id)) }
+        {
+            self.access_observation
+                .as_ref()
+                .and_then(|o| o.label(editor, id))
+        }
         #[cfg(not(any(feature = "server-runtime", test)))]
-        { let _ = (editor, id); None }
+        {
+            let _ = (editor, id);
+            None
+        }
     }
 
     fn visible_workspace_action(&self, role: Role) -> usize {
@@ -3498,7 +3529,10 @@ impl Interaction {
             return;
         }
         if role == Role::Client
-            && self.client_background.as_ref().is_some_and(StatusPanel::local_running)
+            && self
+                .client_background
+                .as_ref()
+                .is_some_and(StatusPanel::local_running)
         {
             self.reality_status = self.client_background.take();
             return;
@@ -6594,11 +6628,12 @@ impl Interaction {
                         Ok(()) => {
                             editor.error = None;
                             #[cfg(any(feature = "server-runtime", test))]
-                            let endpoint = if editor.role() == Role::Server && self.server_process.running() {
-                                self.server_process.management_endpoint()
-                            } else {
-                                None
-                            };
+                            let endpoint =
+                                if editor.role() == Role::Server && self.server_process.running() {
+                                    self.server_process.management_endpoint()
+                                } else {
+                                    None
+                                };
                             #[cfg(any(feature = "server-runtime", test))]
                             let panel = StatusPanel::open_with_endpoint(editor, endpoint);
                             #[cfg(not(any(feature = "server-runtime", test)))]
@@ -7969,7 +8004,9 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             }
         }
     } else if interaction.is_some_and(|ui| {
-        ui.server_runtime_active() && ui.workspace_page == 3 && ui.editor_for(Role::Server).is_some()
+        ui.server_runtime_active()
+            && ui.workspace_page == 3
+            && ui.editor_for(Role::Server).is_some()
     }) {
         draw_workspace(
             frame,
@@ -7982,7 +8019,9 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
     } else if interaction.is_some_and(Interaction::server_runtime_active) {
         #[cfg(any(feature = "server-runtime", test))]
         {
-            let runtime = interaction.and_then(|ui| ui.runtime.as_ref()).expect("active server runtime panel");
+            let runtime = interaction
+                .and_then(|ui| ui.runtime.as_ref())
+                .expect("active server runtime panel");
             tui_widgets::canvas(frame, parts[1]);
             let items = runtime.actions();
             if let Some([report, controls]) =

@@ -122,7 +122,10 @@ fn build_request(role: Role, fields: &[String]) -> Result<Request, Error> {
                 id: fields[2].clone(),
             }))
         }
-        #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+        #[cfg(not(all(
+            any(feature = "server-runtime", test),
+            any(feature = "client-runtime", test)
+        )))]
         _ => Err(Error::Scope),
     }
 }

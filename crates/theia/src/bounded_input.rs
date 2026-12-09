@@ -134,11 +134,7 @@ pub(crate) fn read_state(path: &Path, limit: u64) -> io::Result<Zeroizing<Vec<u8
         not(any(feature = "client-runtime", test))
     ))]
     crate::windows_paths::reject_machine_path(path)?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     if let Some(bytes) = crate::routing::windows_guard::service::read_machine_state(path, limit)? {
         return Ok(bytes);
     }

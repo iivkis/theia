@@ -10,9 +10,13 @@ use crate::{
     Role,
 };
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use {crate::{client_import, config::User}, std::fs, zeroize::Zeroizing};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use {
+    crate::{client_import, config::User},
+    std::fs,
+    zeroize::Zeroizing,
+};
 
 #[cfg(any(feature = "client-runtime", test))]
 mod client;
@@ -271,11 +275,15 @@ impl Editor {
                     .profiles
                     .get(self.selected_record)
                     .ok_or("Selected profile missing")?;
-                let invite = Invitation::public_from_profile(profile)
-                    .map_err(|_| "Selected record cannot be shared without preserving its TLS profile")?;
+                let invite = Invitation::public_from_profile(profile).map_err(|_| {
+                    "Selected record cannot be shared without preserving its TLS profile"
+                })?;
                 invite.encode().map_err(|_| "Public invitation unavailable")
             }
-            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            #[cfg(not(all(
+                any(feature = "server-runtime", test),
+                any(feature = "client-runtime", test)
+            )))]
             _ => Err("configuration role is excluded from this product"),
         }
     }

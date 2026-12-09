@@ -66,20 +66,12 @@ pub(crate) async fn scope<T>(
         None => future.await,
     }
 }
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub(crate) fn capture_registrar() -> Option<Arc<dyn Registrar>> {
     CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub(crate) fn with_captured_registrar<T>(
     registrar: &Arc<dyn Registrar>,
     f: impl FnOnce() -> T,
@@ -97,11 +89,7 @@ pub(crate) fn active() -> bool {
 /// Native Windows carriers must reserve an exclusive local endpoint
 /// before bind. A later tuple registration cannot repair shared binding.
 pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     if active() {
         return super::windows_carrier::prepare_carrier_tcp(socket);
     }
@@ -117,11 +105,7 @@ pub(crate) fn prepare_tcp(socket: &TcpSocket) -> io::Result<()> {
     Ok(())
 }
 pub(crate) async fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     if active() {
         return super::windows_carrier::bind_carrier_udp(address);
     }

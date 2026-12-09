@@ -94,11 +94,7 @@ pub fn init() {
 
 // The elevated owner/helper must never follow a user-controlled trace path.
 // The caller creates and verifies the administrator-only directory first.
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub(crate) fn init_protected(directory: Option<&Path>) {
     let _ = LOGGER.get_or_init(|| {
         match directory.map(|path| open_logger_in(path, Level::Info, true)) {
@@ -112,11 +108,7 @@ pub(crate) fn init_protected(directory: Option<&Path>) {
 }
 
 /// Log native operation boundaries without formatting errors or their inputs.
-#[cfg(all(
-    windows,
-    target_arch = "x86_64",
-    any(feature = "client-runtime", test)
-))]
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub(crate) fn io_stage<T>(
     component: &'static str,
     stage: &'static str,
@@ -448,11 +440,7 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
         }
         crate::windows_paths::reject_machine_path(path)?;
     }
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let file = if protected {
         crate::routing::windows_guard::service::machine_file(path, true)?
     } else {
@@ -631,11 +619,7 @@ pub(crate) fn export_message() -> String {
             trace_status()
         ),
     };
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
             Ok(paths) => {
@@ -822,11 +806,7 @@ fn new_file(path: &Path, protected: bool) -> io::Result<fs::File> {
         }
         crate::windows_paths::reject_machine_path(path)?;
     }
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     if protected {
         return crate::routing::windows_guard::service::machine_file(path, false);
     }

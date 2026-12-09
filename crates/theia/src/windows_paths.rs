@@ -3,8 +3,7 @@ use std::{io, os::windows::ffi::OsStringExt, path::PathBuf, ptr};
 use windows_sys::{
     core::GUID,
     Win32::{
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-        System::Com::CoTaskMemFree,
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT, System::Com::CoTaskMemFree,
         UI::Shell::SHGetKnownFolderPath,
     },
 };

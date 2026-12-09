@@ -1,6 +1,9 @@
 //! Server-owned REALITY registration, issuance, rotation and recovery.
 use super::*;
-use crate::{config::{Inbound, RealityBinding}, reference_health};
+use crate::{
+    config::{Inbound, RealityBinding},
+    reference_health,
+};
 
 /// Same verified binding builder for registration and first-run creation.
 pub(super) fn approved_server_inbound(

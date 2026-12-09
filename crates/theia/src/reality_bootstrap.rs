@@ -33,7 +33,10 @@ pub use client::{
     RecoveryApproval, RecoveryPreview,
 };
 #[cfg(test)]
-use {crate::{identity_tls::Identity, reference_health}, server::scope_of};
+use {
+    crate::{identity_tls::Identity, reference_health},
+    server::scope_of,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -258,7 +261,6 @@ impl Invitation {
             self.scope.endpoint
         )
     }
-
 }
 
 impl Invitation {
@@ -273,7 +275,6 @@ impl Invitation {
     pub(crate) fn is_access_key(&self) -> bool {
         self.bearer.is_some() && self.admission.is_some()
     }
-
 }
 
 pub fn read_text(path: &Path, max: usize, private: bool) -> Result<Zeroizing<String>, Error> {

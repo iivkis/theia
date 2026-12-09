@@ -1,34 +1,24 @@
 //! Cooperating cross-mode ownership. Proxy sessions share a read handle;
 //! machine capture requires exclusive sharing on the same kernel file.
 //! A crash closes handles automatically. There is no semaphore token leak.
-use std::{
-    io,
-    os::windows::ffi::OsStrExt,
-    ptr,
-};
-use windows_sys::{
-    Win32::{
-        Foundation::{
-            CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, GENERIC_READ, HANDLE,
-            INVALID_HANDLE_VALUE,
-        },
-        Security::{
-            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SECURITY_ATTRIBUTES,
-        },
-        Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK, OPEN_ALWAYS,
-        },
-        System::{
-            Registry::{
-                RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-                KEY_WOW64_64KEY,
-            },
-        },
-        UI::Shell::FOLDERID_ProgramData,
+use std::{io, os::windows::ffi::OsStrExt, ptr};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
     },
+    Security::{
+        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
+    },
+    Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK, OPEN_ALWAYS,
+    },
+    System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+        KEY_WOW64_64KEY,
+    },
+    UI::Shell::FOLDERID_ProgramData,
 };
 
 fn denied() -> io::Error {

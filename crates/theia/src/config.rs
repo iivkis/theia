@@ -768,11 +768,7 @@ pub(crate) fn editor_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
     ))]
     crate::windows_paths::reject_machine_path(path)
         .map_err(|_| ConfigError::new("config", "protected machine state is client-only"))?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     if let Some(mut bytes) =
         crate::routing::windows_guard::service::read_machine_state(path, MAX_BYTES as u64)
             .map_err(|_| ConfigError::new("config", "unsafe protected machine state"))?
@@ -823,18 +819,10 @@ pub(crate) fn editor_lock(path: &Path) -> Result<fs::File, ConfigError> {
         not(any(feature = "client-runtime", test))
     ))]
     crate::windows_paths::reject_machine_path(&path).map_err(|_| error())?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let _machine_parent =
         crate::routing::windows_guard::service::machine_state_parent(&path).map_err(|_| error())?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let file = if _machine_parent.is_some() {
         crate::routing::windows_guard::service::machine_file(&path, true)
     } else {
@@ -948,18 +936,10 @@ fn atomic_write_bytes(
     ))]
     crate::windows_paths::reject_machine_path(path)
         .map_err(|_| ConfigError::new("config", "protected machine state is client-only"))?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let _machine_policy = crate::routing::windows_guard::service::machine_policy_lease(path)
         .map_err(|_| ConfigError::new("config", "protected TUN policy busy or unsafe"))?;
-    #[cfg(all(
-        windows,
-        target_arch = "x86_64",
-        any(feature = "client-runtime", test)
-    ))]
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let machine_parent = crate::routing::windows_guard::service::machine_state_parent(path)
         .map_err(|_| ConfigError::new("config", "protected machine directory unsafe"))?;
     let mut pending = None;
@@ -969,17 +949,16 @@ fn atomic_write_bytes(
         temp_name.push(name);
         temp_name.push(format!(".{}.{}.tmp", std::process::id(), sequence));
         let temp = parent.join(temp_name);
-        #[cfg(all(
-            windows,
-            target_arch = "x86_64",
-            any(feature = "client-runtime", test)
-        ))]
+        #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
         let opened = if machine_parent.is_some() {
             crate::routing::windows_guard::service::machine_file(&temp, false)
         } else {
             crate::client_import::new_private_file(&temp)
         };
-        #[cfg(all(windows, not(all(target_arch = "x86_64", any(feature = "client-runtime", test)))))]
+        #[cfg(all(
+            windows,
+            not(all(target_arch = "x86_64", any(feature = "client-runtime", test)))
+        ))]
         let opened = crate::client_import::new_private_file(&temp);
         #[cfg(not(windows))]
         let opened = {

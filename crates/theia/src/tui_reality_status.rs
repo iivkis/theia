@@ -1,15 +1,9 @@
 //! Guarded server identity controls plus separate saved/runtime status.
-#[cfg(any(feature = "server-runtime", test))]
-use crate::reality_config::{ExpiryReview, RotationReview};
 #[cfg(any(feature = "client-runtime", test))]
 use crate::reality_config::TrustReview;
-use crate::{
-    reality_bootstrap::Error,
-    reality_config,
-    reference_health,
-    tui_editor::Editor,
-    Role,
-};
+#[cfg(any(feature = "server-runtime", test))]
+use crate::reality_config::{ExpiryReview, RotationReview};
+use crate::{reality_bootstrap::Error, reality_config, reference_health, tui_editor::Editor, Role};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::{
     path::PathBuf,
@@ -133,7 +127,11 @@ impl StatusPanel {
         panel
     }
     fn start(&mut self, rotation: Option<bool>) {
-        let role = if self.server { Role::Server } else { Role::Client };
+        let role = if self.server {
+            Role::Server
+        } else {
+            Role::Client
+        };
         if !role.compiled() {
             self.report = "Роль недоступна в этом продукте.".into();
             return;

@@ -193,7 +193,10 @@ const STARTUP_CLIENT: &[Group] = &[Group {
     ],
 }];
 
-#[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+#[cfg(not(all(
+    any(feature = "server-runtime", test),
+    any(feature = "client-runtime", test)
+)))]
 const UNAVAILABLE: &[Group] = &[Group {
     title: "Роль недоступна",
     entries: &[always("Закрыть", Action::Close)],
@@ -227,7 +230,10 @@ impl Menu {
             (Role::Server, false) => STARTUP_SERVER,
             #[cfg(any(feature = "client-runtime", test))]
             (Role::Client, false) => STARTUP_CLIENT,
-            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            #[cfg(not(all(
+                any(feature = "server-runtime", test),
+                any(feature = "client-runtime", test)
+            )))]
             _ => UNAVAILABLE,
         }
     }
@@ -302,7 +308,10 @@ impl Menu {
             Role::Server => SERVER,
             #[cfg(any(feature = "client-runtime", test))]
             Role::Client => CLIENT,
-            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            #[cfg(not(all(
+                any(feature = "server-runtime", test),
+                any(feature = "client-runtime", test)
+            )))]
             _ => UNAVAILABLE,
         };
         groups.iter().map(|g| g.title).collect()

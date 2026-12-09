@@ -3045,7 +3045,10 @@ mod strict_wire_matrix_tests {
         );
         let (client, server) = tokio::io::duplex(1024);
         drop(server);
-        assert_eq!(fixture_exchange(client, C::Health).await, Err(ManagementError::Io));
+        assert_eq!(
+            fixture_exchange(client, C::Health).await,
+            Err(ManagementError::Io)
+        );
     }
 }
 

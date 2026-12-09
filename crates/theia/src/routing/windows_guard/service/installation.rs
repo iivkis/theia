@@ -2,9 +2,7 @@
 //! No caller-supplied executable, DLL, policy path or ledger location.
 use super::super::{exact_admin_acl, Security};
 use super::{denied, digest, hex};
-use crate::{
-    anti_dpi::{authority::Candidate, Document},
-};
+use crate::anti_dpi::{authority::Candidate, Document};
 use serde::Deserialize;
 use std::{
     fs::{File, OpenOptions},
