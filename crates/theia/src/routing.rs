@@ -1,11 +1,14 @@
 //! Shared route matching primitives for server and client.
 //! No DNS, transport, file I/O or implicit bypass occurs in this module.
 pub(crate) mod carrier_socket;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub(crate) mod client_state;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
 pub mod dns_attribution;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub(crate) mod dpi;
 pub(crate) mod exchange;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub(crate) mod flow;
 pub mod geodata;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
@@ -31,7 +34,9 @@ pub(crate) mod native_dns;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
 pub mod nfqueue;
 pub mod packet;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod packet_modify;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub(crate) mod policy_lease;
 mod settings;
 pub mod snapshot;
@@ -50,6 +55,20 @@ pub mod windows_guard;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub mod wintun;
 pub use settings::Settings;
+
+// Shared bounded status wire contract, not the client flow runtime.
+pub(crate) const MAX_CLIENT_FLOWS: usize = 4096;
+pub(crate) const UDP_MODIFY_CAPABILITIES: &str = "QUIC v1, QUIC v2, STUN FINGERPRINT";
+
+pub(crate) fn client_flow_summary(counts: Option<[u16; 4]>) -> String {
+    match counts {
+        Some([pending, pass, modify, redirect]) => format!(
+            "Потоки: ожидают {pending} · Pass {pass} · Modify {modify} · Redirect {redirect}"
+        ),
+        None => "Состояние потоков не подтверждено".into(),
+    }
+}
+
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};

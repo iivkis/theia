@@ -144,7 +144,7 @@ impl UdpStrategy {
     }
 
     pub(crate) fn capability_summary() -> &'static str {
-        "QUIC v1, QUIC v2, STUN FINGERPRINT"
+        super::UDP_MODIFY_CAPABILITIES
     }
 
     fn probe(self) -> UdpProbe {

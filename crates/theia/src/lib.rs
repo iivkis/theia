@@ -15,9 +15,15 @@ pub mod camouflage_interfaces;
 pub mod camouflage_probe;
 pub mod camouflage_workflow;
 mod channel_binding;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod client;
+#[cfg(not(any(feature = "client-runtime", windows, test)))]
+pub mod client {
+    pub use crate::net::error::ClientError;
+}
 pub mod client_import;
 pub mod config;
+#[cfg(any(feature = "client-runtime", windows, test))]
 mod connection_pool;
 pub mod descriptor;
 #[cfg(feature = "client-runtime")]
@@ -26,6 +32,7 @@ pub mod diagnostics;
 pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod h3_client;
 #[cfg(feature = "server-runtime")]
 pub mod h3_server;
@@ -137,6 +144,7 @@ pub mod windows_control;
 pub(crate) mod windows_mode;
 #[cfg(target_os = "windows")]
 pub mod windows_system_proxy;
+#[cfg(any(feature = "client-runtime", windows, test))]
 mod xhttp;
 
 use std::fmt;

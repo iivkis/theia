@@ -2582,7 +2582,7 @@ impl RoutingObservation {
                         2 => "изолированный тестовый захват (не production)",
                         _ => "остановлен или ошибка; требуется проверка восстановления",
                     };
-                    self.report = format!("Источник: защищённый IPC фонового клиента\n{status}\nСистемный перехват: {capture}\n{}\n{}\nСчётчики всего процесса, не отдельного профиля; полезные TCP/UDP-байты.", crate::routing::flow::summary(flow_counts), crate::traffic::routing_summary_from(*routing_totals));
+                    self.report = format!("Источник: защищённый IPC фонового клиента\n{status}\nСистемный перехват: {capture}\n{}\n{}\nСчётчики всего процесса, не отдельного профиля; полезные TCP/UDP-байты.", crate::routing::client_flow_summary(flow_counts), crate::traffic::routing_summary_from(*routing_totals));
                     self.observed = Some(std::time::Instant::now());
                 }
                 Err(TryRecvError::Empty) => return,
@@ -9620,7 +9620,7 @@ fn draw_page(
                 } else {
                     ui.and_then(|u| u.routing_observation.as_ref()).filter(|o| o.digest == editor.saved_sha256()).map_or_else(|| "Проверяем состояние клиента…".into(), RoutingObservation::body)
                 };
-                format!("Anti-DPI выбранного профиля: {}\nСогласие STUN: {}\nUDP Modify: {}; VPS — резерв при допустимом отказе до отправки.\n{observation}", if editor.direct_dpi_allowed() { "разрешён" } else { "выключен (резерв VPS)" }, if editor.direct_dpi_stun_allowed() { "сохранено" } else { "нет" }, crate::routing::dpi::UdpStrategy::capability_summary())
+                format!("Anti-DPI выбранного профиля: {}\nСогласие STUN: {}\nUDP Modify: {}; VPS — резерв при допустимом отказе до отправки.\n{observation}", if editor.direct_dpi_allowed() { "разрешён" } else { "выключен (резерв VPS)" }, if editor.direct_dpi_stun_allowed() { "сохранено" } else { "нет" }, crate::routing::UDP_MODIFY_CAPABILITIES)
             }
             (Role::Server,7) => editor.routing_settings().map_or_else(|| "Правил нет. По умолчанию весь трафик Theia идёт через сервер.".into(), |s| format!("Ревизия: {} · правил: {}\nGeoData: {}\nСохраните TOML, затем примените через Управление.", s.revision, s.rules.len(), s.datasets.as_ref().map_or("не выбраны", |m| m.release.as_str()))),
             (_,5) => format!("Файл: {}\n{}\nСохранение не меняет работающий процесс.", editor.saved_path().display(), editor.settings_summary()),

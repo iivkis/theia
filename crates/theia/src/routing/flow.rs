@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-pub(crate) const MAX_FLOWS: usize = 4096;
+pub(crate) use super::MAX_CLIENT_FLOWS as MAX_FLOWS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -260,14 +260,7 @@ impl FlowTable {
     }
 }
 
-pub(crate) fn summary(counts: Option<[u16; 4]>) -> String {
-    match counts {
-        Some([pending, pass, modify, redirect]) => format!(
-            "Потоки: ожидают {pending} · Pass {pass} · Modify {modify} · Redirect {redirect}"
-        ),
-        None => "Состояние потоков не подтверждено".into(),
-    }
-}
+pub(crate) use super::client_flow_summary as summary;
 
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)

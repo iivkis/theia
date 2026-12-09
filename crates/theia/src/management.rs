@@ -1594,7 +1594,7 @@ where
                     }
                     if parts.next().is_some()
                         || counts.iter().map(|n| usize::from(*n)).sum::<usize>()
-                            > crate::routing::flow::MAX_FLOWS
+                            > crate::routing::MAX_CLIENT_FLOWS
                     {
                         return None;
                     }
