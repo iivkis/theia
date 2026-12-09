@@ -766,7 +766,17 @@ impl H3Client {
             .map_err(|_| ClientError::Http3)?
             .clone();
         let pair_id = lease.id();
-        let (response, mut tx, mut rx) = if stream_up {
+        let mut state = Session::new(Role::Client);
+        let hello = Frame::Hello {
+            version: protocol::VERSION,
+            capabilities: protocol::CAP_PADDING,
+        };
+        state
+            .apply(Direction::Send, &hello)
+            .map_err(|_| ClientError::Protocol)?;
+        // Only the destination-free HELLO may precede HTTP admission.
+        // A denied HTTP status wins over a concurrent body write failure.
+        let (response, mut tx, mut rx, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
             let mut download = sender
                 .send_request(crate::channel_binding::attach(
@@ -795,6 +805,7 @@ impl H3Client {
                 )?)
                 .await
                 .map_err(&mut admission_error)?;
+            let hello_sent = send(&mut upload, &hello).await;
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
             split_http::check_status(upload_response.status())?;
             if upload
@@ -816,7 +827,7 @@ impl H3Client {
                 .map_err(&mut admission_error)?;
             let (tx, _) = upload.split();
             let (_, rx) = download.split();
-            (response, tx, rx)
+            (response, tx, rx, hello_sent)
         } else {
             let request = Request::post(self.uri.clone())
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -830,9 +841,10 @@ impl H3Client {
                 )?)
                 .await
                 .map_err(&mut admission_error)?;
+            let hello_sent = send(&mut stream, &hello).await;
             let response = stream.recv_response().await.map_err(&mut admission_error)?;
             let (tx, rx) = stream.split();
-            (response, tx, rx)
+            (response, tx, rx, hello_sent)
         };
         crate::diag!(
             Trace,
@@ -850,15 +862,7 @@ impl H3Client {
         }
 
         let mut decoder = Incoming::default();
-        let mut state = Session::new(Role::Client);
-        let hello = Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
-        };
-        state
-            .apply(Direction::Send, &hello)
-            .map_err(|_| ClientError::Protocol)?;
-        send(&mut tx, &hello).await?;
+        hello_sent?;
         let ack = if self.auto_mode.is_some() && !stream_up {
             match timeout(crate::split_http::HELLO_ACK_TIMEOUT, decoder.next(&mut rx)).await {
                 Ok(result) => result?,

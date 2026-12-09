@@ -295,7 +295,7 @@ fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_o
             "independent_aioquic_v1_v2_bidirectional_h3": 5,
             "routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2": 5,
             "independent_aioquic_live_modify_v1_v2": 6,
-            "udp_relay::tests::independent_quic_product_relay_v1_v2": 6,
+            "udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2": 6,
             "server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers": 6}
 observed = re.findall(r"name = '([^']+)'; shard = (\d+) \}", cov)
 require(len(observed) == len(fixtures) and {n: int(s) for n, s in observed} == fixtures,
