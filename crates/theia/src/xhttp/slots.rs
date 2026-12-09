@@ -17,14 +17,16 @@ struct Slot<T> {
 }
 
 pub(crate) struct Cache<T> {
-    slot: Mutex<Option<Slot<T>>>,
+    // Allocate the storage once per cache, not on every admitted slot.
+    // Keep carrier values small even when a prepared HTTP stream is large.
+    slot: Box<Mutex<Option<Slot<T>>>>,
     wake: Notify,
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self {
-            slot: Mutex::new(None),
+            slot: Box::new(Mutex::new(None)),
             wake: Notify::new(),
         }
     }
@@ -135,6 +137,14 @@ mod tests {
             prepared: 7,
         });
     }
+    #[test]
+    fn cache_layout_does_not_scale_with_prepared_stream_size() {
+        assert_eq!(
+            std::mem::size_of::<Cache<[u8; 4096]>>(),
+            std::mem::size_of::<Cache<u8>>()
+        );
+    }
+
     #[tokio::test]
     async fn one_shot_slot_requires_current_scope_mode_expiry_and_carrier() {
         let cache = Cache::default();

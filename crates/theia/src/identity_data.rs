@@ -245,8 +245,8 @@ impl PreparedFixture {
 
 #[cfg(any(feature = "client-runtime", windows, test))]
 enum Carrier {
-    H2(H2Client),
-    H3(H3Client),
+    H2(Box<H2Client>),
+    H3(Box<H3Client>),
 }
 
 #[cfg(any(feature = "client-runtime", windows, test))]
@@ -286,8 +286,8 @@ impl FixtureClient {
     ) -> Result<Self, ClientError> {
         value.check_time(now()?).map_err(|_| ClientError::Tls)?;
         let carrier = match branch {
-            Branch::H2 => Carrier::H2(H2Client::identity_fixture(remote, token, &value)?),
-            Branch::H3 => Carrier::H3(H3Client::identity_fixture(remote, token, &value)?),
+            Branch::H2 => Carrier::H2(Box::new(H2Client::identity_fixture(remote, token, &value)?)),
+            Branch::H3 => Carrier::H3(Box::new(H3Client::identity_fixture(remote, token, &value)?)),
         };
         Ok(Self { carrier, value })
     }
@@ -301,8 +301,8 @@ impl FixtureClient {
     ) -> Result<Self, ClientError> {
         value.check_time(now()?).map_err(|_| ClientError::Tls)?;
         let carrier = match branch {
-            Branch::H2 => Carrier::H2(H2Client::admitted_fixture(remote, token, &value, secret)?),
-            Branch::H3 => Carrier::H3(H3Client::admitted_fixture(remote, token, &value, secret)?),
+            Branch::H2 => Carrier::H2(Box::new(H2Client::admitted_fixture(remote, token, &value, secret)?)),
+            Branch::H3 => Carrier::H3(Box::new(H3Client::admitted_fixture(remote, token, &value, secret)?)),
         };
         Ok(Self { carrier, value })
     }
@@ -384,8 +384,8 @@ impl ManagedFixtureClient {
     ) -> Result<FixtureClient, ClientError> {
         let mut client = FixtureClient::new(remote, token, value, branch)?;
         client.carrier = match client.carrier {
-            Carrier::H2(h2) => Carrier::H2(h2.with_connection_pool()),
-            Carrier::H3(h3) => Carrier::H3(h3.with_connection_pool()),
+            Carrier::H2(h2) => Carrier::H2(Box::new((*h2).with_connection_pool())),
+            Carrier::H3(h3) => Carrier::H3(Box::new((*h3).with_connection_pool())),
         };
         Ok(client)
     }
