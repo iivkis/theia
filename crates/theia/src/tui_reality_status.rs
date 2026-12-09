@@ -1,9 +1,11 @@
 //! Guarded server identity controls plus separate saved/runtime status.
 #[cfg(any(feature = "server-runtime", test))]
 use crate::reality_config::{ExpiryReview, RotationReview};
+#[cfg(any(feature = "client-runtime", test))]
+use crate::reality_config::TrustReview;
 use crate::{
     reality_bootstrap::Error,
-    reality_config::{self, TrustReview},
+    reality_config,
     reference_health,
     tui_editor::Editor,
     Role,
@@ -22,18 +24,24 @@ enum Update {
     },
     #[cfg(any(feature = "server-runtime", test))]
     Review(RotationReview),
+    #[cfg(any(feature = "client-runtime", test))]
     Trust(TrustReview),
     #[cfg(any(feature = "server-runtime", test))]
     Expiry(ExpiryReview),
+    #[cfg(any(feature = "client-runtime", test))]
     HeadlessReview(u64),
+    #[cfg(any(feature = "client-runtime", test))]
     CredentialReview(PathBuf, [u8; 32], u64),
+    #[cfg(any(feature = "client-runtime", test))]
     CredentialSaved(Box<Editor>),
 }
+#[cfg(any(feature = "client-runtime", test))]
 struct ClientRun {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: Receiver<Result<(), crate::client::ClientError>>,
     report: std::sync::Arc<std::sync::Mutex<String>>,
 }
+#[cfg(any(feature = "client-runtime", test))]
 impl Drop for ClientRun {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
@@ -55,16 +63,25 @@ pub(crate) struct StatusPanel {
     report: String,
     details: Option<String>,
     show_details: bool,
+    #[cfg(any(feature = "client-runtime", test))]
     client_active: bool,
+    #[cfg(any(feature = "client-runtime", test))]
     client_confirm: Option<bool>,
+    #[cfg(any(feature = "client-runtime", test))]
     client_run: Option<ClientRun>,
+    #[cfg(any(feature = "client-runtime", test))]
     trust_input: Option<(bool, String)>,
+    #[cfg(any(feature = "client-runtime", test))]
     trust_review: Option<TrustReview>,
     #[cfg(any(feature = "server-runtime", test))]
     expiry_review: Option<ExpiryReview>,
+    #[cfg(any(feature = "client-runtime", test))]
     headless_review: Option<u64>,
+    #[cfg(any(feature = "client-runtime", test))]
     credential_input: Option<String>,
+    #[cfg(any(feature = "client-runtime", test))]
     credential_review: Option<(PathBuf, [u8; 32], u64)>,
+    #[cfg(any(feature = "client-runtime", test))]
     refreshed_editor: Option<Editor>,
     reopen_required: bool,
     action_focus: usize,
@@ -89,16 +106,25 @@ impl StatusPanel {
             report: String::new(),
             details: None,
             show_details: false,
+            #[cfg(any(feature = "client-runtime", test))]
             client_active: editor.selected_record_is_active(),
+            #[cfg(any(feature = "client-runtime", test))]
             client_confirm: None,
+            #[cfg(any(feature = "client-runtime", test))]
             client_run: None,
+            #[cfg(any(feature = "client-runtime", test))]
             trust_input: None,
+            #[cfg(any(feature = "client-runtime", test))]
             trust_review: None,
             #[cfg(any(feature = "server-runtime", test))]
             expiry_review: None,
+            #[cfg(any(feature = "client-runtime", test))]
             headless_review: None,
+            #[cfg(any(feature = "client-runtime", test))]
             credential_input: None,
+            #[cfg(any(feature = "client-runtime", test))]
             credential_review: None,
+            #[cfg(any(feature = "client-runtime", test))]
             refreshed_editor: None,
             reopen_required: false,
             action_focus: 0,
@@ -116,6 +142,7 @@ impl StatusPanel {
         let server = self.server;
         let server_endpoint = self.server_endpoint.clone();
         let reality = self.reality;
+        #[cfg(any(feature = "client-runtime", test))]
         let selected_active = self.client_active;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -147,7 +174,14 @@ impl StatusPanel {
                             return Err(Error::Scope);
                         }
                     } else {
-                        reality_config::client_status_expected(&path, digest, &id, now)?
+                        #[cfg(any(feature = "client-runtime", test))]
+                        {
+                            reality_config::client_status_expected(&path, digest, &id, now)?
+                        }
+                        #[cfg(not(any(feature = "client-runtime", test)))]
+                        {
+                            return Err(Error::Scope);
+                        }
                     }
                 } else {
                     #[cfg(any(feature = "client-runtime", test))]
@@ -275,20 +309,28 @@ impl StatusPanel {
         });
     }
     pub(crate) fn paste(&mut self, text: &str) {
-        if let Some(field) = &mut self.credential_input {
-            let text = text.trim_end_matches(['\r', '\n']);
-            if !text.chars().any(char::is_control) && field.len() + text.len() <= 1024 {
-                field.push_str(text);
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            if let Some(field) = &mut self.credential_input {
+                let text = text.trim_end_matches(['\r', '\n']);
+                if !text.chars().any(char::is_control) && field.len() + text.len() <= 1024 {
+                    field.push_str(text);
+                }
+                return;
             }
-            return;
+            if let Some((_, field)) = &mut self.trust_input {
+                let text = text.trim_end_matches(['\r', '\n']);
+                if !text.chars().any(char::is_control) && field.len() + text.len() <= 1024 {
+                    field.push_str(text);
+                }
+            }
         }
-        if let Some((_, field)) = &mut self.trust_input {
-            let text = text.trim_end_matches(['\r', '\n']);
-            if !text.chars().any(char::is_control) && field.len() + text.len() <= 1024 {
-                field.push_str(text);
-            }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            let _ = text;
         }
     }
+    #[cfg(any(feature = "client-runtime", test))]
     fn start_credential(&mut self, source: PathBuf, approval: Option<[u8; 32]>) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -327,9 +369,17 @@ impl StatusPanel {
     }
 
     pub(crate) fn take_refreshed_editor(&mut self) -> Option<Editor> {
-        self.refreshed_editor.take()
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.refreshed_editor.take()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            None
+        }
     }
 
+    #[cfg(any(feature = "client-runtime", test))]
     fn start_trust(&mut self, promote: bool, source: PathBuf) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -350,6 +400,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "client-runtime", test))]
     fn apply_trust(&mut self, review: TrustReview) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -494,14 +545,35 @@ impl StatusPanel {
         }
     }
     pub(crate) fn local_running(&self) -> bool {
-        self.client_run.is_some()
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.client_run.is_some()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            false
+        }
     }
     pub(crate) fn client_confirmation(&self) -> Option<bool> {
-        self.client_confirm
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.client_confirm
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            None
+        }
     }
 
     pub(crate) fn can_minimize(&self) -> bool {
-        self.client_run.is_some() && self.client_confirm.is_none()
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.client_run.is_some() && self.client_confirm.is_none()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            false
+        }
     }
 
     fn server_review_active(&self) -> bool {
@@ -519,15 +591,19 @@ impl StatusPanel {
         if self.reopen_required || self.pending.is_some() || self.committing {
             return None;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if self.credential_review.is_some() {
             return Some(('y', "Сохранить ключ"));
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if self.headless_review.is_some() {
             return Some(('y', "Применить"));
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if self.trust_review.is_some() {
             return Some(('y', "Подтвердить доверие"));
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(start) = self.client_confirm {
             return Some((
                 'y',
@@ -544,18 +620,29 @@ impl StatusPanel {
         None
     }
 
+    fn client_review_active(&self) -> bool {
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.client_confirm.is_some()
+                || self.credential_input.is_some()
+                || self.credential_review.is_some()
+                || self.headless_review.is_some()
+                || self.trust_input.is_some()
+                || self.trust_review.is_some()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn actions(&self) -> Vec<crate::tui_widgets::ActionItem> {
         use crate::tui_widgets::ActionItem;
         if self.reopen_required
             || self.pending.is_some()
             || self.committing
             || self.server_review_active()
-            || self.client_confirm.is_some()
-            || self.credential_input.is_some()
-            || self.credential_review.is_some()
-            || self.headless_review.is_some()
-            || self.trust_input.is_some()
-            || self.trust_review.is_some()
+            || self.client_review_active()
         {
             return Vec::new();
         }
@@ -565,6 +652,7 @@ impl StatusPanel {
                 label: "К краткому состоянию",
             }];
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(run) = &self.client_run {
             return if run.stop.is_some() {
                 vec![ActionItem {
@@ -576,6 +664,7 @@ impl StatusPanel {
             };
         }
         let mut items = Vec::new();
+        #[cfg(any(feature = "client-runtime", test))]
         if !self.server && self.client_active {
             items.push(ActionItem {
                 key: 's',
@@ -590,6 +679,7 @@ impl StatusPanel {
             key: 'r',
             label: "Обновить состояние",
         });
+        #[cfg(any(feature = "server-runtime", test))]
         if self.server {
             items.extend([
                 ActionItem {
@@ -605,7 +695,9 @@ impl StatusPanel {
                     label: "Восстановить подписанное описание",
                 },
             ]);
-        } else if self.reality {
+        }
+        #[cfg(any(feature = "client-runtime", test))]
+        if !self.server && self.reality {
             items.extend([
                 ActionItem {
                     key: 'o',
@@ -653,6 +745,7 @@ impl StatusPanel {
                 return details.clone();
             }
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(run) = &self.client_run {
             let status = run
                 .report
@@ -662,6 +755,7 @@ impl StatusPanel {
             return format!("{status}\n\nEsc: свернуть, подключение продолжит работу.");
         }
         let mut summary = self.report.clone();
+        #[cfg(any(feature = "client-runtime", test))]
         if !self.server && !self.client_active {
             summary.push_str("\n\nДля запуска сначала выберите активный профиль.");
         }
@@ -879,6 +973,7 @@ impl StatusPanel {
         }
     }
     pub(crate) fn poll(&mut self) {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(run) = &self.client_run {
             let result = match run.done.try_recv() {
                 Ok(result) => Some(result),
@@ -911,13 +1006,17 @@ impl StatusPanel {
             }
             #[cfg(any(feature = "server-runtime", test))]
             Ok(Update::Review(review)) => self.review = Some(review),
+            #[cfg(any(feature = "client-runtime", test))]
             Ok(Update::Trust(review)) => self.trust_review = Some(review),
             #[cfg(any(feature = "server-runtime", test))]
             Ok(Update::Expiry(review)) => self.expiry_review = Some(review),
+            #[cfg(any(feature = "client-runtime", test))]
             Ok(Update::HeadlessReview(revision)) => self.headless_review = Some(revision),
+            #[cfg(any(feature = "client-runtime", test))]
             Ok(Update::CredentialReview(source, approval, revision)) => {
                 self.credential_review = Some((source, approval, revision))
             }
+            #[cfg(any(feature = "client-runtime", test))]
             Ok(Update::CredentialSaved(editor)) => {
                 self.digest = editor.saved_sha256();
                 self.client_active = editor.selected_record_is_active();
@@ -948,14 +1047,22 @@ impl StatusPanel {
         }
     }
     pub(crate) fn routing_observation(&self, digest: [u8; 32]) -> Option<String> {
-        if self.digest != digest || !self.client_active {
-            return None;
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            if self.digest != digest || !self.client_active {
+                return None;
+            }
+            let run = self.client_run.as_ref()?;
+            run.stop.as_ref()?;
+            let report = run.report.lock().ok()?;
+            let start = report.find("Правила маршрутизации:")?;
+            Some(report[start..].to_owned())
         }
-        let run = self.client_run.as_ref()?;
-        run.stop.as_ref()?;
-        let report = run.report.lock().ok()?;
-        let start = report.find("Правила маршрутизации:")?;
-        Some(report[start..].to_owned())
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            let _ = digest;
+            None
+        }
     }
 
     pub(crate) fn body(&self) -> String {
@@ -967,22 +1074,28 @@ impl StatusPanel {
         if self.reopen_required {
             return format!("{}\nEsc: закрыть", self.report);
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(field) = &self.credential_input {
             return format!("Обновить ключ доступа, не меняя доверие к серверу.\nАбсолютный путь к приватному приглашению: [скрыто, {} байт]\nEnter: предпросмотр | Esc: отменить", field.len());
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some((_, _, revision)) = &self.credential_review {
             return format!("Обновление ключа доступа (версия описания {revision}).\nБудут созданы защищённые файлы. Доверие к серверу, работающий прокси и настройки системы не изменятся.\ny: сохранить | n/Esc: отменить");
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(revision) = self.headless_review {
             return format!("Применение настроек фонового клиента (версия {revision}). Сохранённый файл проверен. Меняются только будущие соединения; системный прокси и локальные порты не меняются.\ny: применить | n/Esc: отменить");
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some((promote, field)) = &self.trust_input {
             return format!("{}\nАбсолютный путь к подписанному описанию сервера: [скрыто, {} байт]\nEnter: предпросмотр | Esc: отменить",
             if *promote{"Плановая замена ключа доверия"}else{"Восстановление доверия"},field.len());
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(review) = &self.trust_review {
             return format!("{}\n\ny: подтвердить | n/Esc: отменить", review.report());
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(start) = self.client_confirm {
             return if start {
                 "Запустить локальный прокси для выбранного сервера?\nНастройки системы не изменятся. Настройте прокси в нужных приложениях.\ny: запустить | n/Esc: отменить".into()
@@ -990,6 +1103,7 @@ impl StatusPanel {
                 "Остановить локальный прокси? Подключённые через него приложения потеряют соединение.\ny: остановить | n/Esc: отменить".into()
             };
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(run) = &self.client_run {
             if run.stop.is_none() {
                 return "Остановка локального прокси...".into();
@@ -1020,23 +1134,25 @@ impl StatusPanel {
                 review.report()
             );
         }
-        format!(
-            "{}\n\nr: перечитать | {}Esc: закрыть",
-            self.report,
-            if self.server {
-                "t: начать ротацию | p: отозвать старый ключ после overlap | e: восстановить истёкший descriptor | "
-            } else if !self.reality {
-                if self.client_active {
-                    "s: запустить локальный прокси | h: применить настройки фонового клиента | "
-                } else {
-                    "для запуска выберите активный профиль | "
-                }
-            } else if self.client_active {
-                "s: запустить локальный прокси | h: применить настройки фонового клиента | o: восстановить доверие | k: заменить ключ доверия | c: обновить ключ доступа | "
+        #[cfg(any(feature = "server-runtime", test))]
+        if self.server {
+            return format!("{}\n\nr: перечитать | t: начать ротацию | p: отозвать старый ключ после overlap | e: восстановить истёкший descriptor | Esc: закрыть", self.report);
+        }
+        #[cfg(any(feature = "client-runtime", test))]
+        let hint = if !self.reality {
+            if self.client_active {
+                "s: запустить локальный прокси | h: применить настройки фонового клиента | "
             } else {
-                "o: восстановить доверие | k: заменить ключ доверия | c: обновить ключ доступа | для запуска выберите активный профиль | "
+                "для запуска выберите активный профиль | "
             }
-        )
+        } else if self.client_active {
+            "s: запустить локальный прокси | h: применить настройки фонового клиента | o: восстановить доверие | k: заменить ключ доверия | c: обновить ключ доступа | "
+        } else {
+            "o: восстановить доверие | k: заменить ключ доверия | c: обновить ключ доступа | для запуска выберите активный профиль | "
+        };
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        let hint = "";
+        format!("{}\n\nr: перечитать | {hint}Esc: закрыть", self.report)
     }
 }
 
