@@ -113,7 +113,7 @@ async fn live_binary_preflight_accepts_safe_delta_rejects_identity_drift_and_nev
         },
     };
     write_config(&config_path, &doc);
-    let child = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let child = Command::new(env!("CARGO_BIN_EXE_theia-server"))
         .args(["server", "run", "--config"])
         .arg(&config_path)
         .env("THEIA_CONTROL_DIR", &directory)
@@ -145,7 +145,7 @@ async fn live_binary_preflight_accepts_safe_delta_rejects_identity_drift_and_nev
     );
     let cli_dir = directory.clone();
     let accepted = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-server"))
             .args(["server", "reload", "--check"])
             .env("THEIA_CONTROL_DIR", cli_dir)
             .output()
@@ -190,7 +190,7 @@ async fn live_binary_preflight_accepts_safe_delta_rejects_identity_drift_and_nev
 
     let denied_dir = directory.clone();
     let rejected = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-server"))
             .args(["server", "reload", "--check"])
             .env("THEIA_CONTROL_DIR", denied_dir)
             .output()
