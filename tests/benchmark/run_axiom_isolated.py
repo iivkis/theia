@@ -29,6 +29,8 @@ HARNESS_SOURCE = Path("crates/theia/tests/native_quic_network.rs")
 CAUSAL_TEST = "server::hardening_tests::axiom_native_slot_benchmark"
 RECOVERY_TEST = "native_quic_two_host_release"
 GAP_VALUES = (20, 100, 200)
+BULK_LANES = 4
+LINK_MBPS = 50
 PATCHES = (
     ("PACKET_THRESHOLD + self.packet_extra", "PACKET_THRESHOLD"),
     ("base.saturating_add(self.time_extra.min(base / 4))", "base"),
@@ -200,7 +202,7 @@ def topology(payload):
             "handle", "30:", "netem", "limit", "10000", "delay", f"{delay:g}ms"]
     if jitter:
         args += [f"{jitter:g}ms", "distribution", "normal"]
-    args += ["loss", "random", f"{payload['loss_pct']}%"]
+    args += ["loss", "random", f"{payload['loss_pct']}%", "rate", f"{LINK_MBPS}mbit"]
     command(*args)
     for priority, field in ((1, "src"), (2, "dst")):
         command("tc", "filter", "add", "dev", "lo", "protocol", "ip", "parent", "1:",
@@ -209,11 +211,27 @@ def topology(payload):
     return source, peer, args
 
 
-def qdisc():
-    rows = json.loads(command("tc", "-s", "-j", "qdisc", "show", "dev", "lo"))
+def netem_stats(rows):
     netem = [row for row in rows if row.get("kind") == "netem" and row.get("handle") == "30:"]
     if len(netem) != 1:
         raise ValueError("netem evidence missing")
+    fields = ("bytes", "packets", "drops")
+    if any(type(netem[0].get(key)) is not int or netem[0][key] < 0 for key in fields):
+        raise ValueError("invalid netem traffic counters")
+    return {key: netem[0][key] for key in fields}
+
+
+def netem_delta(before, after):
+    left, right = netem_stats(before), netem_stats(after)
+    delta = {key: right[key] - left[key] for key in left}
+    if min(delta.values()) < 0 or delta["packets"] == 0 or delta["bytes"] == 0:
+        raise ValueError("no monotone shaped traffic evidence")
+    return delta
+
+
+def qdisc():
+    rows = json.loads(command("tc", "-s", "-j", "qdisc", "show", "dev", "lo"))
+    netem_stats(rows)
     return rows
 
 
@@ -244,47 +262,102 @@ def checked_log(binary, test, env, identity):
         return -1, partial + "\nAXIOM_TIMEOUT\n"
 
 
-def recovery_pair(binary, payload, source, peer, identity):
+def recovery_pairs(binary, payload, source, peer, identity):
+    # Independent connections on the same limited shared carrier. Start all
+    # listeners before any client and wait for every lane. No successful-only
+    # filtering and no leftover process on a failed lane.
+    count = BULK_LANES if payload["load"] == "bulk" else 1
     env = dict(os.environ, THEIA_BENCH_BACKEND="native-v1",
                THEIA_BENCH_SAMPLES=str(payload["samples"]),
                THEIA_BENCH_BYTES=str(payload["size"]),
-               THEIA_BENCH_NAME="benchmark.invalid", THEIA_BENCH_CA=payload["cert"],
+               THEIA_BENCH_NAME="benchmark.invalid", THEIA_BENCH_CA=payload["ca"],
                THEIA_BENCH_CERT=payload["cert"], THEIA_BENCH_KEY=payload["key"])
     args = [str(binary), RECOVERY_TEST, "--ignored", "--exact", "--nocapture"]
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as log:
-        server = subprocess.Popen(
-            args, env=dict(env, THEIA_BENCH_ROLE="server", THEIA_BENCH_BIND=peer + ":34371",
-                           THEIA_BENCH_PEER=source + ":0"),
-            stdout=log, stderr=subprocess.STDOUT, text=True, **identity)
-        client_status, client_log, server_status = -1, "", -1
+    with ExitStack() as stack:
+        lanes = []
         failure = None
         try:
+            for lane in range(count):
+                port = str(34371 + lane)
+                server_log = stack.enter_context(tempfile.TemporaryFile(mode="w+t", encoding="utf-8"))
+                client_log = stack.enter_context(tempfile.TemporaryFile(mode="w+t", encoding="utf-8"))
+                server = subprocess.Popen(
+                    args, env=dict(env, THEIA_BENCH_ROLE="server", THEIA_BENCH_BIND=peer + ":" + port,
+                                   THEIA_BENCH_PEER=source + ":0"),
+                    stdout=server_log, stderr=subprocess.STDOUT, text=True, **identity)
+                lanes.append(dict(lane=lane, port=port, server=server, server_log=server_log,
+                                  client_log=client_log, client=None))
             deadline = time.monotonic() + 30
-            # pread does not move the file offset shared with the writer.
-            while time.monotonic() < deadline:
-                if b"BENCH_READY" in os.pread(log.fileno(), 65536, 0):
-                    break
-                if server.poll() is not None:
+            while True:
+                ready = [b"BENCH_READY" in os.pread(lane["server_log"].fileno(), 65536, 0)
+                         for lane in lanes]
+                if any(lane["server"].poll() is not None for lane in lanes):
                     raise RuntimeError("native server exited before readiness")
+                if all(ready):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("native server readiness timeout")
                 time.sleep(0.05)
-            else:
-                raise RuntimeError("native server readiness timeout")
-            client_status, client_log = checked_log(
-                binary, RECOVERY_TEST,
-                dict(env, THEIA_BENCH_ROLE="client", THEIA_BENCH_BIND=source + ":0",
-                     THEIA_BENCH_PEER=peer + ":34371"), identity)
-            if client_status == 0:
-                server_status = server.wait(timeout=30)
+            for lane in lanes:
+                lane["client"] = subprocess.Popen(
+                    args, env=dict(env, THEIA_BENCH_ROLE="client", THEIA_BENCH_BIND=source + ":0",
+                                   THEIA_BENCH_PEER=peer + ":" + lane["port"]),
+                    stdout=lane["client_log"], stderr=subprocess.STDOUT, text=True, **identity)
+            # One deadline for the entire cohort, not one hour per process.
+            deadline = time.monotonic() + 3600
+            for lane in lanes:
+                if lane["client"].wait(timeout=max(0.01, deadline-time.monotonic())) != 0:
+                    raise RuntimeError(f"native client lane {lane['lane']} failed")
+            for lane in lanes:
+                if lane["server"].wait(timeout=min(30, max(0.01, deadline-time.monotonic()))) != 0:
+                    raise RuntimeError(f"native server lane {lane['lane']} failed")
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             failure = str(error)
         finally:
-            if server.poll() is None:
-                server.kill()
-                server.wait()
-            log.seek(0)
-            server_log = log.read()
-        return dict(client_status=client_status, server_status=server_status,
-                    client_log=client_log, server_log=server_log, failure=failure)
+            for lane in lanes:
+                for key in ("client", "server"):
+                    process = lane[key]
+                    if process is not None and process.poll() is None:
+                        process.kill()
+            for lane in lanes:
+                for key in ("client", "server"):
+                    process = lane[key]
+                    lane[key+"_status"] = process.wait() if process is not None else -1
+                    lane[key+"_log"].seek(0)
+        return dict(failure=failure, lanes=[
+            dict(lane=lane["lane"], client_status=lane["client_status"],
+                 server_status=lane["server_status"], client_log=lane["client_log"].read(),
+                 server_log=lane["server_log"].read()) for lane in lanes])
+
+
+def probe_rtt(source, peer):
+    ping = subprocess.run(["ping", "-n", "-q", "-I", source, "-c", "100", "-i", "0.02",
+                           "-W", "2", peer], text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=60)
+    return ping_evidence(ping.stdout)
+
+
+def probe_topology(payload):
+    source, peer, applied = topology(payload)
+    before = qdisc()
+    probe = probe_rtt(source, peer)
+    # A missing shaper or double shaping is not a successful experiment.
+    if not payload["rtt_ms"] * 0.75 <= probe["rtt_mean_ms"] <= payload["rtt_ms"] * 1.5:
+        raise ValueError("measured mean RTT inconsistent with configured delay")
+    after = qdisc()
+    delta = netem_delta(before, after)
+    if delta["packets"] < 2 * probe["received"]:
+        raise ValueError("probe did not traverse both shaped directions")
+    unshaped = None
+    if payload["kind"] == "causal":
+        unshaped = probe_rtt(source, source)
+        if unshaped["rtt_mean_ms"] >= payload["rtt_ms"] / 4 or unshaped["received"] != 100:
+            raise ValueError("upstream target is unexpectedly shaped")
+        if netem_stats(qdisc()) != netem_stats(after):
+            raise ValueError("upstream probe used carrier shaper")
+    return source, peer, dict(probe=probe, unshaped_probe=unshaped, applied=applied,
+                              probe_delta=delta, qdisc_probe=after,
+                              kernel=platform.release(), iproute2=command("tc", "-V"))
 
 
 def inner(payload):
@@ -292,14 +365,9 @@ def inner(payload):
     # Actual native binaries run with the invoking non-root UID/GID.
     if os.geteuid() != 0 or payload["uid"] <= 0 or payload["gid"] < 0:
         raise ValueError("namespace setup requires sudo and a non-root invoker")
-    source, peer, applied = topology(payload)
-    ping = subprocess.run(["ping", "-n", "-q", "-I", source, "-c", "100", "-i", "0.02",
-                           "-W", "2", peer], text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=60)
-    probe = ping_evidence(ping.stdout)
-    # A missing shaper must not be reported as a successful shaped run.
-    if probe["rtt_mean_ms"] < payload["rtt_ms"] * 0.75:
-        raise ValueError("measured mean RTT inconsistent with configured delay")
+    source, peer, probe = probe_topology(payload)
+    if payload.get("preflight"):
+        return probe
     before = qdisc()
     usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     binary = Path(payload["binary"])
@@ -311,10 +379,17 @@ def inner(payload):
                  THEIA_AXIOM_LOAD=payload["load"]), identity)
         result = dict(status=status, log=log)
     else:
-        result = recovery_pair(binary, payload, source, peer, identity)
+        result = recovery_pairs(binary, payload, source, peer, identity)
     usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return dict(result, probe=probe, qdisc_before=before, qdisc_after=qdisc(),
-                applied=applied, kernel=platform.release(),
+    after = qdisc()
+    try:
+        workload_delta = netem_delta(before, after)
+    except ValueError as error:
+        # Keep process failures and counters even when traffic evidence fails.
+        workload_delta = None
+        result["traffic_error"] = str(error)
+    return dict(result, **probe, qdisc_before=before, qdisc_after=after,
+                workload_delta=workload_delta,
                 native_child_cpu_s=(usage_after.ru_utime+usage_after.ru_stime
                                     -usage_before.ru_utime-usage_before.ru_stime))
 
@@ -343,7 +418,8 @@ def recovery_samples(text, count, size):
                 or end <= start):
             raise ValueError("invalid recovery measurement")
         rows.append(dict(sample=sample, handshake_us=handshake, open_us=opened,
-                         relay_us=relay, duplex_mbps=16*size/relay))
+                         relay_us=relay, wall_start_ns=start, wall_end_ns=end,
+                         duplex_mbps=16*size/relay))
     if len(rows) != count or {row["sample"] for row in rows} != set(range(count)):
         raise ValueError("incomplete or duplicate recovery samples")
     return rows
@@ -360,6 +436,38 @@ def recovery_counters(text):
                 repeated_frame_id_transmissions=repeated)
 
 
+def recovery_cohort(evidence, count, size, lanes):
+    if evidence.get("failure") or evidence.get("traffic_error"):
+        raise ValueError("native recovery cohort failed")
+    observed = evidence.get("lanes", [])
+    if len(observed) != lanes or {lane["lane"] for lane in observed} != set(range(lanes)):
+        raise ValueError("incomplete or duplicate native recovery lanes")
+    result = []
+    for lane in sorted(observed, key=lambda lane: lane["lane"]):
+        complete = re.findall(r"BENCH_COMPLETE,(\d+)", lane["server_log"])
+        if (lane["client_status"] != 0 or lane["server_status"] != 0
+                or complete != [str(count)]):
+            raise ValueError("native recovery lane failed")
+        rows = recovery_samples(lane["client_log"], count, size)
+        result.append(dict(lane=lane["lane"], samples=rows,
+                           metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
+                           client_counters=recovery_counters(lane["client_log"]),
+                           server_counters=recovery_counters(lane["server_log"])))
+    # All endpoints share one host monotonic-ish wall clock for these
+    # intervals. Require overlapping relay intervals, not just concurrent
+    # process creation. No aggregate rate obtained by summing percentiles.
+    earliest = min(row["wall_start_ns"] for lane in result for row in lane["samples"])
+    latest = max(row["wall_end_ns"] for lane in result for row in lane["samples"])
+    overlap = min(max(row["wall_end_ns"] for row in lane["samples"]) for lane in result) - max(
+        min(row["wall_start_ns"] for row in lane["samples"]) for lane in result)
+    if latest <= earliest or (lanes > 1 and overlap <= 0):
+        raise ValueError("no observed concurrent relay workload")
+    rows = [row for lane in result for row in lane["samples"]]
+    return dict(lanes=result, metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
+                cohort_duplex_mbps=16*size*count*lanes*1000/(latest-earliest),
+                concurrent_span_ns=overlap, verified_duplex_bytes=2*size*count*lanes)
+
+
 def summarize(rows, fields):
     return {field: {f"p{int(p*100)}": quantile([r[field] for r in rows], p)
                     for p in (0.50, 0.95, 0.99)} for field in fields}
@@ -372,7 +480,7 @@ def run_cell(args, payload, out, binaries, hashes):
         if digest(candidate) != hashes["native"]:
             raise ValueError("Causal binary changed after build")
         evidence = run_isolated(dict(payload, binary=str(candidate)), out / "causal-raw.json")
-        if evidence["status"] != 0:
+        if evidence["status"] != 0 or evidence.get("traffic_error"):
             raise RuntimeError("Causal native benchmark failed; raw evidence retained")
         rows, loads = parse_samples(evidence["log"], args.samples, payload["load"] == "bulk")
         groups = []
@@ -399,22 +507,43 @@ def run_cell(args, payload, out, binaries, hashes):
                 raise ValueError("Recovery binary changed after build")
             evidence = run_isolated(dict(payload, binary=str(binary)),
                                     out / (name+"-raw.json"))
-            complete = re.findall(r"BENCH_COMPLETE,(\d+)", evidence["server_log"])
-            if (evidence["client_status"] != 0 or evidence["server_status"] != 0
-                    or complete != [str(args.samples)]):
-                raise RuntimeError("Recovery native arm failed; raw evidence retained")
-            rows = recovery_samples(evidence["client_log"], args.samples, payload["size"])
-            result["arms"][name] = dict(binary_sha256=hashes[name], samples=rows,
-                metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
-                cpu_s=evidence["native_child_cpu_s"],
-                client_counters=recovery_counters(evidence["client_log"]),
-                server_counters=recovery_counters(evidence["server_log"]))
+            lanes = BULK_LANES if payload["load"] == "bulk" else 1
+            cohort = recovery_cohort(evidence, args.samples, payload["size"], lanes)
+            result["arms"][name] = dict(cohort, binary_sha256=hashes[name],
+                                        cpu_s=evidence["native_child_cpu_s"])
     result.update(revision=args.revision, kind=args.kind, profile="release",
                   rtt_ms=payload["rtt_ms"], packet_loss_pct=payload["loss_pct"],
                   jitter_ms=payload["jitter_ms"], load=payload["load"], samples_per_arm=args.samples,
                   diagnostic_only=True, isolated_namespace=True,
-                  recovery_load="payload size, not concurrent streams" if args.kind == "recovery" else None)
+                  shared_link_mbps=LINK_MBPS,
+                  recovery_connections=(BULK_LANES if payload["load"] == "bulk" else 1)
+                  if args.kind == "recovery" else None)
     (out / "summary.json").write_text(json.dumps(result, indent=2)+"\n", encoding="utf-8")
+
+
+def create_test_pki(tmp):
+    # Dedicated disposable root and non-CA TLS server leaf. A default
+    # openssl req -x509 CA certificate is not a valid rustls server leaf.
+    ca, ca_key = tmp / "ca.pem", tmp / "ca-key.pem"
+    cert, key = tmp / "cert.pem", tmp / "key.pem"
+    csr, ext = tmp / "leaf.csr", tmp / "leaf.ext"
+    ext.write_text("basicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature\n"
+                   "extendedKeyUsage=serverAuth\n"
+                   "subjectAltName=DNS:benchmark.invalid\n", encoding="ascii")
+    common = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    subprocess.run(["openssl", "req", "-x509", *common, "-days", "1", "-subj", "/CN=Axiom Test Root",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(ca_key),
+                    "-out", str(ca)], check=True)
+    subprocess.run(["openssl", "req", "-new", *common, "-subj", "/CN=benchmark.invalid",
+                    "-keyout", str(key), "-out", str(csr)], check=True)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca),
+                    "-CAkey", str(ca_key), "-set_serial", "1", "-days", "1",
+                    "-extfile", str(ext), "-out", str(cert)], check=True)
+    subprocess.run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname",
+                    "benchmark.invalid", "-CAfile", str(ca), str(cert)], check=True)
+    return dict(ca=str(ca), cert=str(cert), key=str(key))
 
 
 def main():
@@ -437,16 +566,19 @@ def main():
         raise ValueError("invalid bounded isolated Linux workload (run as non-root with sudo)")
     root = Path(command("git", "rev-parse", "--show-toplevel")).resolve()
     exact_checkout(root, args.revision)
-    # Fail before an expensive build if the isolated network is unavailable.
-    subprocess.run(["sudo", "-n", "unshare", "--net", "--", "true"], check=True)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     base = dict(kind=args.kind, revision=args.revision, uid=os.getuid(), gid=os.getgid(),
                 host_ns=os.readlink("/proc/self/ns/net"), samples=args.samples)
     plan = list(product(args.rtt_ms, args.loss_pct, args.load))
+    # Verify actual qdisc capability and classification before any expensive
+    # compile; keep failure stderr in the evidence directory.
+    run_isolated(dict(base, rtt_ms=args.rtt_ms[0], loss_pct=0, jitter_ms=0,
+                      preflight=True), out / "preflight.json")
     manifest = dict(revision=args.revision, kind=args.kind, profile="release", samples=args.samples,
                     compiler=command("rustc", "-vV"), cargo=command("cargo", "--version"),
                     host=platform.platform(), planned=plan, jitter_fraction=args.jitter_fraction,
+                    shared_link_mbps=LINK_MBPS,
                     diagnostic_only=True, cells=[])
     with ExitStack() as stack:
         binaries = {}
@@ -459,13 +591,7 @@ def main():
                     root, args.revision, tmp / name, name == "fixed", out / (name+".patch")))
                 binaries[name] = binary
                 manifest[name+"_patch_sha256"] = patch_hash
-            cert, key = tmp / "cert.pem", tmp / "key.pem"
-            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
-                            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
-                            "-subj", "/CN=benchmark.invalid", "-addext",
-                            "subjectAltName=DNS:benchmark.invalid", "-keyout", str(key),
-                            "-out", str(cert)], check=True)
-            base.update(cert=str(cert), key=str(key))
+            base.update(create_test_pki(tmp))
         hashes = {name: digest(binary) for name, binary in binaries.items()}
         manifest["binary_sha256"] = hashes
         exact_checkout(root, args.revision)

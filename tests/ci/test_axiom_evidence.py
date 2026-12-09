@@ -83,6 +83,32 @@ class AxiomEvidenceTests(unittest.TestCase):
         harness = (root / isolated.HARNESS_SOURCE).read_text(encoding="utf-8")
         self.assertIn("AXIOM_RECOVERY_COUNTERS", isolated.instrument_harness(harness))
 
+    def test_qdisc_evidence_requires_observed_traffic(self):
+        def stats(packets, size, drops):
+            return [{"kind": "netem", "handle": "30:", "packets": packets,
+                     "bytes": size, "drops": drops}]
+        self.assertEqual(isolated.netem_delta(stats(10, 100, 0), stats(30, 200, 1)),
+                         dict(packets=20, bytes=100, drops=1))
+        for bad in ([], stats(9, 100, 0), stats(10, 100, 0), stats(11, 100, 0),
+                    stats(True, 200, 0)):
+            with self.assertRaises(ValueError):
+                isolated.netem_delta(stats(10, 100, 0), bad)
+
+    def test_bulk_cohort_requires_complete_overlapping_lanes(self):
+        def lane(index, start, end):
+            return dict(lane=index, client_status=0, server_status=0,
+                        client_log=f"BENCH_SAMPLE,native-v1,0,1024,10000,100,20000,{start},{end}\n"
+                                   "AXIOM_RECOVERY_COUNTERS,10,3,12",
+                        server_log="BENCH_COMPLETE,1\nAXIOM_RECOVERY_COUNTERS,4,0,4")
+        a, b = lane(0, 100, 400), lane(1, 200, 500)
+        result = isolated.recovery_cohort({"lanes": [a, b]}, 1, 1024, 2)
+        self.assertEqual(result["verified_duplex_bytes"], 4096)
+        self.assertEqual(result["concurrent_span_ns"], 200)
+        for bad in ({"lanes": [a]}, {"lanes": [a, a]}, {"lanes": [a, lane(1, 500, 600)]},
+                    {"lanes": [a, {**b, "client_status": 1}]}, {"lanes": [a, b], "failure": "timeout"}):
+            with self.assertRaises(ValueError):
+                isolated.recovery_cohort(bad, 1, 1024, 2)
+
     def test_independent_probe_and_recovery_evidence(self):
         probe = isolated.ping_evidence("100 packets transmitted, 95 received, 5% packet loss\n"
                                        "rtt min/avg/max/mdev = 98.0/100.0/104.0/1.0 ms")
