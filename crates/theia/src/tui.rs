@@ -2860,7 +2860,9 @@ impl Interaction {
 
     fn start_save(&mut self) {
         #[cfg(any(feature = "server-runtime", test))]
-        self.access_observation = None;
+        {
+            self.access_observation = None;
+        }
         let Some(mut editor) = self.editor.take() else {
             return;
         };
@@ -3495,14 +3497,18 @@ impl Interaction {
     }
     fn open_config(&mut self, role: Role) {
         #[cfg(any(feature = "server-runtime", test))]
-        self.access_observation = None;
+        {
+            self.access_observation = None;
+        }
         if let Some(path) = self
             .editor_for(role)
             .filter(|e| e.write_uncertain())
             .map(|e| e.saved_path().to_owned())
         {
             #[cfg(any(feature = "server-runtime", test))]
-            self.last_apply = None;
+            {
+                self.last_apply = None;
+            }
             self.config_dialog = Some(ConfigDialog::reopen(role, path));
             return;
         }
@@ -3644,7 +3650,9 @@ impl Interaction {
                 self.workspace_focus = WorkspaceFocus::Actions;
                 self.workspace_action = 0;
                 #[cfg(any(feature = "server-runtime", test))]
-                self.last_apply = None;
+                {
+                    self.last_apply = None;
+                }
             }
         }
     }
