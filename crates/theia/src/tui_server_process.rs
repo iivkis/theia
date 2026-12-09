@@ -1,8 +1,6 @@
 //! The TUI owns only servers it explicitly starts. External service status
 //! and guarded Apply remain in tui_runtime; never kill an arbitrary PID.
-use crate::{net::error::ServerError, tui_editor::Editor};
-#[cfg(feature = "server-runtime")]
-use crate::Role;
+use crate::{net::error::ServerError, tui_editor::Editor, Role};
 use crossterm::event::KeyCode;
 use std::{
     path::PathBuf,
