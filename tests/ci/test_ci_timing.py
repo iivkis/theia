@@ -127,7 +127,7 @@ class TimingTests(unittest.TestCase):
                         for name in sorted(timing.CURRENT_MVP_JOBS)]
         jobs["total_count"] = len(jobs["jobs"])
         result = timing.summarize(run, jobs)
-        self.assertEqual(len(result["jobs"]), 23)
+        self.assertEqual(len(result["jobs"]), 21)
         self.assertIn("Production line coverage >= 50%", result["jobs"])
         self.assertNotIn("Production line coverage >= 80%", result["jobs"])
         broken = deepcopy(jobs)
@@ -136,6 +136,35 @@ class TimingTests(unittest.TestCase):
         broken["total_count"] -= 1
         with self.assertRaises(timing.EvidenceError):
             timing.summarize(run, broken)
+
+    def test_five_shard_matrix_rejects_missing_mixed_and_old_matrix_comparison(self):
+        run, jobs = snapshot(merged=True)
+        template = deepcopy(jobs["jobs"][0])
+        jobs["jobs"] = [{**deepcopy(template), "name": name}
+                        for name in sorted(timing.CURRENT_MVP_JOBS)]
+        jobs["total_count"] = len(jobs["jobs"])
+        current = timing.summarize(run, jobs)
+        for platform in ("ubuntu-latest", "windows-latest"):
+            missing = f"Coverage instrumented ({platform}, shard 5/5)"
+            broken = deepcopy(jobs)
+            broken["jobs"] = [job for job in broken["jobs"] if job["name"] != missing]
+            broken["total_count"] -= 1
+            with self.assertRaises(timing.EvidenceError):
+                timing.summarize(run, broken)
+            mixed = deepcopy(jobs)
+            next(job for job in mixed["jobs"] if job["name"] == missing)["name"] = (
+                f"Coverage instrumented ({platform}, shard 5/6)")
+            with self.assertRaises(timing.EvidenceError):
+                timing.summarize(run, mixed)
+        old_run, old_jobs = snapshot(2, merged=True)
+        old_template = deepcopy(old_jobs["jobs"][0])
+        old_jobs["jobs"] = [{**deepcopy(old_template), "name": name}
+                            for name in sorted(timing.SIX_SHARD_MVP_JOBS)]
+        old_jobs["total_count"] = len(old_jobs["jobs"])
+        old = timing.summarize(old_run, old_jobs)
+        self.assertEqual(len(old["jobs"]), 23)
+        with self.assertRaises(timing.EvidenceError):
+            timing.compare(old, current)
 
     def test_real_sanitized_api_snapshots_match_observed_durations(self):
         path = SOURCE.parents[1] / "tests" / "ci" / "fixtures" / "timing-snapshots.json"

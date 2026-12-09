@@ -262,7 +262,7 @@ require(cross.index("Prove separate Linux VM kernel") < cross.index("--native cr
 require("additional-packages:" not in cross, "avoid unconditional WSL apt update")
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")
-contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 2, 4, 5, 6]",
+contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
          "cargo llvm-cov clean --profraw-only", 'workspaces: ". -> target/llvm-cov-target"',
          "if: runner.os == 'Linux' && matrix.shard == 2",
@@ -290,21 +290,26 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 2, 4, 5, 6]"
          "cargo llvm-cov report --lcov --include-build-script",
          "cargo llvm-cov report --json --include-build-script",
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
-         "--shard ${{ matrix.shard }} --shards 6", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
+         "--shard ${{ matrix.shard }} --shards 5", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
-require(cov.index("shard: [3, 1, 2, 4, 5, 6]") < cov.index("os: [ubuntu-latest, windows-latest]")
+require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
         and workflow.index("  coverage-native:\n") < workflow.index("  f14-build:\n"),
         "submit the longest coverage lanes first without adding a gate")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
             "native_clients_require_pki_and_exact_alpn": 5,
             "independent_aioquic_v1_v2_bidirectional_h3": 5,
             "routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2": 5,
-            "independent_aioquic_live_modify_v1_v2": 6,
-            "udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2": 6,
-            "server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers": 6}
+            "independent_aioquic_live_modify_v1_v2": 5,
+            "udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2": 5,
+            "server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers": 5}
 observed = re.findall(r"name = '([^']+)'; shard = (\d+) \}", cov)
 require(len(observed) == len(fixtures) and {n: int(s) for n, s in observed} == fixtures,
         "every independent MVP fixture must execute once per platform")
+require(cov.count("Instrument independent protocol and browser interoperability") == 1
+        and cov.index("name = 'independent_aioquic_live_modify_v1_v2'")
+        < cov.index("name = 'routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2'"),
+        "run the consolidated independent integration targets before the shared lib harness")
+contains(job("ci-gate"), 'shard {n}/5', 'for n in range(1, 6)')
 require("shared-key: native-default-deps-v4" not in cov and "--filter-expr" not in cov
         and "--partition" not in cov,
         "instrumentation must be isolated and complete")
@@ -312,8 +317,8 @@ require(cov.count("cargo llvm-cov report --lcov --include-build-script") == 1, "
 for name in ("Instrument real dual-mode TUI", "Instrument real disposable Windows WinINet",
              "Instrument real disposable Windows ConPTY", "Instrument independent protocol and browser interoperability"):
     require(cov.index(name) < cov.index("Export LCOV once"), "fixture must precede export")
-contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 6 --output coverage-shards",
-         "ci-coverage.py gate --reports-dir coverage-shards --shards 6 --attempt ${{ github.run_attempt }}",
+contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 5 --output coverage-shards",
+         "ci-coverage.py gate --reports-dir coverage-shards --shards 5 --attempt ${{ github.run_attempt }}",
          "THEIA_COVERAGE_SYNTAX_TESTS", "coverage-summary-a${{ github.run_attempt }}")
 require(cg.index("ci-wait-coverage.py") < cg.index("ci-coverage.py gate")
         and "actions/download-artifact" not in cg,
