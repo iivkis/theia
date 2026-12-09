@@ -61,6 +61,9 @@ impl Product {
     }
 
     pub fn parse(self, args: &[String]) -> Result<Command, CliError> {
+        if self.foreign_prefix(args) {
+            return Err(CliError::InvalidArguments);
+        }
         let command = parse(args)?;
         let allowed = match &command {
             Command::AntiDpiValidate { .. }
@@ -178,11 +181,12 @@ mod tests {
 
     #[test]
     fn product_rejects_foreign_commands_and_help_without_reading_paths() {
+        let missing = if cfg!(windows) { r"C:\missing" } else { "/missing" };
         for words in [
             &["server", "run", "--config", "missing.toml"][..],
             &["server", "status"], &["server", "--help"],
             &["tui", "--role", "server"],
-            &["reality", "provision-preview", "--health", "/missing"],
+            &["reality", "provision-preview", "--health", missing],
         ] {
             assert!(Product::Client.parse(&args(words)).is_err(), "{words:?}");
             assert!(Product::Server.parse(&args(words)).is_ok(), "{words:?}");
@@ -190,7 +194,7 @@ mod tests {
         for words in [
             &["client", "status"][..], &["anti-dpi", "tun-owner-service"],
             &["anti-dpi", "--help"], &["tui", "--role", "client"],
-            &["reality", "preview-import", "--invitation", "/missing"],
+            &["reality", "preview-import", "--invitation", missing],
         ] {
             assert!(Product::Server.parse(&args(words)).is_err(), "{words:?}");
             assert!(Product::Client.parse(&args(words)).is_ok(), "{words:?}");
