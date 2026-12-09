@@ -277,7 +277,7 @@ pub(crate) async fn stun(
     deadline: Instant,
 ) -> UdpObservation {
     use super::udp::{probe_stun_observed, BindingStrategy};
-    use crate::client::ClientError;
+    use crate::net::error::ClientError;
     let transformed = AtomicBool::new(false);
     let scoped = || live() && network_scope::observe(peer) == Some(scope);
     let operation = async {
@@ -333,7 +333,7 @@ pub(crate) async fn captured_stun_application(
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Failure> {
     use super::udp::{probe_stun_observed, BindingStrategy};
-    use crate::client::ClientError;
+    use crate::net::error::ClientError;
     let observed = probe_stun_observed(socket, BindingStrategy::Plain, live, |_| {})
         .await
         .map_err(|error| match error {

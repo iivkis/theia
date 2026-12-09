@@ -340,7 +340,7 @@ pub enum CliError {
     Reality(reality_bootstrap::Error),
     Server(net::error::ServerError),
     Management(management::ManagementError),
-    Client(client::ClientError),
+    Client(net::error::ClientError),
     #[cfg(target_os = "windows")]
     SystemProxy(windows_system_proxy::ProxyError),
     Tui(&'static str),

@@ -2,6 +2,7 @@
 //!
 //! M4.1c edits safe fields; M4.4b adds one-time server issuance and reveal.
 //! Explicit runtime and Windows proxy actions are isolated in confirmed panels.
+#[cfg(feature = "client-runtime")]
 mod standalone;
 
 use crate::{
@@ -10055,6 +10056,7 @@ fn draw_editor(frame: &mut Frame<'_>, area: Rect, editor: &Editor, focused: bool
 
 /// Edit only when both role and a config path are explicitly supplied.
 /// Saving never changes a service. A separate, explicitly confirmed Linux\n/// IPC transaction is available only for saved server authorization deltas.
+#[cfg(feature = "client-runtime")]
 pub fn run_anti_dpi(config_path: Option<&Path>) -> Result<(), TuiError> {
     let default = crate::tui_menu::default_config("anti-dpi.toml");
     standalone::run(config_path.unwrap_or(&default))
@@ -10069,7 +10071,19 @@ pub fn run_product(
     role: Option<Role>,
     config_path: Option<&Path>,
 ) -> Result<(), TuiError> {
-    if product.is_some_and(|product| role.is_some_and(|role| product.role() != role)) {
+    use crate::product::Product;
+    // The portable developer build keeps its dual-role landing. A
+    // single-role library entry must never silently open the other product.
+    let product = product.or(match (Role::Server.compiled(), Role::Client.compiled()) {
+        (true, false) => Some(Product::Server),
+        (false, true) => Some(Product::Client),
+        _ => None,
+    });
+    if product.is_some_and(|product| !product.role().compiled())
+        || role.is_some_and(|role| !role.compiled())
+        || (!Role::Server.compiled() && !Role::Client.compiled())
+        || product.is_some_and(|product| role.is_some_and(|role| product.role() != role))
+    {
         return Err(TuiError::Configuration(
             "TUI role belongs to another product",
         ));
@@ -10192,6 +10206,7 @@ pub fn run_product(
                         crate::diag!(Info, "tui", "closed_by_user");
                         return Ok(());
                     }
+                    #[cfg(feature = "client-runtime")]
                     if std::mem::take(&mut model.launch_anti_dpi) {
                         if interaction.editor.as_ref().is_some_and(Editor::dirty)
                             || interaction.owned_running(Role::Server)
@@ -10247,6 +10262,26 @@ pub fn run_product(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn product_tui_refuses_foreign_role_before_terminal_or_config_io() {
+        use crate::product::Product;
+        for (product, foreign) in [(Product::Server, Role::Client), (Product::Client, Role::Server)] {
+            let error = run_product(
+                Some(product),
+                Some(foreign),
+                Some(Path::new("must-not-be-read.toml")),
+            )
+            .unwrap_err();
+            assert!(matches!(error, TuiError::Configuration("TUI role belongs to another product")));
+        }
+        for role in [Role::Server, Role::Client] {
+            if !role.compiled() {
+                let error = run(Some(role), Some(Path::new("must-not-be-read.toml"))).unwrap_err();
+                assert!(matches!(error, TuiError::Configuration("TUI role belongs to another product")));
+            }
+        }
+    }
 
     #[test]
     fn product_landing_and_help_render_without_foreign_panel() {

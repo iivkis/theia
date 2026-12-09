@@ -34,7 +34,7 @@ pub(crate) fn packet_test_quic_hello(name: &str) -> Vec<u8> {
 }
 
 use crate::net::probe::{self, ProbeScheduler};
-use crate::{client::ClientError, network_scope};
+use crate::{net::error::ClientError, network_scope};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,

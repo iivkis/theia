@@ -180,7 +180,7 @@ pub(super) async fn probe_stun_checked(
     socket: &tokio::net::UdpSocket,
     strategy: BindingStrategy,
     live: impl Fn() -> bool,
-) -> Result<Option<ProbeTiming>, crate::client::ClientError> {
+) -> Result<Option<ProbeTiming>, crate::net::error::ClientError> {
     probe_stun_observed(socket, strategy, live, |_| {}).await
 }
 
@@ -190,8 +190,8 @@ pub(super) async fn probe_stun_observed(
     strategy: BindingStrategy,
     live: impl Fn() -> bool,
     sent: impl Fn(bool),
-) -> Result<Option<ProbeTiming>, crate::client::ClientError> {
-    use crate::client::ClientError;
+) -> Result<Option<ProbeTiming>, crate::net::error::ClientError> {
+    use crate::net::error::ClientError;
     use ring::rand::{SecureRandom, SystemRandom};
     let mut request = [0u8; 20];
     request[1] = 1;
@@ -448,9 +448,9 @@ pub(super) async fn probe_quic_checked(
     config: std::sync::Arc<rustls::ClientConfig>,
     version: crate::quic_core::wire::Version,
     budget: Duration,
-) -> Result<Option<ProbeTiming>, crate::client::ClientError> {
+) -> Result<Option<ProbeTiming>, crate::net::error::ClientError> {
     use crate::{
-        client::ClientError,
+        net::error::ClientError,
         quic_core::{dial, negotiation::VersionPolicy},
     };
     let mut tls = (*config).clone();
@@ -548,7 +548,7 @@ mod tests {
                 deadline,
             )
             .await,
-            Err(crate::client::ClientError::Tls)
+            Err(crate::net::error::ClientError::Tls)
         ));
         serving.abort();
     }

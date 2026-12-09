@@ -1,6 +1,6 @@
 //! Cross-platform TCP stream operations. No packet manipulation or drivers.
 use super::tls::{self, Flight};
-use crate::client::ClientError;
+use crate::net::error::ClientError;
 use std::{io, net::SocketAddr};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},

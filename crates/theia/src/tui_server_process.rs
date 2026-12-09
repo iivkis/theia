@@ -1,6 +1,8 @@
 //! The TUI owns only servers it explicitly starts. External service status
 //! and guarded Apply remain in tui_runtime; never kill an arbitrary PID.
-use crate::{server::ServerError, tui_editor::Editor, Role};
+use crate::{net::error::ServerError, tui_editor::Editor};
+#[cfg(feature = "server-runtime")]
+use crate::Role;
 use crossterm::event::KeyCode;
 use std::{
     path::PathBuf,
@@ -116,12 +118,17 @@ impl ProcessPanel {
     }
 
     fn start(&mut self, editor: &Editor) {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(feature = "server-runtime"))]
+        {
+            let _ = editor;
+            self.notice = "Серверный runtime не входит в этот продукт.".into();
+        }
+        #[cfg(all(feature = "server-runtime", not(any(target_os = "linux", target_os = "windows"))))]
         {
             let _ = editor;
             self.notice = "Управляемый запуск поддерживается на Linux и Windows.".into();
         }
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
         {
             if self.worker.is_some()
                 || editor.role() != Role::Server
