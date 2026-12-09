@@ -311,6 +311,16 @@ pub(crate) fn selected_source(peer: SocketAddr) -> io::Result<SocketAddr> {
         .unwrap_or_else(|_| ordinary_source(peer))
 }
 
+/// Preserve the established route observation contract for existing callers.
+pub(crate) fn route_source(remote: SocketAddr) -> Option<SocketAddr> {
+    let mut local = selected_source(remote).ok()?;
+    if local.ip().is_unspecified() {
+        return None;
+    }
+    local.set_port(0);
+    Some(local)
+}
+
 fn ordinary_source(peer: SocketAddr) -> io::Result<SocketAddr> {
     let socket = std::net::UdpSocket::bind(wildcard(peer))?;
     socket.connect(peer)?;

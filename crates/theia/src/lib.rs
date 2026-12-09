@@ -1,6 +1,7 @@
 //! Theia command-line contract. Parsing never triggers networking, file I/O,
 //! or OS proxy modifications; the executable dispatches runtime commands.
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod anti_dpi;
 mod bounded_input;
 pub mod camouflage_batch;
@@ -29,11 +30,13 @@ pub mod h3_client;
 #[cfg(feature = "server-runtime")]
 pub mod h3_server;
 pub mod identity_data;
+#[cfg(any(feature = "server-runtime", test))]
 pub mod identity_publication;
 pub mod identity_tls;
 pub mod invite;
 #[cfg(feature = "server-runtime")]
 pub mod live_auth;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod local_proxy;
 pub mod management;
 mod net;
@@ -55,6 +58,7 @@ pub(crate) mod quinn_reference;
 pub(crate) mod quota;
 pub mod reality_admission;
 pub mod reality_bootstrap;
+#[cfg(any(feature = "server-runtime", test))]
 mod reality_checkpoint;
 pub mod reality_cli;
 pub mod reality_config;
@@ -62,6 +66,7 @@ pub mod reality_config;
 pub mod reality_generation;
 #[cfg(feature = "server-runtime")]
 mod reality_live;
+#[cfg(any(feature = "server-runtime", test))]
 pub mod reality_provision;
 #[cfg(feature = "server-runtime")]
 pub mod reality_quic;
@@ -108,8 +113,11 @@ pub(crate) mod tui_domain;
 pub mod tui_editor;
 mod tui_menu;
 pub(crate) mod tui_probe;
+#[cfg(any(feature = "client-runtime", test))]
 mod tui_profile_diagnostics;
+#[cfg(any(feature = "client-runtime", test))]
 mod tui_reality_enroll;
+#[cfg(any(feature = "server-runtime", test))]
 mod tui_reality_provision;
 mod tui_reality_register;
 mod tui_reality_review;
@@ -442,6 +450,7 @@ fn expected_revision(raw: &str) -> Result<u64, CliError> {
     raw.parse::<u64>().map_err(|_| CliError::InvalidArguments)
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 fn parse_anti_dpi_diagnostic(
     path: &str,
     mut args: &[&str],
@@ -568,6 +577,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 })
             }
         }
+        #[cfg(any(feature = "client-runtime", windows, test))]
         ["anti-dpi", mode @ ("diagnose" | "diagnose-owned"), "--config", path, rest @ ..] => {
             parse_anti_dpi_diagnostic(path, rest, *mode == "diagnose-owned")
         }

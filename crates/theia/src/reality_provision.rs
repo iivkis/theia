@@ -19,6 +19,7 @@ const IDENTITY: &str = "identity.key";
 const ADMISSION: &str = "admission.key";
 const PUBLICATION: &str = "publication.toml";
 
+#[cfg(any(feature = "server-runtime", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Preview {
     pub health_sha256: [u8; 32],
@@ -45,6 +46,7 @@ impl Record {
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 pub fn preview(state: &State, now: u64) -> Result<Preview, Error> {
     state.provisioning_ready(now).map_err(|_| Error::Health)?;
     Ok(Preview {
@@ -57,6 +59,7 @@ pub fn preview(state: &State, now: u64) -> Result<Preview, Error> {
 /// leave it private and incomplete, rather than deleting possibly observed
 /// key material. Retry only into a different new directory. A completed
 /// manifest is an initial provisioning receipt, not a live configuration.
+#[cfg(any(feature = "server-runtime", test))]
 pub fn create(
     state: &State,
     expected_health: [u8; 32],

@@ -160,6 +160,7 @@ fn invitation_trust(invite: &Invitation, ca: Option<&str>) -> Result<Option<Stri
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 fn server_invitation(
     config: &Config,
     id: &str,
@@ -197,6 +198,15 @@ fn server_invitation(
         .encode()
         .map_err(|_| "Ключ TLS превышает лимит или невалиден")?;
     Ok(IssuedInvitation::OwnTls(invitation))
+}
+
+#[cfg(not(any(feature = "server-runtime", test)))]
+fn server_invitation(
+    _: &Config,
+    _: &str,
+    _: Option<(&str, &[u8; 32])>,
+) -> Result<IssuedInvitation, &'static str> {
+    Err("Server issuance is excluded from this product")
 }
 
 pub struct Editor {

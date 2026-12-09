@@ -28,6 +28,15 @@ pub(crate) fn is_default_diagnostic_domains(domains: &[String]) -> bool {
     domains == default_diagnostic_domains().as_slice()
 }
 
+pub(crate) fn parse_domains(input: &str) -> Option<Vec<String>> {
+    let domains: Vec<String> = input
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    validate_diagnostic_domains(&domains).then_some(domains)
+}
+
 /// Canonical DNS names only; never URLs, IP literals, wildcard selectors or
 /// arbitrary ports. Destination IP authorization still belongs to the router.
 pub fn validate_diagnostic_domains(domains: &[String]) -> bool {

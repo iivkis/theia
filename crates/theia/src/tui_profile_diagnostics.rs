@@ -1,7 +1,7 @@
 //! Named, consent-driven diagnostics workspace; typed results remain in memory.
 use crate::{
     local_proxy::profile_diagnostics::{self, Check, CheckKind, Event, Outcome},
-    routing::snapshot::validate_diagnostic_domains,
+    routing::snapshot::parse_domains,
     tui_widgets::{self, ActionItem, Actions},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -596,14 +596,6 @@ impl Drop for Panel {
             let _ = tx.send(true);
         }
     }
-}
-pub(crate) fn parse_domains(input: &str) -> Option<Vec<String>> {
-    let domains: Vec<String> = input
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    validate_diagnostic_domains(&domains).then_some(domains)
 }
 #[cfg(test)]
 mod tests {

@@ -1253,7 +1253,7 @@ fn route_source_uses_os_loopback_route_without_application_traffic() {
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_nonblocking(true).unwrap();
     let remote = peer.local_addr().unwrap();
-    assert_eq!(route_source(remote), Some("127.0.0.1:0".parse().unwrap()));
+    assert_eq!(crate::routing::carrier_socket::route_source(remote), Some("127.0.0.1:0".parse().unwrap()));
     assert_eq!(
         peer.recv_from(&mut [0; 1]).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
