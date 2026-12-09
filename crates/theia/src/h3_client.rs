@@ -977,7 +977,7 @@ impl H3Client {
                 .map_err(|_| ClientError::Protocol)?;
             send(&mut tx, &padding).await?;
         }
-        Ok(PreparedH3 { tx, rx, decoder, state, lease, route })
+        Ok(PreparedH3 { tx, rx, decoder, state, lease, route, #[cfg(test)] pre_admitted: warm_only })
     }
 
     async fn finish_open(
@@ -987,7 +987,7 @@ impl H3Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<H3Tunnel, ClientError> {
-        let PreparedH3 { mut tx, mut rx, mut decoder, mut state, mut lease, route } = prepared;
+        let PreparedH3 { mut tx, mut rx, mut decoder, mut state, mut lease, route, #[cfg(test)] pre_admitted } = prepared;
         if route.is_some() && crate::network_scope::observe(self.remote) != route {
             lease.retire();
             return Err(ClientError::Io);
@@ -1013,6 +1013,8 @@ impl H3Client {
             Frame::OpenOk if state.tunnel_open() => {
                 lease.admitted();
                 Ok(H3Tunnel {
+                    #[cfg(test)]
+                    pre_admitted,
                     operation,
                     stream_up,
                     tx,
@@ -1107,6 +1109,8 @@ impl Drop for Driver {
 /// Its constructor is private and reachable only after valid OPEN_OK.
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
 struct PreparedH3 {
+    #[cfg(test)]
+    pre_admitted: bool,
     tx: Tx,
     rx: Rx,
     decoder: Incoming,
@@ -1116,6 +1120,8 @@ struct PreparedH3 {
 }
 
 pub struct H3Tunnel {
+    #[cfg(test)]
+    pre_admitted: bool,
     operation: u64,
     stream_up: bool,
     tx: Tx,
@@ -1126,6 +1132,11 @@ pub struct H3Tunnel {
 }
 
 impl H3Tunnel {
+    #[cfg(test)]
+    pub(crate) fn used_pre_admission(&self) -> bool {
+        self.pre_admitted
+    }
+
     pub(crate) async fn relay_udp(
         mut self,
         first: Option<Vec<u8>>,

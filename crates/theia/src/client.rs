@@ -1045,7 +1045,7 @@ impl H2Client {
                 .map_err(|_| ClientError::Protocol)?;
             send_frame(&mut outgoing, &padding, false).await?;
         }
-        Ok(PreparedH2 { incoming, outgoing, decoder, state, lease, route })
+        Ok(PreparedH2 { incoming, outgoing, decoder, state, lease, route, #[cfg(test)] pre_admitted: warm_only })
     }
 
     async fn finish_open(
@@ -1055,7 +1055,7 @@ impl H2Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<Tunnel, ClientError> {
-        let PreparedH2 { mut incoming, mut outgoing, mut decoder, mut state, mut lease, route } = prepared;
+        let PreparedH2 { mut incoming, mut outgoing, mut decoder, mut state, mut lease, route, #[cfg(test)] pre_admitted } = prepared;
         if route.is_some() && self.endpoint.parse().ok().and_then(crate::network_scope::observe) != route {
             lease.retire();
             return Err(ClientError::Io);
@@ -1084,6 +1084,8 @@ impl H2Client {
             Frame::OpenOk if state.tunnel_open() => {
                 lease.admitted();
                 Ok(Tunnel {
+                    #[cfg(test)]
+                    pre_admitted,
                     operation,
                     stream_up,
                     incoming,
@@ -1175,6 +1177,8 @@ impl Drop for Driver {
 
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
 struct PreparedH2 {
+    #[cfg(test)]
+    pre_admitted: bool,
     incoming: h2::RecvStream,
     outgoing: h2::SendStream<Bytes>,
     decoder: IncomingFrames,
@@ -1186,6 +1190,8 @@ struct PreparedH2 {
 /// Construction is private: a Tunnel always represents a verified OPEN_OK.
 /// A lease keeps the shared verified connection alive for this tunnel.
 pub struct Tunnel {
+    #[cfg(test)]
+    pre_admitted: bool,
     operation: u64,
     stream_up: bool,
     incoming: h2::RecvStream,
@@ -1196,6 +1202,11 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    #[cfg(test)]
+    pub(crate) fn used_pre_admission(&self) -> bool {
+        self.pre_admitted
+    }
+
     pub(crate) async fn relay_udp(
         mut self,
         first: Option<Vec<u8>>,

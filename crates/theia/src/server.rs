@@ -136,7 +136,7 @@ impl IdentityRoutePolicy {
 }
 
 pub struct SessionPermit {
-    authorization: Arc<crate::live_auth::AuthSnapshot>,
+    authorization: std::sync::Weak<crate::live_auth::AuthSnapshot>,
     routing: Arc<crate::routing::exchange::Published>,
     _global: Option<OwnedSemaphorePermit>,
     _user: Option<OwnedSemaphorePermit>,
@@ -564,7 +564,7 @@ impl ServerContext {
             None => None,
         };
         self.authorization.load()
-            .is_ok_and(|current| Arc::ptr_eq(&current, &permit.authorization)
+            .is_ok_and(|current| permit.authorization.ptr_eq(&Arc::downgrade(&current))
                 && current.routing.get(&self.inbound_id).is_some_and(|routing| Arc::ptr_eq(routing, &permit.routing)))
     }
 
@@ -794,7 +794,7 @@ impl ServerContext {
                 })
                 .ok_or(AuthFailure::Busy)?;
             return Ok(SessionPermit {
-                authorization: snapshot.clone(),
+                authorization: Arc::downgrade(&snapshot),
                 routing,
                 _global: None,
                 _user: None,
@@ -815,7 +815,7 @@ impl ServerContext {
             .try_acquire_owned()
             .map_err(|_| AuthFailure::Busy)?;
         Ok(SessionPermit {
-            authorization: snapshot.clone(),
+            authorization: Arc::downgrade(&snapshot),
             routing,
             _global: Some(global),
             _user: Some(per_user),
@@ -4765,7 +4765,7 @@ mod hardening_tests {
                         for enabled in [false, true] {
                             for sample in 0..samples {
                                 let prepare_start = Instant::now();
-                                let hit = if enabled {
+                                let ready = if enabled {
                                     timeout(Duration::from_secs(2), async {
                                         tokio::select! {
                                             result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
@@ -4778,6 +4778,8 @@ mod hardening_tests {
                                 let prepare_us = prepare_start.elapsed().as_micros();
                                 let start = Instant::now();
                                 let opened = client.open(address.clone(), target_port).await.unwrap();
+                                let hit = opened.used_pre_admission();
+                                assert!(!hit || ready, "unexpected slot hit without preparation");
                                 let open_us = start.elapsed().as_micros();
                                 let (upstream, _) = target.accept().await.unwrap();
                                 println!("AXIOM_SLOT_SAMPLE,{h3},{split},{enabled},{sample},{hit},{prepare_us},{open_us}");
@@ -4818,6 +4820,7 @@ mod hardening_tests {
                 // A prepared stream has no target and must not dial upstream.
                 assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
                 let second = client.open(address.clone(), target_port).await.unwrap();
+                assert!(second.used_pre_admission(), "the real OPEN must use the prepared stream");
                 assert!(!client.slot_ready(), "cached admission was consumed exactly once");
                 let (second_upstream, _) = target.accept().await.unwrap();
                 drop(second);
