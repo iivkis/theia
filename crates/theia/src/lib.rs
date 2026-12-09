@@ -1,6 +1,7 @@
 //! Theia command-line contract. Parsing never triggers networking, file I/O,
 //! or OS proxy modifications; the executable dispatches runtime commands.
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod anti_dpi;
 mod bounded_input;
 pub mod camouflage_batch;
@@ -34,6 +35,7 @@ pub mod identity_tls;
 pub mod invite;
 #[cfg(feature = "server-runtime")]
 pub mod live_auth;
+#[cfg(any(feature = "client-runtime", windows, test))]
 pub mod local_proxy;
 pub mod management;
 mod net;
@@ -108,6 +110,7 @@ pub(crate) mod tui_domain;
 pub mod tui_editor;
 mod tui_menu;
 pub(crate) mod tui_probe;
+#[cfg(any(feature = "client-runtime", test))]
 mod tui_profile_diagnostics;
 mod tui_reality_enroll;
 #[cfg(any(feature = "server-runtime", test))]
@@ -443,6 +446,7 @@ fn expected_revision(raw: &str) -> Result<u64, CliError> {
     raw.parse::<u64>().map_err(|_| CliError::InvalidArguments)
 }
 
+#[cfg(any(feature = "client-runtime", windows, test))]
 fn parse_anti_dpi_diagnostic(
     path: &str,
     mut args: &[&str],
@@ -569,6 +573,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 })
             }
         }
+        #[cfg(any(feature = "client-runtime", windows, test))]
         ["anti-dpi", mode @ ("diagnose" | "diagnose-owned"), "--config", path, rest @ ..] => {
             parse_anti_dpi_diagnostic(path, rest, *mode == "diagnose-owned")
         }

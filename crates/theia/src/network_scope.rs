@@ -44,7 +44,7 @@ pub(crate) fn generation() -> Option<u64> {
 
 pub(crate) fn observe(remote: SocketAddr) -> Option<Scope> {
     let before = platform::epoch()?;
-    let source = crate::local_proxy::route_source(remote)?;
+    let source = crate::routing::carrier_socket::route_source(remote)?;
     let after = platform::epoch()?;
     (before == after).then_some(Scope {
         source,

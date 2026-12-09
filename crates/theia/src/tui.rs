@@ -1442,6 +1442,7 @@ impl RoutingPanel {
         Self::from_settings(settings, directory, false)
     }
 
+    #[cfg(any(feature = "client-runtime", test))]
     fn for_standalone(document: &crate::anti_dpi::Document, path: &Path) -> Self {
         let local = &document.anti_dpi;
         let settings = crate::routing::Settings {
@@ -2180,7 +2181,7 @@ impl RoutingPanel {
                     self.message.clear();
                 }
                 KeyCode::Enter => {
-                    if let Some(domains) = crate::tui_profile_diagnostics::parse_domains(&value) {
+                    if let Some(domains) = crate::routing::snapshot::parse_domains(&value) {
                         self.settings.diagnostic_domains = domains;
                         self.message = "Домены изменены в черновике. Сохраните изменения.".into();
                     } else {
@@ -2754,6 +2755,7 @@ struct Interaction {
     records: Option<RecordFlow>,
     routing_panel: Option<RoutingPanel>,
     routing_observation: Option<RoutingObservation>,
+    #[cfg(any(feature = "client-runtime", test))]
     profile_diagnostics: Option<crate::tui_profile_diagnostics::Panel>,
     discovery: Option<DiscoveryPanel>,
     candidates: Option<CandidateReview>,
@@ -2814,6 +2816,7 @@ impl Interaction {
             records: None,
             routing_panel: None,
             routing_observation: None,
+            #[cfg(any(feature = "client-runtime", test))]
             profile_diagnostics: None,
             discovery: None,
             candidates: None,
@@ -3446,6 +3449,7 @@ impl Interaction {
         if let Some(observation) = self.access_observation.as_mut() {
             observation.poll();
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.profile_diagnostics.as_mut() {
             panel.poll();
         }
@@ -3731,6 +3735,28 @@ impl Interaction {
         }
     }
 
+    fn profile_diagnostics_active(&self) -> bool {
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.profile_diagnostics.is_some()
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            false
+        }
+    }
+
+    fn profile_diagnostics_footer(&self) -> Option<&'static str> {
+        #[cfg(any(feature = "client-runtime", test))]
+        {
+            self.profile_diagnostics.as_ref().map(|panel| panel.footer())
+        }
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        {
+            None
+        }
+    }
+
     fn workspace_visible(&self) -> bool {
         let clear = !self.value_preview
             && self.menu.is_none()
@@ -3747,7 +3773,7 @@ impl Interaction {
             && self.candidates.is_none()
             && self.candidate_batch.is_none()
             && self.domain.is_none()
-            && self.profile_diagnostics.is_none()
+            && !self.profile_diagnostics_active()
             && self.probe.is_none()
             && !self.provision_active()
             && self.reality_enrollment.is_none()
@@ -3766,6 +3792,7 @@ impl Interaction {
     }
 
     fn mouse(&mut self, model: &mut Model, event: MouseEvent, area: Rect) {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.profile_diagnostics.as_mut() {
             match event.kind {
                 MouseEventKind::ScrollUp => panel.scroll_up(),
@@ -4386,6 +4413,7 @@ impl Interaction {
     }
 
     fn update(&mut self, model: &mut Model, mut key: KeyEvent) -> bool {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = self.profile_diagnostics.as_mut() {
             if key.kind != KeyEventKind::Press {
                 return false;
@@ -5218,6 +5246,7 @@ impl Interaction {
                                     }
                                     return false;
                                 }
+                                #[cfg(any(feature = "client-runtime", test))]
                                 if ch == 'T' && role == Role::Client && self.workspace_page == 7 {
                                     if let Some(editor) = self.editor.as_mut() {
                                         match editor.require_clean_records() {
@@ -8061,7 +8090,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             interaction.map_or(0, |u| u.modal_action),
             viewport,
         );
-    } else if interaction.is_some_and(|ui| ui.profile_diagnostics.is_some()) {
+    } else if interaction.is_some_and(Interaction::profile_diagnostics_active) {
         draw_workspace(
             frame,
             parts[1],
@@ -8156,8 +8185,8 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
     }
     let footer = if interaction.is_some_and(Interaction::inline_import) {
         "Enter проверить · F6 файл / QR · Ctrl+U очистить · Esc отменить"
-    } else if let Some(panel) = interaction.and_then(|ui| ui.profile_diagnostics.as_ref()) {
-        panel.footer()
+    } else if let Some(footer) = interaction.and_then(Interaction::profile_diagnostics_footer) {
+        footer
     } else if viewport.is_some_and(|v| v.guided.get()) {
         ""
     } else if viewport.is_some_and(|v| v.action_rect.get().is_some()) {
@@ -9163,6 +9192,7 @@ fn draw_page(
         }
     }
     if role == Role::Client && page == 7 {
+        #[cfg(any(feature = "client-runtime", test))]
         if let Some(panel) = ui.and_then(|u| u.profile_diagnostics.as_ref()) {
             panel.render(frame, area);
             return;
@@ -10279,6 +10309,7 @@ pub fn run_product(
                     interaction.mouse(&mut model, mouse, Rect::new(0, 0, size.width, size.height));
                 }
                 Event::Paste(text) => {
+                    #[cfg(any(feature = "client-runtime", test))]
                     if let Some(panel) = interaction.profile_diagnostics.as_mut() {
                         panel.paste(&text);
                         continue;

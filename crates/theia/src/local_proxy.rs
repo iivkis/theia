@@ -607,15 +607,7 @@ impl RealityClient {
     }
 }
 
-/// Preserve the established route observation contract for existing callers.
-pub(crate) fn route_source(remote: SocketAddr) -> Option<SocketAddr> {
-    let mut local = crate::routing::carrier_socket::selected_source(remote).ok()?;
-    if local.ip().is_unspecified() {
-        return None;
-    }
-    local.set_port(0);
-    Some(local)
-}
+pub(crate) use crate::routing::carrier_socket::route_source;
 
 #[cfg(target_os = "windows")]
 pub(crate) use crate::routing::carrier_socket::windows_route_binding;
