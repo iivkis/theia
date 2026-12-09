@@ -301,8 +301,12 @@ impl FixtureClient {
     ) -> Result<Self, ClientError> {
         value.check_time(now()?).map_err(|_| ClientError::Tls)?;
         let carrier = match branch {
-            Branch::H2 => Carrier::H2(Box::new(H2Client::admitted_fixture(remote, token, &value, secret)?)),
-            Branch::H3 => Carrier::H3(Box::new(H3Client::admitted_fixture(remote, token, &value, secret)?)),
+            Branch::H2 => Carrier::H2(Box::new(H2Client::admitted_fixture(
+                remote, token, &value, secret,
+            )?)),
+            Branch::H3 => Carrier::H3(Box::new(H3Client::admitted_fixture(
+                remote, token, &value, secret,
+            )?)),
         };
         Ok(Self { carrier, value })
     }
