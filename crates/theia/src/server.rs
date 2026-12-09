@@ -4677,7 +4677,7 @@ mod hardening_tests {
         assert!(generation_draining(&receiver));
     }
 
-    async fn production_listener_drain(h3: bool, split: bool) {
+    async fn production_listener_drain(h3: bool, split: bool, samples: usize, bulk: bool) {
         let mut document = live_auth_fixture();
         document.server.policy.allow_private_ips = true;
         document.server.policy.max_connections_per_user = 4;
@@ -4760,6 +4760,57 @@ mod hardening_tests {
                 let relay = tokio::spawn(tunnel.relay(local));
                 exchange(&mut app, b"before drain").await;
                 let mut slots = Box::pin(client.maintain_slots());
+                if samples != 0 {
+                    let run = async {
+                        for enabled in [false, true] {
+                            for sample in 0..samples {
+                                let prepare_start = Instant::now();
+                                let hit = if enabled {
+                                    timeout(Duration::from_secs(2), async {
+                                        tokio::select! {
+                                            result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                                            _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                                        }
+                                    }).await.is_ok()
+                                } else {
+                                    false
+                                };
+                                let prepare_us = prepare_start.elapsed().as_micros();
+                                let start = Instant::now();
+                                let opened = client.open(address.clone(), target_port).await.unwrap();
+                                let open_us = start.elapsed().as_micros();
+                                let (upstream, _) = target.accept().await.unwrap();
+                                println!("AXIOM_SLOT_SAMPLE,{h3},{split},{enabled},{sample},{hit},{prepare_us},{open_us}");
+                                drop(opened);
+                                drop(upstream);
+                            }
+                        }
+                    };
+                    if bulk {
+                        // Concurrent traffic on the already admitted first
+                        // tunnel. This benchmark alone owns both endpoints.
+                        let payload = vec![0x42; 32 * 1024];
+                        let load = async {
+                            let (mut read, mut write) = tokio::io::split(&mut app);
+                            let mut received = vec![0; payload.len()];
+                            loop {
+                                tokio::try_join!(write.write_all(&payload), read.read_exact(&mut received)).unwrap();
+                                assert_eq!(received, payload);
+                            }
+                        };
+                        tokio::select! { _ = load => unreachable!(), _ = run => {} }
+                    } else {
+                        run.await;
+                    }
+                    drop(slots);
+                    drop(app);
+                    relay.abort();
+                    echo.abort();
+                    owner.send_replace(GenerationPhase::Drain);
+                    server.abort();
+                    let _ = server.await;
+                    return;
+                }
                 tokio::select! {
                     result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
                     _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
@@ -4819,14 +4870,33 @@ mod hardening_tests {
     async fn production_generation_drain_preserves_admitted_h2_h3_tunnels() {
         timeout(Duration::from_secs(15), async {
             tokio::join!(
-                production_listener_drain(false, false),
-                production_listener_drain(false, true),
-                production_listener_drain(true, false),
-                production_listener_drain(true, true),
+                production_listener_drain(false, false, 0, false),
+                production_listener_drain(false, true, 0, false),
+                production_listener_drain(true, false, 0, false),
+                production_listener_drain(true, true, 0, false),
             );
         })
         .await
         .expect("bounded production drain matrix");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
+    async fn axiom_native_slot_benchmark() {
+        let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES").unwrap().parse().unwrap();
+        assert!((1..=100).contains(&samples));
+        let bulk = match std::env::var("THEIA_AXIOM_LOAD").unwrap().as_str() {
+            "interactive" => false,
+            "bulk" => true,
+            _ => panic!("invalid benchmark workload"),
+        };
+        timeout(Duration::from_secs(1200), async {
+            for h3 in [false, true] {
+                for split in [false, true] {
+                    production_listener_drain(h3, split, samples, bulk).await;
+                }
+            }
+        }).await.expect("bounded native benchmark matrix");
     }
 
     fn live_auth_fixture() -> ServerDocument {
