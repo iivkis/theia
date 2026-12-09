@@ -4,7 +4,7 @@
 //! secret references, token hashes or path in diagnostics. All writes go
 //! through the existing strict validator and atomic store.
 use crate::{
-    client_import::{self, PrivateBearer},
+    client_import,
     config::{self, Config, Transport, User, XhttpMode},
     invite::Invitation,
     security_profile::SecurityMode,
@@ -15,6 +15,13 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+#[cfg(any(feature = "client-runtime", test))]
+mod client;
+#[cfg(any(feature = "server-runtime", test))]
+mod server;
+#[cfg(any(feature = "server-runtime", test))]
+use server::server_invitation;
 
 const MAX_INPUT: usize = 255;
 
@@ -148,67 +155,6 @@ impl IssuedInvitation {
     }
 }
 
-fn invitation_trust(invite: &Invitation, ca: Option<&str>) -> Result<Option<String>, &'static str> {
-    if let Some(anchor) = invite.trust_reference() {
-        if ca.is_some_and(|value| !invite.matches_trust(Some(value))) {
-            return Err("Доверие в ключе не совпадает с указанным сертификатом.");
-        }
-        Ok(Some(anchor))
-    } else {
-        client_import::checked_ca_ref(ca)
-            .map_err(|_| "Explicit TLS CA reference is invalid or unreadable")
-    }
-}
-
-#[cfg(any(feature = "server-runtime", test))]
-fn server_invitation(
-    config: &Config,
-    id: &str,
-    credential: Option<(&str, &[u8; 32])>,
-) -> Result<IssuedInvitation, &'static str> {
-    let Config::Server(document) = config else {
-        return Err("Server configuration required");
-    };
-    let inbound = document
-        .server
-        .inbounds
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("Inbound missing")?;
-    if inbound.security_mode == SecurityMode::SmartReality {
-        let now = crate::reference_health::unix_now().map_err(|_| "Invalid clock")?;
-        let invitation =
-            crate::reality_config::registered_invitation(document, id, credential, now)
-                .map_err(|_| "Registered REALITY publication not eligible")?;
-        // Check the actual full key before a grant or credential is saved.
-        invitation
-            .encode()
-            .map_err(|_| "Ключ REALITY превышает лимит или невалиден")?;
-        return Ok(IssuedInvitation::Reality {
-            invitation,
-            user: credential.map_or_else(String::new, |(user, _)| user.to_owned()),
-        });
-    }
-    let invitation = match credential {
-        Some((user, bearer)) => Invitation::issued_from_server(config, id, user, bearer),
-        None => Invitation::public_from_server(config, id),
-    }
-    .map_err(|_| "Selected inbound cannot issue invitations")?;
-    invitation
-        .encode()
-        .map_err(|_| "Ключ TLS превышает лимит или невалиден")?;
-    Ok(IssuedInvitation::OwnTls(invitation))
-}
-
-#[cfg(not(any(feature = "server-runtime", test)))]
-fn server_invitation(
-    _: &Config,
-    _: &str,
-    _: Option<(&str, &[u8; 32])>,
-) -> Result<IssuedInvitation, &'static str> {
-    Err("Server issuance is excluded from this product")
-}
-
 pub struct Editor {
     role: Role,
     path: PathBuf,
@@ -266,6 +212,9 @@ impl Editor {
     }
 
     pub fn load(role: Role, path: &Path) -> Result<Self, &'static str> {
+        if !role.compiled() {
+            return Err("configuration role is excluded from this product");
+        }
         let source = config::editor_bytes(path).map_err(|_| "cannot read config file")?;
         let utf8 = std::str::from_utf8(&source).map_err(|_| "configuration is not UTF-8")?;
         let parsed = config::parse(utf8).map_err(|_| "configuration failed validation")?;
@@ -300,600 +249,104 @@ impl Editor {
         })
     }
 
-    /// F-14: commit a completely new client profile from a reviewed invitation.
-    /// The source's bearer is never written to TOML; the file is protected by
-    /// a fresh owner-only directory and private ACL/mode on both platforms.
-    /// Caller must explicitly review ID/endpoint/SNI/transport and pinned trust.
-    /// First Own-TLS import: create only a real, fully reviewed profile.
-    /// A conflicting destination is never replaced; credentials survive an
-    /// indeterminate publication but are removed after a pre-commit refusal.
-    pub(crate) fn create_first_invitation(
-        path: &Path,
-        invite: &Invitation,
-        ca_ref: &str,
-        public_ref: Option<&str>,
-    ) -> Result<Self, &'static str> {
-        let path = std::path::absolute(path).map_err(|_| "Недопустимый путь настроек.")?;
-        if !crate::bounded_input::explicit_file_path(&path)
-            || !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            || !path.parent().is_some_and(Path::is_dir)
-        {
-            return Err("Выберите новый файл настроек в существующем каталоге.");
-        }
-        let ca = invitation_trust(invite, (!ca_ref.is_empty()).then_some(ca_ref))?
-            .ok_or("Не удалось проверить доверенный сертификат.")?;
-        let ca = Some(ca);
-        let mut secret = if let Some(bytes) = invite.token_bytes() {
-            let token = Zeroizing::new(bytes);
-            Some(
-                PrivateBearer::create(&path, &token)
-                    .map_err(|_| "Не удалось сохранить личный ключ.")?,
-            )
-        } else {
-            None
-        };
-        let credential = match secret.as_ref() {
-            Some(saved) => saved
-                .reference()
-                .map_err(|_| "Не удалось создать ссылку на личный ключ.")?,
-            None => public_ref
-                .filter(|r| client_import::valid_explicit_reference(r))
-                .ok_or("Публичному приглашению нужен отдельный ключ (env:ИМЯ).")?
-                .to_owned(),
-        };
-        let profile = invite
-            .to_profile(&credential, ca)
-            .map_err(|_| "Приглашение содержит недопустимые параметры.")?;
-        let candidate = Config::Client(config::ClientDocument {
-            schema_version: 1,
-            management: config::Management {
-                ipc: "auto".into(),
-                log_level: "info".into(),
-            },
-            ui: config::Ui {
-                language: "ru".into(),
-            },
-            client: config::ClientSettings {
-                active_profile: profile.id.clone(),
-                ingress_mode: config::IngressMode::SystemProxy,
-                profiles: vec![profile],
-                proxy: config::LocalProxy {
-                    http_listen: "127.0.0.1:7890".into(),
-                    socks5_listen: "127.0.0.1:7891".into(),
-                },
-            },
-        });
-        candidate
-            .validate()
-            .map_err(|_| "Профиль не прошёл проверку настроек.")?;
-        match config::guarded_create(&path, &candidate) {
-            Ok(()) => {
-                if let Some(secret) = secret.as_mut() {
-                    secret.commit();
-                }
-            }
-            Err(config::WriteFailure::BeforeReplace(_)) => {
-                return Err(
-                    "Файл не создан. Проверьте путь, права и отсутствие существующего файла.",
-                )
-            }
-            Err(config::WriteFailure::AfterReplace(_)) => {
-                if let Some(secret) = secret.as_mut() {
-                    secret.commit();
-                }
-                return Err(
-                    "Создание не подтверждено. Откройте файл заново; не повторяйте импорт вслепую.",
-                );
-            }
-        }
-        Self::load(Role::Client, &path)
-            .map_err(|_| "Файл записан, но открыть его не удалось. Откройте настройки заново.")
-    }
-
-    pub fn import_invitation(
-        &mut self,
-        invite: &Invitation,
-        ca_ref: Option<&str>,
-        public_ref: Option<&str>,
-    ) -> Result<(), &'static str> {
-        let result = self.try_import_invitation(invite, ca_ref, public_ref, config::guarded_write);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    fn try_import_invitation(
-        &mut self,
-        invite: &Invitation,
-        ca_ref: Option<&str>,
-        public_ref: Option<&str>,
-        write: impl FnOnce(&Path, &Config, &[u8]) -> Result<Vec<u8>, config::WriteFailure>,
-    ) -> Result<(), &'static str> {
-        if self.role != Role::Client || self.editing || self.dirty() || self.issued.is_some() {
-            return Err("Finish or discard all changes before importing");
-        }
-        let Config::Client(document) = &self.draft else {
-            return Err("Client config required");
-        };
-        if document.client.profiles.iter().any(|p| p.id == invite.id) {
-            return Err("An existing profile ID cannot be overwritten");
-        }
-        let ca = invitation_trust(invite, ca_ref)?;
-        // Only a NEW secret is ever written. A secretless public invitation
-        // demands a separately supplied env: reference, never a default.
-        let secret = if let Some(bytes) = invite.token_bytes() {
-            let token = Zeroizing::new(bytes);
-            Some(
-                PrivateBearer::create(&self.path, &token)
-                    .map_err(|_| "Cannot create protected bearer credential")?,
-            )
-        } else {
-            None
-        };
-        let credential = match secret.as_ref() {
-            Some(saved) => saved
-                .reference()
-                .map_err(|_| "Cannot build protected bearer reference")?,
-            None => {
-                let supplied =
-                    public_ref.ok_or("Public invite requires explicit env: credential")?;
-                if !client_import::valid_explicit_reference(supplied) {
-                    return Err("Public invite requires a valid explicit env: reference");
-                }
-                supplied.to_owned()
-            }
-        };
-        let profile = invite
-            .to_profile(&credential, ca)
-            .map_err(|_| "Invalid imported client profile")?;
-        let has_trust = profile.tls_ca.is_some();
-        let mut candidate = self.draft.clone();
-        let Config::Client(candidate_doc) = &mut candidate else {
-            return Err("Client config required");
-        };
-        candidate_doc.client.profiles.push(profile);
-        candidate
-            .validate()
-            .map_err(|_| "Imported profile did not pass full document validation")?;
-        self.commit_credential_candidate(candidate, secret, write)?;
-        let Config::Client(updated) = &self.draft else {
-            return Err("Client config required");
-        };
-        self.selected_record = updated.client.profiles.len() - 1;
-        self.error = None;
-        self.notice = if has_trust {
-            "Профиль импортирован. TLS trust выбран, но соединение НЕ проверено и НЕ запущено."
-        } else {
-            "Профиль импортирован БЕЗ CA; запуск заблокирован до отдельного TLS trust."
-        };
-        Ok(())
-    }
-
-    fn commit_credential_candidate(
-        &mut self,
-        candidate: Config,
-        mut secret: Option<PrivateBearer>,
-        write: impl FnOnce(&Path, &Config, &[u8]) -> Result<Vec<u8>, config::WriteFailure>,
-    ) -> Result<(), &'static str> {
-        self.draft = candidate;
-        if !self.save_with(write) {
-            let uncertain = self.write_uncertain;
-            if uncertain {
-                // Do not delete a credential if replacement may have occurred,
-                // even when the file cannot be read back or was edited again.
-                if let Some(saved) = secret.as_mut() {
-                    saved.commit();
-                }
-            }
-            self.discard();
-            return if uncertain {
-                self.notice = "Состояние записи неизвестно: откройте редактор заново.";
-                Err("TOML replacement may have completed; reload before using")
-            } else {
-                Err("Profile was not saved; guarded rollback completed")
-            };
-        }
-        if let Some(saved) = secret.as_mut() {
-            saved.commit();
-        }
-        Ok(())
-    }
-
-    /// A credential-only replacement is separate from ordinary import.
-    /// It must not change the saved endpoint, TLS identity, trust or transport.
-    fn refresh_target(&self, invite: &Invitation) -> Result<usize, &'static str> {
-        if self.role != Role::Client || self.editing || self.dirty() || self.issued.is_some() {
-            return Err("Finish or discard all changes before credential replacement");
-        }
-        if !invite.has_token() {
-            return Err("Credential replacement requires a confidential invitation");
-        }
-        let Config::Client(document) = &self.draft else {
-            return Err("Client config required");
-        };
-        let index = document
-            .client
-            .profiles
-            .iter()
-            .position(|profile| profile.id == invite.id)
-            .ok_or("Existing profile required")?;
-        let profile = &document.client.profiles[index];
-        if profile.server != invite.endpoint
-            || profile.server_name != invite.server_name
-            || profile.path_prefix.as_deref() != Some(invite.path_prefix.as_str())
-            || profile.security_mode != invite.security_mode()
-            || !invite.matches_trust(profile.tls_ca.as_deref())
-            || (invite.xhttp_mode() != XhttpMode::Auto
-                && profile.effective_xhttp_mode() != invite.xhttp_mode())
-            || (invite.transport != Transport::Auto && profile.transport != invite.transport)
-        {
-            return Err("Invitation does not match saved profile identity and transport");
-        }
-        Ok(index)
-    }
-
-    pub(crate) fn can_refresh_credential(&self, invite: &Invitation) -> bool {
-        self.refresh_target(invite).is_ok()
-    }
-
-    pub fn refresh_credential(&mut self, invite: &Invitation) -> Result<(), &'static str> {
-        let result = self.refresh_credential_with(invite, config::guarded_write);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    fn refresh_credential_with(
-        &mut self,
-        invite: &Invitation,
-        write: impl FnOnce(&Path, &Config, &[u8]) -> Result<Vec<u8>, config::WriteFailure>,
-    ) -> Result<(), &'static str> {
-        let index = self.refresh_target(invite)?;
-        let bytes = invite
-            .token_bytes()
-            .ok_or("Confidential invitation required")?;
-        let token = Zeroizing::new(bytes);
-        let secret = PrivateBearer::create(&self.path, &token)
-            .map_err(|_| "Cannot create protected bearer credential")?;
-        let reference = secret
-            .reference()
-            .map_err(|_| "Cannot build protected bearer reference")?;
-        let mut candidate = self.draft.clone();
-        let Config::Client(document) = &mut candidate else {
-            return Err("Client config required");
-        };
-        document.client.profiles[index].auth_token = reference;
-        candidate
-            .validate()
-            .map_err(|_| "Updated profile did not pass full document validation")?;
-        self.commit_credential_candidate(candidate, Some(secret), write)?;
-        self.selected_record = index;
-        self.error = None;
-        self.notice = "Credential сохранён. Старый файл не удалён; runtime не обновлён.";
-        Ok(())
-    }
-
-    /// Issue a new user with a cryptographically random 32-byte bearer.
-    /// A saved digest is not a bearer and cannot be re-exported later.
-    /// No invitation is revealable until the file write succeeds.
-    pub fn issue_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        let result = self.try_issue_user(user_id);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    fn try_issue_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        if self.role != Role::Server || self.editing || self.dirty() || self.issued.is_some() {
-            return Err("Finish or discard edits and pending issuance first");
-        }
-        let Config::Server(doc) = &self.draft else {
-            return Err("Server configuration required");
-        };
-        if user_id.is_empty()
-            || user_id.len() > 64
-            || !user_id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        {
-            return Err("User ID must use 1..64 ASCII letters, digits, - or _");
-        }
-        if doc.server.users.iter().any(|u| u.id == user_id) {
-            return Err("User ID already exists");
-        }
-        let inbound_id = self.selected_record_id().to_owned();
-        // Reject unusable auto invitations before consuming random input or
-        // changing the draft (e.g., different H2/H3 public port numbers).
-        server_invitation(&self.draft, &inbound_id, None)
-            .map_err(|_| "Selected inbound cannot issue auto invitations")?;
-
-        let mut token = Zeroizing::new([0u8; 32]);
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token[..])
-            .map_err(|_| "Secure random generator unavailable")?;
-        let digest = format!("{:x}", Sha256::digest(&token[..]));
-        let mut candidate = self.draft.clone();
-        let Config::Server(candidate_doc) = &mut candidate else {
-            return Err("Server configuration required");
-        };
-        let Some(inbound) = candidate_doc.server.inbounds.get_mut(self.selected_record) else {
-            return Err("Inbound missing");
-        };
-        inbound.allowed_user_ids.push(user_id.to_owned());
-        candidate_doc.server.users.push(User {
-            id: user_id.to_owned(),
-            token_sha256: digest,
-            disabled: false,
-        });
-        candidate
-            .validate()
-            .map_err(|_| "New user or grants did not pass validation")?;
-        let invitation = server_invitation(&candidate, &inbound_id, Some((user_id, &token)))
-            .map_err(|_| "Cannot issue invitation for selected inbound")?;
-        // Commit draft only when all validations and permission checks succeed.
-        self.draft = candidate;
-        self.issued = Some(invitation);
-        self.issued_ready = false;
-        self.error = None;
-        self.notice = "Новый пользователь: сохранить TOML перед выдачей ссылки.";
-        Ok(())
-    }
-
-    /// M4.4b2b1: replace an existing enabled user's bearer without changing
-    /// its identity, global enabled state or inbound grants. The replacement
-    /// is revealed once only after a guarded durable save; it is not live
-    /// until a separate explicit revisioned auth-only CAS Apply.
-    pub fn rotate_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        let result = self.try_rotate_user(user_id, false);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    /// Explicit recovery of a disabled account always issues a fresh bearer.
-    /// Preserve every existing grant; never revive the previous digest.
-    pub fn reenable_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        let result = self.try_rotate_user(user_id, true);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    fn try_rotate_user(&mut self, user_id: &str, reenable: bool) -> Result<(), &'static str> {
-        if self.role != Role::Server || self.editing || self.dirty() || self.issued.is_some() {
-            return Err("Finish or discard edits and pending issuance first");
-        }
-        let Config::Server(doc) = &self.draft else {
-            return Err("Server configuration required");
-        };
-        let Some(inbound) = doc.server.inbounds.get(self.selected_record) else {
-            return Err("Inbound missing");
-        };
-        if !inbound.allowed_user_ids.iter().any(|id| id == user_id) {
-            return Err("User is not granted on the selected inbound");
-        }
-        let Some(user) = doc.server.users.iter().find(|user| user.id == user_id) else {
-            return Err("User does not exist");
-        };
-        if user.disabled != reenable {
-            return Err(if reenable {
-                "Only a disabled user can be re-enabled"
-            } else {
-                "Disabled users require a separate explicit re-enable flow"
-            });
-        }
-        let previous_digest = user.token_sha256.clone();
-        let inbound_id = inbound.id.clone();
-        server_invitation(&self.draft, &inbound_id, None)
-            .map_err(|_| "Selected inbound cannot issue auto invitations")?;
-
-        let mut token = Zeroizing::new([0u8; 32]);
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token[..])
-            .map_err(|_| "Secure random generator unavailable")?;
-        let digest = format!("{:x}", Sha256::digest(&token[..]));
-        if digest == previous_digest {
-            return Err("Replacement token must differ from current token");
-        }
-        let mut candidate = self.draft.clone();
-        let Config::Server(candidate_doc) = &mut candidate else {
-            return Err("Server configuration required");
-        };
-        let Some(user) = candidate_doc
-            .server
-            .users
-            .iter_mut()
-            .find(|user| user.id == user_id)
-        else {
-            return Err("User does not exist");
-        };
-        user.token_sha256 = digest;
-        user.disabled = false;
-        candidate
-            .validate()
-            .map_err(|_| "Rotated user did not pass configuration validation")?;
-        let invitation = server_invitation(&candidate, &inbound_id, Some((user_id, &token)))
-            .map_err(|_| "Cannot issue replacement invitation for selected inbound")?;
-        self.draft = candidate;
-        self.issued = Some(invitation);
-        self.issued_ready = false;
-        self.error = None;
-        self.notice = if reenable {
-            "Пользователь восстановлен с новым токеном в черновике. Runtime не обновлён."
-        } else {
-            "Токен заменён в черновике. Сохранение не обновляет runtime."
-        };
-        Ok(())
-    }
-
-    /// M4.4b2a: disable an existing bearer without attempting to recover
-    /// or rotate its secret. The selected inbound must explicitly grant this
-    /// user; the confirmation UI warns that disable is global to all inbounds.
-    /// This changes only the local draft, never the running server.
-    pub fn disable_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        let result = self.try_disable_user(user_id);
-        if let Err(message) = result {
-            self.error = Some(message.to_owned());
-        }
-        result
-    }
-
-    fn try_disable_user(&mut self, user_id: &str) -> Result<(), &'static str> {
-        if self.role != Role::Server || self.editing || self.dirty() || self.issued.is_some() {
-            return Err("Finish or discard edits and pending issuance first");
-        }
-        let Config::Server(doc) = &self.draft else {
-            return Err("Server configuration required");
-        };
-        let Some(inbound) = doc.server.inbounds.get(self.selected_record) else {
-            return Err("Inbound missing");
-        };
-        if !inbound.allowed_user_ids.iter().any(|id| id == user_id) {
-            return Err("User is not granted on the selected inbound");
-        }
-        let Some(user) = doc.server.users.iter().find(|user| user.id == user_id) else {
-            return Err("User does not exist");
-        };
-        if user.disabled {
-            return Err("User is already disabled");
-        }
-        let mut candidate = self.draft.clone();
-        let Config::Server(candidate_doc) = &mut candidate else {
-            return Err("Server configuration required");
-        };
-        let Some(user) = candidate_doc
-            .server
-            .users
-            .iter_mut()
-            .find(|user| user.id == user_id)
-        else {
-            return Err("User does not exist");
-        };
-        user.disabled = true;
-        candidate
-            .validate()
-            .map_err(|_| "Disabled user did not pass configuration validation")?;
-        self.draft = candidate;
-        self.error = None;
-        self.notice = "Пользователь отключён в черновике. Сохранение не обновляет runtime.";
-        Ok(())
-    }
-
-    pub fn issued_ready(&self) -> bool {
-        self.issued.is_some() && self.issued_ready && !self.dirty()
-    }
-
-    /// Exactly one successful retrieval, only after a durable store.
-    pub fn take_issued(&mut self) -> Option<IssuedInvitation> {
-        if !self.issued_ready() {
-            return None;
-        }
-        self.issued_ready = false;
-        let invite = self.issued.take()?;
-        if !config::editor_bytes(&self.path).is_ok_and(|bytes| bytes == self.source) {
-            self.error = Some("Saved configuration changed; issuance refused".into());
-            return None;
-        }
-        if let IssuedInvitation::OwnTls(invitation) = &invite {
-            let token = Zeroizing::new(invitation.token_bytes()?);
-            let Config::Server(document) = &self.original else {
-                return None;
-            };
-            let digest = format!("{:x}", Sha256::digest(&token[..]));
-            let current = document
-                .server
-                .users
-                .iter()
-                .find(|user| !user.disabled && user.token_sha256 == digest)
-                .and_then(|user| {
-                    Invitation::issued_from_server(&self.original, &invitation.id, &user.id, &token)
-                        .ok()
-                });
-            let unchanged = current.as_ref().is_some_and(|value| {
-                let left = invitation.encode().ok().map(Zeroizing::new);
-                let right = value.encode().ok().map(Zeroizing::new);
-                matches!((left, right), (Some(a), Some(b)) if a.as_str() == b.as_str())
-            });
-            if !unchanged {
-                self.error = Some("Own-TLS trust changed; issue a new credential.".into());
-                return None;
-            }
-        }
-        if let IssuedInvitation::Reality { invitation, user } = &invite {
-            // Publication/health may have advanced during TOML save. Never
-            // reveal an outdated or no-longer-authorized confidential offer.
-            let token = Zeroizing::new(invitation.token_bytes()?);
-            let current = server_invitation(
-                &self.original,
-                self.selected_record_id(),
-                Some((user, &token)),
-            )
-            .ok();
-            let unchanged = current.as_ref().is_some_and(|value| {
-                let left = invite.encode().ok().map(Zeroizing::new);
-                let right = value.encode().ok().map(Zeroizing::new);
-                matches!((left, right), (Some(a), Some(b)) if a.as_str() == b.as_str())
-            });
-            if !unchanged {
-                self.error = Some("REALITY publication changed; issue a new credential.".into());
-                return None;
-            }
-        }
-        Some(invite)
-    }
-
     /// Export only saved public profile metadata. This never accesses a
     /// bearer file, environment secret or server digest for issuance.
     pub fn public_share(&self) -> Result<String, &'static str> {
+        if !self.role.compiled() {
+            return Err("configuration role is excluded from this product");
+        }
         if self.editing || self.dirty() || self.issued.is_some() {
             return Err("Finish or discard changes and pending issuance first");
         }
         if !config::editor_bytes(&self.path).is_ok_and(|bytes| bytes == self.source) {
             return Err("Saved configuration changed; reload before sharing");
         }
-        let invite = match &self.original {
+        match &self.original {
+            #[cfg(any(feature = "server-runtime", test))]
             Config::Server(_) => {
-                return server_invitation(&self.original, self.selected_record_id(), None)?
-                    .encode();
+                server_invitation(&self.original, self.selected_record_id(), None)?.encode()
             }
+            #[cfg(any(feature = "client-runtime", test))]
             Config::Client(doc) => {
                 let profile = doc
                     .client
                     .profiles
                     .get(self.selected_record)
                     .ok_or("Selected profile missing")?;
-                Invitation::public_from_profile(profile)
+                let invite = Invitation::public_from_profile(profile)
+                    .map_err(|_| "Selected record cannot be shared without preserving its TLS profile")?;
+                invite.encode().map_err(|_| "Public invitation unavailable")
             }
+            #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+            _ => Err("configuration role is excluded from this product"),
         }
-        .map_err(|_| "Selected record cannot be shared without preserving its TLS profile")?;
-        invite.encode().map_err(|_| "Public invitation unavailable")
     }
 
-    /// Consume the confirmed one-time offer, without rendering the URI.
-    /// A stale saved document or failed export does not make the token
-    /// available for another attempt.
+    // Shared editor dispatch can refuse foreign operations without retaining
+    // their implementation, touching credentials or opening a configuration.
+    #[cfg(not(any(feature = "client-runtime", test)))]
+    pub(crate) fn create_first_invitation(
+        _: &Path,
+        _: &Invitation,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        Err("Client import is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "client-runtime", test)))]
+    pub fn import_invitation(
+        &mut self,
+        _: &Invitation,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<(), &'static str> {
+        Err("Client import is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "client-runtime", test)))]
+    pub(crate) fn can_refresh_credential(&self, _: &Invitation) -> bool {
+        false
+    }
+
+    #[cfg(not(any(feature = "client-runtime", test)))]
+    pub fn refresh_credential(&mut self, _: &Invitation) -> Result<(), &'static str> {
+        Err("Client credential replacement is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn issue_user(&mut self, _: &str) -> Result<(), &'static str> {
+        Err("Server issuance is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn rotate_user(&mut self, _: &str) -> Result<(), &'static str> {
+        Err("Server issuance is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn reenable_user(&mut self, _: &str) -> Result<(), &'static str> {
+        Err("Server grant mutation is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn disable_user(&mut self, _: &str) -> Result<(), &'static str> {
+        Err("Server grant mutation is excluded from this product")
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn issued_ready(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
+    pub fn take_issued(&mut self) -> Option<IssuedInvitation> {
+        None
+    }
+
+    #[cfg(not(any(feature = "server-runtime", test)))]
     pub fn export_issued_file(&mut self) -> Result<PathBuf, &'static str> {
-        if self.role != Role::Server {
-            return Err("Server issuance required");
-        }
-        let invite = self.take_issued().ok_or("No saved invitation available")?;
-        let result = match &invite {
-            IssuedInvitation::OwnTls(value) => {
-                client_import::export_invitation_file(&self.path, value)
-            }
-            IssuedInvitation::Reality { .. } => {
-                let encoded = Zeroizing::new(invite.encode()?);
-                client_import::export_encoded_invitation(&self.path, &encoded)
-            }
-        };
-        result.map_err(|_| "Protected export failed; issue or rotate again")
+        Err("Server issuance is excluded from this product")
     }
 
     pub fn clear_issued(&mut self) {

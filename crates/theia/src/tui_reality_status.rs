@@ -133,6 +133,11 @@ impl StatusPanel {
         panel
     }
     fn start(&mut self, rotation: Option<bool>) {
+        let role = if self.server { Role::Server } else { Role::Client };
+        if !role.compiled() {
+            self.report = "Роль недоступна в этом продукте.".into();
+            return;
+        }
         if self.pending.is_some() {
             return;
         }
