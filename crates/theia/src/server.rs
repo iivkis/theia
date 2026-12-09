@@ -4713,7 +4713,14 @@ mod hardening_tests {
         assert!(generation_draining(&receiver));
     }
 
-    async fn production_listener_drain(h3: bool, split: bool, samples: usize, bulk: bool) {
+    #[derive(Clone, Copy)]
+    struct SlotBenchmark {
+        samples: usize,
+        bulk: bool,
+        enabled: bool,
+    }
+
+    async fn production_listener_drain(h3: bool, split: bool, benchmark: Option<SlotBenchmark>) {
         let mut document = live_auth_fixture();
         document.server.policy.allow_private_ips = true;
         document.server.policy.max_connections_per_user = 4;
@@ -4733,9 +4740,16 @@ mod hardening_tests {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target.local_addr().unwrap().port();
         let (owner, phase) = watch::channel(GenerationPhase::Active);
+        // Keep the upstream target on .1. The isolated benchmark shapes
+        // only carrier traffic to/from .2, not the server's target dial.
+        let carrier_bind = if benchmark.is_some() {
+            "127.0.0.2:0"
+        } else {
+            "127.0.0.1:0"
+        };
         let (remote, server) = if h3 {
             let endpoint = crate::quic_transport::server_endpoint(
-                "127.0.0.1:0".parse().unwrap(),
+                carrier_bind.parse().unwrap(),
                 vec![cert],
                 key.into(),
             )
@@ -4746,7 +4760,7 @@ mod hardening_tests {
                 tokio::spawn(endpoint.serve_generation(context, phase)),
             )
         } else {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind(carrier_bind).await.unwrap();
             let remote = listener.local_addr().unwrap();
             let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -4796,37 +4810,51 @@ mod hardening_tests {
                 let relay = tokio::spawn(tunnel.relay(local));
                 exchange(&mut app, b"before drain").await;
                 let mut slots = Box::pin(client.maintain_slots());
-                if samples != 0 {
+                if let Some(SlotBenchmark { samples, bulk, enabled }) = benchmark {
+                    // Arrival gaps are fixed before the experiment, never
+                    // determined by whether an admitted slot is ready.
+                    // Include short bursts and a gap longer than slot TTL.
+                    let gaps = [20, 100, 500, 1500, 2500];
+                    let bulk_bytes = std::cell::Cell::new(0u64);
+                    let arm_start = Instant::now();
                     let run = async {
-                        for enabled in [false, true] {
-                            for sample in 0..samples {
-                                let prepare_start = Instant::now();
-                                let ready = if enabled {
-                                    timeout(Duration::from_secs(2), async {
-                                        tokio::select! {
-                                            result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
-                                            _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
-                                        }
-                                    }).await.is_ok()
+                        for sample in 0..samples {
+                            let gap_ms = gaps[sample % gaps.len()];
+                            let wait_start = Instant::now();
+                            let gap = Duration::from_millis(gap_ms);
+                            while wait_start.elapsed() < gap {
+                                let remaining = gap.saturating_sub(wait_start.elapsed());
+                                if enabled {
+                                    tokio::select! {
+                                        result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                                        _ = tokio::time::sleep(remaining) => {}
+                                    }
                                 } else {
-                                    false
-                                };
-                                let prepare_us = prepare_start.elapsed().as_micros();
-                                let start = Instant::now();
-                                let opened = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
-                                let hit = opened.used_pre_admission();
-                                assert!(!hit || ready, "unexpected slot hit without preparation");
-                                let open_us = start.elapsed().as_micros();
-                                let (upstream, _) = target.accept().await.unwrap();
-                                println!("AXIOM_SLOT_SAMPLE,{h3},{split},{enabled},{sample},{hit},{prepare_us},{open_us}");
-                                drop(opened);
-                                drop(upstream);
+                                    tokio::time::sleep(remaining).await;
+                                }
                             }
+                            let wait_us = wait_start.elapsed().as_micros();
+                            let ready = enabled && client.slot_ready();
+                            let start = Instant::now();
+                            let opened = if enabled {
+                                tokio::select! {
+                                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                                    opened = Box::pin(client.open(address.clone(), target_port)) => opened.unwrap(),
+                                }
+                            } else {
+                                Box::pin(client.open(address.clone(), target_port)).await.unwrap()
+                            };
+                            let hit = opened.used_pre_admission();
+                            assert!(enabled || !hit, "disabled arm consumed a slot");
+                            let open_us = start.elapsed().as_micros().max(1);
+                            let (upstream, _) = target.accept().await.unwrap();
+                            println!("AXIOM_SLOT_SAMPLE,{h3},{split},{enabled},{sample},{hit},{ready},{gap_ms},{wait_us},{open_us}");
+                            drop(opened);
+                            drop(upstream);
                         }
                     };
                     if bulk {
-                        // Concurrent traffic on the already admitted first
-                        // tunnel. This benchmark alone owns both endpoints.
+                        // Count only completed, byte-verified echo exchanges.
                         let payload = vec![0x42; 32 * 1024];
                         let load = async {
                             let (mut read, mut write) = tokio::io::split(&mut app);
@@ -4834,12 +4862,14 @@ mod hardening_tests {
                             loop {
                                 tokio::try_join!(write.write_all(&payload), read.read_exact(&mut received)).unwrap();
                                 assert_eq!(received, payload);
+                                bulk_bytes.set(bulk_bytes.get() + 2 * payload.len() as u64);
                             }
                         };
                         tokio::select! { _ = load => unreachable!(), _ = run => {} }
                     } else {
                         run.await;
                     }
+                    println!("AXIOM_SLOT_LOAD,{h3},{split},{enabled},{},{},{}", bulk, bulk_bytes.get(), arm_start.elapsed().as_micros().max(1));
                     drop(slots);
                     drop(app);
                     relay.abort();
@@ -4890,7 +4920,11 @@ mod hardening_tests {
             exercise!(
                 crate::h3_client::H3Client::new(remote, "localhost", &token, roots)
                     .unwrap()
-                    .with_connect_timeout(Duration::from_millis(500))
+                    .with_connect_timeout(if benchmark.is_some() {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_millis(500)
+                    })
                     .unwrap()
             );
         } else {
@@ -4911,19 +4945,25 @@ mod hardening_tests {
             // Keep the four independent, large transport futures out of the
             // join state stored on the native test thread's stack.
             tokio::join!(
-                Box::pin(production_listener_drain(false, false, 0, false)),
-                Box::pin(production_listener_drain(false, true, 0, false)),
-                Box::pin(production_listener_drain(true, false, 0, false)),
-                Box::pin(production_listener_drain(true, true, 0, false)),
+                Box::pin(production_listener_drain(false, false, None)),
+                Box::pin(production_listener_drain(false, true, None)),
+                Box::pin(production_listener_drain(true, false, None)),
+                Box::pin(production_listener_drain(true, true, None)),
             );
         })
         .await
         .expect("bounded production drain matrix");
     }
 
+    fn require_axiom_release_profile() {
+        #[cfg(debug_assertions)]
+        panic!("use a release test executable");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
     async fn axiom_native_slot_benchmark() {
+        require_axiom_release_profile();
         let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES")
             .unwrap()
             .parse()
@@ -4934,10 +4974,19 @@ mod hardening_tests {
             "bulk" => true,
             _ => panic!("invalid benchmark workload"),
         };
-        timeout(Duration::from_secs(1200), async {
+        timeout(Duration::from_secs(2400), async {
             for h3 in [false, true] {
                 for split in [false, true] {
-                    Box::pin(production_listener_drain(h3, split, samples, bulk)).await;
+                    // Independent client generation and pool per arm. Counter-
+                    // balance order across carrier/mode pairs.
+                    for enabled in [h3 == split, h3 != split] {
+                        Box::pin(production_listener_drain(
+                            h3,
+                            split,
+                            Some(SlotBenchmark { samples, bulk, enabled }),
+                        ))
+                        .await;
+                    }
                 }
             }
         })

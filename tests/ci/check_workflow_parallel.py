@@ -7,6 +7,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 extended = (ROOT / ".github/workflows/extended-validation.yml").read_text(encoding="utf-8")
+axiom = (ROOT / ".github/workflows/axiom-native.yml").read_text(encoding="utf-8")
 
 
 def require(ok, message):
@@ -70,6 +71,18 @@ def trigger_contract(source):
 
 require(trigger_contract(workflow) == "pull_request:\n    branches: [main]\n    types: [closed]",
         "ordinary workflow trigger drift")
+require(trigger_contract(axiom).startswith("workflow_dispatch:\n    inputs:")
+        and not re.search(r"(?m)^  (push|pull_request|workflow_run|schedule):", axiom)
+        and jobs(axiom) == {"native"},
+        "Axiom research is explicit-only and independent of MVP")
+contains(axiom, "contents: read", "cache-mode: read",
+         "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+         "kind: [causal, recovery]", "rtt: [20, 100, 200]",
+         "sudo -n unshare --net -- true", "run_axiom_isolated.py",
+         "test_axiom_evidence.py")
+require("contents: write" not in axiom and "actions: write" not in axiom
+        and "continue-on-error" not in axiom and "git push" not in axiom,
+        "no privilege or publication in diagnostic workflow")
 require(trigger_contract(extended) == (
     "push:\n    branches: [main]\n    paths:\n"
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
@@ -201,8 +214,11 @@ require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must no
 for name in ("rust-tests", "windows-smoke"):
     payload = job(name)
     contains(payload, "shard: [1, 2]", "fail-fast: false", "tool: cargo-nextest@0.9.140",
-             "if: matrix.shard == 1\n        run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast",
-             "if: matrix.shard == 2\n        run: cargo nextest run --workspace --test '*' --locked --no-fail-fast")
+             "if: matrix.shard == 1\n        run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast")
+    if name == "windows-smoke":
+        contains(payload, "if: matrix.shard == 2\n        run: python scripts/ci-coverage-tui.py --native-windows-integration")
+    else:
+        contains(payload, "if: matrix.shard == 2\n        run: cargo nextest run --workspace --test '*' --locked --no-fail-fast")
     require("--filter-expr" not in payload and "--retries" not in payload
             and "--partition" not in payload, "complete disjoint native build groups")
 contains(job("rust-tests"), "if: matrix.shard == 2\n        run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2")
@@ -317,12 +333,15 @@ require(cov.count("cargo llvm-cov report --lcov --include-build-script") == 1, "
 for name in ("Instrument real dual-mode TUI", "Instrument real disposable Windows WinINet",
              "Instrument real disposable Windows ConPTY", "Instrument independent protocol and browser interoperability"):
     require(cov.index(name) < cov.index("Export LCOV once"), "fixture must precede export")
-contains(cg, "actions: read", "scripts/ci-wait-coverage.py --shards 5 --output coverage-shards",
+contains(cg, "actions: read", "--wait-current-attempt",
          "ci-coverage.py gate --reports-dir coverage-shards --shards 5 --attempt ${{ github.run_attempt }}",
          "THEIA_COVERAGE_SYNTAX_TESTS", "coverage-summary-a${{ github.run_attempt }}")
-require(cg.index("ci-wait-coverage.py") < cg.index("ci-coverage.py gate")
+coverage_source = (ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8")
+require(coverage_source.index("excluded, lengths, zero_executable = classify_sources(sources)")
+        < coverage_source.index('str(ROOT / "scripts/ci-wait-coverage.py")')
+        < coverage_source.index("reports = read_shards(args.reports_dir, args.shards, args.attempt)")
         and "actions/download-artifact" not in cg,
-        "download by exact REST ID without a second eventually consistent listing")
+        "classify exact source before download by verified REST ID and union")
 require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"') == 2, "exact coverage SHA")
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',
@@ -332,7 +351,9 @@ contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-featu
          '"--no-report", "--test", "tui_real_terminal", "--"',
          '"compiled_dual_mode_tui_invitation_import_apply_and_rollback"',
          '"--ignored", "--exact", "--nocapture"',
-         'offline_resolution_miss(output)', 'and not ACTIVITY.search(output)')
+         'offline_resolution_miss(output)', 'and not ACTIVITY.search(output)',
+         '"cargo", "nextest", "run", "--workspace", "--test", "*", "--locked", "--no-fail-fast"',
+         "execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)")
 tui = (ROOT / "crates/theia/tests/tui_real_terminal.rs").read_text(encoding="utf-8")
 contains(tui, '#[ignore = "mandatory dedicated native coverage shard: real startup replay guard"]',
          "async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback()",

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -312,13 +313,26 @@ def test_only_attribute(raw: bytes) -> bool:
     return re.fullmatch(rb"#\[(?:test|tokio::test)(?:\(.*\))?\]", compact) is not None
 
 
-def rust_syntax_root(source: bytes):
+def rust_syntax_root(source: bytes, name: str = "<source>"):
     from tree_sitter import Language, Parser
     import tree_sitter_rust
 
     root = Parser(Language(tree_sitter_rust.language())).parse(source).root_node
     if root.has_error:
-        raise EvidenceError("Rust syntax parser cannot classify source")
+        # Report actual parser error nodes, not just the enclosing file.
+        # Never treat unclassified syntax as production or omit the source.
+        stack = [root]
+        locations = []
+        while stack and len(locations) < 8:
+            node = stack.pop()
+            if node.is_error or node.is_missing:
+                point = node.start_point
+                locations.append(f"{point.row + 1}:{point.column + 1} ({node.type})")
+            if node.has_error:
+                stack.extend(reversed([child for child in node.children
+                                       if child.has_error or child.is_error or child.is_missing]))
+        raise EvidenceError(f"Rust syntax parser cannot classify source {name}: "
+                            + (", ".join(locations) or "unknown parser error"))
     return root
 
 
@@ -333,9 +347,10 @@ def whole_file_test_only(source: bytes, root) -> bool:
     return False
 
 
-def zero_executable_source(source: bytes) -> bool:
+def zero_executable_source(source: bytes, root=None) -> bool:
     """Prove a source has no production executable items, without a path allowlist."""
-    root = rust_syntax_root(source)
+    if root is None:
+        root = rust_syntax_root(source)
     if whole_file_test_only(source, root):
         return True
     # Out-of-line module declarations have no executable lines. The
@@ -348,11 +363,12 @@ def zero_executable_source(source: bytes) -> bool:
     return True
 
 
-def test_only_lines(source: bytes) -> set[int]:
+def test_only_lines(source: bytes, root=None) -> set[int]:
     # Use the Rust syntax tree, not regex brace matching or a file allowlist.
     # Exclude a line only if the test-only item occupies the entire line;
     # shared production/test lines remain in the denominator.
-    root = rust_syntax_root(source)
+    if root is None:
+        root = rust_syntax_root(source)
     source_lines = source.splitlines()
     if whole_file_test_only(source, root):
         return set(range(1, len(source_lines) + 1))
@@ -386,6 +402,24 @@ def test_only_lines(source: bytes) -> set[int]:
 
     visit(root)
     return result
+
+
+def classify_sources(sources):
+    excluded, lengths, zero_executable = {}, {}, set()
+    errors = []
+    for name, source in sorted(sources.items()):
+        try:
+            root = rust_syntax_root(source, name)
+            excluded[name] = test_only_lines(source, root)
+            lengths[name] = len(source.splitlines())
+            if zero_executable_source(source, root):
+                zero_executable.add(name)
+        except EvidenceError as error:
+            errors.append(str(error))
+    if errors:
+        raise EvidenceError(f"{len(errors)} source classification error(s):\n"
+                            + "\n".join(errors[:24]))
+    return excluded, lengths, zero_executable
 
 
 def strict_object(pairs):
@@ -511,6 +545,8 @@ def main() -> int:
     gate.add_argument("--reports-dir", type=Path)
     gate.add_argument("--shards", type=int, default=1)
     gate.add_argument("--attempt", type=int)
+    gate.add_argument("--wait-current-attempt", action="store_true",
+                      help="Classify exact source first, then use the verified bounded REST collector")
     for command in (collect, gate):
         command.add_argument("--sha", required=True)
         command.add_argument("--output", type=Path, required=True)
@@ -531,16 +567,29 @@ def main() -> int:
     if args.reports_dir is not None:
         if args.linux is not None or args.windows is not None or not 2 <= args.shards <= 32:
             raise EvidenceError("Sharded gate requires only an explicit directory and shard count")
+    elif args.attempt is not None or args.shards != 1 or args.linux is None or args.windows is None:
+        raise EvidenceError("Unsharded evidence requires both native reports")
+    if args.wait_current_attempt:
+        if (args.reports_dir is None or args.attempt is None or args.attempt < 1
+                or str(args.attempt) != os.environ.get("GITHUB_RUN_ATTEMPT")):
+            raise EvidenceError("Coverage wait requires the exact current attempt and sharded reports")
+    # Parse each exact-SHA source once while native jobs are still running.
+    # No intermediate exclusion artifact or parser-error fallback is trusted.
+    sources = {name: (ROOT / name).read_bytes() for name in expected}
+    excluded, lengths, zero_executable = classify_sources(sources)
+    print(f"Classified all {len(sources)} exact-SHA Rust sources", flush=True)
+    if args.wait_current_attempt:
+        subprocess.run([sys.executable, str(ROOT / "scripts/ci-wait-coverage.py"),
+                        "--shards", str(args.shards), "--output", str(args.reports_dir)],
+                       check=True)
+        exact_head(ROOT, args.sha)
+        if inventory(ROOT) != expected:
+            raise EvidenceError("Source inventory changed during artifact wait")
+    if args.reports_dir is not None:
         reports = read_shards(args.reports_dir, args.shards, args.attempt)
     else:
-        if args.attempt is not None or args.shards != 1 or args.linux is None or args.windows is None:
-            raise EvidenceError("Unsharded evidence requires both native reports")
         reports = [read_report(args.linux), read_report(args.windows)]
-    sources = {name: (ROOT / name).read_bytes() for name in expected}
-    excluded = {name: test_only_lines(source) for name, source in sources.items()}
-    lengths = {name: len(source.splitlines()) for name, source in sources.items()}
-    summary = combine(reports, expected, args.sha, excluded, lengths,
-                      {name for name, source in sources.items() if zero_executable_source(source)},
+    summary = combine(reports, expected, args.sha, excluded, lengths, zero_executable,
                       shards=args.shards)
     write_json(args.output, summary)
     print(f'Production line coverage: {summary["covered"]}/{summary["total"]} '

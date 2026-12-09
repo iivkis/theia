@@ -76,6 +76,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
+          python3 -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
       - name: Require full native CI for every merge
         id: scope
         shell: bash
@@ -606,7 +607,7 @@ jobs:
         run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast
       - name: Native Windows integration tests
         if: matrix.shard == 2
-        run: cargo nextest run --workspace --test '*' --locked --no-fail-fast
+        run: python scripts/ci-coverage-tui.py --native-windows-integration
       - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
         if: matrix.shard == 1
         shell: pwsh
@@ -785,12 +786,10 @@ jobs:
         env:
           THEIA_COVERAGE_SYNTAX_TESTS: "required"
         run: python -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
-      - name: Download all 10 exact-attempt artifacts by verified REST ID
+      - name: Classify exact source, verify all 10 REST artifacts and union native coverage
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/ci-wait-coverage.py --shards 5 --output coverage-shards
-      - name: Verify complete source inventory and union native line coverage
-        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 5 --attempt ${{ github.run_attempt }} --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
+        run: python scripts/ci-coverage.py gate --reports-dir coverage-shards --shards 5 --attempt ${{ github.run_attempt }} --wait-current-attempt --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage-summary.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,0 +1,73 @@
+name: Axiom native research
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: "Samples per arm and cell (1-100; 30 exploratory, 100 recommended for p99)"
+        type: number
+        default: 30
+      recovery_jitter_fraction:
+        description: "Recovery one-way delay jitter divided by RTT (0-0.25)"
+        type: number
+        default: 0.125
+
+permissions:
+  contents: read
+
+# Optional research only. Never triggered by normal CI, pushes or PRs.
+cache-mode: read
+
+jobs:
+  native:
+    name: Axiom ${{ matrix.kind }} RTT ${{ matrix.rtt }} ms
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        kind: [causal, recovery]
+        rtt: [20, 100, 200]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify exact source and offline evidence contracts
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          python -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
+      - name: Provision isolated network prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping openssl libbpf-dev
+          sudo -n unshare --net -- true
+      - name: Run bounded six-cell native experiment
+        env:
+          KIND: ${{ matrix.kind }}
+          RTT_MS: ${{ matrix.rtt }}
+          SAMPLES: ${{ inputs.samples }}
+          RECOVERY_JITTER: ${{ inputs.recovery_jitter_fraction }}
+        run: |
+          set -euo pipefail
+          jitter=0
+          if [[ "$KIND" == recovery ]]; then jitter="$RECOVERY_JITTER"; fi
+          python tests/benchmark/run_axiom_isolated.py --revision "$GITHUB_SHA" \
+            --kind "$KIND" --rtt-ms "$RTT_MS" --samples "$SAMPLES" \
+            --jitter-fraction "$jitter" --output "$RUNNER_TEMP/axiom-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: axiom-${{ matrix.kind }}-${{ matrix.rtt }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/axiom-evidence
+          if-no-files-found: warn
+          retention-days: 7
