@@ -2,15 +2,15 @@
 //! SID with an explicit protected DACL. No default pipe ACL, no admin TCP.
 #![cfg(target_os = "windows")]
 
-use crate::{
-    live_auth::LiveAuthorization,
-    management::{self, ManagementError, StatusCommand, StatusReply},
-    reload_preflight::ReloadPreflight,
-};
+use crate::management::{self, ManagementError, StatusCommand, StatusReply};
+#[cfg(feature = "server-runtime")]
+use crate::{live_auth::LiveAuthorization, reload_preflight::ReloadPreflight};
+#[cfg(feature = "server-runtime")]
+use tokio::sync::mpsc;
 use std::{ffi::c_void, mem::size_of, ptr::null_mut, sync::Arc, time::Duration};
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    sync::{mpsc, Semaphore},
+    sync::Semaphore,
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -184,10 +184,15 @@ fn create_instance(name: &str, first: bool) -> Result<NamedPipeServer, Managemen
 pub struct WindowsServer {
     name: String,
     current: NamedPipeServer,
+    #[cfg(feature = "server-runtime")]
     inbounds: usize,
+    #[cfg(feature = "server-runtime")]
     preflight: Option<Arc<ReloadPreflight>>,
+    #[cfg(feature = "server-runtime")]
     live: Option<Arc<LiveAuthorization>>,
+    #[cfg(feature = "server-runtime")]
     runtime: Option<Arc<crate::runtime_generation::State>>,
+    #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
     standalone: Option<Arc<crate::anti_dpi::ipc::Endpoint>>,
@@ -216,16 +221,22 @@ impl WindowsServer {
         Ok(Self {
             name,
             current,
+            #[cfg(feature = "server-runtime")]
             inbounds,
+            #[cfg(feature = "server-runtime")]
             preflight: None,
+            #[cfg(feature = "server-runtime")]
             live: None,
+            #[cfg(feature = "server-runtime")]
             runtime: None,
+            #[cfg(feature = "server-runtime")]
             restarts: None,
             client: None,
             standalone: None,
         })
     }
 
+    #[cfg(feature = "server-runtime")]
     pub fn from_environment(inbounds: usize) -> Result<Option<Self>, ManagementError> {
         let Some(raw) = std::env::var_os("THEIA_CONTROL_PIPE") else {
             return Ok(None);
@@ -236,11 +247,13 @@ impl WindowsServer {
         Self::bind(&id, inbounds).map(Some)
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_preflight(mut self, preflight: Arc<ReloadPreflight>) -> Self {
         self.preflight = Some(preflight);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_live_authorization(mut self, live: Arc<LiveAuthorization>) -> Self {
         self.live = Some(live);
         self
@@ -250,11 +263,13 @@ impl WindowsServer {
         self.client = Some(client);
         self
     }
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_runtime(mut self, state: Arc<crate::runtime_generation::State>) -> Self {
         self.runtime = Some(state);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_supervisor(
         mut self,
         state: Arc<crate::runtime_generation::State>,
@@ -281,10 +296,15 @@ impl WindowsServer {
                 .map_err(|_| ManagementError::Io)?;
             let fresh = create_instance(&self.name, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
+            #[cfg(feature = "server-runtime")]
             let inbounds = self.inbounds;
+            #[cfg(feature = "server-runtime")]
             let preflight = self.preflight.clone();
+            #[cfg(feature = "server-runtime")]
             let live = self.live.clone();
+            #[cfg(feature = "server-runtime")]
             let runtime = self.runtime.clone();
+            #[cfg(feature = "server-runtime")]
             let restarts = self.restarts.clone();
             let client = self.client.clone();
             let standalone = self.standalone.clone();
@@ -292,13 +312,18 @@ impl WindowsServer {
                 let _permit = permit;
                 if let Some(endpoint) = standalone {
                     let _ = endpoint.handle(stream).await;
-                } else if let Some(client) = client {
+                    return;
+                }
+                if let Some(client) = client {
                     let _ = timeout(
                         management::CLIENT_TIMEOUT,
                         management::handle_client(stream, client),
                     )
                     .await;
-                } else {
+                    return;
+                }
+                #[cfg(feature = "server-runtime")]
+                {
                     let _ = timeout(
                         management::IO_TIMEOUT,
                         management::handle_internal(
@@ -307,6 +332,9 @@ impl WindowsServer {
                     )
                     .await;
                 }
+                // Refuse an ownerless pipe without running a foreign dispatcher.
+                #[cfg(not(feature = "server-runtime"))]
+                drop(stream);
             });
             while tasks.try_join_next().is_some() {}
         }
@@ -574,5 +602,21 @@ mod tests {
             Err(ManagementError::Unsupported)
         );
         task.abort();
+    }
+}
+
+#[cfg(all(test, feature = "client-runtime", not(feature = "server-runtime")))]
+mod client_profile_ipc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ownerless_client_pipe_cannot_report_server_health() {
+        let id = format!("profile{}", std::process::id());
+        let transport = WindowsServer::bind(&id, 1).unwrap();
+        let task = tokio::spawn(transport.serve());
+        let reply = query_pipe(&id, StatusCommand::Health).await;
+        assert!(reply.is_err());
+        task.abort();
+        let _ = task.await;
     }
 }

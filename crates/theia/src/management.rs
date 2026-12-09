@@ -17,7 +17,7 @@ use std::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::{sync::Arc, time::Duration};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -317,10 +317,15 @@ pub struct StatusServer {
     path: PathBuf,
     device: u64,
     inode: u64,
+    #[cfg(feature = "server-runtime")]
     inbounds: usize,
+    #[cfg(feature = "server-runtime")]
     preflight: Option<Arc<crate::reload_preflight::ReloadPreflight>>,
+    #[cfg(feature = "server-runtime")]
     live: Option<Arc<crate::live_auth::LiveAuthorization>>,
+    #[cfg(feature = "server-runtime")]
     runtime: Option<Arc<crate::runtime_generation::State>>,
+    #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
 }
@@ -348,15 +353,21 @@ impl StatusServer {
             path,
             device: metadata.dev(),
             inode: metadata.ino(),
+            #[cfg(feature = "server-runtime")]
             inbounds,
+            #[cfg(feature = "server-runtime")]
             preflight: None,
+            #[cfg(feature = "server-runtime")]
             live: None,
+            #[cfg(feature = "server-runtime")]
             runtime: None,
+            #[cfg(feature = "server-runtime")]
             restarts: None,
             client: None,
         })
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_preflight(
         mut self,
         preflight: Arc<crate::reload_preflight::ReloadPreflight>,
@@ -367,6 +378,7 @@ impl StatusServer {
 
     /// Without both the running authorization controller and exact config
     /// preflight, Apply remains unavailable (including test-only sockets).
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_live_authorization(
         mut self,
         live: Arc<crate::live_auth::LiveAuthorization>,
@@ -379,11 +391,13 @@ impl StatusServer {
         self.client = Some(client);
         self
     }
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_runtime(mut self, state: Arc<crate::runtime_generation::State>) -> Self {
         self.runtime = Some(state);
         self
     }
 
+    #[cfg(feature = "server-runtime")]
     pub(crate) fn with_supervisor(
         mut self,
         state: Arc<crate::runtime_generation::State>,
@@ -396,6 +410,7 @@ impl StatusServer {
 
     /// If the operator did not explicitly provision THEIA_CONTROL_DIR, the
     /// existing server continues without management IPC (no secret fallback).
+    #[cfg(feature = "server-runtime")]
     pub fn from_environment(inbounds: usize) -> Result<Option<Self>, ManagementError> {
         let Some(directory) = std::env::var_os("THEIA_CONTROL_DIR") else {
             return Ok(None);
@@ -417,10 +432,15 @@ impl StatusServer {
                 accepted = self.listener.accept() => {
                     let (stream, _) = accepted.map_err(|_| ManagementError::Io)?;
                     if let Ok(permit) = concurrency.clone().try_acquire_owned() {
+                        #[cfg(feature = "server-runtime")]
                         let inbounds = self.inbounds;
+                        #[cfg(feature = "server-runtime")]
                         let preflight = self.preflight.clone();
+                        #[cfg(feature = "server-runtime")]
                         let live = self.live.clone();
+                        #[cfg(feature = "server-runtime")]
                         let runtime = self.runtime.clone();
+                        #[cfg(feature = "server-runtime")]
                         let restarts = self.restarts.clone();
                         let client=self.client.clone();
                         tasks.spawn(async move {
@@ -428,9 +448,16 @@ impl StatusServer {
                             // Only the live supervisor owns generation commits.
                             if let Some(client)=client{
                                 let _=timeout(CLIENT_TIMEOUT,handle_client(stream,client)).await;
-                            }else{
+                                return;
+                            }
+                            #[cfg(feature = "server-runtime")]
+                            {
                                 let _=timeout(IO_TIMEOUT,handle_internal(stream,inbounds,preflight,live,runtime,restarts)).await;
                             }
+                            // No server command parser exists in the client-only build.
+                            // A transport without a client owner cannot acknowledge a request.
+                            #[cfg(not(feature = "server-runtime"))]
+                            drop(stream);
                         });
                     }
                     // Over budget: close socket immediately, never build a
@@ -455,7 +482,7 @@ impl Drop for StatusServer {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) async fn handle_internal<S>(
     mut stream: S,
     mut inbounds: usize,
@@ -2060,6 +2087,7 @@ mod tls_rollback_protocol_tests {
         }
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn standalone_native_ipc_never_exposes_rollback_or_acknowledges_apply() {
         for command in [
@@ -2611,6 +2639,7 @@ mod strict_wire_matrix_tests {
         }
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn standalone_server_refuses_mutation_and_unknown_reality_scope() {
         for (command, expected) in [
@@ -2852,5 +2881,32 @@ mod strict_wire_matrix_tests {
         let (client, server) = tokio::io::duplex(1024);
         drop(server);
         assert_eq!(exchange(client, C::Health).await, Err(ManagementError::Io));
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "client-runtime", not(feature = "server-runtime")))]
+mod client_profile_ipc_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[tokio::test]
+    async fn ownerless_client_transport_cannot_report_server_health() {
+        let directory = std::env::temp_dir().join(
+            crate::tui_editor::generated_id("theia-client-ipc-profile").unwrap(),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let transport = StatusServer::bind_in(&directory, 1).unwrap();
+        let task = tokio::spawn(transport.serve());
+        let reply = query_in(&directory, StatusCommand::Health).await;
+        assert!(reply.is_err());
+        task.abort();
+        let _ = task.await;
     }
 }

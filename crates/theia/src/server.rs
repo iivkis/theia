@@ -2075,6 +2075,7 @@ fn tls_acceptor(
 }
 
 /// Prepare all TCP and UDP listeners and TLS identity before launching tasks.
+#[cfg(feature = "server-runtime")]
 pub async fn run_file(config_path: &Path) -> Result<(), ServerError> {
     crate::diag!(Info, "server", "config_read_begin");
     let parsed = config::read_file(config_path).map_err(|_| ServerError::Config)?;
@@ -3146,6 +3147,7 @@ fn saved_server_bytes(
 /// Explicitly owned TUI runtime. No process-wide signals, elevation or new
 /// administrative ports; use the same supervisor and strict local IPC.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(feature = "server-runtime")]
 pub(crate) async fn run_tui_file(
     path: &Path,
     expected: [u8; 32],
@@ -3176,6 +3178,7 @@ pub(crate) async fn run_tui_file(
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(feature = "server-runtime")]
 async fn run_supervised_file(
     document: ServerDocument,
     config_path: &Path,
@@ -3620,6 +3623,7 @@ async fn run_supervised_file(
     }
 }
 
+#[cfg(feature = "server-runtime")]
 fn has_reality(document: &ServerDocument) -> bool {
     document.server.inbounds.iter().any(|i| {
         i.security_mode == crate::security_profile::SecurityMode::SmartReality
@@ -3632,6 +3636,7 @@ fn has_reality(document: &ServerDocument) -> bool {
 /// The current REALITY generation is immutable; ordinary own-TLS hot
 /// replacement cannot mutate it. Management is status-only in this mode.
 #[cfg(all(test, not(any(target_os = "linux", target_os = "windows"))))]
+#[cfg(feature = "server-runtime")]
 pub(crate) async fn run_reality_document_with_ready(
     document: ServerDocument,
     started: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3639,6 +3644,7 @@ pub(crate) async fn run_reality_document_with_ready(
     run_reality_document_inner(document, started, None).await
 }
 
+#[cfg(feature = "server-runtime")]
 async fn run_reality_document_inner(
     document: ServerDocument,
     started: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3881,10 +3887,12 @@ async fn run_reality_document_inner(
     result
 }
 
+#[cfg(feature = "server-runtime")]
 pub async fn run_document(document: ServerDocument) -> Result<(), ServerError> {
     run_document_with_config(document, None).await
 }
 
+#[cfg(feature = "server-runtime")]
 async fn run_document_with_config(
     document: ServerDocument,
     config_path: Option<&Path>,
@@ -4089,7 +4097,7 @@ async fn relay_udp(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server-runtime"))]
 mod hardening_tests {
     use super::*;
 
