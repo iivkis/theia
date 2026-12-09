@@ -172,7 +172,7 @@ impl Model {
         if let Some(product) = self.product {
             use crate::product::Product;
             match (product, self.screen, key.code) {
-                (Product::Server, Screen::Server, KeyCode::Esc) => return true,
+                (Product::Server, Screen::Server, KeyCode::Esc) => return false,
                 (Product::Server, _, KeyCode::Char('2' | '3') | KeyCode::Tab | KeyCode::BackTab) => return false,
                 (Product::Client, Screen::Home, KeyCode::Up | KeyCode::Left | KeyCode::Char('1')) => {
                     self.home_anti_dpi = false;
@@ -4795,6 +4795,8 @@ impl Interaction {
         if base {
             let role = Self::panel_role(model);
             let exiting = key.code == KeyCode::Char('q')
+                || (model.product == Some(crate::product::Product::Client)
+                    && model.screen == Screen::Home && key.code == KeyCode::Esc)
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
             #[cfg(windows)]
@@ -7531,7 +7533,11 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             frame,
             parts[1],
             "Справка",
-            "НАЧАЛО РАБОТЫ\n← →: выбрать роль   Enter: открыть   Esc: назад\nF1: справка   q / Ctrl+C: выйти\nF8: экспорт локального журнала   F9: состояние журнала\n\nНАВИГАЦИЯ\nF2: разделы   F3: открыть файл   F4: трафик\n← →: перейти между областями   ↑ ↓: выбрать строку\nСписок профилей или подключений показывается только в связанных разделах.\nВнизу таблицы параметров или пользователей — к действиям.\nEnter: открыть или изменить выбранное поле\nTab, F6 и Alt+←/→ — дополнительные сочетания.\n\nСЕРВЕР\nN: новое подключение   W: мастер REALITY   F5: запуск и остановка\nu: новый пользователь   G: права доступа   x: отключение\nb: восстановление   t: новый токен   l: публичное приглашение\nv: состояние   Ctrl+R: предпросмотр применения прав\n\nКЛИЕНТ\ni: импорт ссылки, файла или QR   V: подключение и состояние\nN: новый профиль   A: выбрать активный профиль\n\nБЕЗОПАСНОСТЬ\nCtrl+S: сохранить файл, не менять работающий процесс.\nИзменение работающего процесса, доверия и сетевые запросы требуют отдельного подтверждения.",
+            match model.product {
+                Some(crate::product::Product::Client) => "НАВИГАЦИЯ\n↑ ↓: выбор панели · Enter: открыть · Esc: назад\nF2: разделы · F3: открыть файл · F4: трафик\nq / Ctrl+C: выход с проверкой активного процесса\nF8: экспорт журнала · F9: состояние журнала\n\nSMARTTHEIA\ni: импорт ссылки, файла или QR · V: подключение и состояние\nN: новый профиль · A: выбрать активный профиль\n\nCtrl+S сохраняет файл, не меняя работающий процесс. Сетевые действия и Apply требуют подтверждения.",
+                Some(crate::product::Product::Server) => "НАВИГАЦИЯ\nF2: разделы · F3: открыть файл · F4: трафик\n↑ ↓: выбрать · Enter: открыть · Esc: назад\nq / Ctrl+C: выход с проверкой активного процесса\nF8: экспорт журнала · F9: состояние журнала\n\nСЕРВЕР\nN: новое подключение · W: мастер REALITY · F5: запуск/остановка\nu: новый пользователь · G: права доступа · x: отключение\nv: состояние · Ctrl+R: предпросмотр применения прав\n\nCtrl+S сохраняет файл, не меняя работающий процесс. Сетевые действия и Apply требуют подтверждения.",
+                None => "НАЧАЛО РАБОТЫ\n← →: выбрать роль   Enter: открыть   Esc: назад\nF1: справка   q / Ctrl+C: выйти\nF8: экспорт локального журнала   F9: состояние журнала\n\nНАВИГАЦИЯ\nF2: разделы   F3: открыть файл   F4: трафик\n← →: перейти между областями   ↑ ↓: выбрать строку\nСписок профилей или подключений показывается только в связанных разделах.\nВнизу таблицы параметров или пользователей — к действиям.\nEnter: открыть или изменить выбранное поле\nTab, F6 и Alt+←/→ — дополнительные сочетания.\n\nСЕРВЕР\nN: новое подключение   W: мастер REALITY   F5: запуск и остановка\nu: новый пользователь   G: права доступа   x: отключение\nb: восстановление   t: новый токен   l: публичное приглашение\nv: состояние   Ctrl+R: предпросмотр применения прав\n\nКЛИЕНТ\ni: импорт ссылки, файла или QR   V: подключение и состояние\nN: новый профиль   A: выбрать активный профиль\n\nБЕЗОПАСНОСТЬ\nCtrl+S: сохранить файл, не менять работающий процесс.\nИзменение работающего процесса, доверия и сетевые запросы требуют отдельного подтверждения.",
+            },
             true,
         ),
     }
@@ -10216,9 +10222,28 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn product_landing_and_help_render_without_foreign_panel() {
+        use crate::product::Product;
+        for (width, height) in [(48, 16), (90, 30), (120, 40)] {
+            let client = Model::for_product(Some(Product::Client), None);
+            let screen = render(width, height, client);
+            assert!(screen.contains("SmartTheia"));
+            assert!(screen.contains("Anti-DPI"));
+            assert!(!screen.contains("Для сервера"));
+            let mut server = Model::for_product(Some(Product::Server), None);
+            server.update(press(KeyCode::F(1)));
+            let screen = render(width, height, server);
+            assert!(!screen.contains("SMARTTHEIA"));
+            assert!(!screen.contains("КЛИЕНТ"));
+        }
+    }
+
+    #[test]
     fn product_landing_cannot_select_foreign_role() {
         use crate::product::Product;
         let mut server = Model::for_product(Some(Product::Server), None);
+        assert_eq!(server.screen, Screen::Server);
+        assert!(!server.update(press(KeyCode::Esc)));
         assert_eq!(server.screen, Screen::Server);
         for key in [KeyCode::Char('2'), KeyCode::Char('3'), KeyCode::Tab] {
             assert!(!server.update(press(key)));

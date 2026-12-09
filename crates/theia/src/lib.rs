@@ -21,6 +21,7 @@ mod connection_pool;
 pub mod descriptor;
 pub mod descriptor_cli;
 pub mod diagnostics;
+pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
 pub mod h3_client;

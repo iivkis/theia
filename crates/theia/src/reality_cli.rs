@@ -549,6 +549,10 @@ fn publication_status(
 }
 
 pub fn run(command: Command) -> Result<String, Error> {
+    run_product(command, None)
+}
+
+pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result<String, Error> {
     let now = reference_health::unix_now().map_err(|_| Error::Clock)?;
     match command {
         Command::CredentialRefresh {
@@ -572,7 +576,7 @@ pub fn run(command: Command) -> Result<String, Error> {
             }
         }
         Command::RegisteredStatus { config, id } => {
-            reality_config::registered_status(Path::new(&config), &id, now)
+            reality_config::registered_status_for_role(Path::new(&config), &id, now, role)
         }
         Command::RegisterConfig {
             config,

@@ -1,6 +1,3 @@
-#[path = "../executable.rs"]
-mod executable;
-
 fn main() {
-    executable::main(Some(theia::product::Product::Server));
+    theia::executable::main(Some(theia::product::Product::Server));
 }

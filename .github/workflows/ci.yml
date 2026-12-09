@@ -249,14 +249,14 @@ jobs:
           if (!(Test-Path $tests[0].executable -PathType Leaf)) { throw 'Missing compiled F-14 test harness' }
           if (!(Test-Path $bins[0].executable -PathType Leaf)) { throw 'Missing compiled Windows client' }
           Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'f14_cross_host.exe')
-          Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia.exe')
+          Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia-client.exe')
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: f14-windows-compiled-a${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/f14_cross_host.exe
-            ${{ runner.temp }}/theia.exe
+            ${{ runner.temp }}/theia-client.exe
           if-no-files-found: error
           retention-days: 1
       - name: Stage exact native BoringSSL libraries and patched headers for Clippy
@@ -275,7 +275,7 @@ jobs:
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows'
         shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -526,7 +526,7 @@ jobs:
       - name: Run native Windows import and real Linux H2/H3 end-to-end
         shell: pwsh
         run: |
-          python scripts/f14-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/f14_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia.exe"
+          python scripts/f14-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/f14_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia-client.exe"
           if ($LASTEXITCODE -ne 0) { throw 'F-14 Linux/Windows cross-OS E2E failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()

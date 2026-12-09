@@ -1,10 +1,11 @@
 use std::path::Path;
-use theia::{
+use crate as theia;
+use crate::{
     diagnostics, help, local_proxy, management, parse, server, tui, validate_config, version,
     CliError, Command,
 };
 
-pub(super) fn main(product: Option<theia::product::Product>) {
+pub fn main(product: Option<theia::product::Product>) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -49,15 +50,17 @@ pub(super) fn main(product: Option<theia::product::Product>) {
         diagnostics::flush();
         return;
     }
+    let args = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
+        .collect::<Result<Vec<_>, _>>();
+    let command = args.and_then(|args| match product {
+        Some(product) => product.parse(&args),
+        None => parse(&args),
+    });
     // Reject foreign product commands before diagnostics, config reads or runtime setup.
-    if let Some(product) = product {
-        let args = std::env::args_os().skip(1)
-            .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
-            .collect::<Result<Vec<_>, _>>();
-        if let Err(error) = args.and_then(|args| product.parse(&args)) {
-            eprintln!("{}: {error}; run {} --help", product.name(), product.name());
-            std::process::exit(error.exit_code());
-        }
+    if let (Some(product), Err(error)) = (product, &command) {
+        eprintln!("{}: {error}; run {} --help", product.name(), product.name());
+        std::process::exit(error.clone().exit_code());
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
@@ -67,10 +70,10 @@ pub(super) fn main(product: Option<theia::product::Product>) {
     runtime
         .build()
         .expect("create Theia runtime")
-        .block_on(Box::pin(run(product)));
+        .block_on(Box::pin(run(product, command)));
 }
 
-async fn run(product: Option<theia::product::Product>) {
+async fn run(product: Option<theia::product::Product>, command: Result<Command, CliError>) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if !theia::routing::windows_guard::service::init_installed_diagnostics() {
         diagnostics::init();
@@ -104,14 +107,7 @@ async fn run(product: Option<theia::product::Product>) {
         "argv_count" =
             diagnostics::Value::Count(std::env::args_os().len().saturating_sub(1) as u64)
     );
-    let args: Result<Vec<String>, CliError> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
-        .collect();
-    let result: Result<String, CliError> = match args.and_then(|args| match product {
-        Some(product) => product.parse(&args),
-        None => parse(&args),
-    }) {
+    let result: Result<String, CliError> = match command {
         Ok(Command::AntiDpiStatus { config }) => {
             #[cfg(windows)]
             {
@@ -697,7 +693,7 @@ async fn run(product: Option<theia::product::Product>) {
         Ok(Command::Reference(command)) => theia::reference_cli::run(command)
             .await
             .map_err(CliError::Reference),
-        Ok(Command::Reality(command)) => theia::reality_cli::run(command).map_err(CliError::Reality),
+        Ok(Command::Reality(command)) => theia::reality_cli::run_product(command, product.map(|product| product.role())).map_err(CliError::Reality),
         Ok(Command::Help(topic)) => match product {
             Some(product) => product.help(topic),
             None => help(topic).map(str::to_owned),
