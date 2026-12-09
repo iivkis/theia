@@ -297,10 +297,18 @@ jobs:
       # regression artifacts. No additional CI job or coverage exclusion.
       - name: Compile-check isolated Linux server profile
         if: runner.os == 'Linux'
-        run: cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server
+        shell: bash
+        run: |
+          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > role-check.jsonl
+          python3 scripts/ci-role-sources.py --role server --events role-check.jsonl
       - name: Compile-check isolated Windows client profile
         if: runner.os == 'Windows'
-        run: cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client
+        shell: pwsh
+        run: |
+          cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > role-check.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated client compilation failed' }
+          python scripts/ci-role-sources.py --role client --events role-check.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'Client source isolation failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
