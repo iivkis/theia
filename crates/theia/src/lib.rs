@@ -1,7 +1,7 @@
 //! Theia command-line contract. Parsing never triggers networking, file I/O,
 //! or OS proxy modifications; the executable dispatches runtime commands.
 
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub mod anti_dpi;
 mod bounded_input;
 pub mod camouflage_batch;
@@ -15,15 +15,15 @@ pub mod camouflage_interfaces;
 pub mod camouflage_probe;
 pub mod camouflage_workflow;
 mod channel_binding;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub mod client;
-#[cfg(not(any(feature = "client-runtime", windows, test)))]
+#[cfg(not(any(feature = "client-runtime", test)))]
 pub mod client {
     pub use crate::net::error::ClientError;
 }
 pub mod client_import;
 pub mod config;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 mod connection_pool;
 pub mod descriptor;
 #[cfg(feature = "client-runtime")]
@@ -32,7 +32,7 @@ pub mod diagnostics;
 pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub mod h3_client;
 #[cfg(feature = "server-runtime")]
 pub mod h3_server;
@@ -43,7 +43,7 @@ pub mod identity_tls;
 pub mod invite;
 #[cfg(feature = "server-runtime")]
 pub mod live_auth;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub mod local_proxy;
 pub mod management;
 mod net;
@@ -129,7 +129,9 @@ mod tui_reality_provision;
 mod tui_reality_register;
 mod tui_reality_review;
 mod tui_reality_status;
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) mod tui_runtime;
+#[cfg(any(feature = "server-runtime", test))]
 mod tui_server_process;
 mod tui_share;
 mod tui_staged_material;
@@ -140,11 +142,13 @@ mod udp_metadata;
 mod udp_relay;
 #[cfg(target_os = "windows")]
 pub mod windows_control;
-#[cfg(windows)]
+#[cfg(all(windows, any(feature = "client-runtime", test)))]
 pub(crate) mod windows_mode;
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
+mod windows_paths;
+#[cfg(all(windows, any(feature = "client-runtime", test)))]
 pub mod windows_system_proxy;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 mod xhttp;
 
 use std::fmt;
@@ -373,7 +377,7 @@ pub enum CliError {
     Server(net::error::ServerError),
     Management(management::ManagementError),
     Client(net::error::ClientError),
-    #[cfg(target_os = "windows")]
+    #[cfg(all(windows, any(feature = "client-runtime", test)))]
     SystemProxy(windows_system_proxy::ProxyError),
     Tui(&'static str),
     TunRecovery,
@@ -405,7 +409,7 @@ impl fmt::Display for CliError {
             Self::Server(error) => write!(f, "server failed: {error}"),
             Self::Management(error) => write!(f, "management status unavailable: {error}"),
             Self::Client(error) => write!(f, "client failed: {error}"),
-            #[cfg(target_os = "windows")]
+            #[cfg(all(windows, any(feature = "client-runtime", test)))]
             Self::SystemProxy(error) => write!(f, "Windows system proxy: {error}"),
             Self::Tui(message) => write!(f, "TUI failed: {message}"),
             Self::TunRecovery => write!(f, "TUN recovery refused or uncertain; inspect recovery status; no unconditional reset performed"),
@@ -458,7 +462,7 @@ fn expected_revision(raw: &str) -> Result<u64, CliError> {
     raw.parse::<u64>().map_err(|_| CliError::InvalidArguments)
 }
 
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 fn parse_anti_dpi_diagnostic(
     path: &str,
     mut args: &[&str],
@@ -585,7 +589,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 })
             }
         }
-        #[cfg(any(feature = "client-runtime", windows, test))]
+        #[cfg(any(feature = "client-runtime", test))]
         ["anti-dpi", mode @ ("diagnose" | "diagnose-owned"), "--config", path, rest @ ..] => {
             parse_anti_dpi_diagnostic(path, rest, *mode == "diagnose-owned")
         }

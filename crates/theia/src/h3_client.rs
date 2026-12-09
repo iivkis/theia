@@ -1009,16 +1009,16 @@ impl H3Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<H3Tunnel, ClientError> {
-        let PreparedH3 {
-            mut tx,
-            mut rx,
-            mut decoder,
-            mut state,
-            mut lease,
-            route,
-            #[cfg(test)]
-            pre_admitted,
-        } = prepared;
+        // Extract the test witness separately. Attributes inside struct
+        // patterns are valid Rust but unsupported by the pinned CI parser.
+        #[cfg(test)]
+        let pre_admitted = prepared.pre_admitted;
+        let mut tx = prepared.tx;
+        let mut rx = prepared.rx;
+        let mut decoder = prepared.decoder;
+        let mut state = prepared.state;
+        let mut lease = prepared.lease;
+        let route = prepared.route;
         if route.is_some() && crate::network_scope::observe(self.remote) != route {
             lease.retire();
             return Err(ClientError::Io);

@@ -1130,7 +1130,11 @@ pub(crate) async fn connect_diagnostic_socket(
 
 /// A captured application socket is distinct from a physical carrier.
 /// Do not open an admission lease, migrate, or negotiate another version.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub(crate) async fn connect_captured_diagnostic_socket(
     socket: UdpSocket,
     local: SocketAddr,

@@ -351,6 +351,7 @@ impl WindowsServer {
     }
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 fn standalone_name() -> Result<String, ManagementError> {
     Ok(format!(
         r"\\.\pipe\theia-anti-dpi-v1-{}",
@@ -360,6 +361,7 @@ fn standalone_name() -> Result<String, ManagementError> {
 
 /// Reuse the same SID-derived local-only pipe and busy timeout, but keep
 /// standalone wire commands completely separate from SmartTheia.
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) async fn query_standalone(request: &str) -> Result<String, ManagementError> {
     if !crate::Role::Client.compiled() {
         return Err(ManagementError::Unsupported);
@@ -380,6 +382,7 @@ pub(crate) async fn query_standalone(request: &str) -> Result<String, Management
     .map_err(|_| ManagementError::TimedOut)?
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) async fn query_standalone_report(request: &str) -> Result<String, ManagementError> {
     if !crate::Role::Client.compiled() {
         return Err(ManagementError::Unsupported);

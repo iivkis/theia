@@ -76,6 +76,24 @@ class RoleSourcesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 role_sources.verify_sources("src/lib.rs", role)
 
+    def test_platform_and_role_specific_sources(self):
+        for role in ("server", "client"):
+            windows = role_sources.WINDOWS_COMMON | (role_sources.WINDOWS_CLIENT if role == "client" else set())
+            text = self.dep_text(role) + " " + " ".join("src/" + p for p in sorted(windows))
+            self.assertEqual(role_sources.verify_sources(text, role, "windows"),
+                             role_sources.REQUIRED[role] | windows)
+            with self.assertRaises(ValueError):
+                role_sources.verify_sources(text, role, "linux")
+            with self.assertRaises(ValueError):
+                role_sources.verify_sources(self.dep_text(role), role, "windows")
+            foreign = "client" if role == "server" else "server"
+            for path in (f"reality_bootstrap/{foreign}.rs", f"reality_config/{foreign}.rs",
+                         f"tui_editor/{foreign}.rs"):
+                with self.subTest(role=role, path=path), self.assertRaises(ValueError):
+                    role_sources.verify_sources(text + " src/" + path, role, "windows")
+        with self.assertRaises(ValueError):
+            role_sources.verify_sources(self.dep_text("server"), "server", "unknown")
+
     def test_exact_library_artifact_rejects_wrong_role_and_missing_dep_info(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

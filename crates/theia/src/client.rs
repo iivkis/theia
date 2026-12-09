@@ -1092,16 +1092,16 @@ impl H2Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<Tunnel, ClientError> {
-        let PreparedH2 {
-            mut incoming,
-            mut outgoing,
-            mut decoder,
-            mut state,
-            mut lease,
-            route,
-            #[cfg(test)]
-            pre_admitted,
-        } = prepared;
+        // Extract the test witness separately. Attributes inside struct
+        // patterns are valid Rust but unsupported by the pinned CI parser.
+        #[cfg(test)]
+        let pre_admitted = prepared.pre_admitted;
+        let mut incoming = prepared.incoming;
+        let mut outgoing = prepared.outgoing;
+        let mut decoder = prepared.decoder;
+        let mut state = prepared.state;
+        let mut lease = prepared.lease;
+        let route = prepared.route;
         if route.is_some()
             && self
                 .endpoint

@@ -21,9 +21,13 @@ required-features = ["server-runtime"]
 # MVP distributables explicitly use --no-default-features.
 default = ["client-runtime", "server-runtime", "experimental-btls-h2", "native-ingress-lab"]
 server-runtime = []
-# The Linux server distributable does not compile QR decoding or the L3 client stack.
-# Windows keeps the native TUN dependency for portable developer/test builds.
-client-runtime = ["dep:png", "dep:quircs", "dep:smoltcp"]
+# Neither server profile compiles client QR decoding or the native L3 stack.
+client-runtime = [
+    "dep:png", "dep:quircs", "dep:smoltcp",
+    "windows-sys/Win32_Devices_DeviceAndDriverInstallation",
+    "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform",
+    "windows-sys/Win32_System_Services",
+]
 experimental-btls-h2 = ["dep:btls", "dep:tokio-btls"]
 # Post-MVP isolated platform experiments, never needed for System Proxy.
 native-ingress-lab = ["client-runtime"]
@@ -75,5 +79,9 @@ tokio = { version = "=1.52.1", features = ["test-util"] }
 libc = "=0.2.191"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_IO", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_System_Com"] }
+
+# Retain the cross-role native regression fixtures in test-only graphs.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
 smoltcp = { version = "=0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_IO", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc", "Win32_System_SystemInformation", "Win32_System_Services", "Win32_UI_Shell", "Win32_System_Com"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Services"] }

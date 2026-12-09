@@ -84,10 +84,11 @@ fn hash(value: &str) -> Result<[u8; 32], Error> {
 }
 
 fn build_request(role: Role, fields: &[String]) -> Result<Request, Error> {
-    if fields.len() != labels(role).len() {
+    if !role.compiled() || fields.len() != labels(role).len() {
         return Err(Error::Format);
     }
     match role {
+        #[cfg(any(feature = "server-runtime", test))]
         Role::Server => {
             let listen: std::net::SocketAddr = fields[4].parse().map_err(|_| Error::Scope)?;
             let grants: Vec<String> = fields[5]
@@ -110,6 +111,7 @@ fn build_request(role: Role, fields: &[String]) -> Result<Request, Error> {
                 grants,
             }))
         }
+        #[cfg(any(feature = "client-runtime", test))]
         Role::Client => {
             if !config::valid_id(&fields[2]) {
                 return Err(Error::Scope);
@@ -120,9 +122,12 @@ fn build_request(role: Role, fields: &[String]) -> Result<Request, Error> {
                 id: fields[2].clone(),
             }))
         }
+        #[cfg(not(all(any(feature = "server-runtime", test), any(feature = "client-runtime", test))))]
+        _ => Err(Error::Scope),
     }
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 fn build_reenroll(id: &str, fields: &[String]) -> Result<Request, Error> {
     if fields.len() != REENROLL_FIELDS.len() || !config::valid_id(id) {
         return Err(Error::Format);
@@ -158,6 +163,9 @@ fn preview(path: &Path, original: [u8; 32], request: Request, now: u64) -> Resul
 
 impl RegistrationPanel {
     pub(crate) fn new(editor: &Editor) -> Result<Self, &'static str> {
+        if !editor.role().compiled() {
+            return Err("Роль недоступна в этом продукте.");
+        }
         let config = std::path::absolute(editor.saved_path())
             .map_err(|_| "Нужен абсолютный путь к конфигурации.")?;
         if !crate::bounded_input::explicit_file_path(&config) {
@@ -288,20 +296,30 @@ impl RegistrationPanel {
     }
 
     fn request(&self) -> Result<Request, Error> {
+        if !self.role.compiled() {
+            return Err(Error::Scope);
+        }
         if let Some(id) = &self.reenroll_id {
+            #[cfg(any(feature = "server-runtime", test))]
             if self.role == Role::Server {
                 if self.fields.len() != REPLACE_SERVER_FIELDS.len() {
                     return Err(Error::Format);
                 }
-                Ok(Request::ReplaceServer(ServerReplacement {
+                return Ok(Request::ReplaceServer(ServerReplacement {
                     id: id.clone(),
                     health: self.fields[0].as_str().into(),
                     bundle: self.fields[1].as_str().into(),
                     health_sha256: hash(&self.fields[2])?,
                     identity_sha256: hash(&self.fields[3])?,
-                }))
-            } else {
+                }));
+            }
+            #[cfg(any(feature = "client-runtime", test))]
+            {
                 build_reenroll(id, &self.fields)
+            }
+            #[cfg(not(any(feature = "client-runtime", test)))]
+            {
+                Err(Error::Scope)
             }
         } else {
             build_request(self.role, &self.fields)

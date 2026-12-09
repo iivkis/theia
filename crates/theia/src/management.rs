@@ -1039,7 +1039,10 @@ fn positive_decimal(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_apply_revision(command: &[u8]) -> Option<u64> {
     let raw = command.strip_prefix(b"apply-reload rev=")?;
     positive_decimal(std::str::from_utf8(raw).ok()?)
@@ -1062,12 +1065,18 @@ fn decode_digest(raw: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_bound_revision(command: &[u8]) -> Option<(u64, [u8; 32])> {
     parse_bound_command(command, b"apply-reload rev=")
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_restart_revision(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     let raw = std::str::from_utf8(command.strip_prefix(b"restart-apply rev=")?).ok()?;
     let (revision, hashes) = raw.split_once(" sha256=")?;
@@ -1079,17 +1088,26 @@ fn parse_restart_revision(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_restart_preview(command: &[u8]) -> Option<(u64, [u8; 32])> {
     parse_bound_command(command, b"restart-preview rev=")
 }
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_restart_rollback(command: &[u8]) -> Option<u64> {
     positive_decimal(
         std::str::from_utf8(command.strip_prefix(b"restart-rollback-apply rev=")?).ok()?,
     )
 }
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_access_status(command: &[u8]) -> Option<(&str, &str, [u8; 32])> {
     let raw = std::str::from_utf8(command.strip_prefix(b"access-status inbound=")?).ok()?;
     let (inbound, tail) = raw.split_once(" user=")?;
@@ -1100,7 +1118,10 @@ fn parse_access_status(command: &[u8]) -> Option<(&str, &str, [u8; 32])> {
     Some((inbound, user, decode_digest(digest)?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn access_id(bytes: &[u8; 64]) -> Option<&str> {
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     if bytes[len..].iter().any(|&b| b != 0) {
@@ -1110,7 +1131,10 @@ fn access_id(bytes: &[u8; 64]) -> Option<&str> {
     crate::config::valid_id(id).then_some(id)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_reality_status(command: &[u8]) -> Option<(&str, [u8; 32])> {
     let raw = std::str::from_utf8(command.strip_prefix(b"reality-status id=")?).ok()?;
     let (id, digest) = raw.split_once(" manifest=")?;
@@ -1120,18 +1144,27 @@ fn parse_reality_status(command: &[u8]) -> Option<(&str, [u8; 32])> {
     Some((id, decode_digest(digest)?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_auth_rollback_revision(command: &[u8]) -> Option<u64> {
     positive_decimal(std::str::from_utf8(command.strip_prefix(b"auth-rollback-apply rev=")?).ok()?)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_tls_rollback_revision(command: &[u8]) -> Option<u64> {
     let raw = std::str::from_utf8(command.strip_prefix(b"tls-rollback-apply rev=")?).ok()?;
     positive_decimal(raw)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn parse_quota_revision(command: &[u8]) -> Option<(u64, [u8; 32])> {
     parse_bound_command(command, b"quota-apply rev=")
 }
@@ -1143,12 +1176,18 @@ fn parse_bound_command(command: &[u8], prefix: &[u8]) -> Option<(u64, [u8; 32])>
     Some((positive_decimal(revision)?, decode_digest(digest)?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(feature = "client-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
 fn encode_client_hex(value: [u8; 32]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(
+    all(windows, feature = "client-runtime"),
+    all(test, any(windows, target_os = "linux"))
+))]
 fn parse_disconnect(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     let line = std::str::from_utf8(command.strip_prefix(b"client-disconnect rev=")?).ok()?;
     let (revision, tail) = line.split_once(" sha256=")?;
@@ -1290,13 +1329,69 @@ where
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) async fn exchange<S>(
+    stream: S,
+    command: StatusCommand,
+) -> Result<StatusReply, ManagementError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !command.role().compiled() {
+        return Err(ManagementError::Unsupported);
+    }
+    exchange_wire(stream, command).await
+}
+
+// The common transport only owns bounded I/O. Role codecs are compiled
+// independently; test builds retain both for the independent wire fixtures.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn exchange_wire<S>(
     mut stream: S,
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = match command {
+    let request = match command.role() {
+        #[cfg(any(feature = "client-runtime", test))]
+        crate::Role::Client => encode_client_request(command)?,
+        #[cfg(any(feature = "server-runtime", test))]
+        crate::Role::Server => encode_server_request(command)?,
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        crate::Role::Client => return Err(ManagementError::Unsupported),
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        crate::Role::Server => return Err(ManagementError::Unsupported),
+    };
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|_| ManagementError::Io)?;
+    let mut reply = Vec::new();
+    stream
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_end(&mut reply)
+        .await
+        .map_err(|_| ManagementError::Io)?;
+    if reply.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(ManagementError::InvalidReply);
+    }
+    match command.role() {
+        #[cfg(any(feature = "client-runtime", test))]
+        crate::Role::Client => decode_client_reply(command, &reply),
+        #[cfg(any(feature = "server-runtime", test))]
+        crate::Role::Server => decode_server_reply(command, &reply),
+        #[cfg(not(any(feature = "client-runtime", test)))]
+        crate::Role::Client => Err(ManagementError::Unsupported),
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        crate::Role::Server => Err(ManagementError::Unsupported),
+    }
+}
+
+#[cfg(all(
+    any(feature = "client-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+fn encode_client_request(command: StatusCommand) -> Result<Vec<u8>, ManagementError> {
+    Ok(match command {
         StatusCommand::ClientStatus => b"client-status\n".to_vec(),
         StatusCommand::ClientLifecycle => b"client-lifecycle\n".to_vec(),
         StatusCommand::ClientDisconnect {
@@ -1336,6 +1431,16 @@ where
                 .collect::<String>();
             format!("client-{action} rev={expected_revision} sha256={hex}\n").into_bytes()
         }
+        _ => return Err(ManagementError::Unsupported),
+    })
+}
+
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+fn encode_server_request(command: StatusCommand) -> Result<Vec<u8>, ManagementError> {
+    Ok(match command {
         StatusCommand::Health => b"health\n".to_vec(),
         StatusCommand::Status => b"status\n".to_vec(),
         StatusCommand::Reload => b"reload\n".to_vec(),
@@ -1451,199 +1556,198 @@ where
                 .collect::<String>();
             format!("apply-reload rev={expected_revision} sha256={digest}\n").into_bytes()
         }
-    };
-    stream
-        .write_all(&request)
-        .await
-        .map_err(|_| ManagementError::Io)?;
-    let mut reply = Vec::new();
-    stream
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut reply)
-        .await
-        .map_err(|_| ManagementError::Io)?;
-    if reply.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(ManagementError::InvalidReply);
+        _ => return Err(ManagementError::Unsupported),
+    })
+}
+
+#[cfg(all(
+    any(feature = "client-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+fn decode_client_reply(
+    command: StatusCommand,
+    reply: &[u8],
+) -> Result<StatusReply, ManagementError> {
+    let raw = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
+    if raw == "ERR unsupported\n" {
+        return Err(ManagementError::Unsupported);
     }
-    if matches!(
-        command,
-        StatusCommand::ClientStatus
-            | StatusCommand::ClientLifecycle
-            | StatusCommand::ClientDisconnect { .. }
-            | StatusCommand::ClientPreview { .. }
-            | StatusCommand::ClientApply { .. }
-    ) {
-        let raw = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
-        if raw == "ERR unsupported\n" {
-            return Err(ManagementError::Unsupported);
-        }
-        if raw == "theia-client-v1 rejected\n" {
-            return Err(ManagementError::CandidateRejected);
-        }
-        let line = raw
-            .strip_prefix("theia-client-v1 ")
-            .and_then(|s| s.strip_suffix('\n'))
-            .ok_or(ManagementError::InvalidReply)?;
-        let parsed = (|| match command {
-            StatusCommand::ClientLifecycle => {
-                let mut fields = line.strip_prefix("lifecycle r=")?.split(' ');
-                let revision = positive_decimal(fields.next()?)?;
-                let config_sha256 = decode_digest(fields.next()?.strip_prefix("sha256=")?)?;
-                let instance = decode_digest(fields.next()?.strip_prefix("instance=")?)?;
-                let phase = match fields.next()?.strip_prefix("phase=")? {
-                    "0" => 0,
-                    "1" => 1,
-                    "2" => 2,
-                    "3" => 3,
-                    "4" => 4,
-                    _ => return None,
-                };
-                let listeners_ready = match fields.next()?.strip_prefix("listeners=")? {
-                    "0" => false,
-                    "1" => true,
-                    _ => return None,
-                };
-                let proxy_applied = match fields.next()?.strip_prefix("applied=")? {
-                    "0" => 0,
-                    "1" => 1,
-                    "2" => 2,
-                    _ => return None,
-                };
-                if fields.next().is_some()
-                    || (phase == 2 && (!listeners_ready || proxy_applied != 1))
-                    || (phase != 2 && listeners_ready)
-                {
-                    return None;
-                }
-                Some(StatusReply::ClientLifecycle(ProxyLifecycle {
-                    revision,
-                    config_sha256,
-                    instance,
-                    phase,
-                    listeners_ready,
-                    proxy_applied,
-                }))
+    if raw == "theia-client-v1 rejected\n" {
+        return Err(ManagementError::CandidateRejected);
+    }
+    let line = raw
+        .strip_prefix("theia-client-v1 ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .ok_or(ManagementError::InvalidReply)?;
+    let parsed = (|| match command {
+        StatusCommand::ClientLifecycle => {
+            let mut fields = line.strip_prefix("lifecycle r=")?.split(' ');
+            let revision = positive_decimal(fields.next()?)?;
+            let config_sha256 = decode_digest(fields.next()?.strip_prefix("sha256=")?)?;
+            let instance = decode_digest(fields.next()?.strip_prefix("instance=")?)?;
+            let phase = match fields.next()?.strip_prefix("phase=")? {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "3" => 3,
+                "4" => 4,
+                _ => return None,
+            };
+            let listeners_ready = match fields.next()?.strip_prefix("listeners=")? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            let proxy_applied = match fields.next()?.strip_prefix("applied=")? {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                _ => return None,
+            };
+            if fields.next().is_some()
+                || (phase == 2 && (!listeners_ready || proxy_applied != 1))
+                || (phase != 2 && listeners_ready)
+            {
+                return None;
             }
-            StatusCommand::ClientDisconnect {
-                expected_revision,
+            Some(StatusReply::ClientLifecycle(ProxyLifecycle {
+                revision,
+                config_sha256,
                 instance,
-                ..
-            } => {
-                let (revision, nonce) = line
-                    .strip_prefix("disconnect-accepted r=")?
-                    .split_once(" instance=")?;
-                let revision = positive_decimal(revision)?;
-                let nonce = decode_digest(nonce)?;
-                (revision == expected_revision && nonce == instance)
-                    .then_some(StatusReply::ClientDisconnectAccepted { revision, instance })
-            }
-            StatusCommand::ClientStatus => {
-                let mut fields = line.split(' ');
-                let revision = positive_decimal(fields.next()?.strip_prefix("r=")?)?;
-                let config_sha256 = decode_digest(fields.next()?.strip_prefix("sha256=")?)?;
-                let d = fields.next()?.strip_prefix("d=")?;
-                let descriptor_revision = if d == "0" { 0 } else { positive_decimal(d)? };
-                let transport = match fields.next()?.strip_prefix("t=")? {
-                    "0" => 0,
-                    "2" => 2,
-                    "3" => 3,
-                    _ => return None,
-                };
-                let xhttp = match fields.next()?.strip_prefix("x=")? {
-                    "0" => 0,
-                    "1" => 1,
-                    "2" => 2,
-                    _ => return None,
-                };
-                let fallback = match fields.next()?.strip_prefix("f=")? {
-                    "0" => false,
-                    "1" => true,
-                    _ => return None,
-                };
-                let unsigned = |raw: &str| {
-                    if raw == "0" {
-                        Some(0)
-                    } else {
-                        positive_decimal(raw)
-                    }
-                };
-                let routing_revision = unsigned(fields.next()?.strip_prefix("rr=")?)?;
-                let routing_state = match fields.next()?.strip_prefix("rs=")? {
-                    "0" => 0,
-                    "1" => 1,
-                    "2" => 2,
-                    "3" => 3,
-                    _ => return None,
-                };
-                if (routing_state == 1 || routing_state == 2) != (routing_revision != 0) {
-                    return None;
-                }
-                let mut counters = fields.next()?.strip_prefix("rt=")?.split(',');
-                let mut routing_totals = [0; 38];
-                for counter in &mut routing_totals {
-                    *counter = unsigned(counters.next()?)?;
-                }
-                let raw_flows = fields.next()?.strip_prefix("fs=")?;
-                let flow_counts = if raw_flows == "unknown" {
-                    None
+                phase,
+                listeners_ready,
+                proxy_applied,
+            }))
+        }
+        StatusCommand::ClientDisconnect {
+            expected_revision,
+            instance,
+            ..
+        } => {
+            let (revision, nonce) = line
+                .strip_prefix("disconnect-accepted r=")?
+                .split_once(" instance=")?;
+            let revision = positive_decimal(revision)?;
+            let nonce = decode_digest(nonce)?;
+            (revision == expected_revision && nonce == instance)
+                .then_some(StatusReply::ClientDisconnectAccepted { revision, instance })
+        }
+        StatusCommand::ClientStatus => {
+            let mut fields = line.split(' ');
+            let revision = positive_decimal(fields.next()?.strip_prefix("r=")?)?;
+            let config_sha256 = decode_digest(fields.next()?.strip_prefix("sha256=")?)?;
+            let d = fields.next()?.strip_prefix("d=")?;
+            let descriptor_revision = if d == "0" { 0 } else { positive_decimal(d)? };
+            let transport = match fields.next()?.strip_prefix("t=")? {
+                "0" => 0,
+                "2" => 2,
+                "3" => 3,
+                _ => return None,
+            };
+            let xhttp = match fields.next()?.strip_prefix("x=")? {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                _ => return None,
+            };
+            let fallback = match fields.next()?.strip_prefix("f=")? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            let unsigned = |raw: &str| {
+                if raw == "0" {
+                    Some(0)
                 } else {
-                    let mut parts = raw_flows.split(',');
-                    let mut counts = [0u16; 4];
-                    for count in &mut counts {
-                        *count = u16::try_from(unsigned(parts.next()?)?).ok()?;
-                    }
-                    if parts.next().is_some()
-                        || counts.iter().map(|n| usize::from(*n)).sum::<usize>()
-                            > crate::routing::MAX_CLIENT_FLOWS
-                    {
-                        return None;
-                    }
-                    Some(counts)
-                };
-                let capture_state = match fields.next()?.strip_prefix("cap=")? {
-                    "0" => 0,
-                    "1" => 1,
-                    "2" => 2,
-                    "3" => 3,
-                    _ => return None,
-                };
-                if counters.next().is_some()
-                    || fields.next().is_some()
-                    || ((transport == 0) != (xhttp == 0))
+                    positive_decimal(raw)
+                }
+            };
+            let routing_revision = unsigned(fields.next()?.strip_prefix("rr=")?)?;
+            let routing_state = match fields.next()?.strip_prefix("rs=")? {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "3" => 3,
+                _ => return None,
+            };
+            if (routing_state == 1 || routing_state == 2) != (routing_revision != 0) {
+                return None;
+            }
+            let mut counters = fields.next()?.strip_prefix("rt=")?.split(',');
+            let mut routing_totals = [0; 38];
+            for counter in &mut routing_totals {
+                *counter = unsigned(counters.next()?)?;
+            }
+            let raw_flows = fields.next()?.strip_prefix("fs=")?;
+            let flow_counts = if raw_flows == "unknown" {
+                None
+            } else {
+                let mut parts = raw_flows.split(',');
+                let mut counts = [0u16; 4];
+                for count in &mut counts {
+                    *count = u16::try_from(unsigned(parts.next()?)?).ok()?;
+                }
+                if parts.next().is_some()
+                    || counts.iter().map(|n| usize::from(*n)).sum::<usize>()
+                        > crate::routing::MAX_CLIENT_FLOWS
                 {
                     return None;
                 }
-                Some(StatusReply::ClientRunning {
-                    revision,
-                    config_sha256,
-                    descriptor_revision,
-                    transport,
-                    xhttp,
-                    fallback,
-                    routing_revision,
-                    routing_state,
-                    routing_totals: Box::new(routing_totals),
-                    flow_counts,
-                    capture_state,
-                })
+                Some(counts)
+            };
+            let capture_state = match fields.next()?.strip_prefix("cap=")? {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "3" => 3,
+                _ => return None,
+            };
+            if counters.next().is_some()
+                || fields.next().is_some()
+                || ((transport == 0) != (xhttp == 0))
+            {
+                return None;
             }
-            StatusCommand::ClientPreview {
-                expected_revision, ..
-            } => {
-                let revision = positive_decimal(line.strip_prefix("ready r=")?)?;
-                (revision == expected_revision).then_some(StatusReply::ClientReady { revision })
-            }
-            StatusCommand::ClientApply {
-                expected_revision, ..
-            } => {
-                let revision = positive_decimal(line.strip_prefix("applied r=")?)?;
-                (Some(revision) == expected_revision.checked_add(1))
-                    .then_some(StatusReply::ClientApplied { revision })
-            }
-            _ => None,
-        })();
-        return parsed.ok_or(ManagementError::InvalidReply);
-    }
+            Some(StatusReply::ClientRunning {
+                revision,
+                config_sha256,
+                descriptor_revision,
+                transport,
+                xhttp,
+                fallback,
+                routing_revision,
+                routing_state,
+                routing_totals: Box::new(routing_totals),
+                flow_counts,
+                capture_state,
+            })
+        }
+        StatusCommand::ClientPreview {
+            expected_revision, ..
+        } => {
+            let revision = positive_decimal(line.strip_prefix("ready r=")?)?;
+            (revision == expected_revision).then_some(StatusReply::ClientReady { revision })
+        }
+        StatusCommand::ClientApply {
+            expected_revision, ..
+        } => {
+            let revision = positive_decimal(line.strip_prefix("applied r=")?)?;
+            (Some(revision) == expected_revision.checked_add(1))
+                .then_some(StatusReply::ClientApplied { revision })
+        }
+        _ => None,
+    })();
+    parsed.ok_or(ManagementError::InvalidReply)
+}
+
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+fn decode_server_reply(
+    command: StatusCommand,
+    reply: &[u8],
+) -> Result<StatusReply, ManagementError> {
     if reply == b"theia-health-v1 ok\n" && command == StatusCommand::Health {
         return Ok(StatusReply::Healthy);
     }
@@ -1651,7 +1755,7 @@ where
         return Ok(StatusReply::Unsupported);
     }
     if matches!(command, StatusCommand::CheckRestartBound { .. }) {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if let Some((mode, digest)) = text
             .strip_prefix("theia-restart-preview-v1 ")
             .and_then(|s| s.strip_suffix('\n'))
@@ -1674,7 +1778,7 @@ where
         };
     }
     if command == StatusCommand::CheckRestartRollback {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if let Some((revision, seconds)) = text
             .strip_prefix("theia-restart-rollback-v1 ready revision=")
             .and_then(|s| s.strip_suffix('\n'))
@@ -1698,7 +1802,7 @@ where
         };
     }
     if let StatusCommand::ApplyRestartRollback { expected_revision } = command {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let applied = text
             .strip_prefix("theia-restart-rollback-v1 applied revision=")
             .and_then(|s| s.strip_suffix('\n'))
@@ -1715,7 +1819,7 @@ where
         };
     }
     if matches!(command, StatusCommand::RealityStatus { .. }) {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if text == "theia-reality-v1 suspended\n" {
             return Ok(StatusReply::RealitySuspended);
         }
@@ -1755,7 +1859,7 @@ where
         return parsed.ok_or(ManagementError::InvalidReply);
     }
     if command == StatusCommand::CheckAuthRollback {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if let Some((revision, seconds)) = text
             .strip_prefix("theia-auth-rollback-v1 ready revision=")
             .and_then(|s| s.strip_suffix('\n'))
@@ -1779,7 +1883,7 @@ where
         };
     }
     if let StatusCommand::ApplyAuthRollback { expected_revision } = command {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let applied = text
             .strip_prefix("theia-auth-rollback-v1 applied revision=")
             .and_then(|s| s.strip_suffix('\n'))
@@ -1796,7 +1900,7 @@ where
         };
     }
     if command == StatusCommand::CheckTlsRollback {
-        let reply = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let reply = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let info = reply
             .strip_prefix("theia-tls-rollback-v1 ready revision=")
             .and_then(|value| value.strip_suffix('\n'))
@@ -1820,7 +1924,7 @@ where
         };
     }
     if let StatusCommand::ApplyTlsRollback { expected_revision } = command {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let applied = text
             .strip_prefix("theia-tls-rollback-v1 applied revision=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -1837,7 +1941,7 @@ where
         };
     }
     if command == StatusCommand::CheckQuota {
-        return match reply.as_slice() {
+        return match reply {
             b"theia-quota-v1 ready\n" => Ok(StatusReply::QuotaReady),
             b"theia-quota-v1 rejected\n" => Err(ManagementError::CandidateRejected),
             b"ERR unsupported\n" => Err(ManagementError::Unsupported),
@@ -1848,7 +1952,7 @@ where
         expected_revision, ..
     } = command
     {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let applied = text
             .strip_prefix("theia-quota-v1 applied revision=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -1866,7 +1970,7 @@ where
         expected_revision, ..
     } = command
     {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let applied = text
             .strip_prefix("theia-restart-v1 applied revision=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -1881,7 +1985,7 @@ where
         };
     }
     if command == StatusCommand::CheckRestart {
-        return match reply.as_slice() {
+        return match reply {
             b"theia-restart-v1 auth-only\n" => Ok(StatusReply::RestartAuthorizationOnly),
             b"theia-restart-v1 maintenance\n" => Ok(StatusReply::RestartRequiresMaintenance),
             b"theia-restart-v1 same-port-tls\n" => Ok(StatusReply::RestartSamePortTlsReady),
@@ -1892,7 +1996,7 @@ where
         };
     }
     if command == StatusCommand::CheckReload {
-        return match reply.as_slice() {
+        return match reply {
             b"theia-check-v1 compatible\n" => Ok(StatusReply::Compatible),
             b"theia-check-v1 rejected\n" => Err(ManagementError::CandidateRejected),
             _ => Err(ManagementError::InvalidReply),
@@ -1903,7 +2007,7 @@ where
         expected_revision, ..
     } = command
     {
-        let text = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let text = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if let Some(revision) = text
             .strip_prefix("theia-apply-v1 applied revision=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -1925,7 +2029,7 @@ where
         if reply == b"ERR unsupported\n" {
             return Err(ManagementError::Unsupported);
         }
-        let raw = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let raw = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         let (revision, state) = raw
             .strip_prefix("theia-access-v1 revision=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -1942,7 +2046,7 @@ where
         return Ok(StatusReply::AccessObserved { revision, state });
     }
     if command == StatusCommand::Status {
-        let reply = std::str::from_utf8(&reply).map_err(|_| ManagementError::InvalidReply)?;
+        let reply = std::str::from_utf8(reply).map_err(|_| ManagementError::InvalidReply)?;
         if let Some((count, revision)) = reply
             .strip_prefix("theia-status-v2 running inbounds=")
             .and_then(|line| line.strip_suffix('\n'))
@@ -2246,6 +2350,22 @@ mod tests {
 mod strict_wire_matrix_tests {
     use super::*;
 
+    // Keep the entire wire matrix in isolated test builds. Compiled roles
+    // use the production entry; the other codec is exercised test-only.
+    async fn fixture_exchange<S>(
+        stream: S,
+        command: StatusCommand,
+    ) -> Result<StatusReply, ManagementError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        if command.role().compiled() {
+            exchange(stream, command).await
+        } else {
+            exchange_wire(stream, command).await
+        }
+    }
+
     // Independent peer verifies the actual request bytes before sending
     // deliberately valid or invalid wire replies. No native endpoint or
     // filesystem side effects are needed for parser boundary tests.
@@ -2263,7 +2383,7 @@ mod strict_wire_matrix_tests {
             server.shutdown().await.unwrap();
         };
         let (actual, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(exchange(client, command), send)
+            tokio::join!(fixture_exchange(client, command), send)
         })
         .await
         .unwrap();
@@ -2745,7 +2865,7 @@ mod strict_wire_matrix_tests {
         ] {
             let (client, server) = tokio::io::duplex(1024);
             let handle = tokio::spawn(handle_internal(server, 1, None, None, None, None));
-            assert_eq!(exchange(client, command).await, expected);
+            assert_eq!(fixture_exchange(client, command).await, expected);
             handle.await.unwrap().unwrap();
         }
     }
@@ -2809,7 +2929,7 @@ mod strict_wire_matrix_tests {
         ] {
             let (client, mut server) = tokio::io::duplex(1024);
             assert_eq!(
-                exchange(client, command).await,
+                fixture_exchange(client, command).await,
                 Err(ManagementError::InvalidReply)
             );
             let mut bytes = Vec::new();
@@ -2925,7 +3045,7 @@ mod strict_wire_matrix_tests {
         );
         let (client, server) = tokio::io::duplex(1024);
         drop(server);
-        assert_eq!(exchange(client, C::Health).await, Err(ManagementError::Io));
+        assert_eq!(fixture_exchange(client, C::Health).await, Err(ManagementError::Io));
     }
 }
 
@@ -2959,7 +3079,7 @@ mod client_profile_ipc_tests {
         let stream = UnixStream::connect(endpoint_path(&directory).unwrap())
             .await
             .unwrap();
-        let reply = tokio::time::timeout(IO_TIMEOUT, exchange(stream, StatusCommand::Health))
+        let reply = tokio::time::timeout(IO_TIMEOUT, exchange_wire(stream, StatusCommand::Health))
             .await
             .expect("ownerless transport must close without acknowledging");
         assert!(reply.is_err());
@@ -2994,6 +3114,44 @@ mod product_command_tests {
             Role::Server
         );
         assert_eq!(StatusCommand::CheckTlsRollback.role(), Role::Server);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[tokio::test]
+    async fn unavailable_role_cannot_write_even_to_an_already_connected_peer() {
+        for command in [
+            StatusCommand::ClientStatus,
+            StatusCommand::ClientLifecycle,
+            StatusCommand::ClientDisconnect {
+                expected_revision: 1,
+                config_sha256: [1; 32],
+                instance: [2; 32],
+            },
+            StatusCommand::ClientPreview {
+                expected_revision: 1,
+                candidate_sha256: [1; 32],
+            },
+            StatusCommand::ClientApply {
+                expected_revision: 1,
+                candidate_sha256: [1; 32],
+            },
+            StatusCommand::Health,
+            StatusCommand::Status,
+            StatusCommand::ApplyReload {
+                expected_revision: 1,
+            },
+        ] {
+            if !command.role().compiled() {
+                let (stream, mut peer) = tokio::io::duplex(1024);
+                assert_eq!(
+                    exchange(stream, command).await,
+                    Err(ManagementError::Unsupported)
+                );
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                assert!(bytes.is_empty(), "foreign IPC command reached the peer");
+            }
+        }
     }
 
     #[tokio::test]

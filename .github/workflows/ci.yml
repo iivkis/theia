@@ -374,22 +374,29 @@ jobs:
             echo "::error::Quinn leaked into product dependencies"
             exit 1
           fi
-      - name: Verify isolated MVP dependency profiles
+      - name: Verify isolated dependency profiles on Linux and Windows
         shell: bash
         run: |
           set -euo pipefail
-          cargo tree --locked -p theia --no-default-features --features server-runtime --target x86_64-unknown-linux-gnu -e normal,build --prefix none > server-dependencies.txt
-          cargo tree --locked -p theia --no-default-features --features client-runtime --target x86_64-pc-windows-msvc -e normal,build --prefix none > client-dependencies.txt
-          if grep -E '^(png|quircs|smoltcp|btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' server-dependencies.txt; then
-            echo "::error::Excluded dependency in Linux server graph"
-            exit 1
-          fi
-          if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' client-dependencies.txt; then
-            echo "::error::Excluded dependency in Windows client graph"
-            exit 1
-          fi
-          for dep in png quircs smoltcp; do
-            grep -q "^$dep v" client-dependencies.txt
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for role in server client; do
+              graph="$role-$target-dependencies.txt"
+              cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
+              if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
+                echo "::error::Excluded dependency in $role $target graph"
+                exit 1
+              fi
+              if [ "$role" = server ]; then
+                if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
+                  echo "::error::Client dependency in server $target graph"
+                  exit 1
+                fi
+              else
+                for dep in png quircs smoltcp; do
+                  grep -q "^$dep v" "$graph"
+                done
+              fi
+            done
           done
       - name: Build genuine Linux server for Windows cross-OS F-14 E2E
         if: runner.os == 'Linux'
@@ -463,25 +470,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
-      # Type-check each actual MVP profile after publishing the dual-role
-      # regression artifacts. No additional CI job or coverage exclusion.
-      - name: Compile-check isolated Linux server profile
+      # Type-check both roles on each native OS, checking the compiler's exact
+      # source list without creating another CI job or coverage exclusion.
+      - name: Compile-check isolated Linux profiles
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if ! cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > role-check.jsonl; then
-            cat role-check.jsonl
-            exit 1
-          fi
-          python3 scripts/ci-role-sources.py --role server --events role-check.jsonl
-      - name: Compile-check isolated Windows client profile
+          set -euo pipefail
+          for role in server client; do
+            events="role-check-${role}.jsonl"
+            if ! cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json > "$events"; then
+              cat "$events"
+              exit 1
+            fi
+            python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
+          done
+      - name: Compile-check isolated Windows profiles
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > role-check.jsonl
-          if ($LASTEXITCODE -ne 0) { Get-Content role-check.jsonl; throw 'Isolated client compilation failed' }
-          python scripts/ci-role-sources.py --role client --events role-check.jsonl
-          if ($LASTEXITCODE -ne 0) { throw 'Client source isolation failed' }
+          foreach ($role in @('client', 'server')) {
+            $events = "role-check-$role.jsonl"
+            cargo check --locked -p theia --no-default-features --features "$role-runtime" --bin "theia-$role" --message-format=json > $events
+            if ($LASTEXITCODE -ne 0) { Get-Content $events; throw "Isolated $role compilation failed" }
+            python scripts/ci-role-sources.py --role $role --target-os windows --events $events
+            if ($LASTEXITCODE -ne 0) { throw "$role source isolation failed" }
+          }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4

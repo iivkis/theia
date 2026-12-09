@@ -775,7 +775,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 CliError::Server(_) => "server",
                 CliError::Management(_) => "management",
                 CliError::Client(_) => "client",
-                #[cfg(windows)]
+                #[cfg(all(windows, any(feature = "client-runtime", test)))]
                 CliError::SystemProxy(_) => "system_proxy",
                 CliError::Tui(_) => "tui",
                 CliError::TunRecovery => "tun_recovery",

@@ -21,14 +21,14 @@ use crate::{
     tui_probe::ProbePanel,
     tui_reality_register::RegistrationPanel,
     tui_reality_status::StatusPanel,
-    tui_runtime::RuntimePanel,
-    tui_server_process::ProcessPanel,
     tui_widgets::{
         self, ActionItem, Actions, Field, Form, ReferenceReview, ACCENT, BG, ERROR, FOCUS, INPUT,
         MUTED, SURFACE, TEXT, WARNING,
     },
     Role,
 };
+#[cfg(any(feature = "server-runtime", test))]
+use crate::{tui_runtime::RuntimePanel, tui_server_process::ProcessPanel};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -2618,6 +2618,7 @@ impl RoutingObservation {
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 struct AccessObservation {
     digest: [u8; 32],
     inbound: String,
@@ -2629,6 +2630,7 @@ struct AccessObservation {
     observed: Option<(u64, u8)>,
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 impl AccessObservation {
     fn start(
         editor: &Editor,
@@ -2725,6 +2727,7 @@ impl AccessObservation {
 }
 
 struct Interaction {
+    #[cfg(any(feature = "server-runtime", test))]
     access_observation: Option<AccessObservation>,
     workspace_page: usize,
     workspace_focus: WorkspaceFocus,
@@ -2735,14 +2738,18 @@ struct Interaction {
     preview_text: Option<String>,
     modal_action: usize,
     confirm_selected: bool,
+    #[cfg(any(feature = "server-runtime", test))]
     last_apply: Option<([u8; 32], &'static str, u64)>,
     viewport: Viewport,
     welcome_choice: usize,
     editor: Option<Editor>,
     menu: Option<Menu>,
     config_dialog: Option<ConfigDialog>,
+    #[cfg(any(feature = "server-runtime", test))]
     server_process: ProcessPanel,
+    #[cfg(any(feature = "server-runtime", test))]
     show_server_process: bool,
+    #[cfg(any(feature = "server-runtime", test))]
     process_from_workspace: bool,
     traffic_monitor: Option<crate::traffic::Monitor>,
     workspace_monitor: Option<crate::traffic::Monitor>,
@@ -2769,6 +2776,7 @@ struct Interaction {
     reality_enrollment: Option<EnrollmentPanel>,
     reality_registration: Option<RegistrationPanel>,
     reality_status: Option<StatusPanel>,
+    #[cfg(any(feature = "server-runtime", test))]
     runtime: Option<RuntimePanel>,
     #[cfg(all(windows, feature = "client-runtime"))]
     system_proxy: Option<crate::tui_system_proxy::Panel>,
@@ -2787,6 +2795,7 @@ impl Interaction {
             editor.set_compact_server_fields(true);
         }
         Self {
+            #[cfg(any(feature = "server-runtime", test))]
             access_observation: None,
             workspace_page: usize::from(editor.is_some()),
             workspace_focus: WorkspaceFocus::Fields,
@@ -2797,14 +2806,18 @@ impl Interaction {
             preview_text: None,
             modal_action: 0,
             confirm_selected: false,
+            #[cfg(any(feature = "server-runtime", test))]
             last_apply: None,
             viewport: Viewport::default(),
             welcome_choice: 0,
             editor,
             menu: None,
             config_dialog: None,
+            #[cfg(any(feature = "server-runtime", test))]
             server_process: ProcessPanel::new(),
+            #[cfg(any(feature = "server-runtime", test))]
             show_server_process: false,
+            #[cfg(any(feature = "server-runtime", test))]
             process_from_workspace: false,
             traffic_monitor: None,
             workspace_monitor: None,
@@ -2831,6 +2844,7 @@ impl Interaction {
             reality_enrollment: None,
             reality_registration: None,
             reality_status: None,
+            #[cfg(any(feature = "server-runtime", test))]
             runtime: None,
             #[cfg(all(windows, feature = "client-runtime"))]
             system_proxy: None,
@@ -2845,6 +2859,7 @@ impl Interaction {
     }
 
     fn start_save(&mut self) {
+        #[cfg(any(feature = "server-runtime", test))]
         self.access_observation = None;
         let Some(mut editor) = self.editor.take() else {
             return;
@@ -3096,7 +3111,7 @@ impl Interaction {
             return true;
         }
         if role == Role::Server {
-            self.server_process.running()
+            self.owned_server_running()
         } else {
             self.client_background
                 .as_ref()
@@ -3106,6 +3121,57 @@ impl Interaction {
                     .as_ref()
                     .is_some_and(StatusPanel::local_running)
         }
+    }
+
+    // Shared presentation queries express the absence of a foreign panel.
+    // The owner, state, worker and command handlers do not exist in client builds.
+    fn owned_server_running(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.server_process.running() }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { false }
+    }
+
+    fn server_process_active(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.show_server_process }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { false }
+    }
+
+    fn server_runtime_active(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.runtime.is_some() }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { false }
+    }
+
+    fn server_process_status(&self) -> &'static str {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.server_process.status() }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { "Недоступно в этом продукте" }
+    }
+
+    fn server_primary_action(&self) -> Option<&'static str> {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.server_process.actions().first().map(|a| a.label) }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { None }
+    }
+
+    fn server_last_apply(&self) -> Option<([u8; 32], &'static str, u64)> {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.last_apply }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { None }
+    }
+
+    fn server_access_label(&self, editor: &Editor, id: &str) -> Option<String> {
+        #[cfg(any(feature = "server-runtime", test))]
+        { self.access_observation.as_ref().and_then(|o| o.label(editor, id)) }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        { let _ = (editor, id); None }
     }
 
     fn visible_workspace_action(&self, role: Role) -> usize {
@@ -3344,6 +3410,7 @@ impl Interaction {
         true
     }
 
+    #[cfg(any(feature = "server-runtime", test))]
     fn runtime_workspace_items(&self) -> Vec<ActionItem> {
         let Some(runtime) = self.runtime.as_ref() else {
             return Vec::new();
@@ -3364,6 +3431,7 @@ impl Interaction {
         items
     }
 
+    #[cfg(any(feature = "server-runtime", test))]
     fn runtime_workspace_body(&self) -> String {
         self.runtime.as_ref().map_or_else(String::new, |runtime| {
             if self.workspace_page == 3 && self.editor_for(Role::Server).is_some() {
@@ -3395,12 +3463,14 @@ impl Interaction {
         }
     }
     fn open_config(&mut self, role: Role) {
+        #[cfg(any(feature = "server-runtime", test))]
         self.access_observation = None;
         if let Some(path) = self
             .editor_for(role)
             .filter(|e| e.write_uncertain())
             .map(|e| e.saved_path().to_owned())
         {
+            #[cfg(any(feature = "server-runtime", test))]
             self.last_apply = None;
             self.config_dialog = Some(ConfigDialog::reopen(role, path));
             return;
@@ -3422,18 +3492,15 @@ impl Interaction {
             }
             return;
         }
-        if (role == Role::Server && self.server_process.running())
-            || (role == Role::Client
-                && self
-                    .client_background
-                    .as_ref()
-                    .is_some_and(StatusPanel::local_running))
+        #[cfg(any(feature = "server-runtime", test))]
+        if role == Role::Server && self.server_process.running() {
+            self.show_server_process = true;
+            return;
+        }
+        if role == Role::Client
+            && self.client_background.as_ref().is_some_and(StatusPanel::local_running)
         {
-            if role == Role::Server {
-                self.show_server_process = true;
-            } else {
-                self.reality_status = self.client_background.take();
-            }
+            self.reality_status = self.client_background.take();
             return;
         }
         if role == Role::Client {
@@ -3450,6 +3517,7 @@ impl Interaction {
     }
 
     fn poll_navigation(&mut self, model: &mut Model) {
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(observation) = self.access_observation.as_mut() {
             observation.poll();
         }
@@ -3495,11 +3563,14 @@ impl Interaction {
                 }
             }
         }
-        let previous_process_status = self.server_process.status();
-        self.server_process.poll();
-        if self.server_process.status() != previous_process_status {
-            self.access_observation = None;
-            self.last_apply = None;
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            let previous_process_status = self.server_process.status();
+            self.server_process.poll();
+            if self.server_process.status() != previous_process_status {
+                self.access_observation = None;
+                self.last_apply = None;
+            }
         }
         if let Some(monitor) = self.traffic_monitor.as_mut() {
             monitor.poll();
@@ -3538,6 +3609,7 @@ impl Interaction {
                 };
                 self.workspace_focus = WorkspaceFocus::Actions;
                 self.workspace_action = 0;
+                #[cfg(any(feature = "server-runtime", test))]
                 self.last_apply = None;
             }
         }
@@ -3561,6 +3633,7 @@ impl Interaction {
         if let Some(p) = &self.config_dialog {
             return p.confirmation_choice();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.show_server_process {
             return self.server_process.confirmation().map(|start| {
                 (
@@ -3591,6 +3664,7 @@ impl Interaction {
         if let Some(p) = &self.reality_provision {
             return p.confirmation_choice();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(p) = &self.runtime {
             return p.confirmation_choice();
         }
@@ -3782,7 +3856,7 @@ impl Interaction {
         let clear = !self.value_preview
             && self.menu.is_none()
             && self.config_dialog.is_none()
-            && !self.show_server_process
+            && !self.server_process_active()
             && self.traffic_monitor.is_none()
             && self.issuance.is_none()
             && self.revocation.is_none()
@@ -3800,7 +3874,7 @@ impl Interaction {
             && !self.enrollment_active()
             && self.reality_registration.is_none()
             && self.reality_status.is_none()
-            && self.runtime.is_none()
+            && !self.server_runtime_active()
             && self.pending.is_none()
             && self.saving.is_none()
             && self.exporting.is_none()
@@ -3895,6 +3969,7 @@ impl Interaction {
         }
         // Hit-testing follows the same geometry as the renderer and only
         // changes focus. A click never dispatches Enter, y, or a shortcut.
+        #[cfg(any(feature = "server-runtime", test))]
         if self.show_server_process {
             let items = self.server_process.actions();
             if let Some([_, rect]) =
@@ -3947,6 +4022,7 @@ impl Interaction {
             }
             return;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.runtime.is_some() {
             let items = self.runtime_workspace_items();
             let target = if self.workspace_page == 3 && self.editor_for(Role::Server).is_some() {
@@ -4584,6 +4660,7 @@ impl Interaction {
             }
             return false;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.show_server_process {
             let close = self.server_process.key(key.code, self.editor.as_ref());
             if close
@@ -4612,6 +4689,7 @@ impl Interaction {
                         self.open_config(role);
                     }
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 MenuAction::ServerProcess => self.show_server_process = true,
                 MenuAction::Traffic => {
                     if let Some(role) = Self::panel_role(model) {
@@ -4700,6 +4778,7 @@ impl Interaction {
             }
             return false;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.runtime.is_some() {
             let items = self.runtime_workspace_items();
             let code = if key.modifiers.is_empty() {
@@ -4907,6 +4986,7 @@ impl Interaction {
                 self.modal_action = 0;
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if exiting && self.server_process.running() {
                 self.show_server_process = true;
                 return false;
@@ -5246,6 +5326,7 @@ impl Interaction {
                                     );
                                     return false;
                                 }
+                                #[cfg(any(feature = "server-runtime", test))]
                                 if ch == 'j' && role == Role::Server && self.workspace_page == 2 {
                                     if !self
                                         .access_observation
@@ -5389,6 +5470,7 @@ impl Interaction {
                                     self.workspace_focus = WorkspaceFocus::Records;
                                     return false;
                                 }
+                                #[cfg(any(feature = "server-runtime", test))]
                                 if role == Role::Server && ch == 's' && self.workspace_page == 3 {
                                     let action =
                                         self.server_process.actions().first().map(|item| item.key);
@@ -5536,6 +5618,7 @@ impl Interaction {
                     }
                     return false;
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 if role == Role::Server && key.code == KeyCode::F(5) {
                     self.show_server_process = true;
                     return false;
@@ -5566,6 +5649,7 @@ impl Interaction {
                 self.reality_provision = Some(ProvisionPanel::new());
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if model.screen == Screen::Server && key.code == KeyCode::Char('R') {
                 self.runtime = Some(if self.server_process.running() {
                     RuntimePanel::open_restart_at(self.server_process.management_endpoint())
@@ -5574,6 +5658,7 @@ impl Interaction {
                 });
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if model.screen == Screen::Server && key.code == KeyCode::Char('v') {
                 self.runtime = Some(if self.server_process.running() {
                     RuntimePanel::open_at(self.server_process.management_endpoint(), None, false)
@@ -6508,16 +6593,17 @@ impl Interaction {
                     match editor.require_clean_records() {
                         Ok(()) => {
                             editor.error = None;
-                            self.reality_status = Some(
-                                if editor.role() == Role::Server && self.server_process.running() {
-                                    StatusPanel::open_with_endpoint(
-                                        editor,
-                                        self.server_process.management_endpoint(),
-                                    )
-                                } else {
-                                    StatusPanel::open(editor)
-                                },
-                            );
+                            #[cfg(any(feature = "server-runtime", test))]
+                            let endpoint = if editor.role() == Role::Server && self.server_process.running() {
+                                self.server_process.management_endpoint()
+                            } else {
+                                None
+                            };
+                            #[cfg(any(feature = "server-runtime", test))]
+                            let panel = StatusPanel::open_with_endpoint(editor, endpoint);
+                            #[cfg(not(any(feature = "server-runtime", test)))]
+                            let panel = StatusPanel::open(editor);
+                            self.reality_status = Some(panel);
                         }
                         Err(message) => editor.error = Some(message.into()),
                     }
@@ -6666,8 +6752,10 @@ impl Interaction {
             }
             // An editable draft is never silently sent to the server.
             // Ctrl+R requires an explicit saved source and then a second 'y'.
+            #[cfg(any(feature = "server-runtime", test))]
             let apply_shortcut =
                 key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r');
+            #[cfg(any(feature = "server-runtime", test))]
             if editor.role() == Role::Server && (key.code == KeyCode::Char('v') || apply_shortcut) {
                 self.access_observation = None;
                 if apply_shortcut && editor.dirty() {
@@ -6692,6 +6780,7 @@ impl Interaction {
                 }
                 return false;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             if editor.role() == Role::Server && key.code == KeyCode::Char('R') {
                 if editor.dirty() {
                     editor.error = Some(
@@ -7538,7 +7627,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
         Screen::Server => format!(
             "THEIA  •  Сервер  |  {}",
             interaction
-                .map(|ui| ui.server_process.status())
+                .map(Interaction::server_process_status)
                 .unwrap_or("Состояние неизвестно")
         ),
         Screen::Client => {
@@ -7601,7 +7690,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             })
         }) {
         interaction
-            .and_then(|ui| ui.last_apply)
+            .and_then(Interaction::server_last_apply)
             .and_then(|(digest, kind, revision)| {
                 file.filter(|e| !e.dirty() && e.saved_sha256() == digest)
                     .map(|_| format!("Последнее подтверждение: {kind}, rev {revision}"))
@@ -7714,59 +7803,63 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
     } else if let Some(menu) = interaction.and_then(|ui| ui.menu.as_ref()) {
         tui_widgets::canvas(frame, parts[1]);
         menu.render(frame, parts[1]);
-    } else if let Some(ui) = interaction.filter(|ui| ui.show_server_process) {
-        tui_widgets::canvas(frame, parts[1]);
-        let items = ui.server_process.actions();
-        if let Some([report, controls]) =
-            report_action_layout(parts[1], items.len(), &ui.server_process.summary())
+    } else if interaction.is_some_and(Interaction::server_process_active) {
+        #[cfg(any(feature = "server-runtime", test))]
         {
-            modal_panel!(
-                frame,
-                report,
-                "Состояние сервера",
-                &ui.server_process.summary(),
-                false
-            );
-            Actions {
-                items: &items,
-                selected: ui.server_process.action_focus(),
-            }
-            .render(frame, controls);
-        } else if let Some(start) = ui.server_process.confirmation() {
-            let body = ui.server_process.body();
-            let message = body
-                .rsplit_once('\n')
-                .map_or(body.as_str(), |(message, _)| message);
-            draw_guided(
-                frame,
-                parts[1],
-                if start {
-                    "Запуск сервера"
-                } else {
-                    "Остановка сервера"
-                },
-                message,
-                (
-                    1,
-                    1,
-                    "Подтверждение",
+            let ui = interaction.expect("active server process panel");
+            tui_widgets::canvas(frame, parts[1]);
+            let items = ui.server_process.actions();
+            if let Some([report, controls]) =
+                report_action_layout(parts[1], items.len(), &ui.server_process.summary())
+            {
+                modal_panel!(
+                    frame,
+                    report,
+                    "Состояние сервера",
+                    &ui.server_process.summary(),
+                    false
+                );
+                Actions {
+                    items: &items,
+                    selected: ui.server_process.action_focus(),
+                }
+                .render(frame, controls);
+            } else if let Some(start) = ui.server_process.confirmation() {
+                let body = ui.server_process.body();
+                let message = body
+                    .rsplit_once('\n')
+                    .map_or(body.as_str(), |(message, _)| message);
+                draw_guided(
+                    frame,
+                    parts[1],
                     if start {
-                        "y запустить · n/Esc отменить"
+                        "Запуск сервера"
                     } else {
-                        "y остановить · n/Esc отменить"
+                        "Остановка сервера"
                     },
-                ),
-                viewport,
-                (None, None),
-            );
-        } else {
-            modal_panel!(
-                frame,
-                parts[1],
-                "Сервер • запуск и остановка",
-                &ui.server_process.body(),
-                true
-            );
+                    message,
+                    (
+                        1,
+                        1,
+                        "Подтверждение",
+                        if start {
+                            "y запустить · n/Esc отменить"
+                        } else {
+                            "y остановить · n/Esc отменить"
+                        },
+                    ),
+                    viewport,
+                    (None, None),
+                );
+            } else {
+                modal_panel!(
+                    frame,
+                    parts[1],
+                    "Сервер • запуск и остановка",
+                    &ui.server_process.body(),
+                    true
+                );
+            }
         }
     } else if let Some(monitor) = interaction.and_then(|ui| ui.traffic_monitor.as_ref()) {
         tui_widgets::canvas(frame, parts[1]);
@@ -7876,7 +7969,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             }
         }
     } else if interaction.is_some_and(|ui| {
-        ui.runtime.is_some() && ui.workspace_page == 3 && ui.editor_for(Role::Server).is_some()
+        ui.server_runtime_active() && ui.workspace_page == 3 && ui.editor_for(Role::Server).is_some()
     }) {
         draw_workspace(
             frame,
@@ -7886,20 +7979,24 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             0,
             interaction,
         );
-    } else if let Some(runtime) = interaction.and_then(|ui| ui.runtime.as_ref()) {
-        tui_widgets::canvas(frame, parts[1]);
-        let items = runtime.actions();
-        if let Some([report, controls]) =
-            report_action_layout(parts[1], items.len(), &runtime.body())
+    } else if interaction.is_some_and(Interaction::server_runtime_active) {
+        #[cfg(any(feature = "server-runtime", test))]
         {
-            modal_panel!(frame, report, runtime.title(), &runtime.body(), false);
-            Actions {
-                items: &items,
-                selected: interaction.map_or(0, |ui| ui.modal_action),
+            let runtime = interaction.and_then(|ui| ui.runtime.as_ref()).expect("active server runtime panel");
+            tui_widgets::canvas(frame, parts[1]);
+            let items = runtime.actions();
+            if let Some([report, controls]) =
+                report_action_layout(parts[1], items.len(), &runtime.body())
+            {
+                modal_panel!(frame, report, runtime.title(), &runtime.body(), false);
+                Actions {
+                    items: &items,
+                    selected: interaction.map_or(0, |ui| ui.modal_action),
+                }
+                .render(frame, controls);
+            } else {
+                modal_panel!(frame, parts[1], runtime.title(), &runtime.body(), true);
             }
-            .render(frame, controls);
-        } else {
-            modal_panel!(frame, parts[1], runtime.title(), &runtime.body(), true);
         }
     } else if interaction.is_some_and(|ui| ui.saving.is_some()) {
         modal_panel!(
@@ -9157,7 +9254,7 @@ fn draw_page(
     if role == Role::Server && page == 3 {
         if let Some(item) = items.iter_mut().find(|item| item.key == 's') {
             item.label = ui
-                .and_then(|u| u.server_process.actions().first().map(|a| a.label))
+                .and_then(Interaction::server_primary_action)
                 .unwrap_or("Сервер завершает работу");
         }
     }
@@ -9177,6 +9274,7 @@ fn draw_page(
         );
         return;
     }
+    #[cfg(any(feature = "server-runtime", test))]
     if role == Role::Server && page == 3 {
         if let Some(ui) = ui.filter(|u| u.runtime.is_some()) {
             let items = ui.runtime_workspace_items();
@@ -9286,7 +9384,7 @@ fn draw_page(
     .unwrap_or([area, Rect::default()]);
     if page == 0 {
         let local = if role == Role::Server {
-            ui.map_or("Неизвестно", |u| u.server_process.status())
+            ui.map_or("Неизвестно", Interaction::server_process_status)
         } else if ui.is_some_and(|u| u.owned_running(Role::Client)) {
             "Есть сеанс этой панели; проверьте состояние подключения"
         } else {
@@ -9448,7 +9546,7 @@ fn draw_page(
     } else if page == 4 {
         if let Some(monitor) = ui.and_then(|u| u.workspace_monitor.as_ref()) {
             if role == Role::Server {
-                if !ui.is_some_and(|u| u.server_process.status() == "Запущен") {
+                if !ui.is_some_and(|u| u.server_process_status() == "Запущен") {
                     panel(frame, area, "Статистика", "Нет подтверждённого источника данных.\nСервер этой панели не готов; метрики внешнего сервера недоступны.\nПерейдите в «Управление», чтобы проверить состояние или запустить сервер.", true);
                     return;
                 }
@@ -9526,8 +9624,7 @@ fn draw_page(
                         "Нет права"
                     }
                     .into(),
-                    ui.and_then(|u| u.access_observation.as_ref())
-                        .and_then(|o| o.label(editor, id))
+                    ui.and_then(|u| u.server_access_label(editor, id))
                         .unwrap_or_else(|| "Не подтверждён".into()),
                 ])
                 .style(Style::default().fg(color).bg(if active {
@@ -9607,8 +9704,8 @@ fn draw_page(
     } else {
         let description = match (role,page) {
             (Role::Server,3) => {
-                let status = ui.map_or("Состояние неизвестно", |u| u.server_process.status());
-                let applied = ui.and_then(|u| u.last_apply)
+                let status = ui.map_or("Состояние неизвестно", Interaction::server_process_status);
+                let applied = ui.and_then(Interaction::server_last_apply)
                     .filter(|(sha, _, _)| !editor.dirty() && *sha == editor.saved_sha256())
                     .map_or_else(|| "Работа с сохранёнными настройками не подтверждена".into(), |(_, kind, revision)| format!("Последнее подтверждение: {kind}, rev {revision}"));
                 format!("Процесс этой панели: {status}\n{applied}\nПроверка состояния ничего не изменяет. Применение и откат доступны после ответа сервера.")
@@ -10227,6 +10324,7 @@ pub fn run_product(
             crate::diag!(Info, "tui", "saved_and_closed");
             return Ok(());
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(runtime) = interaction.runtime.as_mut() {
             runtime.poll();
             if let Some(observation) = runtime.apply_observation() {
