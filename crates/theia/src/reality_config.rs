@@ -51,6 +51,15 @@ pub enum Request {
     Reenroll(ClientRequest),
 }
 
+impl Request {
+    pub(crate) fn role(&self) -> crate::Role {
+        match self {
+            Self::Server(_) | Self::ReplaceServer(_) => crate::Role::Server,
+            Self::Client(_) | Self::Reenroll(_) => crate::Role::Client,
+        }
+    }
+}
+
 pub struct Prepared {
     original: Vec<u8>,
     candidate: Config,
@@ -261,11 +270,15 @@ pub(crate) fn first_client_candidate(r: &ClientRequest, now: u64) -> Result<Conf
 /// independent enrollment or complete initial server receipt. The returned
 /// config is immutable; no listener, proxy, grant runtime or file is changed.
 pub fn prepare(path: &Path, request: &Request, now: u64) -> Result<Prepared, Error> {
+    if !request.role().compiled() {
+        return Err(Error::Format);
+    }
     path_string(path)?;
     let original = config::editor_bytes(path).map_err(|_| Error::Storage)?;
     let mut candidate = config::parse(std::str::from_utf8(&original).map_err(|_| Error::Format)?)
         .map_err(|_| Error::Format)?;
     let (report, evidence) = match (&mut candidate, request) {
+        #[cfg(feature = "server-runtime")]
         (Config::Server(document), Request::Server(r)) => {
             if r.listen.port() == 0 || r.grants.is_empty() || r.grants.len() > 256 {
                 return Err(Error::Grant);
@@ -290,6 +303,7 @@ pub fn prepare(path: &Path, request: &Request, now: u64) -> Result<Prepared, Err
                 hex(record.identity_sha256), state.report(now).map_err(|_| Error::Health)?);
             (report, record.publication_sha256)
         }
+        #[cfg(feature = "server-runtime")]
         (Config::Server(document), Request::ReplaceServer(r)) => {
             let entry = document
                 .server
@@ -336,6 +350,7 @@ pub fn prepare(path: &Path, request: &Request, now: u64) -> Result<Prepared, Err
             entry.reality = Some(binding);
             (report, record.publication_sha256)
         }
+        #[cfg(feature = "client-runtime")]
         (Config::Client(document), Request::Client(r)) => {
             if !config::valid_id(&r.id) || document.client.profiles.iter().any(|p| p.id == r.id) {
                 return Err(Error::Scope);
@@ -349,6 +364,7 @@ pub fn prepare(path: &Path, request: &Request, now: u64) -> Result<Prepared, Err
                 modes.h2, modes.h3, modes.stream_one, modes.stream_up);
             (report, value.payload_sha256())
         }
+        #[cfg(feature = "client-runtime")]
         (Config::Client(document), Request::Reenroll(r)) => {
             let entry = document
                 .client
@@ -639,6 +655,9 @@ pub(crate) fn registered_status_for_role(
     now: u64,
     role: Option<crate::Role>,
 ) -> Result<String, Error> {
+    if role.is_some_and(|role| !role.compiled()) {
+        return Err(Error::Format);
+    }
     path_string(path)?;
     let document = config::read_file(path).map_err(|_| Error::Format)?;
     if role.is_some_and(|role| {
@@ -1109,6 +1128,7 @@ impl RotationReview {
 
 fn status_document(document: &Config, id: &str, now: u64) -> Result<(String, String), Error> {
     match document {
+        #[cfg(feature = "server-runtime")]
         Config::Server(doc) => {
             let inbound = doc
                 .server
@@ -1167,6 +1187,7 @@ fn status_document(document: &Config, id: &str, now: u64) -> Result<(String, Str
                 next, signed.h3);
             Ok((brief, details))
         }
+        #[cfg(feature = "client-runtime")]
         Config::Client(doc) => {
             let profile = doc
                 .client
@@ -1188,6 +1209,8 @@ fn status_document(document: &Config, id: &str, now: u64) -> Result<(String, Str
                 modes.h2, modes.h3, modes.stream_one, modes.stream_up);
             Ok((brief, details))
         }
+        #[cfg(not(all(feature = "server-runtime", feature = "client-runtime")))]
+        _ => Err(Error::Format),
     }
 }
 

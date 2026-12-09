@@ -106,6 +106,9 @@ impl Product {
     }
 
     pub fn parse(self, args: &[String]) -> Result<Command, CliError> {
+        if !self.role().compiled() {
+            return Err(CliError::InvalidArguments);
+        }
         if self.foreign_prefix(args) {
             return Err(CliError::InvalidArguments);
         }
@@ -178,6 +181,9 @@ impl Product {
 
     /// The generic TOML validator must not accept the other product's document.
     pub fn validate(self, path: &Path) -> Result<&'static str, CliError> {
+        if !self.role().compiled() {
+            return Err(CliError::InvalidRole);
+        }
         let config = config::read_file(path).map_err(CliError::Config)?;
         if !matches!(
             (self, config),
@@ -189,6 +195,9 @@ impl Product {
     }
 
     pub fn help(self, topic: Option<&str>) -> Result<String, CliError> {
+        if !self.role().compiled() {
+            return Err(CliError::InvalidArguments);
+        }
         let name = self.name();
         match topic {
             None => {
@@ -229,10 +238,32 @@ impl Product {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "server-runtime", feature = "client-runtime"))]
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
     }
 
+    #[test]
+    fn unavailable_product_cannot_parse_help_or_validate() {
+        for product in [Product::Client, Product::Server] {
+            if product.role().compiled() {
+                assert!(product.parse(&["--version".into()]).is_ok());
+                assert!(product.help(None).is_ok());
+            } else {
+                assert_eq!(
+                    product.parse(&["--version".into()]),
+                    Err(CliError::InvalidArguments)
+                );
+                assert_eq!(product.help(None), Err(CliError::InvalidArguments));
+                assert_eq!(
+                    product.validate(Path::new("must-not-be-read.toml")),
+                    Err(CliError::InvalidRole)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "server-runtime", feature = "client-runtime"))]
     #[test]
     fn product_rejects_foreign_commands_and_help_without_reading_paths() {
         let missing = if cfg!(windows) {

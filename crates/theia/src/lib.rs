@@ -66,6 +66,7 @@ pub mod reality_tcp;
 #[cfg(feature = "server-runtime")]
 pub mod reference_cli;
 pub mod reference_health;
+#[cfg(feature = "server-runtime")]
 pub mod reference_maintenance;
 mod relay_batch;
 mod relay_liveness;
@@ -121,6 +122,16 @@ use std::path::Path;
 pub enum Role {
     Server,
     Client,
+}
+
+impl Role {
+    /// Whether this role's operations are compiled into the current profile.
+    pub(crate) const fn compiled(self) -> bool {
+        match self {
+            Self::Server => cfg!(feature = "server-runtime"),
+            Self::Client => cfg!(feature = "client-runtime"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

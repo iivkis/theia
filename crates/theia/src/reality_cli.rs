@@ -620,11 +620,8 @@ pub(crate) fn run_product(command: Command, role: Option<crate::Role>) -> Result
     // Registration is the only shared command carrying role-specific material.
     // Reject a directly constructed foreign request before opening any file.
     if let Command::RegisterConfig { request, .. } = &command {
-        let server = matches!(request, reality_config::Request::Server(_) | reality_config::Request::ReplaceServer(_));
-        if (server && !cfg!(feature = "server-runtime"))
-            || (!server && !cfg!(feature = "client-runtime"))
-            || role.is_some_and(|role| server != (role == crate::Role::Server))
-        {
+        let request_role = request.role();
+        if !request_role.compiled() || role.is_some_and(|role| role != request_role) {
             return Err(Error::Format);
         }
     }
@@ -1771,5 +1768,23 @@ mod profile_tests {
             cfg!(feature = "client-runtime")
         );
         assert!(parse(&["registered-status", "--config", path, "--id", "sample"]).is_ok());
+    }
+
+    #[test]
+    fn directly_constructed_foreign_registration_is_rejected_before_io() {
+        let request = reality_config::Request::Client(reality_config::ClientRequest {
+            enrollment: "must-not-be-read".into(),
+            identity_sha256: [0; 32],
+            id: "sample".into(),
+        });
+        let result = run_product(
+            Command::RegisterConfig {
+                config: "must-not-be-read".into(),
+                request,
+                approval: None,
+            },
+            Some(crate::Role::Server),
+        );
+        assert!(matches!(result, Err(Error::Format)));
     }
 }
