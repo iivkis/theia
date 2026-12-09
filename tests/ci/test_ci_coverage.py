@@ -137,7 +137,7 @@ class CoverageTests(unittest.TestCase):
         # the denominator just because these three test fixtures are exempt.
         for unknown in ("tools/tui-review/runtime.rs", "tools/new.rs"):
             with patch.object(cov.subprocess, "check_output",
-                              return_value=(unknown + "\\0").encode()):
+                              return_value=unknown.encode() + bytes([0])):
                 with self.assertRaisesRegex(cov.EvidenceError, "Unclassified tracked Rust source"):
                     cov.inventory(ROOT)
 
