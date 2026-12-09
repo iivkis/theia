@@ -293,7 +293,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     /// Demand-triggered pre-admission uses existing verified capacity only.
     /// Reserve one ordinary stream lease; never wait for or create a carrier.
-    pub(crate) async fn try_existing(
+    pub(crate) fn try_existing(
         &self,
         route: Option<crate::network_scope::Scope>,
         alive: impl Fn(&C) -> bool,
@@ -435,14 +435,14 @@ mod tests {
     async fn canceled_pre_admission_never_retires_healthy_carrier_or_dials() {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());
-        assert!(pool.try_existing(route, |_: &u32| true).await.is_err());
+        assert!(pool.try_existing(route, |_: &u32| true).is_err());
         let mut current = pool.acquire(route, true, |_| true, async { Ok(7u32) }).await.unwrap();
         current.admitted();
-        let speculative = pool.try_existing(route, |_| true).await.unwrap();
+        let speculative = pool.try_existing(route, |_| true).unwrap();
         assert!(speculative.shares_connection(&current));
         drop(speculative);
         assert!(current.accepting_new_streams());
-        assert!(pool.try_existing(None, |_| true).await.is_err());
+        assert!(pool.try_existing(None, |_| true).is_err());
     }
 
     #[tokio::test]

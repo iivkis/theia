@@ -928,8 +928,8 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
             return Err(ServerError::Protocol);
         }
         result = async {
-            if udp { context.dial_udp_target(&address, port).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port).await.map(crate::udp_relay::Target::Tcp) }
+            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
         } => result,
     }};
     let dial = dial.and_then(|target| {

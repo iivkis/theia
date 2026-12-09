@@ -11,11 +11,11 @@ use std::{
 const MAX_OUTSTANDING: usize = 4096;
 const MAX_FRAMES: usize = 32;
 const PACKET_THRESHOLD: u64 = 3;
-const MAX_PACKET_THRESHOLD: u64 = 16;
+const MAX_PACKET_THRESHOLD: u64 = 8;
 const CLEAN_ACKS_PER_DECAY: u16 = 64;
 
 /// The baseline loss thresholds are RFC 9002 floors, not tuned downward.
-/// Extra time is bounded by the current baseline and only learned from a
+/// Extra time is bounded by one quarter of the current baseline and only learned from a
 /// late ACK of an original packet (never from unauthenticated input).
 #[derive(Default)]
 struct Reordering {
@@ -30,7 +30,7 @@ impl Reordering {
     }
 
     fn delay(&self, base: Duration) -> Duration {
-        base.saturating_add(self.time_extra.min(base))
+        base.saturating_add(self.time_extra.min(base / 4))
     }
 
     fn observe(&mut self, largest: u64, now: Instant, base: Duration, outcome: &Outcome) {
@@ -49,7 +49,7 @@ impl Reordering {
             // is not counted as protected by the observed envelope.
             let age = now.saturating_duration_since(packet.at);
             self.time_extra = self.time_extra.max(
-                age.saturating_add(Duration::from_millis(1)).saturating_sub(base).min(base),
+                age.saturating_add(Duration::from_millis(1)).saturating_sub(base).min(base / 4),
             );
         }
         if learned {
@@ -630,7 +630,7 @@ mod tests {
         };
         model.observe(100, start + base * 20, base, &sample);
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD);
-        assert_eq!(model.delay(base), base * 2);
+        assert_eq!(model.delay(base), base + base / 4);
         let clean = Outcome {
             acknowledged: vec![packet(1, start)],
             newly_acked_eliciting: true,
@@ -640,7 +640,7 @@ mod tests {
             model.observe(100, start + base * 20, base, &clean);
         }
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD - 1);
-        assert_eq!(model.delay(base), base + base / 2);
+        assert_eq!(model.delay(base), base + base / 8);
     }
 
     #[test]

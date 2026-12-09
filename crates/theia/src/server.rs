@@ -572,17 +572,23 @@ impl ServerContext {
         &self,
         address: &Address,
         port: u16,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
     ) -> Result<TcpStream, ErrorCode> {
         let routing = self
             .routing_publication()
             .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target(address, port, &self.policy, routing.snapshot.policy()).await
+        connect_target(address, port, &self.policy, routing.snapshot.policy(), || {
+            !generation_draining(phase) && self.permit_current(permit)
+        }).await
     }
 
     pub(crate) async fn dial_udp_target(
         &self,
         address: &Address,
         port: u16,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
     ) -> Result<tokio::net::UdpSocket, ErrorCode> {
         let routing = self
             .routing_publication()
@@ -593,6 +599,7 @@ impl ServerContext {
             &self.policy,
             routing.snapshot.policy(),
             crate::udp_relay::connect,
+            || !generation_draining(phase) && self.permit_current(permit),
         )
         .await
     }
@@ -844,6 +851,7 @@ async fn connect_target(
     port: u16,
     policy: &ServerPolicy,
     routing: &crate::routing::Policy,
+    authorized: impl Fn() -> bool,
 ) -> Result<TcpStream, ErrorCode> {
     connect_target_with(
         address,
@@ -851,6 +859,7 @@ async fn connect_target(
         policy,
         routing,
         crate::routing::carrier_socket::connect_plain_tcp,
+        authorized,
     )
     .await
 }
@@ -861,11 +870,15 @@ async fn connect_target_with<T, F, Fut>(
     policy: &ServerPolicy,
     routing: &crate::routing::Policy,
     dial: F,
+    authorized: impl Fn() -> bool,
 ) -> Result<T, ErrorCode>
 where
     F: FnMut(SocketAddr) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<T>>,
 {
+    if !authorized() {
+        return Err(ErrorCode::PolicyDenied);
+    }
     let domain = match address {
         Address::Dns(name) => Some(name.as_str()),
         _ => None,
@@ -909,7 +922,7 @@ where
         }
         // Pin each ACL-checked SocketAddr. Share the remaining deadline
         // between candidates so an unresponsive IPv6 route cannot starve IPv4.
-        dial_candidates(&routed, deadline, dial).await
+        dial_candidates(&routed, deadline, dial, authorized).await
     })
     .await
     .map_err(|_| ErrorCode::DialTimeout)?
@@ -919,6 +932,7 @@ async fn dial_candidates<T, F, Fut>(
     candidates: &[SocketAddr],
     deadline: tokio::time::Instant,
     mut dial: F,
+    authorized: impl Fn() -> bool,
 ) -> Result<T, ErrorCode>
 where
     F: FnMut(SocketAddr) -> Fut,
@@ -926,6 +940,9 @@ where
 {
     let mut timed_out = false;
     for (index, candidate) in candidates.iter().copied().enumerate() {
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(ErrorCode::DialTimeout);
@@ -1700,8 +1717,8 @@ async fn handle_frames(
             return Err(ServerError::Protocol);
         }
         result = async {
-            if udp { context.dial_udp_target(&address, port).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port).await.map(crate::udp_relay::Target::Tcp) }
+            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
         } => result,
         _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
             return Err(ServerError::Http2);
@@ -4637,7 +4654,7 @@ mod hardening_tests {
             } else {
                 Ok(candidate)
             }
-        })
+        }, || true)
         .await;
         assert_eq!(result, Ok(second));
     }

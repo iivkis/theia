@@ -804,7 +804,7 @@ impl H3Client {
             if !self.slots_enabled() {
                 return Err(ClientError::Configuration);
             }
-            self.pool.try_existing(route, |connection| !connection.driver.0.is_finished()).await?
+            self.pool.try_existing(route, |connection| !connection.driver.0.is_finished())?
         } else {
             self.pool.acquire(
                 route,

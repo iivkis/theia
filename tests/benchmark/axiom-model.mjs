@@ -33,7 +33,7 @@ function runAxiomModel(samples=20000) {
         const normal=Math.min(packet,timer);
         return {at:Math.min(normal,pto),declared:normal<=pto};
       }
-      const fixed=detect(3,base),adaptive=detect(3+extraPackets,base+Math.min(extraTime,base));
+      const fixed=detect(3,base),adaptive=detect(3+extraPackets,base+Math.min(extraTime,base/4));
       const rtB=original>fixed.at,rtA=original>adaptive.at;
       if(rtB){retriesB++;if(!lost)spuriousB++;}
       if(rtA){retriesA++;if(!lost)spuriousA++;}
@@ -42,8 +42,8 @@ function runAxiomModel(samples=20000) {
       if(lost){trueB.push(doneB);trueA.push(doneA);}
       if(rtA&&!lost&&adaptive.declared){
         const distance=newer.filter(x=>x.at<=original).at(-1)?.pn??0;
-        extraPackets=Math.max(extraPackets,Math.min(16,Math.max(3,distance+1))-3);
-        extraTime=Math.max(extraTime,Math.min(base,Math.max(0,original+1-base)));
+        extraPackets=Math.max(extraPackets,Math.min(8,Math.max(3,distance+1))-3);
+        extraTime=Math.max(extraTime,Math.min(base/4,Math.max(0,original+1-base)));
         clean=0;
       } else if(!rtA){
         if(++clean>=64){extraPackets=Math.max(0,extraPackets-1);extraTime/=2;clean=0;}
