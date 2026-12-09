@@ -8,15 +8,22 @@
 
 use crate::{
     client::{ClientError, H2Client, Tunnel},
-    config::{Inbound, ServerPolicy, User},
-    descriptor::{self, Anchor, ClientPolicy, Verified},
+    descriptor::{self, Verified},
     h3_client::{H3Client, H3Tunnel},
-    identity_tls::{Branch, Identity},
+    identity_tls::Branch,
     protocol::Address,
+};
+#[cfg(feature = "server-runtime")]
+use crate::{
+    config::{Inbound, ServerPolicy, User},
+    descriptor::{Anchor, ClientPolicy},
+    identity_tls::Identity,
     server::{ServerContext, ServerError},
 };
 use std::{net::SocketAddr, sync::Arc};
+#[cfg(feature = "server-runtime")]
 use tokio::{net::TcpListener, task::JoinSet};
+#[cfg(feature = "server-runtime")]
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) fn validate_descriptor_headers(headers: &http::HeaderMap) -> Result<usize, ClientError> {
@@ -70,14 +77,17 @@ fn now() -> Result<u64, ClientError> {
 
 /// Local fixture controller. It can renew only the original identity's
 /// compatible signed descriptor; it cannot activate another listener.
+#[cfg(feature = "server-runtime")]
 pub struct FixtureControl(Arc<ServerContext>);
 
+#[cfg(feature = "server-runtime")]
 impl FixtureControl {
     pub fn renew(&self, document: &str, expected: [u8; 32]) -> Result<u64, ServerError> {
         self.0.renew_identity_fixture(document, expected)
     }
 }
 
+#[cfg(feature = "server-runtime")]
 pub struct PreparedFixture {
     tcp: TcpListener,
     h2: TlsAcceptor,
@@ -85,6 +95,7 @@ pub struct PreparedFixture {
     context: Arc<ServerContext>,
 }
 
+#[cfg(feature = "server-runtime")]
 impl PreparedFixture {
     /// Only a prebound loopback TCP listener is allowed. No external
     /// reference is contacted; the fixture name is localhost, not a third
