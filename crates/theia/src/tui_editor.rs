@@ -4,17 +4,15 @@
 //! secret references, token hashes or path in diagnostics. All writes go
 //! through the existing strict validator and atomic store.
 use crate::{
-    client_import,
-    config::{self, Config, Transport, User, XhttpMode},
+    config::{self, Config, Transport, XhttpMode},
     invite::Invitation,
     security_profile::SecurityMode,
     Role,
 };
 use sha2::{Digest, Sha256};
 #[cfg(test)]
-use std::fs;
+use {crate::{client_import, config::User}, std::fs, zeroize::Zeroizing};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 #[cfg(any(feature = "client-runtime", test))]
 mod client;
