@@ -1,10 +1,10 @@
-use std::path::Path;
 use crate as theia;
-use crate::{diagnostics, management, tui, CliError, Command};
 #[cfg(feature = "client-runtime")]
 use crate::local_proxy;
 #[cfg(feature = "server-runtime")]
 use crate::server;
+use crate::{diagnostics, management, tui, CliError, Command};
+use std::path::Path;
 
 pub fn main(product: theia::product::Product) {
     #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
@@ -34,10 +34,10 @@ pub fn main(product: theia::product::Product) {
     #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
     if product == theia::product::Product::Client
         && std::env::args_os()
-        .skip(1)
-        .eq(["anti-dpi", "tun-owner-service"]
-            .into_iter()
-            .map(std::ffi::OsString::from))
+            .skip(1)
+            .eq(["anti-dpi", "tun-owner-service"]
+                .into_iter()
+                .map(std::ffi::OsString::from))
     {
         theia::routing::windows_guard::service::init_diagnostics();
         theia::diag!(Info, "tun_owner", "service_dispatch_started");
@@ -51,7 +51,8 @@ pub fn main(product: theia::product::Product) {
         diagnostics::flush();
         return;
     }
-    let args = std::env::args_os().skip(1)
+    let args = std::env::args_os()
+        .skip(1)
         .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
         .collect::<Result<Vec<_>, _>>();
     let foreign = args.as_ref().is_ok_and(|args| product.foreign_prefix(args));

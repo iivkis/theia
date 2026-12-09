@@ -641,10 +641,12 @@ pub(crate) fn registered_status_for_role(
 ) -> Result<String, Error> {
     path_string(path)?;
     let document = config::read_file(path).map_err(|_| Error::Format)?;
-    if role.is_some_and(|role| !matches!(
-        (role, &document),
-        (crate::Role::Client, Config::Client(_)) | (crate::Role::Server, Config::Server(_))
-    )) {
+    if role.is_some_and(|role| {
+        !matches!(
+            (role, &document),
+            (crate::Role::Client, Config::Client(_)) | (crate::Role::Server, Config::Server(_))
+        )
+    }) {
         return Err(Error::Format);
     }
     status_document(&document, id, now).map(|(_, details)| details)

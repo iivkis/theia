@@ -45,7 +45,11 @@ fn measure(comparison: bool) {
     } else {
         binary.to_owned()
     };
-    let baseline_client = if comparison { baseline.as_str() } else { client };
+    let baseline_client = if comparison {
+        baseline.as_str()
+    } else {
+        client
+    };
     let baseline_sha = if comparison {
         std::env::var("THEIA_PERF_BASELINE_SHA").expect("exact reference SHA")
     } else {
@@ -55,7 +59,12 @@ fn measure(comparison: bool) {
     command
         .arg(script)
         .args(["--baseline", &baseline, "--candidate", binary])
-        .args(["--baseline-client", baseline_client, "--candidate-client", client])
+        .args([
+            "--baseline-client",
+            baseline_client,
+            "--candidate-client",
+            client,
+        ])
         .args([
             "--baseline-revision",
             &baseline_sha,

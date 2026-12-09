@@ -37,8 +37,8 @@ mod net;
 mod network_scope;
 mod own_tls;
 mod padding;
-pub mod protocol;
 pub mod product;
+pub mod protocol;
 #[cfg(feature = "client-runtime")]
 mod qr_import;
 pub mod quic_core;

@@ -145,7 +145,8 @@ impl Model {
         } else {
             role
         };
-        let selected = role.unwrap_or_else(|| product.map_or(Role::Server, |product| product.role()));
+        let selected =
+            role.unwrap_or_else(|| product.map_or(Role::Server, |product| product.role()));
         let screen = match role {
             Some(Role::Server) => Screen::Server,
             Some(Role::Client) => Screen::Client,
@@ -173,12 +174,24 @@ impl Model {
             use crate::product::Product;
             match (product, self.screen, key.code) {
                 (Product::Server, Screen::Server, KeyCode::Esc) => return false,
-                (Product::Server, _, KeyCode::Char('2' | '3') | KeyCode::Tab | KeyCode::BackTab) => return false,
-                (Product::Client, Screen::Home, KeyCode::Up | KeyCode::Left | KeyCode::Char('1')) => {
+                (
+                    Product::Server,
+                    _,
+                    KeyCode::Char('2' | '3') | KeyCode::Tab | KeyCode::BackTab,
+                ) => return false,
+                (
+                    Product::Client,
+                    Screen::Home,
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('1'),
+                ) => {
                     self.home_anti_dpi = false;
                     return false;
                 }
-                (Product::Client, Screen::Home, KeyCode::Down | KeyCode::Right | KeyCode::Char('2')) => {
+                (
+                    Product::Client,
+                    Screen::Home,
+                    KeyCode::Down | KeyCode::Right | KeyCode::Char('2'),
+                ) => {
                     self.home_anti_dpi = true;
                     return false;
                 }
@@ -187,7 +200,11 @@ impl Model {
                     return false;
                 }
                 (Product::Client, Screen::Home, KeyCode::Esc) => return true,
-                (Product::Client, _, KeyCode::Char('1' | '2' | '3') | KeyCode::Tab | KeyCode::BackTab) => return false,
+                (
+                    Product::Client,
+                    _,
+                    KeyCode::Char('1' | '2' | '3') | KeyCode::Tab | KeyCode::BackTab,
+                ) => return false,
                 _ => {}
             }
         }
@@ -4796,7 +4813,8 @@ impl Interaction {
             let role = Self::panel_role(model);
             let exiting = key.code == KeyCode::Char('q')
                 || (model.product == Some(crate::product::Product::Client)
-                    && model.screen == Screen::Home && key.code == KeyCode::Esc)
+                    && model.screen == Screen::Home
+                    && key.code == KeyCode::Esc)
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
             #[cfg(windows)]
@@ -6778,8 +6796,8 @@ fn shell_layout(area: Rect) -> [Rect; 3] {
 fn client_home_layout(area: Rect) -> [Rect; 2] {
     let mut content = centered_column(area, 64);
     content.height = content.height.min(12);
-    let parts = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(content);
+    let parts =
+        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(content);
     [parts[0], parts[1]]
 }
 
@@ -8107,7 +8125,9 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
         "Esc назад · Shift+PgUp/PgDn прокрутка · F7 детали"
     } else {
         match model.screen {
-            Screen::Home if model.product == Some(crate::product::Product::Client) => "↑ ↓ выбор · Enter открыть · Esc выход",
+            Screen::Home if model.product == Some(crate::product::Product::Client) => {
+                "↑ ↓ выбор · Enter открыть · Esc выход"
+            }
             Screen::Home => "← → выбор · Enter открыть · F1 помощь · q выход",
             Screen::Help => "Shift+PgUp/PgDn или колесо: прокрутка  ·  Esc назад",
             Screen::Server | Screen::Client
@@ -10044,9 +10064,15 @@ pub fn run(role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiErro
     run_product(None, role, config_path)
 }
 
-pub fn run_product(product: Option<crate::product::Product>, role: Option<Role>, config_path: Option<&Path>) -> Result<(), TuiError> {
+pub fn run_product(
+    product: Option<crate::product::Product>,
+    role: Option<Role>,
+    config_path: Option<&Path>,
+) -> Result<(), TuiError> {
     if product.is_some_and(|product| role.is_some_and(|role| product.role() != role)) {
-        return Err(TuiError::Configuration("TUI role belongs to another product"));
+        return Err(TuiError::Configuration(
+            "TUI role belongs to another product",
+        ));
     }
     crate::diag!(
         Info,

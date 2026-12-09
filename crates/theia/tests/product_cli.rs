@@ -20,8 +20,18 @@ fn product_binaries_have_disjoint_cli_and_version() {
 #[test]
 fn server_refuses_all_private_tun_helper_verbs_before_dispatch() {
     let server = env!("CARGO_BIN_EXE_theia-server");
-    for verb in ["tun-setup", "tun-setup-repair", "tun-setup-open", "tun-setup-scm-security", "tun-ui-session", "tun-owner-service"] {
-        let result = Command::new(server).args(["anti-dpi", verb]).output().unwrap();
+    for verb in [
+        "tun-setup",
+        "tun-setup-repair",
+        "tun-setup-open",
+        "tun-setup-scm-security",
+        "tun-ui-session",
+        "tun-owner-service",
+    ] {
+        let result = Command::new(server)
+            .args(["anti-dpi", verb])
+            .output()
+            .unwrap();
         assert_eq!(result.status.code(), Some(2), "{verb}");
         assert!(result.stdout.is_empty(), "{verb}");
     }
@@ -34,14 +44,23 @@ fn renaming_a_product_does_not_change_its_role() {
     std::fs::create_dir(&dir).unwrap();
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
     let _cleanup = Cleanup(dir.clone());
-    let image = dir.join(if cfg!(windows) { "theia-client.exe" } else { "theia-client" });
+    let image = dir.join(if cfg!(windows) {
+        "theia-client.exe"
+    } else {
+        "theia-client"
+    });
     std::fs::copy(source, &image).unwrap();
     let version = Command::new(&image).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("theia-server "));
-    let rejected = Command::new(&image).args(["anti-dpi", "tun-owner-service"]).output().unwrap();
+    let rejected = Command::new(&image)
+        .args(["anti-dpi", "tun-owner-service"])
+        .output()
+        .unwrap();
     assert_eq!(rejected.status.code(), Some(2));
 }
