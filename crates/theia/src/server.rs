@@ -4983,7 +4983,11 @@ mod hardening_tests {
                         Box::pin(production_listener_drain(
                             h3,
                             split,
-                            Some(SlotBenchmark { samples, bulk, enabled }),
+                            Some(SlotBenchmark {
+                                samples,
+                                bulk,
+                                enabled,
+                            }),
                         ))
                         .await;
                     }
