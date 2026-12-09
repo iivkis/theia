@@ -6,7 +6,7 @@ fn standalone_validation_and_preflight_are_offline_and_role_specific() {
     let path = std::env::temp_dir().join(format!("theia-f20-cli-{}.toml", std::process::id()));
     let path_str = path.to_str().unwrap();
     let invoke = |role: &str, command: &str| {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args([role, command, "--config", path_str])
             .output()
             .unwrap()
@@ -27,7 +27,7 @@ fn standalone_validation_and_preflight_are_offline_and_role_specific() {
 
 #[test]
 fn catalogue_cli_is_offline_and_reports_historical_sources() {
-    let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let result = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .args(["anti-dpi", "catalog"])
         .output()
         .unwrap();
@@ -63,7 +63,7 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
         "--domains",
         "discord.com",
     ];
-    let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let result = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .args(args)
         .output()
         .unwrap();
@@ -82,14 +82,14 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
     assert!(!output.contains("Experimental standalone strategies"));
     assert!(!output.contains("acceptance"));
     assert!(output.contains("Confirm exact plan with SHA256="));
-    let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let result = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .args(args)
         .args(["--confirm", &"00".repeat(32)])
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("review again"));
-    let invalid = Command::new(env!("CARGO_BIN_EXE_theia"))
+    let invalid = Command::new(env!("CARGO_BIN_EXE_theia-client"))
         .args(args)
         .arg("--anonymous")
         .output()
@@ -105,7 +105,7 @@ fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
     let path = dir.join("anti-dpi.toml");
     std::fs::write(&path, include_str!("../../../examples/anti-dpi.toml")).unwrap();
     let run = |operation: &str, digest: Option<&str>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_theia"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_theia-client"));
         command.args(["anti-dpi", operation, "--config"]).arg(&path);
         if let Some(digest) = digest {
             command.args(["--confirm", digest]);
@@ -137,7 +137,7 @@ fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     let path = dir.join("anti-dpi.toml");
     let source = include_str!("../../../examples/anti-dpi.toml");
     let invoke = |command: &str| {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args(["anti-dpi", command, "--config"])
             .arg(&path)
             .output()
@@ -170,7 +170,7 @@ fn tun_mode_has_distinct_digest_and_offline_connect_review() {
     // can start the native owner or apply OS settings. Exercise both
     // directions using the actual digests returned by the compiled CLI.
     let confirm = |digest: &str| {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args(["anti-dpi", "connect", "--config"])
             .arg(&path)
             .args(["--confirm", digest])
@@ -197,7 +197,7 @@ fn machine_management_rejects_extra_arguments_before_native_operations() {
         vec!["anti-dpi", "tun-recover", "--confirm", "invalid"],
         vec!["anti-dpi", "tun-disconnect", "--confirm", "invalid"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_theia"))
+        let result = Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args(args)
             .output()
             .unwrap();

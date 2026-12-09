@@ -615,7 +615,7 @@ fn offline_cli_requires_exact_preview_digest_and_guarded_revision() {
     let s = store.to_str().unwrap();
     let d = document.to_str().unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_theia"))
+        Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args(args)
             .output()
             .unwrap()
