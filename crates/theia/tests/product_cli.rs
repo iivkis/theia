@@ -16,3 +16,13 @@ fn product_binaries_have_disjoint_cli_and_version() {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains(name));
     }
 }
+
+#[test]
+fn server_refuses_all_private_tun_helper_verbs_before_dispatch() {
+    let server = env!("CARGO_BIN_EXE_theia-server");
+    for verb in ["tun-setup", "tun-setup-repair", "tun-setup-open", "tun-setup-scm-security", "tun-ui-session", "tun-owner-service"] {
+        let result = Command::new(server).args(["anti-dpi", verb]).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{verb}");
+        assert!(result.stdout.is_empty(), "{verb}");
+    }
+}

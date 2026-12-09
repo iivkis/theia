@@ -1,11 +1,13 @@
 use std::path::Path;
 use crate as theia;
-use crate::{
-    diagnostics, local_proxy, management, server, tui, CliError, Command,
-};
+use crate::{diagnostics, management, tui, CliError, Command};
+#[cfg(feature = "client-runtime")]
+use crate::local_proxy;
+#[cfg(feature = "server-runtime")]
+use crate::server;
 
 pub fn main(product: theia::product::Product) {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         if product == theia::product::Product::Client
@@ -29,7 +31,7 @@ pub fn main(product: theia::product::Product) {
             std::process::exit(code as i32);
         }
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
     if product == theia::product::Product::Client
         && std::env::args_os()
         .skip(1)
@@ -71,12 +73,14 @@ pub fn main(product: theia::product::Product) {
 }
 
 async fn run(product: theia::product::Product, command: Result<Command, CliError>) {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if !theia::routing::windows_guard::service::init_installed_diagnostics() {
+    #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
+    let installed = product == theia::product::Product::Client
+        && theia::routing::windows_guard::service::init_installed_diagnostics();
+    #[cfg(not(all(feature = "client-runtime", windows, target_arch = "x86_64")))]
+    let installed = false;
+    if !installed {
         diagnostics::init();
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    diagnostics::init();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         if let Some(location) = panic.location() {
@@ -105,6 +109,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             diagnostics::Value::Count(std::env::args_os().len().saturating_sub(1) as u64)
     );
     let result: Result<String, CliError> = match command {
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiStatus { config }) => {
             #[cfg(windows)]
             {
@@ -121,15 +126,18 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(windows))]
             { let _ = config; Err(CliError::NotImplemented("standalone Windows IPC")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiChange { config, instance, revision, policy, candidate }) => {
             #[cfg(windows)]
             { theia::anti_dpi::ipc::change(Path::new(&config), instance, revision, policy, candidate).await.map_err(CliError::Management) }
             #[cfg(not(windows))]
             { let _ = (config, instance, revision, policy, candidate); Err(CliError::NotImplemented("standalone Windows IPC")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiTui { config }) => tui::run_anti_dpi(config.as_deref().map(Path::new))
             .map(|_| "standalone tui closed".to_owned())
             .map_err(|error| CliError::Tui(error.message())),
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiApply { config, confirm, enroll }) => {
             use theia::anti_dpi::authority::Candidate;
             match Candidate::read(Path::new(&config)) {
@@ -149,13 +157,16 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 }
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiTunService) => Err(CliError::NotImplemented("SCM-only owner entry")),
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiTunDisconnect { confirm }) => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             { theia::routing::windows_guard::service::disconnect(confirm).await.map_err(|_| CliError::TunRecovery) }
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             { let _ = confirm; Err(CliError::NotImplemented("Windows TUN disconnect")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiTunRecover { confirm }) => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             { theia::routing::windows_guard::recovery::review_or_release(confirm)
@@ -163,6 +174,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             { let _ = confirm; Err(CliError::NotImplemented("Windows TUN offline recovery")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiConnect { config, confirm }) => {
             use theia::anti_dpi::authority::Candidate;
             match Candidate::read(Path::new(&config)) {
@@ -191,6 +203,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 }
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiCatalog { overlay }) => {
             use theia::anti_dpi::catalog::{Catalog, Overlay};
             let overlay = match overlay {
@@ -201,6 +214,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 .map(|catalog| catalog.render())
                 .map_err(CliError::Config)
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiDiagnostic { config, overlay, domains, confirm, anonymous, owned: true }) => {
             let _ = overlay;
             #[cfg(windows)]
@@ -208,6 +222,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(windows))]
             { let _ = (config, domains, confirm, anonymous); Err(CliError::NotImplemented("standalone Windows IPC")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiDiagnostic { config, overlay, domains, confirm, anonymous, owned: false }) => {
             use std::sync::atomic::{AtomicBool, Ordering};
             use theia::anti_dpi::diagnostic::Plan;
@@ -233,6 +248,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Config(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiValidate { config }) => theia::anti_dpi::Document::read(Path::new(&config))
             .map(|_| "standalone configuration structurally valid; no network or OS settings changed".to_owned())
             .map_err(|error| {
@@ -241,6 +257,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                     "reason" = diagnostics::Value::Label(error.reason));
                 CliError::Config(error)
             }),
+        #[cfg(feature = "client-runtime")]
         Ok(Command::AntiDpiPreflight { config }) => theia::anti_dpi::Document::read(Path::new(&config))
             .and_then(|document| document.prepare().map(|_| ()))
             .map(|_| "standalone policy compiled against pinned GeoData; runtime readiness not checked".to_owned())
@@ -251,14 +268,17 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
         Ok(Command::TuiEdit { role, config }) => tui::run_product(Some(product), Some(role), Some(Path::new(&config)))
             .map(|_| "tui closed".to_owned())
             .map_err(|error| CliError::Tui(error.message())),
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerRun { config }) => Box::pin(server::run_file(Path::new(&config)))
             .await
             .map(|_| "server stopped".to_owned())
             .map_err(CliError::Server),
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientRun { config }) => Box::pin(local_proxy::run_file(Path::new(&config)))
             .await
             .map(|_| "client stopped".to_owned())
             .map_err(CliError::Client),
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientRunSystemProxy { config }) => {
             #[cfg(windows)]
             {
@@ -273,6 +293,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("Windows user proxy"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientLinuxHostLab{config,port})=>{
             #[cfg(all(feature = "native-ingress-lab", target_os = "linux"))]
             {
@@ -289,6 +310,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(feature = "native-ingress-lab", target_os = "linux")))]
             {let _=(config,port);Err(CliError::NotImplemented("Linux disposable host lab"))}
         }
+        #[cfg(feature = "client-runtime")]
         Ok(command @ (Command::ClientLinuxHostRearm|Command::ClientLinuxHostRecover))=>{
             #[cfg(all(feature = "native-ingress-lab", target_os = "linux"))]
             {
@@ -305,6 +327,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(feature = "native-ingress-lab", target_os = "linux")))]
             {let _=command;Err(CliError::NotImplemented("Linux host guard"))}
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientLinuxRedirectLab{config,journal,port})=>{
             #[cfg(all(feature = "native-ingress-lab", target_os = "linux"))]
             {
@@ -324,6 +347,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(feature = "native-ingress-lab", target_os = "linux")))]
             {let _=(config,journal,port);Err(CliError::NotImplemented("Linux isolated redirect"))}
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientLinuxRecoverLab{journal})=>{
             #[cfg(all(feature = "native-ingress-lab", target_os = "linux"))]
             {
@@ -337,6 +361,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(feature = "native-ingress-lab", target_os = "linux")))]
             {let _=journal;Err(CliError::NotImplemented("Linux isolated guard recovery"))}
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::WinDivertGuardHolder) => {
             #[cfg(feature = "native-ingress-lab")]
             {
@@ -348,6 +373,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(feature = "native-ingress-lab"))]
             { Err(CliError::NotImplemented("native ingress laboratory")) }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertScopeDropLab { directory,dll_sha256,sys_sha256,interface,seconds }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -361,6 +387,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertInterfaceRedirectLab{config,directory,dll_sha256,sys_sha256,capture,carrier,seconds})=>{
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -371,6 +398,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
             #[cfg(not(all(feature = "native-ingress-lab", windows, target_arch = "x86_64")))]
             {let _=(config,directory,dll_sha256,sys_sha256,capture,carrier,seconds);Err(CliError::NotImplemented("WinDivert x64 interface redirect"))}
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertRedirectLab { config,directory,dll_sha256,sys_sha256,targets,seconds }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -384,6 +412,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertTcpRelayLab { config,directory,dll_sha256,sys_sha256,target }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -397,6 +426,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertUdpRelayLab { config,directory,dll_sha256,sys_sha256,target,flows }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -410,6 +440,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertLoopback { directory, dll_sha256, sys_sha256 }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -423,6 +454,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientWinDivertCheck { directory, dll_sha256, sys_sha256, install_lab }) => {
             #[cfg(all(feature = "native-ingress-lab", windows, target_arch = "x86_64"))]
             {
@@ -436,6 +468,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("WinDivert x64 Windows backend"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientStatus)=>{
             match management::query_client_environment(management::StatusCommand::ClientStatus).await{
                 Ok(management::StatusReply::ClientRunning{revision,config_sha256,descriptor_revision,transport,xhttp,fallback,routing_revision,routing_state,routing_totals,flow_counts,capture_state})=>{
@@ -447,6 +480,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientLifecycle) => {
             match management::query_client_environment(management::StatusCommand::ClientLifecycle).await {
                 Ok(management::StatusReply::ClientLifecycle(view)) => {
@@ -461,6 +495,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientDisconnect { expected_revision, config_sha256, instance }) => {
             match management::query_client_environment(management::StatusCommand::ClientDisconnect { expected_revision, config_sha256, instance }).await {
                 Ok(management::StatusReply::ClientDisconnectAccepted { revision, .. }) =>
@@ -469,6 +504,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientApply{expected_revision,candidate_sha256,apply})=>{
             let command=if apply{management::StatusCommand::ClientApply{expected_revision,candidate_sha256}}
                 else{management::StatusCommand::ClientPreview{expected_revision,candidate_sha256}};
@@ -479,6 +515,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientProxyStatus) => {
             #[cfg(windows)]
             {
@@ -491,6 +528,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("Windows user proxy"))
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::ClientProxyRecover) => {
             #[cfg(windows)]
             {
@@ -503,6 +541,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(CliError::NotImplemented("Windows user proxy"))
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerStatus) => {
             match management::query_environment(management::StatusCommand::Status).await {
                 Ok(management::StatusReply::Running { inbounds }) => Ok(format!(
@@ -517,6 +556,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerApplyReloadBound{expected_revision,candidate_sha256})=>{
             match management::query_environment(management::StatusCommand::ApplyReloadBound{expected_revision,candidate_sha256}).await{
                 Ok(management::StatusReply::Applied{revision})=>Ok(format!("authorization applied; revision={revision}; existing tunnels retained")),
@@ -524,18 +564,21 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerRestartRollbackCheck)=>{
             match management::query_environment(management::StatusCommand::CheckRestartRollback).await{
                 Ok(management::StatusReply::RestartRollbackReady{revision,remaining_seconds})=>Ok(format!("structural rollback ready; revision={revision}; remaining_seconds={remaining_seconds}; no change applied")),
                 Ok(_)=>Err(CliError::Management(management::ManagementError::InvalidReply)),Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerRestartRollbackApply{expected_revision})=>{
             match management::query_environment(management::StatusCommand::ApplyRestartRollback{expected_revision}).await{
                 Ok(management::StatusReply::RestartRollbackApplied{revision})=>Ok(format!("structural rollback applied; revision={revision}; saved TOML unchanged; latest rooted identity retained")),
                 Ok(_)=>Err(CliError::Management(management::ManagementError::InvalidReply)),Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerAuthRollbackCheck)=>{
             match management::query_environment(management::StatusCommand::CheckAuthRollback).await{
                 Ok(management::StatusReply::AuthRollbackReady{revision,remaining_seconds})=>Ok(format!("authorization rollback ready; revision={revision}; remaining_seconds={remaining_seconds}; no change applied")),
@@ -543,6 +586,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerAuthRollbackApply{expected_revision})=>{
             match management::query_environment(management::StatusCommand::ApplyAuthRollback{expected_revision}).await{
                 Ok(management::StatusReply::AuthRollbackApplied{revision})=>Ok(format!("authorization rollback applied; revision={revision}; slot consumed; saved TOML unchanged")),
@@ -550,6 +594,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error)=>Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerApplyReload { expected_revision }) => {
             match management::query_environment(management::StatusCommand::ApplyReload {
                 expected_revision,
@@ -565,6 +610,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerCheckQuota) => {
             match management::query_environment(management::StatusCommand::CheckQuota).await {
                 Ok(management::StatusReply::QuotaReady) => Ok(
@@ -576,6 +622,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerApplyQuota {
             expected_revision,
             candidate_sha256,
@@ -597,6 +644,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerTlsRollbackCheck) => {
             match management::query_environment(management::StatusCommand::CheckTlsRollback).await {
                 Ok(management::StatusReply::TlsRollbackReady {
@@ -609,6 +657,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerTlsRollbackApply { expected_revision }) => {
             match management::query_environment(management::StatusCommand::ApplyTlsRollback {
                 expected_revision,
@@ -620,6 +669,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerTlsFingerprint { config }) => {
             match server::tls_fingerprint_file(Path::new(&config)) {
                 Ok(digest) => Ok(format!(
@@ -632,6 +682,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Server(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerApplyRestart {
             expected_revision,
             candidate_sha256,
@@ -655,6 +706,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerCheckRestart) => {
             match management::query_environment(management::StatusCommand::CheckRestart).await {
                 Ok(management::StatusReply::RestartAuthorizationOnly) => Ok(
@@ -675,6 +727,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "server-runtime")]
         Ok(Command::ServerCheckReload) => {
             match management::query_environment(management::StatusCommand::CheckReload).await {
                 Ok(management::StatusReply::Compatible) => {
@@ -686,7 +739,9 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 Err(error) => Err(CliError::Management(error)),
             }
         }
+        #[cfg(feature = "client-runtime")]
         Ok(Command::Trust(command)) => theia::descriptor_cli::run(command).map_err(CliError::Trust),
+        #[cfg(feature = "server-runtime")]
         Ok(Command::Reference(command)) => theia::reference_cli::run(command)
             .await
             .map_err(CliError::Reference),
@@ -696,6 +751,8 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
         Ok(Command::ConfigValidate { config }) => {
             product.validate(Path::new(&config)).map(str::to_owned)
         }
+        #[cfg(not(all(feature = "client-runtime", feature = "server-runtime")))]
+        Ok(_) => Err(CliError::InvalidArguments),
         Err(error) => Err(error),
     };
     match result {

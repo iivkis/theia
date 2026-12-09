@@ -204,6 +204,23 @@ jobs:
             echo "::error::Quinn leaked into product dependencies"
             exit 1
           fi
+      - name: Verify isolated MVP dependency profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked -p theia --no-default-features --features server-runtime --target x86_64-unknown-linux-gnu -e normal,build --prefix none > server-dependencies.txt
+          cargo tree --locked -p theia --no-default-features --features client-runtime --target x86_64-pc-windows-msvc -e normal,build --prefix none > client-dependencies.txt
+          if grep -E '^(png|quircs|smoltcp|btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' server-dependencies.txt; then
+            echo "::error::Excluded dependency in Linux server graph"
+            exit 1
+          fi
+          if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' client-dependencies.txt; then
+            echo "::error::Excluded dependency in Windows client graph"
+            exit 1
+          fi
+          for dep in png quircs smoltcp; do
+            grep -q "^$dep v" client-dependencies.txt
+          done
       - name: Build genuine Linux server for Windows cross-OS F-14 E2E
         if: runner.os == 'Linux'
         run: cargo build --workspace --locked --bin theia-server

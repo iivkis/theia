@@ -14,11 +14,13 @@ required-features = ["client-runtime"]
 [[bin]]
 name = "theia-server"
 path = "src/bin/theia-server.rs"
+required-features = ["server-runtime"]
 
 [features]
 # Default developer/coverage graph retains all existing regression code.
 # MVP distributables explicitly use --no-default-features.
-default = ["client-runtime", "experimental-btls-h2", "native-ingress-lab"]
+default = ["client-runtime", "server-runtime", "experimental-btls-h2", "native-ingress-lab"]
+server-runtime = []
 # The Linux server distributable does not compile QR decoding or the L3 client stack.
 # Windows keeps the native TUN dependency for portable developer/test builds.
 client-runtime = ["dep:png", "dep:quircs", "dep:smoltcp"]
