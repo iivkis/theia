@@ -258,27 +258,40 @@ contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
-for platform, os_name, loop, command, source_check in (
-    ("Linux", "linux", "for role in server client; do",
-     'cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json',
-     'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"'),
-    ("Windows", "windows", "foreach ($role in @('client', 'server')) {",
-     'cargo check --locked -p theia --no-default-features --features "$role-runtime" --bin "theia-$role" --message-format=json',
-     'python scripts/ci-role-sources.py --role $role --target-os windows --events $events'),
-):
-    name = f"Compile-check isolated {platform} profiles"
-    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", f14)
-    require(match is not None, "missing isolated profile check for " + platform)
+def required_step(payload, name):
+    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
+    require(match is not None, "missing isolated profile check: " + name)
     step = match.group(1)
-    contains(step, f"if: runner.os == '{platform}'", loop, command, source_check)
     require("continue-on-error" not in step, "isolated profiles must be mandatory")
-    if os_name == "linux":
-        contains(step, "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
-    else:
-        contains(step, '$events = "role-check-$role.jsonl"', "if ($LASTEXITCODE -ne 0)")
-        require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
-    require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)") < f14.index(name),
-            "preserve mandatory installer and early artifact publication")
+    return step
+
+
+linux_name = "Compile-check isolated Linux profiles"
+linux_step = required_step(f14, linux_name)
+contains(linux_step, "if: runner.os == 'Linux'", "for role in server client; do",
+         'cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json',
+         'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"',
+         "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
+windows_smoke = job("windows-smoke")
+for role, payload, condition in (
+    ("client", f14, "if: runner.os == 'Windows'"),
+    ("server", windows_smoke, "if: matrix.shard == 2"),
+):
+    name = f"Compile-check isolated Windows {role} profile"
+    step = required_step(payload, name)
+    contains(step, condition, "shell: pwsh", f'$events = "role-check-{role}.jsonl"',
+             f"cargo check --locked -p theia --no-default-features --features {role}-runtime --bin theia-{role} --message-format=json > $events",
+             f"python scripts/ci-role-sources.py --role {role} --target-os windows --events $events",
+             "if ($LASTEXITCODE -ne 0) { Get-Content $events; throw",
+             f"if ($LASTEXITCODE -ne 0) {{ throw '{role} source isolation failed' }}")
+    require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
+    require(workflow.count("- name: " + name + "\n") == 1, "one required native lane per role")
+require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)") <
+        f14.index("Compile-check isolated Windows client profile"),
+        "preserve mandatory installer and early artifact publication")
+require(windows_smoke.index("Native Windows integration tests") <
+        windows_smoke.index("Compile-check isolated Windows server profile"),
+        "retain integration tests before independent server compilation")
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
          "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",

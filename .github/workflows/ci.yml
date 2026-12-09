@@ -485,17 +485,15 @@ jobs:
             fi
             python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
           done
-      - name: Compile-check isolated Windows profiles
+      - name: Compile-check isolated Windows client profile
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          foreach ($role in @('client', 'server')) {
-            $events = "role-check-$role.jsonl"
-            cargo check --locked -p theia --no-default-features --features "$role-runtime" --bin "theia-$role" --message-format=json > $events
-            if ($LASTEXITCODE -ne 0) { Get-Content $events; throw "Isolated $role compilation failed" }
-            python scripts/ci-role-sources.py --role $role --target-os windows --events $events
-            if ($LASTEXITCODE -ne 0) { throw "$role source isolation failed" }
-          }
+          $events = "role-check-client.jsonl"
+          cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > $events
+          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated client compilation failed' }
+          python scripts/ci-role-sources.py --role client --target-os windows --events $events
+          if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -622,6 +620,18 @@ jobs:
       - name: Native Windows integration tests
         if: matrix.shard == 2
         run: python scripts/ci-coverage-tui.py --native-windows-integration
+      # The server check is independent of the F-14 installer and client
+      # profile. Run it on the existing integration lane to shorten the
+      # critical path while retaining native exact-SHA compiler evidence.
+      - name: Compile-check isolated Windows server profile
+        if: matrix.shard == 2
+        shell: pwsh
+        run: |
+          $events = "role-check-server.jsonl"
+          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
+          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
+          python scripts/ci-role-sources.py --role server --target-os windows --events $events
+          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
       - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
         if: matrix.shard == 1
         shell: pwsh

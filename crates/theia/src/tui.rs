@@ -6643,7 +6643,10 @@ impl Interaction {
                                     None
                                 };
                             #[cfg(any(feature = "server-runtime", test))]
-                            let panel = StatusPanel::open_with_endpoint(editor, endpoint);
+                            let panel = match endpoint {
+                                Some(path) => StatusPanel::open_with_endpoint(editor, Some(path)),
+                                None => StatusPanel::open(editor),
+                            };
                             #[cfg(not(any(feature = "server-runtime", test)))]
                             let panel = StatusPanel::open(editor);
                             self.reality_status = Some(panel);
