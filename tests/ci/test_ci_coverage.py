@@ -116,6 +116,31 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             handler.redirect_request(request, None, 302, "", {}, "http://blob.example/signed")
 
+    def test_visual_review_test_fragments_are_not_production_sources(self):
+        from unittest.mock import patch
+        fixtures = (
+            "tools/tui-review/gallery.rs",
+            "tools/tui-review/reality-wizard-fixtures.rs",
+            "tools/tui-review/profile-diagnostics-fixtures.rs",
+        )
+        sources = cov.inventory(ROOT)
+        for name in fixtures:
+            self.assertTrue((ROOT / name).is_file())
+            self.assertNotIn(name, sources)
+        for name in ("crates/theia/src/bin/theia-client.rs",
+                     "crates/theia/src/bin/theia-server.rs",
+                     "crates/theia/src/executable.rs",
+                     "crates/theia/src/product.rs",
+                     "crates/theia/build.rs"):
+            self.assertIn(name, sources)
+        # A future Rust module under tools must not silently disappear from
+        # the denominator just because these three test fixtures are exempt.
+        for unknown in ("tools/tui-review/runtime.rs", "tools/new.rs"):
+            with patch.object(cov.subprocess, "check_output",
+                              return_value=unknown.encode() + bytes([0])):
+                with self.assertRaisesRegex(cov.EvidenceError, "Unclassified tracked Rust source"):
+                    cov.inventory(ROOT)
+
     def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
         import tomllib
         spike = "spikes/wintun-stack"
