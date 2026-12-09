@@ -39,6 +39,7 @@ pub struct H3Client {
     stream_up: bool,
     auto_mode: Option<crate::split_http::AutoMode>,
     pool: crate::connection_pool::Pool<H3Connection>,
+    slots: crate::xhttp::slots::Cache<PreparedH3>,
     reuse_connections: bool,
 }
 
@@ -91,6 +92,7 @@ impl H3Client {
             stream_up: false,
             auto_mode: None,
             pool: crate::connection_pool::Pool::default(),
+            slots: crate::xhttp::slots::Cache::default(),
             reuse_connections: false,
         })
     }
@@ -199,6 +201,7 @@ impl H3Client {
             stream_up: false,
             auto_mode: None,
             pool: crate::connection_pool::Pool::with_rotation(&value.descriptor().rotation),
+            slots: crate::xhttp::slots::Cache::default(),
             reuse_connections: false,
         };
         let modes = value.effective_modes();
@@ -718,6 +721,41 @@ impl H3Client {
         })
     }
 
+    // Only pooled own-TLS profiles initially use warm admission. REALITY
+    // needs a separate signed descriptor generation proof before enabling it.
+    fn slots_enabled(&self) -> bool {
+        self.reuse_connections && self.certificate_pin.is_none()
+            && self.identity_routes.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_ready(&self) -> bool {
+        self.slots.occupied().unwrap_or(false)
+    }
+
+    pub(crate) async fn maintain_slots(&self) -> Result<(), ClientError> {
+        if !self.slots_enabled() {
+            return std::future::pending().await;
+        }
+        self.slots.maintain(|| self.prepare_slot()).await
+    }
+
+    async fn prepare_slot(&self) -> Result<(crate::network_scope::Scope, bool, PreparedH3), ClientError> {
+        let scope = crate::network_scope::observe(self.remote).ok_or(ClientError::Io)?;
+        let stream_up = match &self.auto_mode {
+            Some(mode) => mode.select()?.stream_up,
+            None => self.stream_up,
+        };
+        let mut stage = crate::split_http::HelloOutcome::Pending;
+        let prepared = self.prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true).await?;
+        if crate::network_scope::observe(self.remote) != Some(scope)
+            || !prepared.lease.accepting_new_streams()
+        {
+            return Err(ClientError::Io);
+        }
+        Ok((scope, stream_up, prepared))
+    }
+
     async fn open_inner(
         &self,
         open: &Frame,
@@ -726,16 +764,55 @@ impl H3Client {
         stage: &mut crate::split_http::HelloOutcome,
     ) -> Result<H3Tunnel, ClientError> {
         let route = crate::network_scope::observe(self.remote);
+        let ready = if self.slots_enabled() {
+            self.slots.take(route, stream_up, |slot| {
+                slot.lease.accepting_new_streams()
+                    && !slot.lease.connection().driver.0.is_finished()
+            })
+        } else {
+            None
+        };
+        let mut prepared = match ready {
+            Some(slot) => {
+                *stage = crate::split_http::HelloOutcome::Acked;
+                crate::diag!(Debug, "client.h3", "pre_admitted_slot_used",
+                    "op" = Value::Count(operation));
+                slot
+            }
+            None => self.prepare_inner(operation, stream_up, stage, false).await?,
+        };
+        // OPEN remains the irreversible boundary. Never retry a used slot
+        // after an uncertain send or response; it is consumed by value.
+        prepared.lease.begin_open();
+        let result = self.finish_open(prepared, open, operation, stream_up).await;
+        if result.is_ok() && self.slots_enabled() {
+            self.slots.request();
+        }
+        result
+    }
+
+    async fn prepare_inner(
+        &self,
+        operation: u64,
+        stream_up: bool,
+        stage: &mut crate::split_http::HelloOutcome,
+        warm_only: bool,
+    ) -> Result<PreparedH3, ClientError> {
+        let route = crate::network_scope::observe(self.remote);
         let reusable = self.reuse_connections && self.certificate_pin.is_none();
-        let mut lease = self
-            .pool
-            .acquire(
+        let lease = if warm_only {
+            if !self.slots_enabled() {
+                return Err(ClientError::Configuration);
+            }
+            self.pool.try_existing(route, |connection| !connection.driver.0.is_finished())?
+        } else {
+            self.pool.acquire(
                 route,
                 reusable,
                 |connection| !connection.driver.0.is_finished(),
                 self.connect_verified(operation),
-            )
-            .await?;
+            ).await?
+        };
         // A network transition during a queued/dialing admission invalidates
         // reuse before any HTTP headers or bearer are sent.
         if route.is_some() && crate::network_scope::observe(self.remote) != route {
@@ -900,6 +977,21 @@ impl H3Client {
                 .map_err(|_| ClientError::Protocol)?;
             send(&mut tx, &padding).await?;
         }
+        Ok(PreparedH3 { tx, rx, decoder, state, lease, route, #[cfg(test)] pre_admitted: warm_only })
+    }
+
+    async fn finish_open(
+        &self,
+        prepared: PreparedH3,
+        open: &Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> Result<H3Tunnel, ClientError> {
+        let PreparedH3 { mut tx, mut rx, mut decoder, mut state, mut lease, route, #[cfg(test)] pre_admitted } = prepared;
+        if route.is_some() && crate::network_scope::observe(self.remote) != route {
+            lease.retire();
+            return Err(ClientError::Io);
+        }
         state
             .apply(Direction::Send, open)
             .map_err(|_| ClientError::Protocol)?;
@@ -921,6 +1013,8 @@ impl H3Client {
             Frame::OpenOk if state.tunnel_open() => {
                 lease.admitted();
                 Ok(H3Tunnel {
+                    #[cfg(test)]
+                    pre_admitted,
                     operation,
                     stream_up,
                     tx,
@@ -1013,7 +1107,21 @@ impl Drop for Driver {
 
 /// A tunnel retains a lease on its verified QUIC connection.
 /// Its constructor is private and reachable only after valid OPEN_OK.
+// A prepared stream has a validated HELLO_ACK but is not a Tunnel.
+struct PreparedH3 {
+    #[cfg(test)]
+    pre_admitted: bool,
+    tx: Tx,
+    rx: Rx,
+    decoder: Incoming,
+    state: Session,
+    lease: crate::connection_pool::Lease<H3Connection>,
+    route: Option<crate::network_scope::Scope>,
+}
+
 pub struct H3Tunnel {
+    #[cfg(test)]
+    pre_admitted: bool,
     operation: u64,
     stream_up: bool,
     tx: Tx,
@@ -1024,6 +1132,11 @@ pub struct H3Tunnel {
 }
 
 impl H3Tunnel {
+    #[cfg(test)]
+    pub(crate) fn used_pre_admission(&self) -> bool {
+        self.pre_admitted
+    }
+
     pub(crate) async fn relay_udp(
         mut self,
         first: Option<Vec<u8>>,

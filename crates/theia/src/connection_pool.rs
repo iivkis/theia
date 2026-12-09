@@ -130,6 +130,9 @@ impl<C> Lease<C> {
     pub(crate) fn admitted(&mut self) {
         self.admitted = true;
     }
+    pub(crate) fn begin_open(&mut self) {
+        self.admitted = false;
+    }
     pub(crate) fn shares_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.entry, &other.entry)
     }
@@ -288,6 +291,26 @@ impl<C: Send + Sync + 'static> Pool<C> {
         Ok(())
     }
 
+    /// Demand-triggered pre-admission uses existing verified capacity only.
+    /// Reserve one ordinary stream lease; never wait for or create a carrier.
+    pub(crate) fn try_existing(
+        &self,
+        route: Option<crate::network_scope::Scope>,
+        alive: impl Fn(&C) -> bool,
+    ) -> Result<Lease<C>, ClientError> {
+        if route.is_none() {
+            return Err(ClientError::Io);
+        }
+        let mut entries = self.entries.try_lock()
+            .map_err(|_| ClientError::Open(crate::protocol::ErrorCode::ResourceLimit))?;
+        let mut lease = Self::reuse(&mut entries, route, true, &alive)
+            .ok_or(ClientError::Open(crate::protocol::ErrorCode::ResourceLimit))?;
+        // Canceling or expiring a speculative HTTP stream must not retire
+        // its healthy carrier. Explicit GOAWAY still retires it.
+        lease.admitted();
+        Ok(lease)
+    }
+
     pub(crate) async fn acquire(
         &self,
         route: Option<crate::network_scope::Scope>,
@@ -408,6 +431,20 @@ impl<C: Send + Sync + 'static> Pool<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn canceled_pre_admission_never_retires_healthy_carrier_or_dials() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        assert!(pool.try_existing(route, |_: &u32| true).is_err());
+        let mut current = pool.acquire(route, true, |_| true, async { Ok(7u32) }).await.unwrap();
+        current.admitted();
+        let speculative = pool.try_existing(route, |_| true).unwrap();
+        assert!(speculative.shares_connection(&current));
+        drop(speculative);
+        assert!(current.accepting_new_streams());
+        assert!(pool.try_existing(None, |_| true).is_err());
+    }
+
     #[tokio::test]
     async fn speculative_warm_retains_verified_connection_without_stream_admission() {
         let pool = Pool::default();

@@ -2,7 +2,7 @@
 //! Reuses H2's inbound context, admission, authorization, quota and DNS ACL.
 use crate::{
     diagnostics::{self, Value},
-    protocol::{self, Decoder, Direction, Frame, Role, Session},
+    protocol::{self, Decoder, Direction, ErrorCode, Frame, Role, Session},
     server::{self, GenerationPhase, ServerContext, ServerError},
 };
 use bytes::{Buf, Bytes};
@@ -445,6 +445,7 @@ async fn run_h3<C, F>(
         let context = context.clone();
         let pair = pair.clone();
         let binding = binding.clone();
+        let phase = phase.clone();
         handlers.spawn(async move {
             let Ok(Ok((request, stream))) =
                 timeout(HANDSHAKE_TIMEOUT, resolver.resolve_request()).await
@@ -457,10 +458,10 @@ async fn run_h3<C, F>(
             } else if context.is_descriptor_request(&request) {
                 handle_descriptor(request, stream, &context, peer).await;
             } else if context.accepts_split(&request) {
-                handle_split_request(request, stream, &context, peer, &pair, binding.as_deref())
+                handle_split_request(request, stream, &context, peer, &pair, binding.as_deref(), &phase)
                     .await;
             } else {
-                handle_request(request, stream, &context, peer, binding.as_deref()).await;
+                handle_request(request, stream, &context, peer, binding.as_deref(), &phase).await;
             }
         });
     }
@@ -597,6 +598,7 @@ async fn handle_request<S: CarrierStream>(
     context: &ServerContext,
     peer: IpAddr,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) {
     let session_id = diagnostics::next_id();
     crate::diag!(
@@ -642,7 +644,7 @@ async fn handle_request<S: CarrierStream>(
     }
 
     let (tx, rx) = stream.split();
-    relay_request(tx, rx, context, session_id).await;
+    relay_request(tx, rx, context, session_id, &permit, phase).await;
     drop(permit);
 }
 
@@ -661,6 +663,7 @@ async fn handle_split_request<S: CarrierStream>(
     peer: IpAddr,
     pair: &SplitPair<S>,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) {
     let Some(leg) = context.split_leg(&request) else {
         reject_split(&mut stream, StatusCode::NOT_FOUND).await;
@@ -718,7 +721,7 @@ async fn handle_split_request<S: CarrierStream>(
     }
     let (_, rx) = up.split();
     let (tx, _) = down.split();
-    relay_request(tx, rx, context, diagnostics::next_id()).await;
+    relay_request(tx, rx, context, diagnostics::next_id(), &permit, phase).await;
     drop(permit);
 }
 
@@ -727,10 +730,12 @@ async fn relay_request<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     mut rx: RequestStream<R, Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &crate::server::SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) {
     // The bounded handshake, dial, send and shared idle deadlines remain.
     // A progressing relay has no absolute session-age limit.
-    let result = handle_frames(&mut tx, &mut rx, context, session_id).await;
+    let result = handle_frames(&mut tx, &mut rx, context, session_id, permit, phase).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -845,6 +850,8 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     rx: &mut RequestStream<R, Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &crate::server::SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let mut incoming = Incoming::default();
     let mut state = Session::new(Role::Server);
@@ -900,8 +907,12 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     // Dial only a shared-policy vetted address. Detect early body/EOF/reset
     // while connecting; a client is not allowed to send DATA before OPEN_OK.
     let udp = state.udp();
-    let dial = tokio::select! {
+    let mut drain = phase.clone();
+    let dial = if server::generation_draining(phase) || !context.permit_current(permit) {
+        Err(ErrorCode::PolicyDenied)
+    } else { tokio::select! {
         biased;
+        _ = server::await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
         next = async {
             loop {
                 match incoming.next(rx).await? {
@@ -917,10 +928,13 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
             return Err(ServerError::Protocol);
         }
         result = async {
-            if udp { context.dial_udp_target(&address, port).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port).await.map(crate::udp_relay::Target::Tcp) }
+            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
         } => result,
-    };
+    }};
+    let dial = dial.and_then(|target| {
+        if !server::generation_draining(phase) && context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+    });
     let tcp = match dial {
         Ok(tcp) => tcp,
         Err(code) => {

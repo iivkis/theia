@@ -11,6 +11,59 @@ use std::{
 const MAX_OUTSTANDING: usize = 4096;
 const MAX_FRAMES: usize = 32;
 const PACKET_THRESHOLD: u64 = 3;
+const MAX_PACKET_THRESHOLD: u64 = 8;
+const CLEAN_ACKS_PER_DECAY: u16 = 64;
+
+/// The baseline loss thresholds are RFC 9002 floors, not tuned downward.
+/// Extra time is bounded by one quarter of the current baseline and only learned from a
+/// late ACK of an original packet (never from unauthenticated input).
+#[derive(Default)]
+struct Reordering {
+    packet_extra: u64,
+    time_extra: Duration,
+    clean_acks: u16,
+}
+
+impl Reordering {
+    fn threshold(&self) -> u64 {
+        PACKET_THRESHOLD + self.packet_extra
+    }
+
+    fn delay(&self, base: Duration) -> Duration {
+        base.saturating_add(self.time_extra.min(base / 4))
+    }
+
+    fn observe(&mut self, largest: u64, now: Instant, base: Duration, outcome: &Outcome) {
+        let mut learned = false;
+        for packet in &outcome.late_acknowledged {
+            if !packet.ack_eliciting || packet.frames.contains(&FrameRef::MtuProbe) {
+                continue;
+            }
+            learned = true;
+            let distance = largest.saturating_sub(packet.number);
+            self.packet_extra = self.packet_extra.max(
+                distance.saturating_add(1).clamp(PACKET_THRESHOLD, MAX_PACKET_THRESHOLD)
+                    - PACKET_THRESHOLD,
+            );
+            // Include one millisecond so equality at the detection timer
+            // is not counted as protected by the observed envelope.
+            let age = now.saturating_duration_since(packet.at);
+            self.time_extra = self.time_extra.max(
+                age.saturating_add(Duration::from_millis(1)).saturating_sub(base).min(base / 4),
+            );
+        }
+        if learned {
+            self.clean_acks = 0;
+        } else if outcome.newly_acked_eliciting && !outcome.acknowledged.is_empty() {
+            self.clean_acks += 1;
+            if self.clean_acks >= CLEAN_ACKS_PER_DECAY {
+                self.packet_extra = self.packet_extra.saturating_sub(1);
+                self.time_extra /= 2;
+                self.clean_acks = 0;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameRef {
@@ -78,6 +131,7 @@ pub struct Ledger {
     ack_only: BTreeMap<u64, Instant>,
     recent_lost: BTreeMap<u64, Sent>,
     burned: BTreeSet<u64>,
+    reordering: Reordering,
 }
 
 impl Ledger {
@@ -144,6 +198,7 @@ impl Ledger {
         self.congestion_history.clear();
         self.ack_only.clear();
         self.recent_lost.clear();
+        self.reordering = Reordering::default();
     }
 
     /// A definitive local EMSGSIZE means this number was never transmitted.
@@ -274,6 +329,7 @@ impl Ledger {
             result.rtt_sample = largest_at.map(|at| now.duration_since(at));
         }
         let loss_delay = delay(result.rtt_sample);
+        self.reordering.observe(self.largest_ack.expect("validated ACK"), now, loss_delay, &result);
         self.detect(now, loss_delay, &mut result);
         Ok(result)
     }
@@ -291,10 +347,12 @@ impl Ledger {
         let Some(largest) = self.largest_ack else {
             return;
         };
+        let threshold = self.reordering.threshold();
+        let delay = self.reordering.delay(delay);
         let mut pending = VecDeque::with_capacity(self.sent.len());
         while let Some(p) = self.sent.pop_front() {
             let lost = p.number < largest
-                && (largest - p.number >= PACKET_THRESHOLD || now.duration_since(p.at) >= delay);
+                && (largest - p.number >= threshold || now.duration_since(p.at) >= delay);
             if lost {
                 if p.in_flight {
                     let bytes = u64::from(p.bytes);
@@ -348,6 +406,7 @@ impl Ledger {
     /// connection-level recovery and is intentionally not synthesized here.
     pub fn loss_deadline(&self, delay: Duration) -> Option<Instant> {
         let largest = self.largest_ack?;
+        let delay = self.reordering.delay(delay);
         self.sent
             .iter()
             .filter(|p| p.number < largest)
@@ -541,6 +600,47 @@ mod tests {
             .unwrap()
             .late_acknowledged
             .is_empty());
+    }
+
+    #[test]
+    fn adaptive_reordering_uses_late_original_ack_and_bounded_decay() {
+        let start = Instant::now();
+        let base = Duration::from_millis(100);
+        let mut l = Ledger::default();
+        for n in 0..4 {
+            l.record(packet(n, start)).unwrap();
+        }
+        let first = l.acknowledge(&ack(3), start + base / 2, base).unwrap();
+        assert_eq!(first.lost[0].number, 0);
+        let late = l.acknowledge(&ack(0), start + base + Duration::from_millis(20), base).unwrap();
+        assert_eq!(late.late_acknowledged.len(), 1);
+        assert_eq!(l.reordering.threshold(), 4);
+        assert_eq!(l.reordering.delay(base), base + Duration::from_millis(21));
+        // Repeated identical ACK is not evidence and cannot increase the window.
+        l.acknowledge(&ack(0), start + base * 2, base).unwrap();
+        assert_eq!(l.reordering.delay(base), base + Duration::from_millis(21));
+        l.restart_path();
+        assert_eq!(l.reordering.threshold(), PACKET_THRESHOLD);
+        assert_eq!(l.reordering.delay(base), base);
+        // Observe an extreme sample: both dimensions have fixed caps.
+        let mut model = Reordering::default();
+        let sample = Outcome {
+            late_acknowledged: vec![packet(0, start)],
+            ..Outcome::default()
+        };
+        model.observe(100, start + base * 20, base, &sample);
+        assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD);
+        assert_eq!(model.delay(base), base + base / 4);
+        let clean = Outcome {
+            acknowledged: vec![packet(1, start)],
+            newly_acked_eliciting: true,
+            ..Outcome::default()
+        };
+        for _ in 0..CLEAN_ACKS_PER_DECAY {
+            model.observe(100, start + base * 20, base, &clean);
+        }
+        assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD - 1);
+        assert_eq!(model.delay(base), base + base / 8);
     }
 
     #[test]

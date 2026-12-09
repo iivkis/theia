@@ -136,6 +136,7 @@ impl IdentityRoutePolicy {
 }
 
 pub struct SessionPermit {
+    authorization: std::sync::Weak<crate::live_auth::AuthSnapshot>,
     routing: Arc<crate::routing::exchange::Published>,
     _global: Option<OwnedSemaphorePermit>,
     _user: Option<OwnedSemaphorePermit>,
@@ -552,21 +553,42 @@ impl ServerContext {
         })
     }
 
+    /// OPEN is a new commitment even when HTTP/HELLO was admitted earlier.
+    /// Already established relays deliberately keep their existing permits.
+    pub(crate) fn permit_current(&self, permit: &SessionPermit) -> bool {
+        let _identity = match &self.identity_gate {
+            Some(gate) => match gate.read() {
+                Ok(held) if *held => Some(held),
+                _ => return false,
+            },
+            None => None,
+        };
+        self.authorization.load()
+            .is_ok_and(|current| permit.authorization.ptr_eq(&Arc::downgrade(&current))
+                && current.routing.get(&self.inbound_id).is_some_and(|routing| Arc::ptr_eq(routing, &permit.routing)))
+    }
+
     pub(crate) async fn dial_target(
         &self,
         address: &Address,
         port: u16,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
     ) -> Result<TcpStream, ErrorCode> {
         let routing = self
             .routing_publication()
             .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target(address, port, &self.policy, routing.snapshot.policy()).await
+        connect_target(address, port, &self.policy, routing.snapshot.policy(), || {
+            !generation_draining(phase) && self.permit_current(permit)
+        }).await
     }
 
     pub(crate) async fn dial_udp_target(
         &self,
         address: &Address,
         port: u16,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
     ) -> Result<tokio::net::UdpSocket, ErrorCode> {
         let routing = self
             .routing_publication()
@@ -577,6 +599,7 @@ impl ServerContext {
             &self.policy,
             routing.snapshot.policy(),
             crate::udp_relay::connect,
+            || !generation_draining(phase) && self.permit_current(permit),
         )
         .await
     }
@@ -771,6 +794,7 @@ impl ServerContext {
                 })
                 .ok_or(AuthFailure::Busy)?;
             return Ok(SessionPermit {
+                authorization: Arc::downgrade(&snapshot),
                 routing,
                 _global: None,
                 _user: None,
@@ -791,6 +815,7 @@ impl ServerContext {
             .try_acquire_owned()
             .map_err(|_| AuthFailure::Busy)?;
         Ok(SessionPermit {
+            authorization: Arc::downgrade(&snapshot),
             routing,
             _global: Some(global),
             _user: Some(per_user),
@@ -826,6 +851,7 @@ async fn connect_target(
     port: u16,
     policy: &ServerPolicy,
     routing: &crate::routing::Policy,
+    authorized: impl Fn() -> bool,
 ) -> Result<TcpStream, ErrorCode> {
     connect_target_with(
         address,
@@ -833,6 +859,7 @@ async fn connect_target(
         policy,
         routing,
         crate::routing::carrier_socket::connect_plain_tcp,
+        authorized,
     )
     .await
 }
@@ -843,11 +870,15 @@ async fn connect_target_with<T, F, Fut>(
     policy: &ServerPolicy,
     routing: &crate::routing::Policy,
     dial: F,
+    authorized: impl Fn() -> bool,
 ) -> Result<T, ErrorCode>
 where
     F: FnMut(SocketAddr) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<T>>,
 {
+    if !authorized() {
+        return Err(ErrorCode::PolicyDenied);
+    }
     let domain = match address {
         Address::Dns(name) => Some(name.as_str()),
         _ => None,
@@ -891,7 +922,7 @@ where
         }
         // Pin each ACL-checked SocketAddr. Share the remaining deadline
         // between candidates so an unresponsive IPv6 route cannot starve IPv4.
-        dial_candidates(&routed, deadline, dial).await
+        dial_candidates(&routed, deadline, dial, authorized).await
     })
     .await
     .map_err(|_| ErrorCode::DialTimeout)?
@@ -901,6 +932,7 @@ async fn dial_candidates<T, F, Fut>(
     candidates: &[SocketAddr],
     deadline: tokio::time::Instant,
     mut dial: F,
+    authorized: impl Fn() -> bool,
 ) -> Result<T, ErrorCode>
 where
     F: FnMut(SocketAddr) -> Fut,
@@ -908,6 +940,9 @@ where
 {
     let mut timed_out = false;
     for (index, candidate) in candidates.iter().copied().enumerate() {
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(ErrorCode::DialTimeout);
@@ -1182,6 +1217,7 @@ pub(crate) async fn serve_h2_socket<S>(
         let context = context.clone();
         let pair = pair.clone();
         let binding = binding.clone();
+        let phase = phase.clone();
         handlers.spawn(async move {
             let result = if context.is_routing_request(&request) {
                 handle_routing(request, respond, &context, peer.ip(), binding.as_deref()).await
@@ -1195,10 +1231,11 @@ pub(crate) async fn serve_h2_socket<S>(
                     peer.ip(),
                     &pair,
                     binding.as_deref(),
+                    &phase,
                 )
                 .await
             } else {
-                handle_request(request, respond, context, peer.ip(), binding.as_deref()).await
+                handle_request(request, respond, context, peer.ip(), binding.as_deref(), &phase).await
             };
             if let Err(error) = result {
                 crate::diag!(
@@ -1365,6 +1402,7 @@ async fn handle_request(
     context: Arc<ServerContext>,
     peer: IpAddr,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let session_id = diagnostics::next_id();
     crate::diag!(
@@ -1404,7 +1442,7 @@ async fn handle_request(
     let outgoing = respond
         .send_response(context.pad_response(response)?, false)
         .map_err(|_| ServerError::Http2)?;
-    let result = relay_request(inbound, outgoing, &context, session_id).await;
+    let result = relay_request(inbound, outgoing, &context, session_id, &permit, phase).await;
     drop(permit);
     result
 }
@@ -1419,6 +1457,7 @@ async fn handle_split_request(
     peer: IpAddr,
     pair: &SplitPair,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let Some(leg) = context.split_leg(&request) else {
         return reject(&mut respond, StatusCode::NOT_FOUND).await;
@@ -1477,6 +1516,8 @@ async fn handle_split_request(
         outgoing,
         context,
         diagnostics::next_id(),
+        &permit,
+        phase,
     )
     .await;
     drop(permit);
@@ -1488,10 +1529,12 @@ async fn relay_request(
     mut outgoing: h2::SendStream<Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
-    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id).await;
+    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id, permit, phase).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1598,6 +1641,8 @@ async fn handle_frames(
     outgoing: &mut h2::SendStream<Bytes>,
     context: &ServerContext,
     session_id: u64,
+    permit: &SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let mut decoder = IncomingFrames::default();
     let mut state = Session::new(Role::Server);
@@ -1651,8 +1696,12 @@ async fn handle_frames(
         "session" = Value::Count(session_id)
     );
     let udp = state.udp();
-    let dial = tokio::select! {
+    let mut drain = phase.clone();
+    let dial = if generation_draining(phase) || !context.permit_current(permit) {
+        Err(ErrorCode::PolicyDenied)
+    } else { tokio::select! {
         biased;
+        _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
         next = async {
             loop {
                 match decoder.next(incoming).await? {
@@ -1668,13 +1717,16 @@ async fn handle_frames(
             return Err(ServerError::Protocol);
         }
         result = async {
-            if udp { context.dial_udp_target(&address, port).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port).await.map(crate::udp_relay::Target::Tcp) }
+            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
         } => result,
         _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
             return Err(ServerError::Http2);
         }
-    };
+    }};
+    let dial = dial.and_then(|target| {
+        if !generation_draining(phase) && context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+    });
     let tcp = match dial {
         Ok(tcp) => tcp,
         Err(code) => {
@@ -4602,7 +4654,7 @@ mod hardening_tests {
             } else {
                 Ok(candidate)
             }
-        })
+        }, || true)
         .await;
         assert_eq!(result, Ok(second));
     }
@@ -4625,7 +4677,7 @@ mod hardening_tests {
         assert!(generation_draining(&receiver));
     }
 
-    async fn production_listener_drain(h3: bool, split: bool) {
+    async fn production_listener_drain(h3: bool, split: bool, samples: usize, bulk: bool) {
         let mut document = live_auth_fixture();
         document.server.policy.allow_private_ips = true;
         document.server.policy.max_connections_per_user = 4;
@@ -4707,6 +4759,76 @@ mod hardening_tests {
                 let (mut app, local) = tokio::io::duplex(4096);
                 let relay = tokio::spawn(tunnel.relay(local));
                 exchange(&mut app, b"before drain").await;
+                let mut slots = Box::pin(client.maintain_slots());
+                if samples != 0 {
+                    let run = async {
+                        for enabled in [false, true] {
+                            for sample in 0..samples {
+                                let prepare_start = Instant::now();
+                                let ready = if enabled {
+                                    timeout(Duration::from_secs(2), async {
+                                        tokio::select! {
+                                            result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                                            _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                                        }
+                                    }).await.is_ok()
+                                } else {
+                                    false
+                                };
+                                let prepare_us = prepare_start.elapsed().as_micros();
+                                let start = Instant::now();
+                                let opened = client.open(address.clone(), target_port).await.unwrap();
+                                let hit = opened.used_pre_admission();
+                                assert!(!hit || ready, "unexpected slot hit without preparation");
+                                let open_us = start.elapsed().as_micros();
+                                let (upstream, _) = target.accept().await.unwrap();
+                                println!("AXIOM_SLOT_SAMPLE,{h3},{split},{enabled},{sample},{hit},{prepare_us},{open_us}");
+                                drop(opened);
+                                drop(upstream);
+                            }
+                        }
+                    };
+                    if bulk {
+                        // Concurrent traffic on the already admitted first
+                        // tunnel. This benchmark alone owns both endpoints.
+                        let payload = vec![0x42; 32 * 1024];
+                        let load = async {
+                            let (mut read, mut write) = tokio::io::split(&mut app);
+                            let mut received = vec![0; payload.len()];
+                            loop {
+                                tokio::try_join!(write.write_all(&payload), read.read_exact(&mut received)).unwrap();
+                                assert_eq!(received, payload);
+                            }
+                        };
+                        tokio::select! { _ = load => unreachable!(), _ = run => {} }
+                    } else {
+                        run.await;
+                    }
+                    drop(slots);
+                    drop(app);
+                    relay.abort();
+                    echo.abort();
+                    owner.send_replace(GenerationPhase::Drain);
+                    server.abort();
+                    let _ = server.await;
+                    return;
+                }
+                tokio::select! {
+                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                    _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                }
+                // A prepared stream has no target and must not dial upstream.
+                assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
+                let second = client.open(address.clone(), target_port).await.unwrap();
+                assert!(second.used_pre_admission(), "the real OPEN must use the prepared stream");
+                assert!(!client.slot_ready(), "cached admission was consumed exactly once");
+                let (second_upstream, _) = target.accept().await.unwrap();
+                drop(second);
+                drop(second_upstream);
+                tokio::select! {
+                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                    _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                }
                 owner.send_replace(GenerationPhase::Drain);
                 exchange(&mut app, b"existing stream after drain").await;
                 // Allow the native GOAWAY control exchange to be driven;
@@ -4723,6 +4845,7 @@ mod hardening_tests {
                 assert!(tail.is_empty());
                 relay.await.unwrap().unwrap();
                 echo.await.unwrap();
+                drop(slots);
                 drop(client);
             }};
         }
@@ -4750,14 +4873,33 @@ mod hardening_tests {
     async fn production_generation_drain_preserves_admitted_h2_h3_tunnels() {
         timeout(Duration::from_secs(15), async {
             tokio::join!(
-                production_listener_drain(false, false),
-                production_listener_drain(false, true),
-                production_listener_drain(true, false),
-                production_listener_drain(true, true),
+                production_listener_drain(false, false, 0, false),
+                production_listener_drain(false, true, 0, false),
+                production_listener_drain(true, false, 0, false),
+                production_listener_drain(true, true, 0, false),
             );
         })
         .await
         .expect("bounded production drain matrix");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
+    async fn axiom_native_slot_benchmark() {
+        let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES").unwrap().parse().unwrap();
+        assert!((1..=100).contains(&samples));
+        let bulk = match std::env::var("THEIA_AXIOM_LOAD").unwrap().as_str() {
+            "interactive" => false,
+            "bulk" => true,
+            _ => panic!("invalid benchmark workload"),
+        };
+        timeout(Duration::from_secs(1200), async {
+            for h3 in [false, true] {
+                for split in [false, true] {
+                    production_listener_drain(h3, split, samples, bulk).await;
+                }
+            }
+        }).await.expect("bounded native benchmark matrix");
     }
 
     fn live_auth_fixture() -> ServerDocument {
@@ -4883,6 +5025,7 @@ mod hardening_tests {
         // The session already granted on edge-a must survive a future
         // credential revocation, without holding the auth snapshot lock.
         let existing = a.authorize(Some(&old_alice)).unwrap();
+        assert!(a.permit_current(&existing));
         let mut candidate = document.clone();
         candidate.server.users[0].token_sha256 = Sha256::digest([8u8; 32])
             .iter()
@@ -4900,6 +5043,7 @@ mod hardening_tests {
 
         assert_eq!(control.publish(staged), Ok(2));
         assert_eq!(control.revision(), Ok(2));
+        assert!(!a.permit_current(&existing), "unused old admission cannot OPEN after revoke");
         assert_eq!(
             a.authorize(Some(&old_alice)).err(),
             Some(AuthFailure::Unauthorized)

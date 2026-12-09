@@ -18,6 +18,13 @@ from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
 
 EXPECTED = b"Bearer " + base64.urlsafe_b64encode(bytes([0x42]) * 32).rstrip(b"=")
+# Independent wire-v1 oracle: type=HELLO, flags=0, len=6, version=1, CAP_PADDING.
+HELLO = bytes.fromhex("010000000006000100000001")
+
+
+def verify_early_hello(received, fragment):
+    received.extend(fragment)
+    assert HELLO.startswith(received), "non-HELLO bytes before HTTP admission"
 
 
 def verify_headers(headers):
@@ -38,6 +45,7 @@ async def h2_peer(reader, writer, seen, errors):
         assert tls.selected_alpn_protocol() == "h2"
         session = h2.connection.H2Connection(
             config=h2.config.H2Configuration(client_side=False))
+        early = bytearray()
         session.initiate_connection()
         writer.write(session.data_to_send())
         await writer.drain()
@@ -49,7 +57,8 @@ async def h2_peer(reader, writer, seen, errors):
                     seen.append("h2")
                     session.send_headers(event.stream_id, [(b":status", b"403")], end_stream=True)
                 elif isinstance(event, h2.events.DataReceived):
-                    assert not event.data, "application data before HTTP admission"
+                    verify_early_hello(early, event.data)
+                    session.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
             writer.write(session.data_to_send())
             await writer.drain()
     except (ConnectionError, ssl.SSLError):
@@ -84,6 +93,7 @@ class ReferenceH3(QuicConnectionProtocol):
         self.http = H3Connection(self._quic)
         self.seen = seen
         self.errors = errors
+        self.early = bytearray()
 
     def quic_event_received(self, event):
         try:
@@ -95,7 +105,7 @@ class ReferenceH3(QuicConnectionProtocol):
                     self.http.send_headers(item.stream_id, [(b":status", b"403")], end_stream=True)
                     self.transmit()
                 elif isinstance(item, DataReceived):
-                    assert not item.data, "application data before HTTP admission"
+                    verify_early_hello(self.early, item.data)
         except Exception:
             self.errors.append("independent H3 fixture rejected unexpected input")
             self.close()
