@@ -242,6 +242,13 @@ contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+contains(f14, "Compile-check isolated Linux server profile\n        if: runner.os == 'Linux'",
+         "cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server",
+         "Compile-check isolated Windows client profile\n        if: runner.os == 'Windows'",
+         "cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client")
+require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)")
+        < f14.index("Compile-check isolated Windows client profile"),
+        "preserve mandatory installer and early artifact publication")
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
          "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",
