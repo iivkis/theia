@@ -1018,7 +1018,10 @@ mod tests {
         assert!(decompress(&gz[..gz.len() - 2], hash(b"test data")).is_err());
     }
 
-    #[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+    #[cfg(all(
+        feature = "server-runtime",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     #[test]
     fn geodata_automatic_activation_preserves_pending_edit_and_rejects_rollback() {
         use crate::{

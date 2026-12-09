@@ -194,7 +194,10 @@ mod tests {
         }
         assert_eq!(error_kind(&client), "tls");
         assert_eq!(server.to_string(), "TLS handshake or certificate failed");
-        assert_eq!(client.to_string(), "TLS identity or ALPN verification failed");
+        assert_eq!(
+            client.to_string(),
+            "TLS identity or ALPN verification failed"
+        );
     }
 
     #[test]

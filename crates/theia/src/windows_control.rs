@@ -5,9 +5,9 @@
 use crate::management::{self, ManagementError, StatusCommand, StatusReply};
 #[cfg(feature = "server-runtime")]
 use crate::{live_auth::LiveAuthorization, reload_preflight::ReloadPreflight};
+use std::{ffi::c_void, mem::size_of, ptr::null_mut, sync::Arc, time::Duration};
 #[cfg(feature = "server-runtime")]
 use tokio::sync::mpsc;
-use std::{ffi::c_void, mem::size_of, ptr::null_mut, sync::Arc, time::Duration};
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     sync::Semaphore,
@@ -641,9 +641,12 @@ mod client_profile_ipc_tests {
         let transport = WindowsServer::bind(&id, 1).unwrap();
         let task = tokio::spawn(transport.serve());
         let stream = ClientOptions::new().open(&pipe_name(&id).unwrap()).unwrap();
-        let reply = timeout(management::IO_TIMEOUT, management::exchange(stream, StatusCommand::Health))
-            .await
-            .expect("ownerless transport must close without acknowledging");
+        let reply = timeout(
+            management::IO_TIMEOUT,
+            management::exchange(stream, StatusCommand::Health),
+        )
+        .await
+        .expect("ownerless transport must close without acknowledging");
         assert!(reply.is_err());
         task.abort();
         let _ = task.await;

@@ -1758,7 +1758,11 @@ mod profile_tests {
 
     #[test]
     fn compiled_profile_accepts_only_its_reality_command_families() {
-        let path = if cfg!(windows) { r"C:\missing" } else { "/missing" };
+        let path = if cfg!(windows) {
+            r"C:\missing"
+        } else {
+            "/missing"
+        };
         assert_eq!(
             parse(&["provision-preview", "--health", path]).is_ok(),
             cfg!(feature = "server-runtime")

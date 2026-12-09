@@ -17,7 +17,10 @@ use std::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::{sync::Arc, time::Duration};
-#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "server-runtime",
+    any(target_os = "linux", target_os = "windows")
+))]
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -519,7 +522,10 @@ impl Drop for StatusServer {
     }
 }
 
-#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "server-runtime",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub(crate) async fn handle_internal<S>(
     mut stream: S,
     mut inbounds: usize,
@@ -1154,7 +1160,10 @@ fn parse_disconnect(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     ))
 }
 
-#[cfg(all(feature = "client-runtime", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "client-runtime",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub(crate) async fn handle_client<S>(
     mut stream: S,
     client: Arc<crate::local_proxy::ClientRuntime>,
@@ -2920,17 +2929,24 @@ mod strict_wire_matrix_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "client-runtime", not(feature = "server-runtime")))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "client-runtime",
+    not(feature = "server-runtime")
+))]
 mod client_profile_ipc_tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
 
     #[tokio::test]
     async fn ownerless_client_transport_cannot_report_server_health() {
-        let directory = std::env::temp_dir().join(
-            crate::tui_editor::generated_id("theia-client-ipc-profile").unwrap(),
-        );
-        fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let directory = std::env::temp_dir()
+            .join(crate::tui_editor::generated_id("theia-client-ipc-profile").unwrap());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -2940,7 +2956,9 @@ mod client_profile_ipc_tests {
         let _cleanup = Cleanup(directory.clone());
         let transport = StatusServer::bind_in(&directory, 1).unwrap();
         let task = tokio::spawn(transport.serve());
-        let stream = UnixStream::connect(endpoint_path(&directory).unwrap()).await.unwrap();
+        let stream = UnixStream::connect(endpoint_path(&directory).unwrap())
+            .await
+            .unwrap();
         let reply = tokio::time::timeout(IO_TIMEOUT, exchange(stream, StatusCommand::Health))
             .await
             .expect("ownerless transport must close without acknowledging");
@@ -2959,44 +2977,69 @@ mod product_command_tests {
     fn management_wire_commands_have_explicit_owners() {
         assert_eq!(StatusCommand::ClientStatus.role(), Role::Client);
         assert_eq!(StatusCommand::ClientLifecycle.role(), Role::Client);
-        assert_eq!(StatusCommand::ClientApply {
-            expected_revision: 1, candidate_sha256: [1; 32],
-        }.role(), Role::Client);
+        assert_eq!(
+            StatusCommand::ClientApply {
+                expected_revision: 1,
+                candidate_sha256: [1; 32],
+            }
+            .role(),
+            Role::Client
+        );
         assert_eq!(StatusCommand::Health.role(), Role::Server);
-        assert_eq!(StatusCommand::ApplyReload {
-            expected_revision: 1,
-        }.role(), Role::Server);
+        assert_eq!(
+            StatusCommand::ApplyReload {
+                expected_revision: 1,
+            }
+            .role(),
+            Role::Server
+        );
         assert_eq!(StatusCommand::CheckTlsRollback.role(), Role::Server);
     }
 
     #[tokio::test]
     async fn role_queries_reject_foreign_commands_before_endpoint_lookup() {
-        assert_eq!(query_client_environment(StatusCommand::Health).await,
-                   Err(ManagementError::Unsupported));
-        assert_eq!(query_environment(StatusCommand::ClientStatus).await,
-                   Err(ManagementError::Unsupported));
+        assert_eq!(
+            query_client_environment(StatusCommand::Health).await,
+            Err(ManagementError::Unsupported)
+        );
+        assert_eq!(
+            query_environment(StatusCommand::ClientStatus).await,
+            Err(ManagementError::Unsupported)
+        );
         if !Role::Server.compiled() {
-            assert_eq!(query_environment(StatusCommand::Health).await,
-                       Err(ManagementError::Unsupported));
+            assert_eq!(
+                query_environment(StatusCommand::Health).await,
+                Err(ManagementError::Unsupported)
+            );
         }
         if !Role::Client.compiled() {
-            assert_eq!(query_client_environment(StatusCommand::ClientStatus).await,
-                       Err(ManagementError::Unsupported));
+            assert_eq!(
+                query_client_environment(StatusCommand::ClientStatus).await,
+                Err(ManagementError::Unsupported)
+            );
         }
         #[cfg(target_os = "linux")]
-        for (role, command) in [(Role::Server, StatusCommand::Health),
-                                (Role::Client, StatusCommand::ClientStatus)] {
+        for (role, command) in [
+            (Role::Server, StatusCommand::Health),
+            (Role::Client, StatusCommand::ClientStatus),
+        ] {
             if !role.compiled() {
-                assert_eq!(query_in(Path::new("not-an-endpoint"), command).await,
-                           Err(ManagementError::Unsupported));
+                assert_eq!(
+                    query_in(Path::new("not-an-endpoint"), command).await,
+                    Err(ManagementError::Unsupported)
+                );
             }
         }
         #[cfg(windows)]
-        for (role, command) in [(Role::Server, StatusCommand::Health),
-                                (Role::Client, StatusCommand::ClientStatus)] {
+        for (role, command) in [
+            (Role::Server, StatusCommand::Health),
+            (Role::Client, StatusCommand::ClientStatus),
+        ] {
             if !role.compiled() {
-                assert_eq!(crate::windows_control::query_pipe("invalid/id", command).await,
-                           Err(ManagementError::Unsupported));
+                assert_eq!(
+                    crate::windows_control::query_pipe("invalid/id", command).await,
+                    Err(ManagementError::Unsupported)
+                );
             }
         }
     }

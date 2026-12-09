@@ -10270,19 +10270,28 @@ mod tests {
     #[test]
     fn product_tui_refuses_foreign_role_before_terminal_or_config_io() {
         use crate::product::Product;
-        for (product, foreign) in [(Product::Server, Role::Client), (Product::Client, Role::Server)] {
+        for (product, foreign) in [
+            (Product::Server, Role::Client),
+            (Product::Client, Role::Server),
+        ] {
             let error = run_product(
                 Some(product),
                 Some(foreign),
                 Some(Path::new("must-not-be-read.toml")),
             )
             .unwrap_err();
-            assert!(matches!(error, TuiError::Configuration("TUI role belongs to another product")));
+            assert!(matches!(
+                error,
+                TuiError::Configuration("TUI role belongs to another product")
+            ));
         }
         for role in [Role::Server, Role::Client] {
             if !role.compiled() {
                 let error = run(Some(role), Some(Path::new("must-not-be-read.toml"))).unwrap_err();
-                assert!(matches!(error, TuiError::Configuration("TUI role belongs to another product")));
+                assert!(matches!(
+                    error,
+                    TuiError::Configuration("TUI role belongs to another product")
+                ));
             }
         }
     }

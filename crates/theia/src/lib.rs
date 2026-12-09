@@ -66,7 +66,10 @@ pub mod reality_provision;
 #[cfg(feature = "server-runtime")]
 pub mod reality_quic;
 mod reality_quic_wire;
-#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "server-runtime",
+    any(target_os = "linux", target_os = "windows")
+))]
 mod reality_root_history;
 #[cfg(feature = "server-runtime")]
 pub mod reality_tcp;
@@ -82,7 +85,10 @@ pub mod reload_preflight;
 #[cfg(feature = "server-runtime")]
 pub mod restart_guard;
 pub mod routing;
-#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(
+    feature = "server-runtime",
+    any(target_os = "linux", target_os = "windows")
+))]
 pub(crate) mod runtime_generation;
 pub mod security_profile;
 #[cfg(feature = "server-runtime")]

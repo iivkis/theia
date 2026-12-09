@@ -121,12 +121,18 @@ impl ProcessPanel {
             let _ = editor;
             self.notice = "Серверный runtime не входит в этот продукт.".into();
         }
-        #[cfg(all(feature = "server-runtime", not(any(target_os = "linux", target_os = "windows"))))]
+        #[cfg(all(
+            feature = "server-runtime",
+            not(any(target_os = "linux", target_os = "windows"))
+        ))]
         {
             let _ = editor;
             self.notice = "Управляемый запуск поддерживается на Linux и Windows.".into();
         }
-        #[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
+        #[cfg(all(
+            feature = "server-runtime",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         {
             if self.worker.is_some()
                 || editor.role() != Role::Server
