@@ -428,6 +428,28 @@ fn maybe_live() {}
         self.assertFalse(cov.test_only_attribute(b"#[custom::test]"))
 
 
+    def test_source_classification_reports_exact_failing_paths_and_positions(self):
+        try:
+            import tree_sitter
+            import tree_sitter_rust
+        except ImportError:
+            if os.environ.get("THEIA_COVERAGE_SYNTAX_TESTS") == "required":
+                raise
+            self.skipTest("syntax parser installed in coverage-gate")
+        sources = {A: b"fn production() {}\n#[cfg(test)]\nfn fixture() {}\n",
+                   B: b"mod nested;\n"}
+        excluded, lengths, zero = cov.classify_sources(sources)
+        self.assertEqual(excluded, {A: {2, 3}, B: set()})
+        self.assertEqual(lengths, {A: 3, B: 1})
+        self.assertEqual(zero, {B})
+        invalid = b"fn malformed( {\n"
+        with self.assertRaises(cov.EvidenceError) as error:
+            cov.classify_sources({A: invalid, B: invalid})
+        message = str(error.exception)
+        self.assertIn("2 source classification error(s)", message)
+        for name in (A, B):
+            self.assertRegex(message, name.replace(".", r"\.") + r": \d+:\d+")
+
     def test_module_indexes_and_test_only_files_keep_inventory_without_fake_lines(self):
         try:
             import tree_sitter

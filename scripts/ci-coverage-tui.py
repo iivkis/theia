@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the exact instrumented TUI test; retry only offline resolution misses."""
+"""Run mandatory TUI/integration tests with a scoped first-party debug profile."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -12,6 +12,9 @@ COMMAND = (
     "--no-report", "--test", "tui_real_terminal", "--",
     "compiled_dual_mode_tui_invitation_import_apply_and_rollback",
     "--ignored", "--exact", "--nocapture",
+)
+WINDOWS_INTEGRATION = (
+    "cargo", "nextest", "run", "--workspace", "--test", "*", "--locked", "--no-fail-fast",
 )
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SUCCESS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.M)
@@ -50,7 +53,7 @@ def invoke(env):
 def lightweight_tui_debug_info(root):
     # Source-based LLVM coverage uses embedded region/counter maps, not
     # DWARF/PDB line tables. Only the uncached first-party crate in the
-    # critical TUI shard is changed; dependency and release settings stay
+    # critical TUI/integration shards is changed; dependency and release settings stay
     # unchanged. Never overwrite an existing Cargo config.
     directory = root / ".cargo"
     created = not directory.exists()
@@ -86,12 +89,25 @@ def run(env, execute=invoke):
         raise ValueError("mandatory instrumented TUI test failed or did not execute exactly once")
 
 
+def native_windows_integration(env, root, execute=subprocess.run):
+    if env.get("RUNNER_OS") != "Windows":
+        raise ValueError("mandatory Windows integration wrapper requires native Windows")
+    # All integration targets, no filters or retries. Temporary profile is
+    # visible to nextest's child Cargo processes, not the dependency cache.
+    with lightweight_tui_debug_info(root):
+        execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)
+
+
 if __name__ == "__main__":
     try:
-        if os.environ.get("RUNNER_OS") in ("Windows", "Linux"):
+        if sys.argv[1:] == ["--native-windows-integration"]:
+            native_windows_integration(os.environ, Path.cwd())
+        elif sys.argv[1:]:
+            raise ValueError("unknown mandatory test mode")
+        elif os.environ.get("RUNNER_OS") in ("Windows", "Linux"):
             with lightweight_tui_debug_info(Path.cwd()):
                 run(os.environ)
         else:
             run(os.environ)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

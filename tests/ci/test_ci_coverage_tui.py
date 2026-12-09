@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
 import tomllib
 import unittest
 from unittest.mock import Mock
@@ -64,6 +65,25 @@ class CoverageTuiTests(unittest.TestCase):
                 with tui.lightweight_tui_debug_info(root):
                     self.fail("unexpected overwrite")
             self.assertEqual(config.read_text(), "original")
+
+    def test_native_integration_keeps_every_target_and_cleans_failed_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def execute(command, **kwargs):
+                self.assertEqual(command, ("cargo", "nextest", "run", "--workspace",
+                                          "--test", "*", "--locked", "--no-fail-fast"))
+                self.assertTrue(kwargs["check"])
+                self.assertEqual(kwargs["cwd"], root)
+                self.assertTrue((root / ".cargo/config.toml").is_file())
+                raise subprocess.CalledProcessError(1, command)
+            with self.assertRaises(subprocess.CalledProcessError):
+                tui.native_windows_integration({"RUNNER_OS": "Windows"}, root, execute)
+            self.assertFalse((root / ".cargo").exists())
+            mock = Mock()
+            tui.native_windows_integration({"RUNNER_OS": "Windows"}, root, mock)
+            mock.assert_called_once()
+            with self.assertRaises(ValueError):
+                tui.native_windows_integration({"RUNNER_OS": "Linux"}, root, Mock())
 
     def test_linux_runs_once(self):
         execute = Mock(return_value=(0, OK))
