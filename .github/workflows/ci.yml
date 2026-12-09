@@ -164,6 +164,173 @@ jobs:
           echo "tested_sha=$FORMATTED_SHA" >> "$GITHUB_OUTPUT"
           printf 'Merged SHA: %s\nTested source SHA: %s\n' "$MERGED_SHA" "$FORMATTED_SHA" >> "$GITHUB_STEP_SUMMARY"
 
+  coverage-native:
+    name: Coverage instrumented (${{ matrix.os }}, shard ${{ matrix.shard }}/6)
+    needs: specification
+    cache-mode: write
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Create both longest replay lanes first when runner capacity is limited.
+        # Matrix ordering is a scheduling hint, not a reservation.
+        shard: [3, 1, 2, 4, 5, 6]
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # Only the existing trusted Windows dependency-cache producer can
+    # complete a cold recovery. All reports and the 300s gate remain required.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.specification.outputs.tested_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select exact verified native Rust toolchain
+        env:
+          CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
+          CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
+          CI_PREPARE_WINDOWS_TERMINAL: ${{ runner.os == 'Windows' && matrix.shard == 3 }}
+          CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && matrix.shard == 3 }}
+        run: python scripts/ci-rust-toolchain.py prepare --component llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      - uses: taiki-e/install-action@v2
+        if: matrix.shard <= 2
+        with:
+          tool: cargo-nextest@0.9.140
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          key: native-coverage-dependencies-v2
+          workspaces: ". -> target/llvm-cov-target"
+          cache-targets: true
+          cache-workspace-crates: false
+          save-if: ${{ matrix.shard == 1 }}
+      # Swatinem deliberately discards the sparse registry index. Preserve
+      # only public registry metadata separately; no sources, credentials,
+      # executable artifacts or profile counters. The lockfile pins packages.
+      - name: Restore exact locked Windows coverage registry index
+        if: runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3)
+        id: coverage-index
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Install pinned Linux terminal test dependencies
+        if: runner.os == 'Linux' && matrix.shard == 2
+        run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2
+      - name: Install pinned Windows terminal test dependencies
+        if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 4)
+        run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2 pywinpty==3.0.5
+      - name: Install native eBPF linker dependency (Linux)
+        if: runner.os == 'Linux' && matrix.shard != 3
+        run: sudo apt-get install -y --no-install-recommends libbpf-dev
+      - name: Install independent protocol fixtures for instrumented interoperability
+        if: matrix.shard >= 5
+        run: python -m pip install h2==4.2.0 aioquic==1.2.0
+      - name: Provision instrumented Chromium fixtures on Linux
+        if: runner.os == 'Linux' && matrix.shard == 4
+        run: |
+          python -m pip install playwright==1.65.2
+          python -m playwright install --with-deps chromium
+      - name: Provision instrumented Chromium fixtures on Windows
+        if: runner.os == 'Windows' && matrix.shard == 4
+        run: |
+          python -m pip install playwright==1.65.2
+          python -m playwright install chromium
+      - name: Purge any restored profile counters before instrumenting this SHA
+        run: cargo llvm-cov clean --profraw-only
+      - name: Instrument all native unit and binary tests
+        if: matrix.shard == 1
+        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast
+      - name: Instrument real disposable Windows WinINet lifecycle
+        if: runner.os == 'Windows' && matrix.shard == 1
+        shell: pwsh
+        env:
+          THEIA_WINDOWS_PROXY_E2E_ALLOWED: "yes"
+        run: |
+          cargo llvm-cov test --workspace --all-features --locked --no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override \.\.\. ok') { throw 'Instrumented real WinINet CAS and recovery failed or did not execute' }
+      - name: Instrument all native integration tests
+        if: matrix.shard == 2
+        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast
+      - name: Instrument real dual-mode TUI and startup replay guard
+        if: matrix.shard == 3
+        shell: pwsh
+        run: |
+          # Resolve the actual locked test target offline first. A proven
+          # pre-build cache miss permits online resolution; never retry tests.
+          python scripts/ci-coverage-tui.py
+          if ($LASTEXITCODE -ne 0) { throw 'Real startup replay guard and dual-mode TUI did not pass' }
+      - name: Instrument independent protocol and browser interoperability
+        if: matrix.shard >= 4
+        shell: pwsh
+        env:
+          COVERAGE_SHARD: ${{ matrix.shard }}
+        run: |
+          $cases = @(
+            @{ target = @('--test', 'client_h2'); name = 'client_binary_chromium_socks5'; shard = 4 },
+            @{ target = @('--test', 'client_h2'); name = 'client_binary_chromium_socks5_over_h3'; shard = 4 },
+            @{ target = @('--test', 'independent_native_tls'); name = 'native_clients_require_pki_and_exact_alpn'; shard = 5 },
+            @{ target = @('--test', 'independent_native_quic'); name = 'independent_aioquic_v1_v2_bidirectional_h3'; shard = 5 },
+            @{ target = @('--lib'); name = 'routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2'; shard = 5 },
+            @{ target = @('--test', 'independent_quic_modify'); name = 'independent_aioquic_live_modify_v1_v2'; shard = 6 },
+            @{ target = @('--lib'); name = 'udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2'; shard = 6 },
+            @{ target = @('--lib'); name = 'server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers'; shard = 6 }
+          )
+          $cases = @($cases | Where-Object { $_.shard -eq [int]$env:COVERAGE_SHARD })
+          if ($cases.Count -eq 0) { throw 'No mandatory fixtures assigned to coverage shard' }
+          foreach ($case in $cases) {
+            $target = $case.target
+            $name = $case.name
+            cargo llvm-cov test --workspace --all-features --locked --no-report @target -- $name --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
+            if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw "Instrumented fixture failed or did not execute: $name" }
+          }
+      - name: Instrument real disposable Windows ConPTY lifecycle
+        if: runner.os == 'Windows' && matrix.shard == 4
+        shell: pwsh
+        env:
+          THEIA_WINDOWS_PROXY_E2E_ALLOWED: "yes"
+        run: |
+          cargo llvm-cov test --workspace --all-features --locked --no-report --test tui_real_terminal -- compiled_client_proxy_conpty_lifecycle --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test compiled_client_proxy_conpty_lifecycle \.\.\. ok') { throw 'Instrumented real ConPTY lifecycle failed or did not execute' }
+      - name: Export LCOV once after all native instrumented tests
+        run: cargo llvm-cov report --lcov --include-build-script --output-path coverage.lcov
+      - name: Export independent LLVM file segments from the same profiles
+        run: cargo llvm-cov report --json --include-build-script --output-path coverage-segments.json
+      - name: Normalize exact-SHA native line evidence
+        run: python scripts/ci-coverage.py collect --lcov coverage.lcov --llvm-json coverage-segments.json --platform "${{ runner.os }}" --shard ${{ matrix.shard }} --shards 6 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
+          path: coverage.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save public registry index from trusted coverage dependency producer
+        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Preserve raw LLVM evidence when coverage collection fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-raw-failure-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
+          path: |
+            coverage.lcov
+            coverage-segments.json
+          if-no-files-found: warn
+          retention-days: 3
+
   f14-build:
     name: F-14 native build (${{ matrix.os }})
     needs: specification
@@ -589,170 +756,6 @@ jobs:
           name: diagnostic-traces-f14-cross-host-cross-host
           path: ${{ env.THEIA_TRACE_DIR }}/*.log*
           if-no-files-found: ignore
-          retention-days: 3
-
-  coverage-native:
-    name: Coverage instrumented (${{ matrix.os }}, shard ${{ matrix.shard }}/6)
-    needs: specification
-    cache-mode: write
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        shard: [1, 2, 3, 4, 5, 6]
-    runs-on: ${{ matrix.os }}
-    # Only the existing trusted Windows dependency-cache producer can
-    # complete a cold recovery. All reports and the 300s gate remain required.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Select exact verified native Rust toolchain
-        env:
-          CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
-          CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
-          CI_PREPARE_WINDOWS_TERMINAL: ${{ runner.os == 'Windows' && matrix.shard == 3 }}
-        run: python scripts/ci-rust-toolchain.py prepare --component llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov@0.9.1
-      - uses: taiki-e/install-action@v2
-        if: matrix.shard <= 2
-        with:
-          tool: cargo-nextest@0.9.140
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          key: native-coverage-dependencies-v2
-          workspaces: ". -> target/llvm-cov-target"
-          cache-targets: true
-          cache-workspace-crates: false
-          save-if: ${{ matrix.shard == 1 }}
-      # Swatinem deliberately discards the sparse registry index. Preserve
-      # only public registry metadata separately; no sources, credentials,
-      # executable artifacts or profile counters. The lockfile pins packages.
-      - name: Restore exact locked Windows coverage registry index
-        if: runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3)
-        id: coverage-index
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cargo/registry/index
-          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
-      - name: Install pinned Linux terminal test dependencies
-        if: runner.os == 'Linux' && (matrix.shard == 2 || matrix.shard == 3)
-        run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2
-      - name: Install pinned Windows terminal test dependencies
-        if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 4)
-        run: python -m pip install --disable-pip-version-check --no-input pyte==0.8.2 pywinpty==3.0.5
-      - name: Install native eBPF linker dependency (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends libbpf-dev
-      - name: Install independent protocol fixtures for instrumented interoperability
-        if: matrix.shard >= 5
-        run: python -m pip install h2==4.2.0 aioquic==1.2.0
-      - name: Provision instrumented Chromium fixtures on Linux
-        if: runner.os == 'Linux' && matrix.shard == 4
-        run: |
-          python -m pip install playwright==1.65.2
-          python -m playwright install --with-deps chromium
-      - name: Provision instrumented Chromium fixtures on Windows
-        if: runner.os == 'Windows' && matrix.shard == 4
-        run: |
-          python -m pip install playwright==1.65.2
-          python -m playwright install chromium
-      - name: Purge any restored profile counters before instrumenting this SHA
-        run: cargo llvm-cov clean --profraw-only
-      - name: Instrument all native unit and binary tests
-        if: matrix.shard == 1
-        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast
-      - name: Instrument real disposable Windows WinINet lifecycle
-        if: runner.os == 'Windows' && matrix.shard == 1
-        shell: pwsh
-        env:
-          THEIA_WINDOWS_PROXY_E2E_ALLOWED: "yes"
-        run: |
-          cargo llvm-cov test --workspace --all-features --locked --no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
-          if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override \.\.\. ok') { throw 'Instrumented real WinINet CAS and recovery failed or did not execute' }
-      - name: Instrument all native integration tests
-        if: matrix.shard == 2
-        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast
-      - name: Instrument real dual-mode TUI and startup replay guard
-        if: matrix.shard == 3
-        shell: pwsh
-        run: |
-          # Resolve the actual locked test target offline first. A proven
-          # pre-build cache miss permits online resolution; never retry tests.
-          python scripts/ci-coverage-tui.py
-          if ($LASTEXITCODE -ne 0) { throw 'Real startup replay guard and dual-mode TUI did not pass' }
-      - name: Instrument independent protocol and browser interoperability
-        if: matrix.shard >= 4
-        shell: pwsh
-        env:
-          COVERAGE_SHARD: ${{ matrix.shard }}
-        run: |
-          $cases = @(
-            @{ target = @('--test', 'client_h2'); name = 'client_binary_chromium_socks5'; shard = 4 },
-            @{ target = @('--test', 'client_h2'); name = 'client_binary_chromium_socks5_over_h3'; shard = 4 },
-            @{ target = @('--test', 'independent_native_tls'); name = 'native_clients_require_pki_and_exact_alpn'; shard = 5 },
-            @{ target = @('--test', 'independent_native_quic'); name = 'independent_aioquic_v1_v2_bidirectional_h3'; shard = 5 },
-            @{ target = @('--lib'); name = 'routing::packet_modify::tests::independent_aioquic_initial_modify_v1_v2'; shard = 5 },
-            @{ target = @('--test', 'independent_quic_modify'); name = 'independent_aioquic_live_modify_v1_v2'; shard = 6 },
-            @{ target = @('--lib'); name = 'udp_relay::client_relay::tests::independent_quic_product_relay_v1_v2'; shard = 6 },
-            @{ target = @('--lib'); name = 'server::hardening_tests::independent_external_reference_through_registered_reality_dispatchers'; shard = 6 }
-          )
-          $cases = @($cases | Where-Object { $_.shard -eq [int]$env:COVERAGE_SHARD })
-          if ($cases.Count -eq 0) { throw 'No mandatory fixtures assigned to coverage shard' }
-          foreach ($case in $cases) {
-            $target = $case.target
-            $name = $case.name
-            cargo llvm-cov test --workspace --all-features --locked --no-report @target -- $name --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
-            if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw "Instrumented fixture failed or did not execute: $name" }
-          }
-      - name: Instrument real disposable Windows ConPTY lifecycle
-        if: runner.os == 'Windows' && matrix.shard == 4
-        shell: pwsh
-        env:
-          THEIA_WINDOWS_PROXY_E2E_ALLOWED: "yes"
-        run: |
-          cargo llvm-cov test --workspace --all-features --locked --no-report --test tui_real_terminal -- compiled_client_proxy_conpty_lifecycle --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
-          if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test compiled_client_proxy_conpty_lifecycle \.\.\. ok') { throw 'Instrumented real ConPTY lifecycle failed or did not execute' }
-      - name: Export LCOV once after all native instrumented tests
-        run: cargo llvm-cov report --lcov --include-build-script --output-path coverage.lcov
-      - name: Export independent LLVM file segments from the same profiles
-        run: cargo llvm-cov report --json --include-build-script --output-path coverage-segments.json
-      - name: Normalize exact-SHA native line evidence
-        run: python scripts/ci-coverage.py collect --lcov coverage.lcov --llvm-json coverage-segments.json --platform "${{ runner.os }}" --shard ${{ matrix.shard }} --shards 6 --sha "${{ needs.specification.outputs.tested_sha }}" --output coverage.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
-          path: coverage.json
-          if-no-files-found: error
-          retention-days: 7
-      - name: Save public registry index from trusted coverage dependency producer
-        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cargo/registry/index
-          key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
-      - name: Preserve raw LLVM evidence when coverage collection fails
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-raw-failure-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
-          path: |
-            coverage.lcov
-            coverage-segments.json
-          if-no-files-found: warn
           retention-days: 3
 
   coverage-gate:

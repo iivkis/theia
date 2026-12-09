@@ -89,6 +89,44 @@ class ToolchainTests(unittest.TestCase):
                 patch.object(rust, "prepare", side_effect=prepare):
             rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], True)
 
+    def test_linux_tui_dependencies_overlap_compiler_and_are_joined(self):
+        packages_started = threading.Event()
+        linker_started = threading.Event()
+        compiler_ready = threading.Event()
+
+        def provision(args, check):
+            self.assertTrue(check)
+            if args[0] == "sudo":
+                self.assertEqual(args, ["sudo", "-n", "apt-get", "install", "-y",
+                                        "--no-install-recommends", "libbpf-dev"])
+                linker_started.set()
+            else:
+                self.assertEqual(args[-1], "pyte==0.8.2")
+                packages_started.set()
+            self.assertTrue(compiler_ready.wait(timeout=2))
+
+        def prepare(expected, components):
+            self.assertEqual(expected, (RELEASE, COMMIT))
+            self.assertEqual(components, ["llvm-tools-preview"])
+            self.assertTrue(packages_started.wait(timeout=2))
+            self.assertTrue(linker_started.wait(timeout=2))
+            compiler_ready.set()
+
+        with patch.object(rust.subprocess, "run", side_effect=provision), \
+                patch.object(rust, "prepare", side_effect=prepare):
+            rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], linux_tui=True)
+
+    def test_linux_tui_dependency_failure_and_conflicting_modes_are_fatal(self):
+        with patch.object(rust, "prepare"), \
+                patch.object(rust.subprocess, "run",
+                             side_effect=subprocess.CalledProcessError(1, ["apt-get"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], linux_tui=True)
+        for terminal, linux_tui, components in ((True, True, ["llvm-tools-preview"]),
+                                                (False, True, [])):
+            with self.assertRaises(ValueError):
+                rust.prepare_native((RELEASE, COMMIT), components, terminal, linux_tui)
+
     def test_terminal_provisioning_failure_is_fatal(self):
         with patch.object(rust, "prepare"), \
                 patch.object(rust.subprocess, "run",

@@ -47,11 +47,11 @@ def invoke(env):
 
 
 @contextmanager
-def lightweight_windows_debug_info(root):
-    # Source-based LLVM coverage uses embedded region/counter maps, not PDB
-    # line tables. Only the uncached first-party crate in the critical
-    # Windows TUI shard is changed; dependency fingerprints and all release
-    # settings stay unchanged. Never overwrite an existing Cargo config.
+def lightweight_tui_debug_info(root):
+    # Source-based LLVM coverage uses embedded region/counter maps, not
+    # DWARF/PDB line tables. Only the uncached first-party crate in the
+    # critical TUI shard is changed; dependency and release settings stay
+    # unchanged. Never overwrite an existing Cargo config.
     directory = root / ".cargo"
     created = not directory.exists()
     directory.mkdir(exist_ok=True)
@@ -88,8 +88,8 @@ def run(env, execute=invoke):
 
 if __name__ == "__main__":
     try:
-        if os.environ.get("RUNNER_OS") == "Windows":
-            with lightweight_windows_debug_info(Path.cwd()):
+        if os.environ.get("RUNNER_OS") in ("Windows", "Linux"):
+            with lightweight_tui_debug_info(Path.cwd()):
                 run(os.environ)
         else:
             run(os.environ)

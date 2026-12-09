@@ -74,7 +74,31 @@ def prepare(expected, components):
     print(f"Verified Rust {release} ({commit}) with {', '.join(components) or 'base tools'}")
 
 
-def prepare_native(expected, components, terminal=False):
+def prepare_native(expected, components, terminal=False, linux_tui=False):
+    if terminal and linux_tui:
+        raise ValueError("conflicting terminal provisioning modes")
+    if linux_tui:
+        if "llvm-tools-preview" not in components:
+            raise ValueError("Linux TUI provisioning requires coverage toolchain")
+        # APT, Python package installation and rustup use independent
+        # stores. Join every producer before compiling or running tests.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            packages = pool.submit(
+                subprocess.run,
+                [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                 "--no-input", "pyte==0.8.2"],
+                check=True,
+            )
+            linker = pool.submit(
+                subprocess.run,
+                ["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends",
+                 "libbpf-dev"],
+                check=True,
+            )
+            prepare(expected, components)
+            packages.result()
+            linker.result()
+        return
     if not terminal:
         prepare(expected, components)
         return
@@ -105,10 +129,11 @@ def main():
             output.write(f"release={release}\ncommit={commit}\n")
     else:
         terminal = os.environ.get("CI_PREPARE_WINDOWS_TERMINAL", "false")
-        if terminal not in ("true", "false"):
+        linux_tui = os.environ.get("CI_PREPARE_LINUX_TUI", "false")
+        if any(value not in ("true", "false") for value in (terminal, linux_tui)):
             raise ValueError("invalid terminal provisioning flag")
         prepare_native((os.environ["CI_RUST_RELEASE"], os.environ["CI_RUST_COMMIT"]),
-                       args.component, terminal == "true")
+                       args.component, terminal == "true", linux_tui == "true")
 
 
 if __name__ == "__main__":

@@ -262,10 +262,12 @@ require(cross.index("Prove separate Linux VM kernel") < cross.index("--native cr
 require("additional-packages:" not in cross, "avoid unconditional WSL apt update")
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")
-contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [1, 2, 3, 4, 5, 6]",
+contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 2, 4, 5, 6]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
          "cargo llvm-cov clean --profraw-only", 'workspaces: ". -> target/llvm-cov-target"',
-         "if: runner.os == 'Linux' && (matrix.shard == 2 || matrix.shard == 3)",
+         "if: runner.os == 'Linux' && matrix.shard == 2",
+         "if: runner.os == 'Linux' && matrix.shard != 3",
+         "CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && matrix.shard == 3 }}",
          "if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 4)",
          "cache-targets: true",
          "if: matrix.shard == 1\n        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast",
@@ -290,6 +292,9 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [1, 2, 3, 4, 5, 6]"
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
          "--shard ${{ matrix.shard }} --shards 6", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
+require(cov.index("shard: [3, 1, 2, 4, 5, 6]") < cov.index("os: [ubuntu-latest, windows-latest]")
+        and workflow.index("  coverage-native:\n") < workflow.index("  f14-build:\n"),
+        "submit the longest coverage lanes first without adding a gate")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
             "native_clients_require_pki_and_exact_alpn": 5,
             "independent_aioquic_v1_v2_bidirectional_h3": 5,
