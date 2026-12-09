@@ -1,14 +1,14 @@
 //! Shared route matching primitives for server and client.
 //! No DNS, transport, file I/O or implicit bypass occurs in this module.
 pub(crate) mod carrier_socket;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod client_state;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
 pub mod dns_attribution;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod dpi;
 pub(crate) mod exchange;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod flow;
 pub mod geodata;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
@@ -34,25 +34,37 @@ pub(crate) mod native_dns;
 #[cfg(all(any(feature = "native-ingress-lab", test), target_os = "linux"))]
 pub mod nfqueue;
 pub mod packet;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub mod packet_modify;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod policy_lease;
 mod settings;
 pub mod snapshot;
-#[cfg(any(windows, feature = "native-ingress-lab", test))]
+#[cfg(any(all(windows, feature = "client-runtime"), feature = "native-ingress-lab", test))]
 pub mod tun_ledger;
-#[cfg(any(windows, feature = "native-ingress-lab", test))]
+#[cfg(any(all(windows, feature = "client-runtime"), feature = "native-ingress-lab", test))]
 pub mod tun_lifecycle;
-#[cfg(any(feature = "client-runtime", windows))]
+#[cfg(any(feature = "client-runtime", all(windows, test)))]
 pub mod tun_stack;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]
 pub mod windivert;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub(crate) mod windows_carrier;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub mod windows_guard;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub mod wintun;
 pub use settings::Settings;
 

@@ -94,7 +94,11 @@ pub fn init() {
 
 // The elevated owner/helper must never follow a user-controlled trace path.
 // The caller creates and verifies the administrator-only directory first.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub(crate) fn init_protected(directory: Option<&Path>) {
     let _ = LOGGER.get_or_init(|| {
         match directory.map(|path| open_logger_in(path, Level::Info, true)) {
@@ -108,7 +112,11 @@ pub(crate) fn init_protected(directory: Option<&Path>) {
 }
 
 /// Log native operation boundaries without formatting errors or their inputs.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(
+    windows,
+    target_arch = "x86_64",
+    any(feature = "client-runtime", test)
+))]
 pub(crate) fn io_stage<T>(
     component: &'static str,
     stage: &'static str,
@@ -429,13 +437,28 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        not(any(feature = "client-runtime", test))
+    ))]
+    {
+        if protected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        crate::windows_paths::reject_machine_path(path)?;
+    }
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        any(feature = "client-runtime", test)
+    ))]
     let file = if protected {
         crate::routing::windows_guard::service::machine_file(path, true)?
     } else {
         options.open(path)?
     };
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test))))]
     let file = {
         let _ = protected;
         options.open(path)?
@@ -547,7 +570,11 @@ pub fn trace_status() -> String {
         .collect();
     let result =
         format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        any(feature = "client-runtime", test)
+    ))]
     let result = format!("{result}\nСлужба TUN: logs рядом с установленным EXE. До завершения установки: %ProgramFiles%\\TheiaF20Logs (администратор).");
     result
 }
@@ -564,7 +591,7 @@ pub(crate) fn open_log_directory() -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
-        let windows = crate::windows_mode::known_folder(&FOLDERID_Windows)?;
+        let windows = crate::windows_paths::known_folder(&FOLDERID_Windows)?;
         std::process::Command::new(windows.join("explorer.exe"))
             .arg(&directory)
             .spawn()?;
@@ -604,7 +631,11 @@ pub(crate) fn export_message() -> String {
             trace_status()
         ),
     };
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        any(feature = "client-runtime", test)
+    ))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
             Ok(paths) => {
@@ -780,11 +811,26 @@ impl RotatingFile {
 }
 
 fn new_file(path: &Path, protected: bool) -> io::Result<fs::File> {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        not(any(feature = "client-runtime", test))
+    ))]
+    {
+        if protected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        crate::windows_paths::reject_machine_path(path)?;
+    }
+    #[cfg(all(
+        windows,
+        target_arch = "x86_64",
+        any(feature = "client-runtime", test)
+    ))]
     if protected {
         return crate::routing::windows_guard::service::machine_file(path, false);
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test))))]
     let _ = protected;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

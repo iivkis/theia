@@ -3,12 +3,10 @@
 //! A crash closes handles automatically. There is no semaphore token leak.
 use std::{
     io,
-    os::windows::ffi::{OsStrExt, OsStringExt},
-    path::PathBuf,
+    os::windows::ffi::OsStrExt,
     ptr,
 };
 use windows_sys::{
-    core::GUID,
     Win32::{
         Foundation::{
             CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, GENERIC_READ, HANDLE,
@@ -24,13 +22,12 @@ use windows_sys::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK, OPEN_ALWAYS,
         },
         System::{
-            Com::CoTaskMemFree,
             Registry::{
                 RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
                 KEY_WOW64_64KEY,
             },
         },
-        UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
+        UI::Shell::FOLDERID_ProgramData,
     },
 };
 
@@ -41,49 +38,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-pub(crate) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
-    let mut raw = ptr::null_mut();
-    let result = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut raw) };
-    if result != 0 || raw.is_null() {
-        if !raw.is_null() {
-            unsafe {
-                CoTaskMemFree(raw.cast());
-            }
-        }
-        return Err(denied());
-    }
-    let path = (|| {
-        let mut length = 0;
-        while length < 32768 && unsafe { *raw.add(length) } != 0 {
-            length += 1;
-        }
-        if length == 0 || length == 32768 {
-            return Err(denied());
-        }
-        let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
-            std::slice::from_raw_parts(raw, length)
-        }));
-        if !path.is_absolute() {
-            return Err(denied());
-        }
-        use std::os::windows::fs::MetadataExt;
-        for entry in path.ancestors() {
-            if entry.as_os_str().is_empty() {
-                break;
-            }
-            if std::fs::symlink_metadata(entry)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-            {
-                return Err(denied());
-            }
-        }
-        Ok(path)
-    })();
-    unsafe {
-        CoTaskMemFree(raw.cast());
-    }
-    path
-}
+pub(crate) use crate::windows_paths::known_folder;
 
 pub(crate) fn recovery_pending() -> io::Result<bool> {
     // Read only the presence of the protected record, never the contents.

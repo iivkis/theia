@@ -4,7 +4,6 @@ use super::super::{exact_admin_acl, Security};
 use super::{denied, digest, hex};
 use crate::{
     anti_dpi::{authority::Candidate, Document},
-    windows_mode::known_folder,
 };
 use serde::Deserialize;
 use std::{
@@ -30,11 +29,9 @@ use windows_sys::Win32::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
     },
     System::{Services::*, Threading::GetCurrentProcessId},
-    UI::Shell::FOLDERID_ProgramFiles,
 };
 
 pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
-const DIR: &str = "TheiaF20";
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -52,7 +49,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 pub(super) fn root() -> io::Result<PathBuf> {
-    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIR))
+    crate::windows_paths::machine_root()
 }
 
 /// Read-only setup inventory. This is not a permission grant or readiness

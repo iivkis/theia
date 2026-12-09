@@ -64,7 +64,7 @@ pub(crate) async fn send_datagram(socket: &UdpSocket, data: &[u8]) -> io::Result
     Ok(())
 }
 
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 mod client_relay;
-#[cfg(any(feature = "client-runtime", windows, test))]
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) use client_relay::*;
