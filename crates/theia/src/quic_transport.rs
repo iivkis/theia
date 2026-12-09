@@ -1,7 +1,10 @@
 //! Native QUIC public composition boundary. The runtime has no alternate
 //! QUIC backend; independent comparison fixtures live under tests/support.
+#[cfg(feature = "server-runtime")]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::{fmt, net::SocketAddr};
+use std::fmt;
+#[cfg(feature = "server-runtime")]
+use std::net::SocketAddr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuicError {
@@ -32,6 +35,7 @@ impl fmt::Display for QuicError {
 }
 impl std::error::Error for QuicError {}
 
+#[cfg(feature = "server-runtime")]
 pub fn server_endpoint(
     bind: SocketAddr,
     certificates: Vec<CertificateDer<'static>>,

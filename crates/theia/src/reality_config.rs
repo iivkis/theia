@@ -1265,6 +1265,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "server-runtime")]
     #[test]
     fn server_registration_requires_exact_grants_material_and_nonoverlapping_bind() {
         let dir = Scratch::new();
@@ -1652,6 +1653,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client-runtime")]
     #[test]
     fn client_registration_pins_enrollment_and_preserves_active_proxy() {
         let dir = Scratch::new();

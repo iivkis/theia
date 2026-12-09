@@ -26,11 +26,13 @@ pub mod executable;
 #[cfg(feature = "experimental-btls-h2")]
 mod h2_btls;
 pub mod h3_client;
+#[cfg(feature = "server-runtime")]
 pub mod h3_server;
 pub mod identity_data;
 pub mod identity_publication;
 pub mod identity_tls;
 pub mod invite;
+#[cfg(feature = "server-runtime")]
 pub mod live_auth;
 pub mod local_proxy;
 pub mod management;
@@ -49,19 +51,24 @@ extern crate self as theia;
 #[cfg(test)]
 #[path = "../tests/support/quinn_reference.rs"]
 pub(crate) mod quinn_reference;
+#[cfg(feature = "server-runtime")]
 pub(crate) mod quota;
 pub mod reality_admission;
 pub mod reality_bootstrap;
 mod reality_checkpoint;
 pub mod reality_cli;
 pub mod reality_config;
+#[cfg(feature = "server-runtime")]
 pub mod reality_generation;
+#[cfg(feature = "server-runtime")]
 mod reality_live;
 pub mod reality_provision;
+#[cfg(feature = "server-runtime")]
 pub mod reality_quic;
 mod reality_quic_wire;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 mod reality_root_history;
+#[cfg(feature = "server-runtime")]
 pub mod reality_tcp;
 #[cfg(feature = "server-runtime")]
 pub mod reference_cli;
@@ -70,12 +77,15 @@ pub mod reference_health;
 pub mod reference_maintenance;
 mod relay_batch;
 mod relay_liveness;
+#[cfg(feature = "server-runtime")]
 pub mod reload_preflight;
+#[cfg(feature = "server-runtime")]
 pub mod restart_guard;
 pub mod routing;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "server-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) mod runtime_generation;
 pub mod security_profile;
+#[cfg(feature = "server-runtime")]
 pub mod server;
 #[cfg(test)]
 #[path = "../tests/support/shared_port.rs"]
