@@ -1,5 +1,5 @@
 //! Independent peer matrix: real production client constructors, strict trust,
-//! exact ALPN and no HTTP body before admission. Controlled loopback only.
+//! exact ALPN and only destination-free HELLO before admission. Controlled loopback only.
 #[path = "support/private_pem.rs"]
 mod private_pem;
 
@@ -102,7 +102,7 @@ async fn native_clients_require_pki_and_exact_alpn() {
             ));
         }
         // Only correct trust and ALPN reach independent HTTP admission. The
-        // peer denies the request and the client must not initiate HELLO/OPEN.
+        // peer denies the request and the client must not initiate OPEN or payload.
         let h2 = H2Client::new(
             &endpoint(0).to_string(),
             "localhost",
