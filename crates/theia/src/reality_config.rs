@@ -112,6 +112,7 @@ fn approval(original: &[u8], next: &str, evidence: [u8; 32]) -> [u8; 32] {
 }
 
 /// Same verified binding builder for registration and first-run creation.
+#[cfg(any(feature = "server-runtime", test))]
 fn approved_server_inbound(
     r: &ServerRequest,
     now: u64,
@@ -163,6 +164,7 @@ fn approved_server_inbound(
 }
 
 /// First configuration: no placeholder Own-TLS or usable default credential.
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) fn first_server_candidate(r: &ServerRequest, now: u64) -> Result<Config, Error> {
     use zeroize::Zeroizing;
     if r.grants.len() != 1 || !config::valid_id(&r.grants[0]) {
@@ -815,6 +817,7 @@ impl TrustReview {
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 fn exact_server_record(path: &Path, expected: [u8; 32], id: &str) -> Result<Inbound, Error> {
     path_string(path)?;
     let bytes = config::editor_bytes(path).map_err(|_| Error::Storage)?;
@@ -840,6 +843,7 @@ fn exact_server_record(path: &Path, expected: [u8; 32], id: &str) -> Result<Inbo
     Ok(inbound)
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) fn runtime_status_command(
     path: &Path,
     expected: [u8; 32],
@@ -855,6 +859,7 @@ pub(crate) fn runtime_status_command(
 
 /// Issue from the registered, rooted publication, never from an arbitrary
 /// supplied signing key or unregistered bundle. This is a local operation.
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) fn registered_invitation(
     document: &config::ServerDocument,
     id: &str,
@@ -909,6 +914,7 @@ pub(crate) fn registered_invitation(
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 fn rotation_snapshot(
     path: &Path,
     expected: [u8; 32],
@@ -948,11 +954,13 @@ fn rotation_snapshot(
     Ok((directory, scope, status))
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) struct ExpiryReview {
     approval: crate::identity_publication::ExpiredRecovery,
     directory: PathBuf,
     report: String,
 }
+#[cfg(any(feature = "server-runtime", test))]
 impl ExpiryReview {
     pub(crate) fn report(&self) -> &str {
         &self.report
@@ -1031,6 +1039,7 @@ impl ExpiryReview {
     }
 }
 
+#[cfg(any(feature = "server-runtime", test))]
 pub(crate) struct RotationReview {
     directory: PathBuf,
     expected: [u8; 32],
@@ -1038,6 +1047,7 @@ pub(crate) struct RotationReview {
     identity: Option<crate::identity_tls::Identity>,
     report: String,
 }
+#[cfg(any(feature = "server-runtime", test))]
 impl RotationReview {
     pub(crate) fn report(&self) -> &str {
         &self.report

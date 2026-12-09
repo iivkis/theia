@@ -1,11 +1,13 @@
 //! Guarded server identity controls plus separate saved/runtime status.
 use crate::{
     reality_bootstrap::Error,
-    reality_config::{self, ExpiryReview, RotationReview, TrustReview},
+    reality_config::{self, TrustReview},
     reference_health,
     tui_editor::Editor,
     Role,
 };
+#[cfg(any(feature = "server-runtime", test))]
+use crate::reality_config::{ExpiryReview, RotationReview};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::{
     path::PathBuf,
@@ -18,8 +20,10 @@ enum Update {
         brief: String,
         details: Option<String>,
     },
+    #[cfg(any(feature = "server-runtime", test))]
     Review(RotationReview),
     Trust(TrustReview),
+    #[cfg(any(feature = "server-runtime", test))]
     Expiry(ExpiryReview),
     HeadlessReview(u64),
     CredentialReview(PathBuf, [u8; 32], u64),
@@ -45,6 +49,7 @@ pub(crate) struct StatusPanel {
     server_endpoint: Option<PathBuf>,
     reality: bool,
     pending: Option<Receiver<Result<Update, Error>>>,
+    #[cfg(any(feature = "server-runtime", test))]
     review: Option<RotationReview>,
     committing: bool,
     report: String,
@@ -55,6 +60,7 @@ pub(crate) struct StatusPanel {
     client_run: Option<ClientRun>,
     trust_input: Option<(bool, String)>,
     trust_review: Option<TrustReview>,
+    #[cfg(any(feature = "server-runtime", test))]
     expiry_review: Option<ExpiryReview>,
     headless_review: Option<u64>,
     credential_input: Option<String>,
@@ -77,6 +83,7 @@ impl StatusPanel {
             server_endpoint,
             reality: editor.selected_reality(),
             pending: None,
+            #[cfg(any(feature = "server-runtime", test))]
             review: None,
             committing: false,
             report: String::new(),
@@ -87,6 +94,7 @@ impl StatusPanel {
             client_run: None,
             trust_input: None,
             trust_review: None,
+            #[cfg(any(feature = "server-runtime", test))]
             expiry_review: None,
             headless_review: None,
             credential_input: None,
@@ -115,21 +123,34 @@ impl StatusPanel {
             let result = (|| {
                 let path = std::path::absolute(path).map_err(|_| Error::Storage)?;
                 let now = reference_health::unix_now().map_err(|_| Error::Clock)?;
+                #[cfg(any(feature = "server-runtime", test))]
                 if let Some(retire) = rotation {
                     return RotationReview::prepare(&path, digest, &id, retire, now)
                         .map(Update::Review);
                 }
+                #[cfg(not(any(feature = "server-runtime", test)))]
+                if rotation.is_some() {
+                    return Err(Error::Scope);
+                }
                 let mut details = None;
                 let mut report = if reality {
                     if server {
-                        let (brief, technical) =
-                            reality_config::status_expected(&path, digest, &id, now)?;
-                        details = Some(technical);
-                        brief
+                        #[cfg(any(feature = "server-runtime", test))]
+                        {
+                            let (brief, technical) = reality_config::status_expected(&path, digest, &id, now)?;
+                            details = Some(technical);
+                            brief
+                        }
+                        #[cfg(not(any(feature = "server-runtime", test)))]
+                        {
+                            return Err(Error::Scope);
+                        }
                     } else {
                         reality_config::client_status_expected(&path, digest, &id, now)?
                     }
                 } else {
+                    #[cfg(any(feature = "client-runtime", test))]
+                    {
                     let raw = crate::local_proxy::saved_client_bytes(&path, digest)
                         .map_err(|_| Error::Approval)?;
                     let crate::config::Config::Client(doc) = crate::config::parse(
@@ -151,8 +172,15 @@ impl StatusPanel {
                         if doc.client.active_profile == id { "да" } else { "нет" },
                         if transport == "Auto" { "автоматически" } else { transport.as_str() },
                         if mode == "Auto" { "автоматически" } else { mode.as_str() })
+                    }
+                    #[cfg(not(any(feature = "client-runtime", test)))]
+                    {
+                        return Err(Error::Scope);
+                    }
                 };
                 if server {
+                    #[cfg(any(feature = "server-runtime", test))]
+                    {
                     use crate::management::StatusReply;
                     let command = reality_config::runtime_status_command(&path, digest, &id)?;
                     let response = tokio::runtime::Builder::new_current_thread()
@@ -181,7 +209,14 @@ impl StatusPanel {
                         detail.push_str("\n\n");
                         detail.push_str(&technical);
                     }
+                    }
+                    #[cfg(not(any(feature = "server-runtime", test)))]
+                    {
+                        return Err(Error::Scope);
+                    }
                 } else {
+                    #[cfg(any(feature = "client-runtime", test))]
+                    {
                     use crate::management::{StatusCommand, StatusReply};
                     let response = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -202,6 +237,11 @@ impl StatusPanel {
                     };
                     report.push_str("\n\n");
                     report.push_str(&live);
+                    }
+                    #[cfg(not(any(feature = "client-runtime", test)))]
+                    {
+                        return Err(Error::Scope);
+                    }
                 }
                 Ok(Update::Observation {
                     brief: report,
@@ -211,6 +251,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "server-runtime", test))]
     fn apply(&mut self, review: RotationReview) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -325,6 +366,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "server-runtime", test))]
     fn start_expiry(&mut self) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -343,6 +385,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "server-runtime", test))]
     fn apply_expiry(&mut self, review: ExpiryReview) {
         let path = self.path.clone();
         let digest = self.digest;
@@ -362,6 +405,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "client-runtime", test))]
     fn headless(&mut self, apply: Option<u64>) {
         let digest = self.digest;
         let path = self.path.clone();
@@ -396,6 +440,7 @@ impl StatusPanel {
             let _ = tx.send(result);
         });
     }
+    #[cfg(any(feature = "client-runtime", test))]
     fn start_client(&mut self) {
         if !self.client_active || self.client_run.is_some() {
             return;
@@ -456,6 +501,17 @@ impl StatusPanel {
         self.client_run.is_some() && self.client_confirm.is_none()
     }
 
+    fn server_review_active(&self) -> bool {
+        #[cfg(any(feature = "server-runtime", test))]
+        {
+            self.review.is_some() || self.expiry_review.is_some()
+        }
+        #[cfg(not(any(feature = "server-runtime", test)))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn confirmation_choice(&self) -> Option<(char, &'static str)> {
         if self.reopen_required || self.pending.is_some() || self.committing {
             return None;
@@ -479,7 +535,7 @@ impl StatusPanel {
                 },
             ));
         }
-        if self.expiry_review.is_some() || self.review.is_some() {
+        if self.server_review_active() {
             return Some(('y', "Подтвердить запись"));
         }
         None
@@ -490,8 +546,7 @@ impl StatusPanel {
         if self.reopen_required
             || self.pending.is_some()
             || self.committing
-            || self.review.is_some()
-            || self.expiry_review.is_some()
+            || self.server_review_active()
             || self.client_confirm.is_some()
             || self.credential_input.is_some()
             || self.credential_review.is_some()
@@ -633,6 +688,7 @@ impl StatusPanel {
         if self.reopen_required {
             return key.code == KeyCode::Esc;
         }
+        #[cfg(any(feature = "client-runtime", test))]
         if !self.server {
             if let Some((source, approval, revision)) = self.credential_review.take() {
                 match key.code {
@@ -766,6 +822,7 @@ impl StatusPanel {
         if self.pending.is_some() {
             return key.code == KeyCode::Esc;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.expiry_review.is_some() {
             match key.code {
                 KeyCode::Char('y') => {
@@ -778,8 +835,9 @@ impl StatusPanel {
             }
             return false;
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if self.review.is_some() {
-            match key.code {
+            return match key.code {
                 KeyCode::Char('y') => {
                     if let Some(review) = self.review.take() {
                         self.apply(review);
@@ -791,28 +849,30 @@ impl StatusPanel {
                     false
                 }
                 _ => false,
-            }
-        } else {
-            match key.code {
+            };
+        }
+        match key.code {
                 KeyCode::Esc => true,
                 KeyCode::Char('r') => {
                     self.start(None);
                     false
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 KeyCode::Char('e') if self.server => {
                     self.start_expiry();
                     false
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 KeyCode::Char('t') if self.server => {
                     self.start(Some(false));
                     false
                 }
+                #[cfg(any(feature = "server-runtime", test))]
                 KeyCode::Char('p') if self.server => {
                     self.start(Some(true));
                     false
                 }
                 _ => false,
-            }
         }
     }
     pub(crate) fn poll(&mut self) {
@@ -846,8 +906,10 @@ impl StatusPanel {
                 self.report = brief;
                 self.details = details;
             }
+            #[cfg(any(feature = "server-runtime", test))]
             Ok(Update::Review(review)) => self.review = Some(review),
             Ok(Update::Trust(review)) => self.trust_review = Some(review),
+            #[cfg(any(feature = "server-runtime", test))]
             Ok(Update::Expiry(review)) => self.expiry_review = Some(review),
             Ok(Update::HeadlessReview(revision)) => self.headless_review = Some(revision),
             Ok(Update::CredentialReview(source, approval, revision)) => {
@@ -944,9 +1006,11 @@ impl StatusPanel {
         if self.pending.is_some() {
             return "Проверяем сохранённые настройки и состояние локального процесса. Изменения не применяются.\nEsc: закрыть.".into();
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(review) = &self.expiry_review {
             return format!("{}\n\ny: подтвердить | n/Esc: отменить", review.report());
         }
+        #[cfg(any(feature = "server-runtime", test))]
         if let Some(review) = &self.review {
             return format!(
                 "{}\n\ny: подтвердить запись | n/Esc: отменить",
@@ -989,6 +1053,7 @@ mod tests {
             server_endpoint: None,
             reality: true,
             pending: None,
+            #[cfg(any(feature = "server-runtime", test))]
             review: None,
             committing: false,
             report: String::new(),
@@ -999,6 +1064,7 @@ mod tests {
             client_run: None,
             trust_input: None,
             trust_review: None,
+            #[cfg(any(feature = "server-runtime", test))]
             expiry_review: None,
             headless_review: None,
             credential_input: None,

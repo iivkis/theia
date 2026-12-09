@@ -30,6 +30,7 @@ pub mod h3_client;
 #[cfg(feature = "server-runtime")]
 pub mod h3_server;
 pub mod identity_data;
+#[cfg(any(feature = "server-runtime", test))]
 pub mod identity_publication;
 pub mod identity_tls;
 pub mod invite;
@@ -57,6 +58,7 @@ pub(crate) mod quinn_reference;
 pub(crate) mod quota;
 pub mod reality_admission;
 pub mod reality_bootstrap;
+#[cfg(any(feature = "server-runtime", test))]
 mod reality_checkpoint;
 pub mod reality_cli;
 pub mod reality_config;
@@ -64,6 +66,7 @@ pub mod reality_config;
 pub mod reality_generation;
 #[cfg(feature = "server-runtime")]
 mod reality_live;
+#[cfg(any(feature = "server-runtime", test))]
 pub mod reality_provision;
 #[cfg(feature = "server-runtime")]
 pub mod reality_quic;
