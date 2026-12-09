@@ -124,9 +124,16 @@ async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
     // sends HELLO. Any OPEN (even partially buffered) before admission fails.
     let mut echo = Echo::default();
     let hello_ack = loop {
-        let chunk = incoming.data().await.expect("HELLO before HTTP 200").unwrap();
+        let chunk = incoming
+            .data()
+            .await
+            .expect("HELLO before HTTP 200")
+            .unwrap();
         let frames = echo.decoder.feed(&chunk).unwrap();
-        incoming.flow_control().release_capacity(chunk.len()).unwrap();
+        incoming
+            .flow_control()
+            .release_capacity(chunk.len())
+            .unwrap();
         if !frames.is_empty() {
             assert_eq!(frames.len(), 1);
             assert_eq!(echo.decoder.pending_len(), 0);
@@ -149,7 +156,9 @@ async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
             .send_response(Response::builder().status(200).body(()).unwrap(), false)
             .unwrap()
     };
-    outgoing.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap()), false).unwrap();
+    outgoing
+        .send_data(Bytes::from(protocol::encode(&hello_ack).unwrap()), false)
+        .unwrap();
     while let Some(chunk) = incoming.data().await {
         let chunk = chunk.unwrap();
         let size = chunk.len();
@@ -173,7 +182,11 @@ type H3Leg = (Request<()>, H3Stream);
 async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
     let mut echo = Echo::default();
     let hello_ack = loop {
-        let mut chunk = stream.recv_data().await.unwrap().expect("HELLO before HTTP 200");
+        let mut chunk = stream
+            .recv_data()
+            .await
+            .unwrap()
+            .expect("HELLO before HTTP 200");
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         let frames = echo.decoder.feed(&bytes).unwrap();
         if !frames.is_empty() {
@@ -205,7 +218,9 @@ async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
             .unwrap();
         stream.split()
     };
-    tx.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap())).await.unwrap();
+    tx.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap()))
+        .await
+        .unwrap();
     while let Some(mut chunk) = rx.recv_data().await.unwrap() {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         for frame in echo.decoder.feed(&bytes).unwrap() {

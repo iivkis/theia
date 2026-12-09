@@ -884,7 +884,11 @@ impl H2Client {
             {
                 return Err(ClientError::Protocol);
             }
-            (download.await.map_err(&mut admission_error)?, tx, hello_sent)
+            (
+                download.await.map_err(&mut admission_error)?,
+                tx,
+                hello_sent,
+            )
         } else {
             let request = Request::post(self.uri.clone())
                 .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -898,7 +902,11 @@ impl H2Client {
                 )
                 .map_err(&mut admission_error)?;
             let hello_sent = send_frame(&mut tx, &hello, false).await;
-            (response.await.map_err(&mut admission_error)?, tx, hello_sent)
+            (
+                response.await.map_err(&mut admission_error)?,
+                tx,
+                hello_sent,
+            )
         };
         crate::diag!(
             Trace,

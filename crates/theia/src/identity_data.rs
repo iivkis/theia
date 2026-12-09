@@ -6,11 +6,6 @@
 //! not-yet-integrated public REALITY admission or reference relay.
 #![forbid(unsafe_code)]
 
-use crate::{
-    descriptor,
-    identity_tls::Branch,
-    net::error::ClientError,
-};
 #[cfg(any(feature = "client-runtime", windows, test))]
 use crate::{
     client::{H2Client, Tunnel},
@@ -25,6 +20,7 @@ use crate::{
     identity_tls::Identity,
     server::{ServerContext, ServerError},
 };
+use crate::{descriptor, identity_tls::Branch, net::error::ClientError};
 #[cfg(any(feature = "client-runtime", windows, test))]
 use std::net::SocketAddr;
 use std::sync::Arc;

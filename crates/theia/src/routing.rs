@@ -69,7 +69,6 @@ pub(crate) fn client_flow_summary(counts: Option<[u16; 4]>) -> String {
     }
 }
 
-
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
