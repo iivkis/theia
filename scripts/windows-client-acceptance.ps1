@@ -25,7 +25,7 @@ $Evidence = [IO.Path]::GetFullPath($Evidence)
 if ($Config) { $Config = (Resolve-Path -LiteralPath $Config).Path }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $target = Join-Path $root 'target/windows-client-acceptance'
-$exe = Join-Path $target 'debug/theia.exe'
+$exe = Join-Path $target 'debug/theia-client.exe'
 function Write-Evidence($path, $value) {
     $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew)
     try {
@@ -73,7 +73,7 @@ try {
         Write-Evidence $Evidence $record
     } elseif ($Phase -eq 'PrepareReboot') {
         if (-not $Config -or (Test-Path -LiteralPath $Evidence)) { throw 'Valid config and unused evidence path required.' }
-        & cargo build -p theia --locked --bin theia --target-dir $target
+        & cargo build -p theia --locked --bin theia-client --target-dir $target
         if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
         $record.binary_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         Test-Status '\bNoJournal\b' | Out-Null

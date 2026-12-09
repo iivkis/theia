@@ -460,7 +460,7 @@ async fn launch_client_with_profile_expected(
     doc.client.proxy.socks5_listen = socks.to_string();
     let config = dir.0.join("client.toml");
     theia::config::atomic_write(&config, &theia::config::Config::Client(doc)).unwrap();
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_theia"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_theia-client"));
     command
         .arg("client")
         .arg("run")
@@ -671,7 +671,7 @@ async fn imported_server_invitation_reaches_real_connect_and_socks5_without_env_
         drop(http);
         drop(socks);
         let mut binary = ChildProcess(
-            std::process::Command::new(env!("CARGO_BIN_EXE_theia"))
+            std::process::Command::new(env!("CARGO_BIN_EXE_theia-client"))
                 .args(["client", "run", "--config"])
                 .arg(&config_path)
                 .env_remove("THEIA_AUTH_TOKEN")
@@ -1023,7 +1023,7 @@ async fn launch_imported_h3_client(
     drop(http_reservation);
     drop(socks_reservation);
     let mut child = ChildProcess(
-        std::process::Command::new(env!("CARGO_BIN_EXE_theia"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_theia-client"))
             .args(["client", "run", "--config"])
             .arg(config_path)
             .env_remove("THEIA_AUTH_TOKEN")
@@ -1091,7 +1091,7 @@ async fn h3_server_and_client_binaries_curl_both_local_proxies() {
         drop(tcp_reservation);
         drop(udp_reservation);
         let mut server = ChildProcess(
-            std::process::Command::new(env!("CARGO_BIN_EXE_theia"))
+            std::process::Command::new(env!("CARGO_BIN_EXE_theia-server"))
                 .args(["server", "run", "--config"])
                 .arg(config)
                 .stdin(std::process::Stdio::null())
