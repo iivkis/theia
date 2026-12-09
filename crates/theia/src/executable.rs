@@ -1,15 +1,14 @@
 use std::path::Path;
 use crate as theia;
 use crate::{
-    diagnostics, help, local_proxy, management, parse, server, tui, validate_config, version,
-    CliError, Command,
+    diagnostics, local_proxy, management, server, tui, CliError, Command,
 };
 
-pub fn main(product: Option<theia::product::Product>) {
+pub fn main(product: theia::product::Product) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if product != Some(theia::product::Product::Server)
+        if product == theia::product::Product::Client
             && args.first().is_some_and(|arg| arg == "anti-dpi")
             && args.get(1).is_some_and(|arg| {
                 arg == "tun-setup"
@@ -31,7 +30,7 @@ pub fn main(product: Option<theia::product::Product>) {
         }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if product != Some(theia::product::Product::Server)
+    if product == theia::product::Product::Client
         && std::env::args_os()
         .skip(1)
         .eq(["anti-dpi", "tun-owner-service"]
@@ -53,15 +52,10 @@ pub fn main(product: Option<theia::product::Product>) {
     let args = std::env::args_os().skip(1)
         .map(|arg| arg.into_string().map_err(|_| CliError::NonUtf8Argument))
         .collect::<Result<Vec<_>, _>>();
-    let foreign = product.is_some_and(|product| {
-        args.as_ref().is_ok_and(|args| product.foreign_prefix(args))
-    });
-    let command = args.and_then(|args| match product {
-        Some(product) => product.parse(&args),
-        None => parse(&args),
-    });
+    let foreign = args.as_ref().is_ok_and(|args| product.foreign_prefix(args));
+    let command = args.and_then(|args| product.parse(&args));
     // Reject foreign product commands before diagnostics, config reads or runtime setup.
-    if let (true, Some(product), Err(error)) = (foreign, product, &command) {
+    if let (true, Err(error)) = (foreign, &command) {
         eprintln!("{}: {error}; run {} --help", product.name(), product.name());
         std::process::exit(error.clone().exit_code());
     }
@@ -76,7 +70,7 @@ pub fn main(product: Option<theia::product::Product>) {
         .block_on(Box::pin(run(product, command)));
 }
 
-async fn run(product: Option<theia::product::Product>, command: Result<Command, CliError>) {
+async fn run(product: theia::product::Product, command: Result<Command, CliError>) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if !theia::routing::windows_guard::service::init_installed_diagnostics() {
         diagnostics::init();
@@ -251,10 +245,10 @@ async fn run(product: Option<theia::product::Product>, command: Result<Command, 
             .and_then(|document| document.prepare().map(|_| ()))
             .map(|_| "standalone policy compiled against pinned GeoData; runtime readiness not checked".to_owned())
             .map_err(CliError::Config),
-        Ok(Command::Tui { role }) => tui::run_product(product, role, None)
+        Ok(Command::Tui { role }) => tui::run_product(Some(product), role, None)
             .map(|_| "tui closed".to_owned())
             .map_err(|error| CliError::Tui(error.message())),
-        Ok(Command::TuiEdit { role, config }) => tui::run_product(product, Some(role), Some(Path::new(&config)))
+        Ok(Command::TuiEdit { role, config }) => tui::run_product(Some(product), Some(role), Some(Path::new(&config)))
             .map(|_| "tui closed".to_owned())
             .map_err(|error| CliError::Tui(error.message())),
         Ok(Command::ServerRun { config }) => Box::pin(server::run_file(Path::new(&config)))
@@ -696,20 +690,11 @@ async fn run(product: Option<theia::product::Product>, command: Result<Command, 
         Ok(Command::Reference(command)) => theia::reference_cli::run(command)
             .await
             .map_err(CliError::Reference),
-        Ok(Command::Reality(command)) => theia::reality_cli::run_product(command, product.map(|product| product.role())).map_err(CliError::Reality),
-        Ok(Command::Help(topic)) => match product {
-            Some(product) => product.help(topic),
-            None => help(topic).map(str::to_owned),
-        },
-        Ok(Command::Version) => Ok(match product {
-            Some(product) => format!("{} {}", product.name(), env!("CARGO_PKG_VERSION")),
-            None => version().to_owned(),
-        }),
+        Ok(Command::Reality(command)) => theia::reality_cli::run_product(command, Some(product.role())).map_err(CliError::Reality),
+        Ok(Command::Help(topic)) => product.help(topic),
+        Ok(Command::Version) => Ok(format!("{} {}", product.name(), env!("CARGO_PKG_VERSION"))),
         Ok(Command::ConfigValidate { config }) => {
-            match product {
-                Some(product) => product.validate(Path::new(&config)),
-                None => validate_config(Path::new(&config)),
-            }.map(str::to_owned)
+            product.validate(Path::new(&config)).map(str::to_owned)
         }
         Err(error) => Err(error),
     };
@@ -743,7 +728,7 @@ async fn run(product: Option<theia::product::Product>, command: Result<Command, 
                 "failed",
                 "error_class" = diagnostics::Value::Label(class)
             );
-            eprintln!("{}: {error}", product.map_or("theia", |product| product.name()));
+            eprintln!("{}: {error}", product.name());
             diagnostics::flush();
             std::process::exit(error.exit_code());
         }

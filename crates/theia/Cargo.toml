@@ -3,8 +3,9 @@ name = "theia"
 version = "0.1.0"
 edition = "2021"
 publish = false
+autobins = false
 
-# Temporary combined development harness remains until all legacy fixtures are migrated.
+# Only the two role-specific executable targets are product entry points.
 [[bin]]
 name = "theia-client"
 path = "src/bin/theia-client.rs"

@@ -1,3 +1,3 @@
 fn main() {
-    theia::executable::main(Some(theia::product::Product::Server));
+    theia::executable::main(theia::product::Product::Server);
 }
