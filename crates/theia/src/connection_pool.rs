@@ -301,7 +301,9 @@ impl<C: Send + Sync + 'static> Pool<C> {
         if route.is_none() {
             return Err(ClientError::Io);
         }
-        let mut entries = self.entries.try_lock()
+        let mut entries = self
+            .entries
+            .try_lock()
             .map_err(|_| ClientError::Open(crate::protocol::ErrorCode::ResourceLimit))?;
         let mut lease = Self::reuse(&mut entries, route, true, &alive)
             .ok_or(ClientError::Open(crate::protocol::ErrorCode::ResourceLimit))?;
@@ -436,7 +438,10 @@ mod tests {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());
         assert!(pool.try_existing(route, |_: &u32| true).is_err());
-        let mut current = pool.acquire(route, true, |_| true, async { Ok(7u32) }).await.unwrap();
+        let mut current = pool
+            .acquire(route, true, |_| true, async { Ok(7u32) })
+            .await
+            .unwrap();
         current.admitted();
         let speculative = pool.try_existing(route, |_| true).unwrap();
         assert!(speculative.shares_connection(&current));

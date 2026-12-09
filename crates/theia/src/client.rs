@@ -788,15 +788,29 @@ impl H2Client {
         self.slots.maintain(|| self.prepare_slot()).await
     }
 
-    async fn prepare_slot(&self) -> Result<(crate::network_scope::Scope, bool, PreparedH2), ClientError> {
-        let scope = self.endpoint.parse().ok().and_then(crate::network_scope::observe).ok_or(ClientError::Io)?;
+    async fn prepare_slot(
+        &self,
+    ) -> Result<(crate::network_scope::Scope, bool, PreparedH2), ClientError> {
+        let scope = self
+            .endpoint
+            .parse()
+            .ok()
+            .and_then(crate::network_scope::observe)
+            .ok_or(ClientError::Io)?;
         let stream_up = match &self.auto_mode {
             Some(mode) => mode.select()?.stream_up,
             None => self.stream_up,
         };
         let mut stage = crate::split_http::HelloOutcome::Pending;
-        let prepared = self.prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true).await?;
-        if self.endpoint.parse().ok().and_then(crate::network_scope::observe) != Some(scope)
+        let prepared = self
+            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true)
+            .await?;
+        if self
+            .endpoint
+            .parse()
+            .ok()
+            .and_then(crate::network_scope::observe)
+            != Some(scope)
             || !prepared.lease.accepting_new_streams()
         {
             return Err(ClientError::Io);
@@ -811,7 +825,11 @@ impl H2Client {
         stream_up: bool,
         stage: &mut crate::split_http::HelloOutcome,
     ) -> Result<Tunnel, ClientError> {
-        let route = self.endpoint.parse().ok().and_then(crate::network_scope::observe);
+        let route = self
+            .endpoint
+            .parse()
+            .ok()
+            .and_then(crate::network_scope::observe);
         let ready = if self.slots_enabled() {
             self.slots.take(route, stream_up, |slot| {
                 slot.lease.accepting_new_streams()
@@ -823,11 +841,18 @@ impl H2Client {
         let mut prepared = match ready {
             Some(slot) => {
                 *stage = crate::split_http::HelloOutcome::Acked;
-                crate::diag!(Debug, "client.h2", "pre_admitted_slot_used",
-                    "op" = Value::Count(operation));
+                crate::diag!(
+                    Debug,
+                    "client.h2",
+                    "pre_admitted_slot_used",
+                    "op" = Value::Count(operation)
+                );
                 slot
             }
-            None => self.prepare_inner(operation, stream_up, stage, false).await?,
+            None => {
+                self.prepare_inner(operation, stream_up, stage, false)
+                    .await?
+            }
         };
         // OPEN remains the irreversible boundary. Never retry a used slot
         // after an uncertain send or response; it is consumed by value.
@@ -858,14 +883,17 @@ impl H2Client {
             if !self.slots_enabled() {
                 return Err(ClientError::Configuration);
             }
-            self.pool.try_existing(route, |connection| !connection.driver.0.is_finished())?
+            self.pool
+                .try_existing(route, |connection| !connection.driver.0.is_finished())?
         } else {
-            self.pool.acquire(
-                route,
-                reusable,
-                |connection| !connection.driver.0.is_finished(),
-                self.connect_verified(operation),
-            ).await?
+            self.pool
+                .acquire(
+                    route,
+                    reusable,
+                    |connection| !connection.driver.0.is_finished(),
+                    self.connect_verified(operation),
+                )
+                .await?
         };
         // A network transition during a queued/dialing admission invalidates
         // reuse before any HTTP headers or bearer are sent.
@@ -1045,7 +1073,16 @@ impl H2Client {
                 .map_err(|_| ClientError::Protocol)?;
             send_frame(&mut outgoing, &padding, false).await?;
         }
-        Ok(PreparedH2 { incoming, outgoing, decoder, state, lease, route, #[cfg(test)] pre_admitted: warm_only })
+        Ok(PreparedH2 {
+            incoming,
+            outgoing,
+            decoder,
+            state,
+            lease,
+            route,
+            #[cfg(test)]
+            pre_admitted: warm_only,
+        })
     }
 
     async fn finish_open(
@@ -1055,8 +1092,24 @@ impl H2Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<Tunnel, ClientError> {
-        let PreparedH2 { mut incoming, mut outgoing, mut decoder, mut state, mut lease, route, #[cfg(test)] pre_admitted } = prepared;
-        if route.is_some() && self.endpoint.parse().ok().and_then(crate::network_scope::observe) != route {
+        let PreparedH2 {
+            mut incoming,
+            mut outgoing,
+            mut decoder,
+            mut state,
+            mut lease,
+            route,
+            #[cfg(test)]
+            pre_admitted,
+        } = prepared;
+        if route.is_some()
+            && self
+                .endpoint
+                .parse()
+                .ok()
+                .and_then(crate::network_scope::observe)
+                != route
+        {
             lease.retire();
             return Err(ClientError::Io);
         }

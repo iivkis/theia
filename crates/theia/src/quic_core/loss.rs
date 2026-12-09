@@ -42,14 +42,18 @@ impl Reordering {
             learned = true;
             let distance = largest.saturating_sub(packet.number);
             self.packet_extra = self.packet_extra.max(
-                distance.saturating_add(1).clamp(PACKET_THRESHOLD, MAX_PACKET_THRESHOLD)
+                distance
+                    .saturating_add(1)
+                    .clamp(PACKET_THRESHOLD, MAX_PACKET_THRESHOLD)
                     - PACKET_THRESHOLD,
             );
             // Include one millisecond so equality at the detection timer
             // is not counted as protected by the observed envelope.
             let age = now.saturating_duration_since(packet.at);
             self.time_extra = self.time_extra.max(
-                age.saturating_add(Duration::from_millis(1)).saturating_sub(base).min(base / 4),
+                age.saturating_add(Duration::from_millis(1))
+                    .saturating_sub(base)
+                    .min(base / 4),
             );
         }
         if learned {
@@ -329,7 +333,12 @@ impl Ledger {
             result.rtt_sample = largest_at.map(|at| now.duration_since(at));
         }
         let loss_delay = delay(result.rtt_sample);
-        self.reordering.observe(self.largest_ack.expect("validated ACK"), now, loss_delay, &result);
+        self.reordering.observe(
+            self.largest_ack.expect("validated ACK"),
+            now,
+            loss_delay,
+            &result,
+        );
         self.detect(now, loss_delay, &mut result);
         Ok(result)
     }
@@ -612,7 +621,9 @@ mod tests {
         }
         let first = l.acknowledge(&ack(3), start + base / 2, base).unwrap();
         assert_eq!(first.lost[0].number, 0);
-        let late = l.acknowledge(&ack(0), start + base + Duration::from_millis(20), base).unwrap();
+        let late = l
+            .acknowledge(&ack(0), start + base + Duration::from_millis(20), base)
+            .unwrap();
         assert_eq!(late.late_acknowledged.len(), 1);
         assert_eq!(l.reordering.threshold(), 4);
         assert_eq!(l.reordering.delay(base), base + Duration::from_millis(21));

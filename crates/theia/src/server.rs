@@ -563,9 +563,13 @@ impl ServerContext {
             },
             None => None,
         };
-        self.authorization.load()
-            .is_ok_and(|current| permit.authorization.ptr_eq(&Arc::downgrade(&current))
-                && current.routing.get(&self.inbound_id).is_some_and(|routing| Arc::ptr_eq(routing, &permit.routing)))
+        self.authorization.load().is_ok_and(|current| {
+            permit.authorization.ptr_eq(&Arc::downgrade(&current))
+                && current
+                    .routing
+                    .get(&self.inbound_id)
+                    .is_some_and(|routing| Arc::ptr_eq(routing, &permit.routing))
+        })
     }
 
     pub(crate) async fn dial_target(
@@ -578,9 +582,14 @@ impl ServerContext {
         let routing = self
             .routing_publication()
             .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target(address, port, &self.policy, routing.snapshot.policy(), || {
-            !generation_draining(phase) && self.permit_current(permit)
-        }).await
+        connect_target(
+            address,
+            port,
+            &self.policy,
+            routing.snapshot.policy(),
+            || !generation_draining(phase) && self.permit_current(permit),
+        )
+        .await
     }
 
     pub(crate) async fn dial_udp_target(
@@ -1235,7 +1244,15 @@ pub(crate) async fn serve_h2_socket<S>(
                 )
                 .await
             } else {
-                handle_request(request, respond, context, peer.ip(), binding.as_deref(), &phase).await
+                handle_request(
+                    request,
+                    respond,
+                    context,
+                    peer.ip(),
+                    binding.as_deref(),
+                    &phase,
+                )
+                .await
             };
             if let Err(error) = result {
                 crate::diag!(
@@ -1534,7 +1551,15 @@ async fn relay_request(
 ) -> Result<(), ServerError> {
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
-    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id, permit, phase).await;
+    let result = handle_frames(
+        &mut inbound,
+        &mut outgoing,
+        context,
+        session_id,
+        permit,
+        phase,
+    )
+    .await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1699,33 +1724,39 @@ async fn handle_frames(
     let mut drain = phase.clone();
     let dial = if generation_draining(phase) || !context.permit_current(permit) {
         Err(ErrorCode::PolicyDenied)
-    } else { tokio::select! {
-        biased;
-        _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
-        next = async {
-            loop {
-                match decoder.next(incoming).await? {
-                    Some(frame @ Frame::Padding(_)) => {
-                        state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
-                        tokio::task::yield_now().await;
+    } else {
+        tokio::select! {
+            biased;
+            _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
+            next = async {
+                loop {
+                    match decoder.next(incoming).await? {
+                        Some(frame @ Frame::Padding(_)) => {
+                            state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
+                            tokio::task::yield_now().await;
+                        }
+                        _ => return Err::<(), ServerError>(ServerError::Protocol),
                     }
-                    _ => return Err::<(), ServerError>(ServerError::Protocol),
                 }
+            } => {
+                next?;
+                return Err(ServerError::Protocol);
             }
-        } => {
-            next?;
-            return Err(ServerError::Protocol);
+            result = async {
+                if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+                else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
+            } => result,
+            _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
+                return Err(ServerError::Http2);
+            }
         }
-        result = async {
-            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
-        } => result,
-        _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
-            return Err(ServerError::Http2);
-        }
-    }};
+    };
     let dial = dial.and_then(|target| {
-        if !generation_draining(phase) && context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+        if !generation_draining(phase) && context.permit_current(permit) {
+            Ok(target)
+        } else {
+            Err(ErrorCode::PolicyDenied)
+        }
     });
     let tcp = match dial {
         Ok(tcp) => tcp,
@@ -4648,13 +4679,18 @@ mod hardening_tests {
         let first: SocketAddr = "[::1]:443".parse().unwrap();
         let second: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let result = dial_candidates(&[first, second], deadline, |candidate| async move {
-            if candidate == first {
-                std::future::pending::<std::io::Result<SocketAddr>>().await
-            } else {
-                Ok(candidate)
-            }
-        }, || true)
+        let result = dial_candidates(
+            &[first, second],
+            deadline,
+            |candidate| async move {
+                if candidate == first {
+                    std::future::pending::<std::io::Result<SocketAddr>>().await
+                } else {
+                    Ok(candidate)
+                }
+            },
+            || true,
+        )
         .await;
         assert_eq!(result, Ok(second));
     }
@@ -4886,7 +4922,10 @@ mod hardening_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "optional native Axiom benchmark; run on an isolated shaped test network"]
     async fn axiom_native_slot_benchmark() {
-        let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES").unwrap().parse().unwrap();
+        let samples: usize = std::env::var("THEIA_AXIOM_SAMPLES")
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!((1..=100).contains(&samples));
         let bulk = match std::env::var("THEIA_AXIOM_LOAD").unwrap().as_str() {
             "interactive" => false,
@@ -4899,7 +4938,9 @@ mod hardening_tests {
                     production_listener_drain(h3, split, samples, bulk).await;
                 }
             }
-        }).await.expect("bounded native benchmark matrix");
+        })
+        .await
+        .expect("bounded native benchmark matrix");
     }
 
     fn live_auth_fixture() -> ServerDocument {
@@ -5043,7 +5084,10 @@ mod hardening_tests {
 
         assert_eq!(control.publish(staged), Ok(2));
         assert_eq!(control.revision(), Ok(2));
-        assert!(!a.permit_current(&existing), "unused old admission cannot OPEN after revoke");
+        assert!(
+            !a.permit_current(&existing),
+            "unused old admission cannot OPEN after revoke"
+        );
         assert_eq!(
             a.authorize(Some(&old_alice)).err(),
             Some(AuthFailure::Unauthorized)

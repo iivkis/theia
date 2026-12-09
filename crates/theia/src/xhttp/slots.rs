@@ -2,7 +2,10 @@
 //! No detached work, new carrier dials, or reusable authorization tokens.
 use crate::{net::error::ClientError, network_scope::Scope};
 use std::{future::Future, sync::Mutex, time::Duration};
-use tokio::{sync::Notify, time::{sleep_until, timeout_at, Instant}};
+use tokio::{
+    sync::Notify,
+    time::{sleep_until, timeout_at, Instant},
+};
 
 const TTL: Duration = Duration::from_secs(2);
 
@@ -20,7 +23,10 @@ pub(crate) struct Cache<T> {
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
-        Self { slot: Mutex::new(None), wake: Notify::new() }
+        Self {
+            slot: Mutex::new(None),
+            wake: Notify::new(),
+        }
     }
 }
 
@@ -38,8 +44,10 @@ impl<T> Cache<T> {
         valid: impl FnOnce(&T) -> bool,
     ) -> Option<T> {
         let slot = self.slot.lock().ok()?.take()?;
-        if Some(slot.scope) == scope && slot.stream_up == stream_up
-            && Instant::now() < slot.expires && valid(&slot.prepared)
+        if Some(slot.scope) == scope
+            && slot.stream_up == stream_up
+            && Instant::now() < slot.expires
+            && valid(&slot.prepared)
         {
             Some(slot.prepared)
         } else {
@@ -48,7 +56,11 @@ impl<T> Cache<T> {
     }
 
     pub(crate) fn occupied(&self) -> Result<bool, ClientError> {
-        Ok(self.slot.lock().map_err(|_| ClientError::Configuration)?.is_some())
+        Ok(self
+            .slot
+            .lock()
+            .map_err(|_| ClientError::Configuration)?
+            .is_some())
     }
 
     fn clear(&self) {
@@ -78,8 +90,12 @@ impl<T> Cache<T> {
             if Instant::now() >= expires {
                 continue;
             }
-            *self.slot.lock().map_err(|_| ClientError::Configuration)? =
-                Some(Slot { scope, stream_up, expires, prepared });
+            *self.slot.lock().map_err(|_| ClientError::Configuration)? = Some(Slot {
+                scope,
+                stream_up,
+                expires,
+                prepared,
+            });
             loop {
                 tokio::select! {
                     _ = sleep_until(expires) => {
@@ -113,7 +129,10 @@ mod tests {
     }
     fn put(cache: &Cache<u32>, route: Scope, mode: bool, expires: Instant) {
         *cache.slot.lock().unwrap() = Some(Slot {
-            scope: route, stream_up: mode, expires, prepared: 7,
+            scope: route,
+            stream_up: mode,
+            expires,
+            prepared: 7,
         });
     }
     #[tokio::test]
@@ -125,7 +144,11 @@ mod tests {
             (scope(1), false, true, true),
             (scope(1), false, false, false),
         ] {
-            let expires = if expired { Instant::now() } else { Instant::now() + TTL };
+            let expires = if expired {
+                Instant::now()
+            } else {
+                Instant::now() + TTL
+            };
             put(&cache, scope(1), false, expires);
             assert!(cache.take(Some(route), mode, |_| alive).is_none());
             assert!(!cache.occupied().unwrap());

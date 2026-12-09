@@ -458,8 +458,16 @@ async fn run_h3<C, F>(
             } else if context.is_descriptor_request(&request) {
                 handle_descriptor(request, stream, &context, peer).await;
             } else if context.accepts_split(&request) {
-                handle_split_request(request, stream, &context, peer, &pair, binding.as_deref(), &phase)
-                    .await;
+                handle_split_request(
+                    request,
+                    stream,
+                    &context,
+                    peer,
+                    &pair,
+                    binding.as_deref(),
+                    &phase,
+                )
+                .await;
             } else {
                 handle_request(request, stream, &context, peer, binding.as_deref(), &phase).await;
             }
@@ -910,30 +918,36 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     let mut drain = phase.clone();
     let dial = if server::generation_draining(phase) || !context.permit_current(permit) {
         Err(ErrorCode::PolicyDenied)
-    } else { tokio::select! {
-        biased;
-        _ = server::await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
-        next = async {
-            loop {
-                match incoming.next(rx).await? {
-                    Some(frame @ Frame::Padding(_)) => {
-                        state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
-                        tokio::task::yield_now().await;
+    } else {
+        tokio::select! {
+            biased;
+            _ = server::await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
+            next = async {
+                loop {
+                    match incoming.next(rx).await? {
+                        Some(frame @ Frame::Padding(_)) => {
+                            state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
+                            tokio::task::yield_now().await;
+                        }
+                        _ => return Err::<(), ServerError>(ServerError::Protocol),
                     }
-                    _ => return Err::<(), ServerError>(ServerError::Protocol),
                 }
+            } => {
+                next?;
+                return Err(ServerError::Protocol);
             }
-        } => {
-            next?;
-            return Err(ServerError::Protocol);
+            result = async {
+                if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
+                else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
+            } => result,
         }
-        result = async {
-            if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
-            else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
-        } => result,
-    }};
+    };
     let dial = dial.and_then(|target| {
-        if !server::generation_draining(phase) && context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+        if !server::generation_draining(phase) && context.permit_current(permit) {
+            Ok(target)
+        } else {
+            Err(ErrorCode::PolicyDenied)
+        }
     });
     let tcp = match dial {
         Ok(tcp) => tcp,
