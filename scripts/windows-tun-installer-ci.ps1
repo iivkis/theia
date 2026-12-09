@@ -129,8 +129,6 @@ function Assert-Complete([string]$Expected) {
     }
     # Preserve the protected service image filename for existing repair/recovery contracts.
     if ((Hash (Join-Path $root 'theia.exe')) -ne (Hash $Expected)) { throw 'Installed EXE differs from approved image.' }
-    $version = Invoke-InstalledCli '--version'
-    if ($version.Code -ne 0 -or $version.Output -cnotmatch '^theia-client ') { throw 'Installed SCM image is not the client product.' }
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
@@ -292,6 +290,9 @@ try {
     [IO.File]::Delete($marker)
     Assert-Complete $old
 
+    # A completed-image CLI launch creates protected installed logs. Do not
+    # run it before synthesizing a never-activated pending transaction.
+    if (Test-Path -LiteralPath (Join-Path $root 'logs')) { throw 'Pending repair fixture already contains installed logs.' }
     # Simulate the precise persisted state of an interrupted pre-activation
     # install: all objects owned, stopped SCM, empty ledger, pending marker.
     Write-PendingMarker
@@ -313,6 +314,8 @@ try {
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 0) { throw "Repair failed: $code" }
     Assert-Complete $Image
+    $version = Invoke-InstalledCli '--version'
+    if ($version.Code -ne 0 -or $version.Output -cnotmatch '^theia-client ') { throw 'Installed SCM image is not the client product.' }
     if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
         (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
