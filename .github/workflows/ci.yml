@@ -434,7 +434,12 @@ jobs:
 
   native-checks:
     name: Native prerequisite (${{ matrix.check }})
-    needs: [specification, f14-build]
+    # Prepare the toolchain/cache in parallel with the exact native producer.
+    # The final gate still requires the producer and every consumer.
+    needs: specification
+    permissions:
+      contents: read
+      actions: read
     cache-mode: write
     if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     strategy:
@@ -475,6 +480,12 @@ jobs:
           cache-workspace-crates: false
           cache-bin: false
           save-if: false
+      - name: Resolve locked Clippy dependency metadata while native build runs
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Wait for exact current-attempt native BoringSSL bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-wait-coverage.py --native clippy
       - uses: actions/download-artifact@v4
         with:
           name: f14-windows-boringssl-a${{ github.run_attempt }}
@@ -494,9 +505,12 @@ jobs:
 
   f14-cross-host:
     name: F-14 Linux VM server to native Windows client
-    # Start WSL2 as soon as the exact native binaries exist; do not wait
-    # for browser, performance, or full native test suites.
-    needs: [specification, f14-build]
+    # Prepare WSL2 in parallel; wait for both exact native artifacts only
+    # before executing the cross-host test. The final gate requires f14-build.
+    needs: specification
+    permissions:
+      contents: read
+      actions: read
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     runs-on: windows-2025
     timeout-minutes: 5
@@ -508,14 +522,6 @@ jobs:
         with:
           ref: ${{ needs.specification.outputs.tested_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: f14-linux-server-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/theia-linux
-      - uses: actions/download-artifact@v4
-        with:
-          name: f14-windows-compiled-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/theia-windows
       # Pin the audited v7.2.0 tag commit, not a mutable branch.
       - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4
         with:
@@ -540,6 +546,18 @@ jobs:
         run: |
           $kernel = wsl.exe --distribution Ubuntu-24.04 -- uname -s
           if ($LASTEXITCODE -ne 0 -or $kernel.Trim() -ne 'Linux') { throw 'No real Linux WSL2 kernel' }
+      - name: Wait for exact current-attempt Linux and Windows images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-wait-coverage.py --native cross-host
+      - uses: actions/download-artifact@v4
+        with:
+          name: f14-linux-server-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/theia-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: f14-windows-compiled-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/theia-windows
       - name: Run native Windows import and real Linux H2/H3 end-to-end
         shell: pwsh
         run: |

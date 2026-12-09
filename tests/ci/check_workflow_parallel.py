@@ -55,9 +55,9 @@ require(needs("extended-gate", extended) == expected_set(job("extended-gate", ex
         == deferred | {"specification"}, "extended gate must require all jobs")
 for name in ("rust-tests", "windows-smoke", "coverage-native", "f14-build"):
     require(needs(name) == {"specification"}, f"{name} must run in parallel")
-require(needs("native-checks") == {"specification", "f14-build"},
-        "Windows Clippy requires the actual same-run native BoringSSL producer")
-require(needs("f14-cross-host") == {"specification", "f14-build"}, "cross-host must use early native builds")
+require(needs("native-checks") == {"specification"},
+        "Windows Clippy preparation must overlap the native producer")
+require(needs("f14-cross-host") == {"specification"}, "WSL preparation must overlap native builds")
 require(needs("coverage-gate") == {"specification"}, "coverage preparation must overlap native jobs")
 for name in deferred:
     require(needs(name, extended) == {"specification"}, "extended jobs must run independently")
@@ -216,6 +216,11 @@ contains(checks, "check: windows-clippy", "if: matrix.check == 'windows-clippy'"
          "if: steps.clippy-cache.outputs.cache-hit != 'true'",
          "shared-key: native-default-deps-v4", "save-if: false")
 require(checks.count("save-if: true") == 1, "only trusted Windows Clippy writes its dependency cache")
+contains(checks, "actions: read", "scripts/ci-wait-coverage.py --native clippy",
+         "cargo fetch --locked --target x86_64-pc-windows-msvc")
+require(checks.index("cargo fetch --locked") < checks.index("--native clippy")
+        < checks.index("actions/download-artifact@v4") < checks.index("scripts/ci-boringssl.py verify"),
+        "prepare first; wait for exact native bundle before downloading and verifying")
 require(checks.index("scripts/ci-boringssl.py verify") < checks.index("BORING_BSSL_PATH:"),
         "the exact native bundle must be verified before use")
 require("BORING_BSSL_ASSUME_PATCHED" not in workflow, "do not bypass patch provenance")
@@ -243,6 +248,10 @@ contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu
          "command -v python3 >/dev/null && command -v openssl >/dev/null",
          "apt-get update", "apt-get install --yes --no-install-recommends python3 openssl",
          "sys.version_info >= (3, 10)", "openssl version")
+contains(cross, "actions: read", "scripts/ci-wait-coverage.py --native cross-host")
+require(cross.index("Prove separate Linux VM kernel") < cross.index("--native cross-host")
+        < cross.index("actions/download-artifact@v4") < cross.index("Run native Windows import"),
+        "prepare WSL before waiting; run only after both native images arrive")
 require("additional-packages:" not in cross, "avoid unconditional WSL apt update")
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")

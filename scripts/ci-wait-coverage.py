@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, bounded synchronization for early coverage-gate preparation."""
+"""Read-only, bounded synchronization for early native and coverage consumers."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -175,23 +175,96 @@ def list_artifacts(base, token):
     raise ValueError("artifact manifest exceeds bounded pagination")
 
 
-def wait(shards, output):
+def run_deadline():
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id = int(os.environ["GITHUB_RUN_ID"])
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
     token = os.environ["GH_TOKEN"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or run_id < 1 or not token:
         raise ValueError("invalid workflow identity")
-    expected_artifacts(attempt, shards)
+    if attempt < 1:
+        raise ValueError("invalid run attempt")
     base = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}"
     run = get_json(f"{base}/attempts/{attempt}", token)
     if run["id"] != run_id or run["run_attempt"] != attempt:
-        raise ValueError("coverage wait provenance mismatch")
+        raise ValueError("artifact wait provenance mismatch")
     start = run["created_at"] if attempt == 1 else run["run_started_at"]
     elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
     if not 0 <= elapsed < 300:
-        raise ValueError("coverage wait outside 300s budget")
-    deadline = time.monotonic() + 300 - elapsed
+        raise ValueError("artifact wait outside 300s budget")
+    return repo, run_id, attempt, token, base, time.monotonic() + 300 - elapsed
+
+
+def native_artifacts(records, attempt, mode, run_id):
+    suffixes = {
+        "clippy": ("f14-windows-boringssl",),
+        "cross-host": ("f14-linux-server", "f14-windows-compiled"),
+    }
+    if type(attempt) is not int or attempt < 1 or mode not in suffixes:
+        raise ValueError("invalid native artifact matrix")
+    expected = {f"{prefix}-a{attempt}" for prefix in suffixes[mode]}
+    seen = {}
+    ids = set()
+    for artifact in records:
+        name = artifact["name"]
+        if name not in expected:
+            continue
+        identity = artifact.get("id")
+        if (name in seen or artifact.get("expired") is not False
+                or artifact.get("workflow_run", {}).get("id") != run_id
+                or type(identity) is not int or identity <= 0 or identity in ids
+                or type(artifact.get("size_in_bytes")) is not int
+                or not 0 < artifact["size_in_bytes"] <= 512 * 1024 * 1024
+                or not isinstance(artifact.get("digest"), str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])):
+            raise ValueError("invalid or duplicate current-attempt native artifact")
+        seen[name] = identity
+        ids.add(identity)
+    return expected - seen.keys()
+
+
+def failed_native_jobs(records, mode):
+    required = {"F-14 native build (windows-latest)"}
+    if mode == "cross-host":
+        required.add("F-14 native build (ubuntu-24.04)")
+    seen = set()
+    failed = []
+    for job in records:
+        name = job["name"]
+        if name not in required:
+            continue
+        if name in seen:
+            raise ValueError("duplicate current-attempt native producer")
+        seen.add(name)
+        if job["status"] == "completed" and job["conclusion"] != "success":
+            failed.append(name)
+    return failed
+
+
+def wait_native(mode):
+    _, run_id, attempt, token, base, deadline = run_deadline()
+    previous = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        missing = native_artifacts(list_artifacts(base, token), attempt, mode, run_id)
+        jobs = get_json(f"{base}/attempts/{attempt}/jobs?per_page=100", token)
+        if jobs["total_count"] != len(jobs["jobs"]):
+            raise ValueError("incomplete current-attempt jobs manifest")
+        failed = failed_native_jobs(jobs["jobs"], mode)
+        if failed:
+            raise ValueError("native producer failed: " + ", ".join(sorted(failed)))
+        if not missing:
+            print("Exact current-attempt native artifacts available", flush=True)
+            return
+        if missing != previous:
+            print("Waiting for " + ", ".join(sorted(missing)), flush=True)
+            previous = missing
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+    raise ValueError("missing current-attempt native artifacts within 300s")
+
+
+def wait(shards, output):
+    repo, run_id, attempt, token, base, deadline = run_deadline()
+    expected_artifacts(attempt, shards)
     output.mkdir()
     downloaded = {}
     next_jobs = 0.0
@@ -224,10 +297,17 @@ def wait(shards, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--shards", type=int, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--shards", type=int)
+    mode.add_argument("--native", choices=("clippy", "cross-host"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if (args.shards is None) != (args.output is None):
+        parser.error("--shards and --output must be supplied together")
     try:
-        wait(args.shards, args.output)
+        if args.native:
+            wait_native(args.native)
+        else:
+            wait(args.shards, args.output)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         sys.exit(f"Coverage wait rejected: {error}")
