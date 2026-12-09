@@ -9,7 +9,7 @@ use super::{
     recovery::Rtt,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -34,7 +34,6 @@ type Batch = (Vec<u64>, Vec<u8>, bool);
 
 struct Pending {
     bytes: Vec<u8>,
-    queued: bool,
 }
 
 // A single owner drives the connection. The lock protects synchronous
@@ -154,7 +153,9 @@ pub struct Scheduler {
     confirmed: bool,
     frames: BTreeMap<u64, Pending>,
     frame_limit: usize,
-    queue: VecDeque<u64>,
+    // One authoritative ready set, ordered by immutable enqueue ID.
+    // Lost older frames cannot wait behind newly enqueued work.
+    queue: BTreeSet<u64>,
     aliases: BTreeMap<u64, Vec<u64>>,
     next_id: u64,
     last_eliciting: Option<Instant>,
@@ -182,7 +183,7 @@ impl Scheduler {
             confirmed: false,
             frames: BTreeMap::new(),
             frame_limit: MAX_FRAMES,
-            queue: VecDeque::new(),
+            queue: BTreeSet::new(),
             aliases: BTreeMap::new(),
             next_id: 0,
             last_eliciting: None,
@@ -257,10 +258,7 @@ impl Scheduler {
         self.mtu.reset_path(now);
         self.ecn.disable();
         self.queue.clear();
-        for (&id, frame) in &mut self.frames {
-            frame.queued = true;
-            self.queue.push_back(id);
-        }
+        self.queue.extend(self.frames.keys().copied());
         self.cwnd_limited.clear();
         self.last_eliciting = None;
     }
@@ -284,14 +282,8 @@ impl Scheduler {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.frames.insert(
-            id,
-            Pending {
-                bytes,
-                queued: true,
-            },
-        );
-        self.queue.push_back(id);
+        self.frames.insert(id, Pending { bytes });
+        self.queue.insert(id);
         Ok(())
     }
 
@@ -307,7 +299,7 @@ impl Scheduler {
     }
 
     pub(crate) fn has_queued(&self) -> bool {
-        self.frames.values().any(|frame| frame.queued)
+        !self.queue.is_empty()
     }
 
     pub fn pending(&self) -> usize {
@@ -338,7 +330,6 @@ impl Scheduler {
     /// One frame per packet. PTO may send a single probe over the current
     /// congestion window; ordinary sends remain paced and window-limited.
     pub fn candidate(&mut self, now: Instant) -> Result<Option<(u64, Vec<u8>, bool)>, Error> {
-        self.queue.retain(|id| self.frames.contains_key(id));
         let probe_due = self.pto_deadline().is_some_and(|at| now >= at);
         if probe_due {
             if self.path.lock().expect("path lock").pto_count >= MAX_PTO {
@@ -364,7 +355,7 @@ impl Scheduler {
         }
         Ok(self
             .queue
-            .front()
+            .first()
             .and_then(|id| self.frames.get(id).map(|f| (*id, f.bytes.clone(), false))))
     }
 
@@ -582,11 +573,8 @@ impl Scheduler {
                 self.cwnd_limited.insert(number);
             }
             self.aliases.insert(number, ids.to_vec());
-            self.queue.retain(|queued| !ids.contains(queued));
             for id in ids {
-                if let Some(f) = self.frames.get_mut(id) {
-                    f.queued = false;
-                }
+                self.queue.remove(id);
             }
             if probe {
                 path.pto_count += 1;
@@ -745,12 +733,12 @@ impl Scheduler {
             .collect();
         for id in &completed {
             self.frames.remove(id);
+            self.queue.remove(id);
         }
         self.aliases.retain(|_, ids| {
             ids.retain(|id| !completed.contains(id));
             !ids.is_empty()
         });
-        self.queue.retain(|id| self.frames.contains_key(id));
         if self.frames.is_empty() && self.ledger.bytes_in_flight() == 0 {
             self.last_eliciting = None;
         }
@@ -925,11 +913,8 @@ impl Scheduler {
             }
             for f in p.frames {
                 if let FrameRef::Control(id) = f {
-                    if let Some(pending) = self.frames.get_mut(&id) {
-                        if !pending.queued {
-                            pending.queued = true;
-                            self.queue.push_back(id);
-                        }
+                    if self.frames.contains_key(&id) {
+                        self.queue.insert(id);
                     }
                 }
             }
@@ -1430,6 +1415,35 @@ mod tests {
         s.acknowledge(&ack(1), at).unwrap();
         assert_eq!(s.pending(), 0);
         assert_eq!(s.path.lock().unwrap().window.in_flight(), 729);
+    }
+
+    #[test]
+    fn recovery_ready_set_prioritizes_older_loss_without_duplicate_or_stale_work() {
+        let now = Instant::now();
+        for bbr in [false, true] {
+            let mut s = if bbr {
+                Scheduler::with_bbr(now)
+            } else {
+                Scheduler::default()
+            };
+            for n in 0..4 {
+                s.enqueue(vec![1]).unwrap();
+                s.record(n, 100, Some((n, false)), now).unwrap();
+            }
+            for _ in 0..8 {
+                s.enqueue(vec![1]).unwrap();
+            }
+            let at = now + Duration::from_millis(100);
+            s.acknowledge(&ack(3), at).unwrap();
+            assert_eq!(s.queue.first().copied(), Some(0));
+            assert_eq!(s.queue.iter().filter(|&&id| id == 0).count(), 1);
+            assert!(s.has_queued());
+            // A late original ACK cancels the queued retry, not fresh work.
+            s.acknowledge(&ack(0), at).unwrap();
+            assert_eq!(s.queue.first().copied(), Some(4));
+            assert!(!s.frames.contains_key(&0));
+            assert_eq!(s.queue.len(), 8);
+        }
     }
 
     #[test]

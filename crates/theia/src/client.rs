@@ -827,8 +827,18 @@ impl H2Client {
             .clone();
         let mut sender = sender.ready().await.map_err(&mut admission_error)?;
         let pair_id = lease.id();
-        // Bearer is sent only on a verified connection.
-        let (response, mut outgoing) = if stream_up {
+        let mut state = Session::new(Role::Client);
+        let hello = Frame::Hello {
+            version: protocol::VERSION,
+            capabilities: protocol::CAP_PADDING,
+        };
+        state
+            .apply(Direction::Send, &hello)
+            .map_err(|_| ClientError::Protocol)?;
+        // HELLO contains no target or payload. Send it on the verified
+        // carrier before HTTP admission completes; OPEN still waits for
+        // both HTTP success and a valid HELLO_ACK.
+        let (response, mut outgoing, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
             let (download, _) = sender
                 .send_request(
@@ -846,7 +856,7 @@ impl H2Client {
                 )
                 .map_err(&mut admission_error)?;
             let mut sender = sender.ready().await.map_err(&mut admission_error)?;
-            let (upload, tx) = sender
+            let (upload, mut tx) = sender
                 .send_request(
                     crate::channel_binding::attach(
                         binding,
@@ -861,6 +871,7 @@ impl H2Client {
                     false,
                 )
                 .map_err(&mut admission_error)?;
+            let hello_sent = send_frame(&mut tx, &hello, false).await;
             let upload = upload.await.map_err(&mut admission_error)?;
             split_http::check_status(upload.status())?;
             let mut empty = upload.into_body();
@@ -873,20 +884,21 @@ impl H2Client {
             {
                 return Err(ClientError::Protocol);
             }
-            (download.await.map_err(&mut admission_error)?, tx)
+            (download.await.map_err(&mut admission_error)?, tx, hello_sent)
         } else {
             let request = Request::post(self.uri.clone())
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(header::AUTHORIZATION, self.authorization.clone())
                 .body(())
                 .map_err(|_| ClientError::Configuration)?;
-            let (response, tx) = sender
+            let (response, mut tx) = sender
                 .send_request(
                     crate::channel_binding::attach(binding, self.padding.request(request)?)?,
                     false,
                 )
                 .map_err(&mut admission_error)?;
-            (response.await.map_err(&mut admission_error)?, tx)
+            let hello_sent = send_frame(&mut tx, &hello, false).await;
+            (response.await.map_err(&mut admission_error)?, tx, hello_sent)
         };
         crate::diag!(
             Trace,
@@ -904,15 +916,7 @@ impl H2Client {
         }
         let mut incoming = response.into_body();
         let mut decoder = IncomingFrames::default();
-        let mut state = Session::new(Role::Client);
-        let hello = Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
-        };
-        state
-            .apply(Direction::Send, &hello)
-            .map_err(|_| ClientError::Protocol)?;
-        send_frame(&mut outgoing, &hello, false).await?;
+        hello_sent?;
         let ack = if self.auto_mode.is_some() && !stream_up {
             match timeout(
                 crate::split_http::HELLO_ACK_TIMEOUT,

@@ -120,6 +120,21 @@ impl Echo {
 type H2Leg = (Request<h2::RecvStream>, h2::server::SendResponse<Bytes>);
 async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
     let mut incoming = request.into_body();
+    // Independent peer deliberately withholds HTTP 200 until the client
+    // sends HELLO. Any OPEN (even partially buffered) before admission fails.
+    let mut echo = Echo::default();
+    let hello_ack = loop {
+        let chunk = incoming.data().await.expect("HELLO before HTTP 200").unwrap();
+        let frames = echo.decoder.feed(&chunk).unwrap();
+        incoming.flow_control().release_capacity(chunk.len()).unwrap();
+        if !frames.is_empty() {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(echo.decoder.pending_len(), 0);
+            let ack = echo.reply(frames.into_iter().next().unwrap());
+            assert!(matches!(ack, Frame::HelloAck { .. }));
+            break ack;
+        }
+    };
     let mut outgoing = if let Some((download, mut down)) = down {
         let mut empty = download.into_body();
         assert!(empty.data().await.is_none());
@@ -134,7 +149,7 @@ async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
             .send_response(Response::builder().status(200).body(()).unwrap(), false)
             .unwrap()
     };
-    let mut echo = Echo::default();
+    outgoing.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap()), false).unwrap();
     while let Some(chunk) = incoming.data().await {
         let chunk = chunk.unwrap();
         let size = chunk.len();
@@ -156,6 +171,19 @@ async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
 type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type H3Leg = (Request<()>, H3Stream);
 async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
+    let mut echo = Echo::default();
+    let hello_ack = loop {
+        let mut chunk = stream.recv_data().await.unwrap().expect("HELLO before HTTP 200");
+        let bytes = chunk.copy_to_bytes(chunk.remaining());
+        let frames = echo.decoder.feed(&bytes).unwrap();
+        if !frames.is_empty() {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(echo.decoder.pending_len(), 0);
+            let ack = echo.reply(frames.into_iter().next().unwrap());
+            assert!(matches!(ack, Frame::HelloAck { .. }));
+            break ack;
+        }
+    };
     let (mut tx, mut rx) = if let Some((_download, mut down)) = down {
         assert!(down.recv_data().await.unwrap().is_none());
         assert!(down.recv_trailers().await.unwrap().is_none());
@@ -177,7 +205,7 @@ async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
             .unwrap();
         stream.split()
     };
-    let mut echo = Echo::default();
+    tx.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap())).await.unwrap();
     while let Some(mut chunk) = rx.recv_data().await.unwrap() {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         for frame in echo.decoder.feed(&bytes).unwrap() {
