@@ -351,6 +351,9 @@ fn standalone_name() -> Result<String, ManagementError> {
 /// Reuse the same SID-derived local-only pipe and busy timeout, but keep
 /// standalone wire commands completely separate from SmartTheia.
 pub(crate) async fn query_standalone(request: &str) -> Result<String, ManagementError> {
+    if !crate::Role::Client.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = standalone_name()?;
     timeout(management::CLIENT_TIMEOUT, async {
         loop {
@@ -368,6 +371,9 @@ pub(crate) async fn query_standalone(request: &str) -> Result<String, Management
 }
 
 pub(crate) async fn query_standalone_report(request: &str) -> Result<String, ManagementError> {
+    if !crate::Role::Client.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = standalone_name()?;
     let stream = timeout(management::CLIENT_TIMEOUT, async {
         loop {
@@ -397,6 +403,9 @@ pub(crate) async fn query_client_pipe(
     id: &str,
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
+    if command.role() != crate::Role::Client {
+        return Err(ManagementError::Unsupported);
+    }
     query_pipe_timeout(id, command, management::CLIENT_TIMEOUT).await
 }
 async fn query_pipe_timeout(
@@ -404,6 +413,9 @@ async fn query_pipe_timeout(
     command: StatusCommand,
     limit: Duration,
 ) -> Result<StatusReply, ManagementError> {
+    if !command.role().compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let name = pipe_name(id)?;
     timeout(limit, async {
         loop {
@@ -421,6 +433,9 @@ async fn query_pipe_timeout(
 }
 
 pub async fn query_environment(command: StatusCommand) -> Result<StatusReply, ManagementError> {
+    if command.role() != crate::Role::Server || !crate::Role::Server.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let id = std::env::var_os("THEIA_CONTROL_PIPE")
         .ok_or(ManagementError::NotConfigured)?
         .into_string()
@@ -567,6 +582,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
     async fn private_named_pipe_is_first_instance_and_standalone_has_no_apply() {
         let id = id();
@@ -614,7 +630,10 @@ mod client_profile_ipc_tests {
         let id = format!("profile{}", std::process::id());
         let transport = WindowsServer::bind(&id, 1).unwrap();
         let task = tokio::spawn(transport.serve());
-        let reply = query_pipe(&id, StatusCommand::Health).await;
+        let stream = ClientOptions::new().open(&pipe_name(&id).unwrap()).unwrap();
+        let reply = timeout(management::IO_TIMEOUT, management::exchange(stream, StatusCommand::Health))
+            .await
+            .expect("ownerless transport must close without acknowledging");
         assert!(reply.is_err());
         task.abort();
         let _ = task.await;

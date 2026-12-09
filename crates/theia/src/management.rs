@@ -269,6 +269,38 @@ pub enum StatusReply {
 }
 
 impl StatusCommand {
+    /// The wire schema stays shared, but a product may only issue commands
+    /// owned by its compiled runtime. Exhaustive matching makes a new verb
+    /// choose an owner rather than silently inheriting network permission.
+    pub(crate) const fn role(self) -> crate::Role {
+        match self {
+            Self::ClientStatus
+            | Self::ClientLifecycle
+            | Self::ClientDisconnect { .. }
+            | Self::ClientPreview { .. }
+            | Self::ClientApply { .. } => crate::Role::Client,
+            Self::Health
+            | Self::Status
+            | Self::Reload
+            | Self::CheckReload
+            | Self::CheckRestart
+            | Self::CheckTlsRollback
+            | Self::CheckAuthRollback
+            | Self::ApplyAuthRollback { .. }
+            | Self::CheckRestartRollback
+            | Self::ApplyRestartRollback { .. }
+            | Self::CheckRestartBound { .. }
+            | Self::AccessStatus { .. }
+            | Self::RealityStatus { .. }
+            | Self::ApplyTlsRollback { .. }
+            | Self::CheckQuota
+            | Self::ApplyQuotaBound { .. }
+            | Self::ApplyRestartBound { .. }
+            | Self::ApplyReload { .. }
+            | Self::ApplyReloadBound { .. } => crate::Role::Server,
+        }
+    }
+
     pub fn reality_status(id: &str, manifest: [u8; 32]) -> Result<Self, ManagementError> {
         if !crate::config::valid_id(id) || manifest == [0; 32] {
             return Err(ManagementError::InvalidReply);
@@ -1932,6 +1964,9 @@ pub async fn query_in(
     directory: &Path,
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
+    if !command.role().compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let path = endpoint_path(directory)?;
     timeout(IO_TIMEOUT, async {
         let stream = UnixStream::connect(&path)
@@ -1968,14 +2003,7 @@ pub(crate) fn client_server(
 pub async fn query_client_environment(
     command: StatusCommand,
 ) -> Result<StatusReply, ManagementError> {
-    if !matches!(
-        command,
-        StatusCommand::ClientStatus
-            | StatusCommand::ClientLifecycle
-            | StatusCommand::ClientDisconnect { .. }
-            | StatusCommand::ClientPreview { .. }
-            | StatusCommand::ClientApply { .. }
-    ) {
+    if command.role() != crate::Role::Client || !crate::Role::Client.compiled() {
         return Err(ManagementError::Unsupported);
     }
     #[cfg(target_os = "linux")]
@@ -2005,6 +2033,9 @@ pub async fn query_client_environment(
 }
 
 pub async fn query_environment(command: StatusCommand) -> Result<StatusReply, ManagementError> {
+    if !crate::Role::Server.compiled() {
+        return Err(ManagementError::Unsupported);
+    }
     let kind = match command {
         StatusCommand::ClientStatus
         | StatusCommand::ClientLifecycle
@@ -2904,9 +2935,64 @@ mod client_profile_ipc_tests {
         let _cleanup = Cleanup(directory.clone());
         let transport = StatusServer::bind_in(&directory, 1).unwrap();
         let task = tokio::spawn(transport.serve());
-        let reply = query_in(&directory, StatusCommand::Health).await;
+        let stream = UnixStream::connect(endpoint_path(&directory).unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(IO_TIMEOUT, exchange(stream, StatusCommand::Health))
+            .await
+            .expect("ownerless transport must close without acknowledging");
         assert!(reply.is_err());
         task.abort();
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod product_command_tests {
+    use super::*;
+    use crate::Role;
+
+    #[test]
+    fn management_wire_commands_have_explicit_owners() {
+        assert_eq!(StatusCommand::ClientStatus.role(), Role::Client);
+        assert_eq!(StatusCommand::ClientLifecycle.role(), Role::Client);
+        assert_eq!(StatusCommand::ClientApply {
+            expected_revision: 1, candidate_sha256: [1; 32],
+        }.role(), Role::Client);
+        assert_eq!(StatusCommand::Health.role(), Role::Server);
+        assert_eq!(StatusCommand::ApplyReload {
+            expected_revision: 1,
+        }.role(), Role::Server);
+        assert_eq!(StatusCommand::CheckTlsRollback.role(), Role::Server);
+    }
+
+    #[tokio::test]
+    async fn role_queries_reject_foreign_commands_before_endpoint_lookup() {
+        assert_eq!(query_client_environment(StatusCommand::Health).await,
+                   Err(ManagementError::Unsupported));
+        assert_eq!(query_environment(StatusCommand::ClientStatus).await,
+                   Err(ManagementError::Unsupported));
+        if !Role::Server.compiled() {
+            assert_eq!(query_environment(StatusCommand::Health).await,
+                       Err(ManagementError::Unsupported));
+        }
+        if !Role::Client.compiled() {
+            assert_eq!(query_client_environment(StatusCommand::ClientStatus).await,
+                       Err(ManagementError::Unsupported));
+        }
+        #[cfg(target_os = "linux")]
+        for (role, command) in [(Role::Server, StatusCommand::Health),
+                                (Role::Client, StatusCommand::ClientStatus)] {
+            if !role.compiled() {
+                assert_eq!(query_in(Path::new("not-an-endpoint"), command).await,
+                           Err(ManagementError::Unsupported));
+            }
+        }
+        #[cfg(windows)]
+        for (role, command) in [(Role::Server, StatusCommand::Health),
+                                (Role::Client, StatusCommand::ClientStatus)] {
+            if !role.compiled() {
+                assert_eq!(crate::windows_control::query_pipe("invalid/id", command).await,
+                           Err(ManagementError::Unsupported));
+            }
+        }
     }
 }
