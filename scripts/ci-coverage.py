@@ -23,6 +23,13 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 MIN_PERCENT = 50
 # Verified six-field segment layouts, including LLVM 23.1.5 (Rust 1.100).
 LLVM_EXPORT_VERSIONS = {"2.0.1", "3.1.0"}
+# These exact files are injected only into the visual-review test harness.
+# Keep any new, unclassified Rust source fail-closed; do not exclude tools/**.
+VISUAL_TEST_FIXTURES = frozenset({
+    "tools/tui-review/gallery.rs",
+    "tools/tui-review/reality-wizard-fixtures.rs",
+    "tools/tui-review/profile-diagnostics-fixtures.rs",
+})
 
 
 class EvidenceError(ValueError):
@@ -44,7 +51,7 @@ def inventory(root: Path) -> dict[str, str]:
             pass
         elif len(parts) == 3 and parts[0] == "crates" and parts[2] == "build.rs":
             pass
-        elif parts[:2] == ("vendor", "rustls") or parts[0] in {"spikes", "tests"} or (
+        elif name in VISUAL_TEST_FIXTURES or parts[:2] == ("vendor", "rustls") or parts[0] in {"spikes", "tests"} or (
             len(parts) >= 4 and parts[0] == "crates" and parts[2] in {"tests", "benches", "examples"}
         ):
             continue
