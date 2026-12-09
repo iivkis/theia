@@ -3,7 +3,7 @@
 use super::*;
 
 /// Sole product owner for Windows System Proxy, shared by CLI and TUI.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) struct SystemProxySession {
     runtime: Arc<ClientRuntime>,
     task: Option<tokio::task::JoinHandle<Result<(), ClientError>>>,
@@ -104,7 +104,7 @@ impl ClientRuntime {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 impl SystemProxySession {
     pub(crate) async fn connect(
         path: &Path,
@@ -259,7 +259,7 @@ impl SystemProxySession {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 impl Drop for SystemProxySession {
     fn drop(&mut self) {
         self.runtime.request_disconnect();

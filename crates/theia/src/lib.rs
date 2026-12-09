@@ -102,7 +102,7 @@ pub(crate) mod tui_runtime;
 mod tui_server_process;
 mod tui_share;
 mod tui_staged_material;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) mod tui_system_proxy;
 mod tui_widgets;
 mod udp_metadata;

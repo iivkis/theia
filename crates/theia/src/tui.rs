@@ -2764,9 +2764,9 @@ struct Interaction {
     reality_registration: Option<RegistrationPanel>,
     reality_status: Option<StatusPanel>,
     runtime: Option<RuntimePanel>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "client-runtime"))]
     system_proxy: Option<crate::tui_system_proxy::Panel>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "client-runtime"))]
     proxy_background: Option<crate::tui_system_proxy::Panel>,
     pending: Option<KeyEvent>,
     saving: Option<mpsc::Receiver<(Editor, bool)>>,
@@ -2823,9 +2823,9 @@ impl Interaction {
             reality_registration: None,
             reality_status: None,
             runtime: None,
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "client-runtime"))]
             system_proxy: None,
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "client-runtime"))]
             proxy_background: None,
             pending: None,
             saving: None,
@@ -3077,7 +3077,7 @@ impl Interaction {
     }
 
     fn owned_running(&self, role: Role) -> bool {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if role == Role::Client
             && (self.system_proxy.as_ref().is_some_and(|p| p.running())
                 || self.proxy_background.as_ref().is_some_and(|p| p.running()))
@@ -3394,7 +3394,7 @@ impl Interaction {
             self.config_dialog = Some(ConfigDialog::reopen(role, path));
             return;
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if self.proxy_background.as_ref().is_some_and(|p| p.running()) {
             self.system_proxy = self.proxy_background.take();
             self.modal_action = 0;
@@ -3498,7 +3498,7 @@ impl Interaction {
         if let Some(background) = self.client_background.as_mut() {
             background.poll();
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if let Some(background) = self.proxy_background.as_mut() {
             background.poll();
         }
@@ -3561,7 +3561,7 @@ impl Interaction {
                 )
             });
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if let Some(p) = &self.system_proxy {
             return p.confirmation_choice();
         }
@@ -3731,7 +3731,7 @@ impl Interaction {
             && self.sharing.is_none()
             && self.clipboard.is_none()
             && !self.editor.as_ref().is_some_and(|e| e.editing);
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         let clear = clear && self.system_proxy.is_none();
         clear
     }
@@ -3891,7 +3891,7 @@ impl Interaction {
             }
             return;
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if let Some(proxy) = self.system_proxy.as_ref() {
             let items = proxy.actions();
             if let Some([_, controls]) = report_action_layout(body, items.len(), &proxy.body()) {
@@ -4546,7 +4546,7 @@ impl Interaction {
             }
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if let Some(proxy) = self.system_proxy.as_mut() {
             let items = proxy.actions();
             let code = if key.modifiers.is_empty() {
@@ -4818,7 +4818,7 @@ impl Interaction {
                     && key.code == KeyCode::Esc)
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL));
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "client-runtime"))]
             if self.proxy_background.as_ref().is_some_and(|p| p.running())
                 && (exiting
                     || (role == Some(Role::Client) && matches!(key.code, KeyCode::Char('p' | 'V'))))
@@ -6550,7 +6550,7 @@ impl Interaction {
                 } else if !editor.selected_record_is_active() {
                     editor.error = Some("Сначала выберите этот профиль активным (A).".into());
                 } else {
-                    #[cfg(windows)]
+                    #[cfg(all(windows, feature = "client-runtime"))]
                     {
                         match crate::tui_system_proxy::Panel::open(
                             editor.saved_path().to_owned(),
@@ -6567,6 +6567,10 @@ impl Interaction {
                     #[cfg(not(windows))]
                     {
                         editor.error = Some("Системный прокси Linux пока не реализован. Выберите локальный HTTP/SOCKS5.".into());
+                    }
+                    #[cfg(all(windows, not(feature = "client-runtime")))]
+                    {
+                        editor.error = Some("Клиентский runtime не входит в этот продукт.".into());
                     }
                 }
                 return false;
@@ -8062,7 +8066,7 @@ fn draw(frame: &mut Frame<'_>, model: &Model, interaction: Option<&Interaction>)
             viewport,
         );
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "client-runtime"))]
     if let Some(proxy) = interaction.and_then(|ui| ui.system_proxy.as_ref()) {
         tui_widgets::canvas(frame, parts[1]);
         let items = if proxy.confirmation_choice().is_some() {
@@ -10133,7 +10137,7 @@ pub fn run_product(
                 interaction.last_apply = None;
             }
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         if let Some(proxy) = interaction.system_proxy.as_mut() {
             if proxy.poll() {
                 interaction.modal_action = 0;
@@ -11022,7 +11026,7 @@ mod tests {
         assert!(editor.dirty());
         ui.update(&mut model, press(KeyCode::Char('p')));
         assert!(ui.editor.as_ref().unwrap().error.is_some());
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         assert!(ui.system_proxy.is_none());
         #[cfg(not(windows))]
         {
@@ -11036,7 +11040,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let mut ui = Interaction::new(None);
         assert!(!ui.update(&mut model, press(KeyCode::Char('p'))));
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "client-runtime"))]
         assert!(ui.system_proxy.is_none());
     }
 

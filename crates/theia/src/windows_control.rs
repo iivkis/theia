@@ -194,7 +194,9 @@ pub struct WindowsServer {
     runtime: Option<Arc<crate::runtime_generation::State>>,
     #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
+    #[cfg(feature = "client-runtime")]
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
+    #[cfg(feature = "client-runtime")]
     standalone: Option<Arc<crate::anti_dpi::ipc::Endpoint>>,
 }
 
@@ -206,6 +208,7 @@ impl WindowsServer {
         Self::bind_name(pipe_name(id)?, inbounds)
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn bind_standalone(
         path: std::path::PathBuf,
         control: Arc<crate::anti_dpi::session::Control>,
@@ -231,7 +234,9 @@ impl WindowsServer {
             runtime: None,
             #[cfg(feature = "server-runtime")]
             restarts: None,
+            #[cfg(feature = "client-runtime")]
             client: None,
+            #[cfg(feature = "client-runtime")]
             standalone: None,
         })
     }
@@ -259,6 +264,7 @@ impl WindowsServer {
         self
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn with_client(mut self, client: Arc<crate::local_proxy::ClientRuntime>) -> Self {
         self.client = Some(client);
         self
@@ -306,14 +312,18 @@ impl WindowsServer {
             let runtime = self.runtime.clone();
             #[cfg(feature = "server-runtime")]
             let restarts = self.restarts.clone();
+            #[cfg(feature = "client-runtime")]
             let client = self.client.clone();
+            #[cfg(feature = "client-runtime")]
             let standalone = self.standalone.clone();
             tasks.spawn(async move {
                 let _permit = permit;
+                #[cfg(feature = "client-runtime")]
                 if let Some(endpoint) = standalone {
                     let _ = endpoint.handle(stream).await;
                     return;
                 }
+                #[cfg(feature = "client-runtime")]
                 if let Some(client) = client {
                     let _ = timeout(
                         management::CLIENT_TIMEOUT,

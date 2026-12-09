@@ -359,6 +359,7 @@ pub struct StatusServer {
     runtime: Option<Arc<crate::runtime_generation::State>>,
     #[cfg(feature = "server-runtime")]
     restarts: Option<mpsc::Sender<crate::runtime_generation::RestartRequest>>,
+    #[cfg(feature = "client-runtime")]
     client: Option<Arc<crate::local_proxy::ClientRuntime>>,
 }
 
@@ -395,6 +396,7 @@ impl StatusServer {
             runtime: None,
             #[cfg(feature = "server-runtime")]
             restarts: None,
+            #[cfg(feature = "client-runtime")]
             client: None,
         })
     }
@@ -419,6 +421,7 @@ impl StatusServer {
         self
     }
 
+    #[cfg(feature = "client-runtime")]
     pub(crate) fn with_client(mut self, client: Arc<crate::local_proxy::ClientRuntime>) -> Self {
         self.client = Some(client);
         self
@@ -474,10 +477,12 @@ impl StatusServer {
                         let runtime = self.runtime.clone();
                         #[cfg(feature = "server-runtime")]
                         let restarts = self.restarts.clone();
+                        #[cfg(feature = "client-runtime")]
                         let client=self.client.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             // Only the live supervisor owns generation commits.
+                            #[cfg(feature = "client-runtime")]
                             if let Some(client)=client{
                                 let _=timeout(CLIENT_TIMEOUT,handle_client(stream,client)).await;
                                 return;
@@ -1149,7 +1154,7 @@ fn parse_disconnect(command: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(feature = "client-runtime", any(target_os = "linux", target_os = "windows")))]
 pub(crate) async fn handle_client<S>(
     mut stream: S,
     client: Arc<crate::local_proxy::ClientRuntime>,
@@ -1978,7 +1983,7 @@ pub async fn query_in(
     .map_err(|_| ManagementError::TimedOut)?
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "client-runtime", target_os = "linux"))]
 pub(crate) fn client_server(
     client: Arc<crate::local_proxy::ClientRuntime>,
 ) -> Result<Option<StatusServer>, ManagementError> {
@@ -1987,7 +1992,7 @@ pub(crate) fn client_server(
     };
     StatusServer::bind_in(Path::new(&directory), 1).map(|s| Some(s.with_client(client)))
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "client-runtime", target_os = "windows"))]
 pub(crate) fn client_server(
     client: Arc<crate::local_proxy::ClientRuntime>,
 ) -> Result<Option<crate::windows_control::WindowsServer>, ManagementError> {
