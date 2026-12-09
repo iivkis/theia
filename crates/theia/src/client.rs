@@ -776,6 +776,11 @@ impl H2Client {
             && self.identity_routes.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn slot_ready(&self) -> bool {
+        self.slots.occupied().unwrap_or(false)
+    }
+
     pub(crate) async fn maintain_slots(&self) -> Result<(), ClientError> {
         if !self.slots_enabled() {
             return std::future::pending().await;
@@ -1040,7 +1045,7 @@ impl H2Client {
                 .map_err(|_| ClientError::Protocol)?;
             send_frame(&mut outgoing, &padding, false).await?;
         }
-        Ok(PreparedH2 { incoming, outgoing, decoder, state, lease })
+        Ok(PreparedH2 { incoming, outgoing, decoder, state, lease, route })
     }
 
     async fn finish_open(
@@ -1050,7 +1055,11 @@ impl H2Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<Tunnel, ClientError> {
-        let PreparedH2 { mut incoming, mut outgoing, mut decoder, mut state, mut lease } = prepared;
+        let PreparedH2 { mut incoming, mut outgoing, mut decoder, mut state, mut lease, route } = prepared;
+        if route.is_some() && self.endpoint.parse().ok().and_then(crate::network_scope::observe) != route {
+            lease.retire();
+            return Err(ClientError::Io);
+        }
         state
             .apply(Direction::Send, open)
             .map_err(|_| ClientError::Protocol)?;
@@ -1171,6 +1180,7 @@ struct PreparedH2 {
     decoder: IncomingFrames,
     state: Session,
     lease: crate::connection_pool::Lease<H2Connection>,
+    route: Option<crate::network_scope::Scope>,
 }
 
 /// Construction is private: a Tunnel always represents a verified OPEN_OK.

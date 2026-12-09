@@ -432,6 +432,20 @@ impl<C: Send + Sync + 'static> Pool<C> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn canceled_pre_admission_never_retires_healthy_carrier_or_dials() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        assert!(pool.try_existing(route, |_: &u32| true).await.is_err());
+        let mut current = pool.acquire(route, true, |_| true, async { Ok(7u32) }).await.unwrap();
+        current.admitted();
+        let speculative = pool.try_existing(route, |_| true).await.unwrap();
+        assert!(speculative.shares_connection(&current));
+        drop(speculative);
+        assert!(current.accepting_new_streams());
+        assert!(pool.try_existing(None, |_| true).await.is_err());
+    }
+
+    #[tokio::test]
     async fn speculative_warm_retains_verified_connection_without_stream_admission() {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());

@@ -564,7 +564,8 @@ impl ServerContext {
             None => None,
         };
         self.authorization.load()
-            .is_ok_and(|current| Arc::ptr_eq(&current, &permit.authorization))
+            .is_ok_and(|current| Arc::ptr_eq(&current, &permit.authorization)
+                && current.routing.get(&self.inbound_id).is_some_and(|routing| Arc::ptr_eq(routing, &permit.routing)))
     }
 
     pub(crate) async fn dial_target(
@@ -1199,6 +1200,7 @@ pub(crate) async fn serve_h2_socket<S>(
         let context = context.clone();
         let pair = pair.clone();
         let binding = binding.clone();
+        let phase = phase.clone();
         handlers.spawn(async move {
             let result = if context.is_routing_request(&request) {
                 handle_routing(request, respond, &context, peer.ip(), binding.as_deref()).await
@@ -1212,10 +1214,11 @@ pub(crate) async fn serve_h2_socket<S>(
                     peer.ip(),
                     &pair,
                     binding.as_deref(),
+                    &phase,
                 )
                 .await
             } else {
-                handle_request(request, respond, context, peer.ip(), binding.as_deref()).await
+                handle_request(request, respond, context, peer.ip(), binding.as_deref(), &phase).await
             };
             if let Err(error) = result {
                 crate::diag!(
@@ -1382,6 +1385,7 @@ async fn handle_request(
     context: Arc<ServerContext>,
     peer: IpAddr,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let session_id = diagnostics::next_id();
     crate::diag!(
@@ -1421,7 +1425,7 @@ async fn handle_request(
     let outgoing = respond
         .send_response(context.pad_response(response)?, false)
         .map_err(|_| ServerError::Http2)?;
-    let result = relay_request(inbound, outgoing, &context, session_id, &permit).await;
+    let result = relay_request(inbound, outgoing, &context, session_id, &permit, phase).await;
     drop(permit);
     result
 }
@@ -1436,6 +1440,7 @@ async fn handle_split_request(
     peer: IpAddr,
     pair: &SplitPair,
     binding: Option<&crate::channel_binding::Admission>,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let Some(leg) = context.split_leg(&request) else {
         return reject(&mut respond, StatusCode::NOT_FOUND).await;
@@ -1495,6 +1500,7 @@ async fn handle_split_request(
         context,
         diagnostics::next_id(),
         &permit,
+        phase,
     )
     .await;
     drop(permit);
@@ -1507,10 +1513,11 @@ async fn relay_request(
     context: &ServerContext,
     session_id: u64,
     permit: &SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
-    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id, permit).await;
+    let result = handle_frames(&mut inbound, &mut outgoing, context, session_id, permit, phase).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1618,6 +1625,7 @@ async fn handle_frames(
     context: &ServerContext,
     session_id: u64,
     permit: &SessionPermit,
+    phase: &watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
     let mut decoder = IncomingFrames::default();
     let mut state = Session::new(Role::Server);
@@ -1671,10 +1679,12 @@ async fn handle_frames(
         "session" = Value::Count(session_id)
     );
     let udp = state.udp();
-    let dial = if !context.permit_current(permit) {
+    let mut drain = phase.clone();
+    let dial = if generation_draining(phase) || !context.permit_current(permit) {
         Err(ErrorCode::PolicyDenied)
     } else { tokio::select! {
         biased;
+        _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
         next = async {
             loop {
                 match decoder.next(incoming).await? {
@@ -1698,7 +1708,7 @@ async fn handle_frames(
         }
     }};
     let dial = dial.and_then(|target| {
-        if context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
+        if !generation_draining(phase) && context.permit_current(permit) { Ok(target) } else { Err(ErrorCode::PolicyDenied) }
     });
     let tcp = match dial {
         Ok(tcp) => tcp,
@@ -4732,6 +4742,22 @@ mod hardening_tests {
                 let (mut app, local) = tokio::io::duplex(4096);
                 let relay = tokio::spawn(tunnel.relay(local));
                 exchange(&mut app, b"before drain").await;
+                let mut slots = Box::pin(client.maintain_slots());
+                tokio::select! {
+                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                    _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                }
+                // A prepared stream has no target and must not dial upstream.
+                assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
+                let second = client.open(address.clone(), target_port).await.unwrap();
+                assert!(!client.slot_ready(), "cached admission was consumed exactly once");
+                let (second_upstream, _) = target.accept().await.unwrap();
+                drop(second);
+                drop(second_upstream);
+                tokio::select! {
+                    result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
+                    _ = async { while !client.slot_ready() { tokio::task::yield_now().await; } } => {}
+                }
                 owner.send_replace(GenerationPhase::Drain);
                 exchange(&mut app, b"existing stream after drain").await;
                 // Allow the native GOAWAY control exchange to be driven;
@@ -4748,6 +4774,7 @@ mod hardening_tests {
                 assert!(tail.is_empty());
                 relay.await.unwrap().unwrap();
                 echo.await.unwrap();
+                drop(slots);
                 drop(client);
             }};
         }
@@ -4908,6 +4935,7 @@ mod hardening_tests {
         // The session already granted on edge-a must survive a future
         // credential revocation, without holding the auth snapshot lock.
         let existing = a.authorize(Some(&old_alice)).unwrap();
+        assert!(a.permit_current(&existing));
         let mut candidate = document.clone();
         candidate.server.users[0].token_sha256 = Sha256::digest([8u8; 32])
             .iter()
@@ -4925,6 +4953,7 @@ mod hardening_tests {
 
         assert_eq!(control.publish(staged), Ok(2));
         assert_eq!(control.revision(), Ok(2));
+        assert!(!a.permit_current(&existing), "unused old admission cannot OPEN after revoke");
         assert_eq!(
             a.authorize(Some(&old_alice)).err(),
             Some(AuthFailure::Unauthorized)

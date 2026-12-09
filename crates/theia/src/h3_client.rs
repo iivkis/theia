@@ -728,6 +728,11 @@ impl H3Client {
             && self.identity_routes.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn slot_ready(&self) -> bool {
+        self.slots.occupied().unwrap_or(false)
+    }
+
     pub(crate) async fn maintain_slots(&self) -> Result<(), ClientError> {
         if !self.slots_enabled() {
             return std::future::pending().await;
@@ -972,7 +977,7 @@ impl H3Client {
                 .map_err(|_| ClientError::Protocol)?;
             send(&mut tx, &padding).await?;
         }
-        Ok(PreparedH3 { tx, rx, decoder, state, lease })
+        Ok(PreparedH3 { tx, rx, decoder, state, lease, route })
     }
 
     async fn finish_open(
@@ -982,7 +987,11 @@ impl H3Client {
         operation: u64,
         stream_up: bool,
     ) -> Result<H3Tunnel, ClientError> {
-        let PreparedH3 { mut tx, mut rx, mut decoder, mut state, mut lease } = prepared;
+        let PreparedH3 { mut tx, mut rx, mut decoder, mut state, mut lease, route } = prepared;
+        if route.is_some() && crate::network_scope::observe(self.remote) != route {
+            lease.retire();
+            return Err(ClientError::Io);
+        }
         state
             .apply(Direction::Send, open)
             .map_err(|_| ClientError::Protocol)?;
@@ -1103,6 +1112,7 @@ struct PreparedH3 {
     decoder: Incoming,
     state: Session,
     lease: crate::connection_pool::Lease<H3Connection>,
+    route: Option<crate::network_scope::Scope>,
 }
 
 pub struct H3Tunnel {

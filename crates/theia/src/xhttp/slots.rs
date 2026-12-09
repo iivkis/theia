@@ -47,7 +47,7 @@ impl<T> Cache<T> {
         }
     }
 
-    fn occupied(&self) -> Result<bool, ClientError> {
+    pub(crate) fn occupied(&self) -> Result<bool, ClientError> {
         Ok(self.slot.lock().map_err(|_| ClientError::Configuration)?.is_some())
     }
 
