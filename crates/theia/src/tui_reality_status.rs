@@ -1,4 +1,6 @@
 //! Guarded server identity controls plus separate saved/runtime status.
+#[cfg(any(feature = "server-runtime", test))]
+use crate::reality_config::{ExpiryReview, RotationReview};
 use crate::{
     reality_bootstrap::Error,
     reality_config::{self, TrustReview},
@@ -6,8 +8,6 @@ use crate::{
     tui_editor::Editor,
     Role,
 };
-#[cfg(any(feature = "server-runtime", test))]
-use crate::reality_config::{ExpiryReview, RotationReview};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::{
     path::PathBuf,
@@ -137,7 +137,8 @@ impl StatusPanel {
                     if server {
                         #[cfg(any(feature = "server-runtime", test))]
                         {
-                            let (brief, technical) = reality_config::status_expected(&path, digest, &id, now)?;
+                            let (brief, technical) =
+                                reality_config::status_expected(&path, digest, &id, now)?;
                             details = Some(technical);
                             brief
                         }
@@ -151,24 +152,24 @@ impl StatusPanel {
                 } else {
                     #[cfg(any(feature = "client-runtime", test))]
                     {
-                    let raw = crate::local_proxy::saved_client_bytes(&path, digest)
-                        .map_err(|_| Error::Approval)?;
-                    let crate::config::Config::Client(doc) = crate::config::parse(
-                        std::str::from_utf8(&raw).map_err(|_| Error::Storage)?,
-                    )
-                    .map_err(|_| Error::Storage)?
-                    else {
-                        return Err(Error::Storage);
-                    };
-                    let p = doc
-                        .client
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == id)
-                        .ok_or(Error::Storage)?;
-                    let transport = format!("{:?}", p.transport);
-                    let mode = format!("{:?}", p.effective_xhttp_mode());
-                    format!("Сервер: {}\nЗащита: собственный TLS\nПрофиль выбран для запуска: {}\nРежим передачи: {}\nРежим XHTTP: {}\nСертификат и ключ доступа проверяются при запуске.\nСвязь с сервером пока не проверена этим экраном.", p.server,
+                        let raw = crate::local_proxy::saved_client_bytes(&path, digest)
+                            .map_err(|_| Error::Approval)?;
+                        let crate::config::Config::Client(doc) = crate::config::parse(
+                            std::str::from_utf8(&raw).map_err(|_| Error::Storage)?,
+                        )
+                        .map_err(|_| Error::Storage)?
+                        else {
+                            return Err(Error::Storage);
+                        };
+                        let p = doc
+                            .client
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == id)
+                            .ok_or(Error::Storage)?;
+                        let transport = format!("{:?}", p.transport);
+                        let mode = format!("{:?}", p.effective_xhttp_mode());
+                        format!("Сервер: {}\nЗащита: собственный TLS\nПрофиль выбран для запуска: {}\nРежим передачи: {}\nРежим XHTTP: {}\nСертификат и ключ доступа проверяются при запуске.\nСвязь с сервером пока не проверена этим экраном.", p.server,
                         if doc.client.active_profile == id { "да" } else { "нет" },
                         if transport == "Auto" { "автоматически" } else { transport.as_str() },
                         if mode == "Auto" { "автоматически" } else { mode.as_str() })
@@ -181,34 +182,36 @@ impl StatusPanel {
                 if server {
                     #[cfg(any(feature = "server-runtime", test))]
                     {
-                    use crate::management::StatusReply;
-                    let command = reality_config::runtime_status_command(&path, digest, &id)?;
-                    let response = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()
-                        .and_then(|rt| {
-                            match server_endpoint.as_deref() {
-                                Some(endpoint) => rt.block_on(crate::tui_runtime::query_endpoint(
-                                    endpoint, command,
-                                )),
-                                None => rt.block_on(crate::management::query_environment(command)),
-                            }
+                        use crate::management::StatusReply;
+                        let command = reality_config::runtime_status_command(&path, digest, &id)?;
+                        let response = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
                             .ok()
-                        });
-                    let (live, technical) = match response {
+                            .and_then(|rt| {
+                                match server_endpoint.as_deref() {
+                                    Some(endpoint) => rt.block_on(
+                                        crate::tui_runtime::query_endpoint(endpoint, command),
+                                    ),
+                                    None => {
+                                        rt.block_on(crate::management::query_environment(command))
+                                    }
+                                }
+                                .ok()
+                            });
+                        let (live, technical) = match response {
                         Some(StatusReply::RealityRunning{generation,revision,health_revision,active_reference,overlap}) => (
                             format!("Сервер: принимает подключения (версия {revision})."),
                             format!("generation={generation} revision={revision} health_revision={health_revision}\nreference_index={active_reference} overlap={overlap}")),
                         Some(StatusReply::RealitySuspended) => ("Сервер: новые подключения приостановлены; действующие туннели не отозваны.".into(), "Runtime: suspended".into()),
                         _ => ("Состояние работающего сервера не подтверждено. Это не означает, что он остановлен.".into(), "Runtime: нет подтверждённого IPC статуса этого bundle.".into()),
                     };
-                    report.push_str("\n\n");
-                    report.push_str(&live);
-                    if let Some(detail) = details.as_mut() {
-                        detail.push_str("\n\n");
-                        detail.push_str(&technical);
-                    }
+                        report.push_str("\n\n");
+                        report.push_str(&live);
+                        if let Some(detail) = details.as_mut() {
+                            detail.push_str("\n\n");
+                            detail.push_str(&technical);
+                        }
                     }
                     #[cfg(not(any(feature = "server-runtime", test)))]
                     {
@@ -217,26 +220,26 @@ impl StatusPanel {
                 } else {
                     #[cfg(any(feature = "client-runtime", test))]
                     {
-                    use crate::management::{StatusCommand, StatusReply};
-                    let response = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()
-                        .and_then(|rt| {
-                            rt.block_on(crate::management::query_client_environment(
-                                StatusCommand::ClientStatus,
-                            ))
+                        use crate::management::{StatusCommand, StatusReply};
+                        let response = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
                             .ok()
-                        });
-                    let live=match response{
+                            .and_then(|rt| {
+                                rt.block_on(crate::management::query_client_environment(
+                                    StatusCommand::ClientStatus,
+                                ))
+                                .ok()
+                            });
+                        let live=match response{
                         Some(StatusReply::ClientRunning{revision,config_sha256,descriptor_revision,transport,xhttp,fallback,..}) if config_sha256 == digest && selected_active =>
                             format!("Фоновый клиент: работает с этими настройками (версия {revision}).\nВерсия описания сервера: {descriptor_revision}\nПоследнее подтверждённое соединение: {}; XHTTP: {}\nВременный переход с H3: {}",
                                 match transport{2=>"H2",3=>"H3",_=>"пока нет"}, crate::local_proxy::xhttp_observation(xhttp), if fallback {"да, H3 временно недоступен"} else {"нет"}),
                         Some(StatusReply::ClientRunning{revision,..})=>format!("Фоновый клиент: работает (версия {revision}), но использование выбранного профиля не подтверждено."),
                         _=>"Фоновый клиент: состояние не подтверждено. Это не означает, что он остановлен.".into(),
                     };
-                    report.push_str("\n\n");
-                    report.push_str(&live);
+                        report.push_str("\n\n");
+                        report.push_str(&live);
                     }
                     #[cfg(not(any(feature = "client-runtime", test)))]
                     {
@@ -852,27 +855,27 @@ impl StatusPanel {
             };
         }
         match key.code {
-                KeyCode::Esc => true,
-                KeyCode::Char('r') => {
-                    self.start(None);
-                    false
-                }
-                #[cfg(any(feature = "server-runtime", test))]
-                KeyCode::Char('e') if self.server => {
-                    self.start_expiry();
-                    false
-                }
-                #[cfg(any(feature = "server-runtime", test))]
-                KeyCode::Char('t') if self.server => {
-                    self.start(Some(false));
-                    false
-                }
-                #[cfg(any(feature = "server-runtime", test))]
-                KeyCode::Char('p') if self.server => {
-                    self.start(Some(true));
-                    false
-                }
-                _ => false,
+            KeyCode::Esc => true,
+            KeyCode::Char('r') => {
+                self.start(None);
+                false
+            }
+            #[cfg(any(feature = "server-runtime", test))]
+            KeyCode::Char('e') if self.server => {
+                self.start_expiry();
+                false
+            }
+            #[cfg(any(feature = "server-runtime", test))]
+            KeyCode::Char('t') if self.server => {
+                self.start(Some(false));
+                false
+            }
+            #[cfg(any(feature = "server-runtime", test))]
+            KeyCode::Char('p') if self.server => {
+                self.start(Some(true));
+                false
+            }
+            _ => false,
         }
     }
     pub(crate) fn poll(&mut self) {

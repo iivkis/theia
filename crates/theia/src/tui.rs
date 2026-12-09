@@ -5,10 +5,10 @@
 #[cfg(feature = "client-runtime")]
 mod standalone;
 
-#[cfg(any(feature = "server-runtime", test))]
-use crate::tui_reality_provision::ProvisionPanel;
 #[cfg(any(feature = "client-runtime", test))]
 use crate::tui_reality_enroll::EnrollmentPanel;
+#[cfg(any(feature = "server-runtime", test))]
+use crate::tui_reality_provision::ProvisionPanel;
 use crate::{
     client_import,
     invite::Invitation,
@@ -3744,7 +3744,9 @@ impl Interaction {
     fn provision_guide(&self) -> Option<(usize, usize, &'static str, &'static str)> {
         #[cfg(any(feature = "server-runtime", test))]
         {
-            self.reality_provision.as_ref().and_then(|panel| panel.guide())
+            self.reality_provision
+                .as_ref()
+                .and_then(|panel| panel.guide())
         }
         #[cfg(not(any(feature = "server-runtime", test)))]
         {
@@ -3766,7 +3768,9 @@ impl Interaction {
     fn profile_diagnostics_footer(&self) -> Option<&'static str> {
         #[cfg(any(feature = "client-runtime", test))]
         {
-            self.profile_diagnostics.as_ref().map(|panel| panel.footer())
+            self.profile_diagnostics
+                .as_ref()
+                .map(|panel| panel.footer())
         }
         #[cfg(not(any(feature = "client-runtime", test)))]
         {
@@ -6133,7 +6137,8 @@ impl Interaction {
                             }
                             #[cfg(not(any(feature = "client-runtime", test)))]
                             Ok(client_import::ProductSource::Reality) => {
-                                editor.error = Some("Клиентский импорт недоступен в этом продукте.".into());
+                                editor.error =
+                                    Some("Клиентский импорт недоступен в этом продукте.".into());
                             }
                             Ok(client_import::ProductSource::OwnTls(invitation)) => {
                                 editor.error = None;

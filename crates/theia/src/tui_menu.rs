@@ -1481,8 +1481,8 @@ impl ConfigDialog {
                 } else if self.role == Role::Client {
                     #[cfg(any(feature = "client-runtime", test))]
                     {
-                    let path = std::path::absolute(&self.input);
-                    if path.as_ref().is_ok_and(|p| crate::bounded_input::explicit_file_path(p)
+                        let path = std::path::absolute(&self.input);
+                        if path.as_ref().is_ok_and(|p| crate::bounded_input::explicit_file_path(p)
                         && matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                         && p.parent().is_some_and(std::path::Path::is_dir)) {
                         self.first_invite = Some(FirstInvite::new());
