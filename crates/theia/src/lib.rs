@@ -39,6 +39,7 @@ mod own_tls;
 mod padding;
 pub mod protocol;
 pub mod product;
+#[cfg(feature = "client-runtime")]
 mod qr_import;
 pub mod quic_core;
 pub mod quic_transport;

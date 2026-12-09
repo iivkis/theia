@@ -5994,6 +5994,7 @@ impl Interaction {
                     }
                     KeyCode::Esc => {}
                     KeyCode::Enter if !source.is_empty() => {
+                        #[cfg(feature = "client-runtime")]
                         if crate::qr_import::image_path(source.trim()) {
                             let path = Zeroizing::new(source.trim().to_owned());
                             let (tx, rx) = mpsc::channel();
