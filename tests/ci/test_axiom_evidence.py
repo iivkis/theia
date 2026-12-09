@@ -109,6 +109,16 @@ class AxiomEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 isolated.recovery_cohort(bad, 1, 1024, 2)
 
+    def test_relay_overlap_rejects_idle_span_false_positive(self):
+        def sample(n, start, end):
+            return dict(sample=n, wall_start_ns=start, wall_end_ns=end)
+        left = [sample(0, 0, 10), sample(1, 40, 50)]
+        right = [sample(0, 20, 30), sample(1, 60, 70)]
+        self.assertEqual(isolated.overlapping_relays([left, right]), (0, 0))
+        self.assertEqual(isolated.overlapping_relays([left, [sample(0, 5, 45)]]), (10, 10))
+        with self.assertRaises(ValueError):
+            isolated.overlapping_relays([[sample(0, 0, 10), sample(1, 5, 20)]])
+
     def test_independent_probe_and_recovery_evidence(self):
         probe = isolated.ping_evidence("100 packets transmitted, 95 received, 5% packet loss\n"
                                        "rtt min/avg/max/mdev = 98.0/100.0/104.0/1.0 ms")

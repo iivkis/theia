@@ -397,8 +397,18 @@ def inner(payload):
 def run_isolated(payload, out):
     call = ["sudo", "-n", "unshare", "--net", "--", sys.executable,
             str(Path(__file__).resolve()), "--inside"]
-    proc = subprocess.run(call, input=json.dumps(payload), text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=3900)
+    try:
+        proc = subprocess.run(call, input=json.dumps(payload), text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=3900)
+    except subprocess.TimeoutExpired as error:
+        def save_partial(path, data):
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data or "", encoding="utf-8")
+        save_partial(out, error.stdout)
+        save_partial(out.with_suffix(".stderr"), error.stderr)
+        raise
     out.write_text(proc.stdout, encoding="utf-8")
     out.with_suffix(".stderr").write_text(proc.stderr, encoding="utf-8")
     proc.check_returncode()
@@ -436,6 +446,35 @@ def recovery_counters(text):
                 repeated_frame_id_transmissions=repeated)
 
 
+def overlapping_relays(lanes):
+    # Half-open active relay intervals, not a lane's first-to-last envelope.
+    # Reject per-lane overlap and clocks going backwards.
+    events = {}
+    for rows in lanes:
+        previous = None
+        for row in sorted(rows, key=lambda row: row["sample"]):
+            start, end = row["wall_start_ns"], row["wall_end_ns"]
+            if end <= start or (previous is not None and start < previous):
+                raise ValueError("invalid relay clock or per-lane overlap")
+            previous = end
+            events[start] = events.get(start, 0) + 1
+            events[end] = events.get(end, 0) - 1
+    active = 0
+    last = min(events)
+    concurrent = all_active = 0
+    for stamp, change in sorted(events.items()):
+        elapsed = stamp - last
+        if active >= 2:
+            concurrent += elapsed
+        if active == len(lanes):
+            all_active += elapsed
+        active += change
+        last = stamp
+    if active != 0:
+        raise ValueError("incomplete relay interval evidence")
+    return concurrent, all_active
+
+
 def recovery_cohort(evidence, count, size, lanes):
     if evidence.get("failure") or evidence.get("traffic_error"):
         raise ValueError("native recovery cohort failed")
@@ -453,19 +492,18 @@ def recovery_cohort(evidence, count, size, lanes):
                            metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
                            client_counters=recovery_counters(lane["client_log"]),
                            server_counters=recovery_counters(lane["server_log"])))
-    # All endpoints share one host monotonic-ish wall clock for these
-    # intervals. Require overlapping relay intervals, not just concurrent
-    # process creation. No aggregate rate obtained by summing percentiles.
+    # All endpoints share the same host clock; reject inconsistent
+    # samples and require actual overlapping relay activity.
     earliest = min(row["wall_start_ns"] for lane in result for row in lane["samples"])
     latest = max(row["wall_end_ns"] for lane in result for row in lane["samples"])
-    overlap = min(max(row["wall_end_ns"] for row in lane["samples"]) for lane in result) - max(
-        min(row["wall_start_ns"] for row in lane["samples"]) for lane in result)
-    if latest <= earliest or (lanes > 1 and overlap <= 0):
-        raise ValueError("no observed concurrent relay workload")
+    overlap, all_active = overlapping_relays([lane["samples"] for lane in result])
+    if latest <= earliest or (lanes > 1 and all_active <= 0):
+        raise ValueError("no observed concurrent relay workload across all lanes")
     rows = [row for lane in result for row in lane["samples"]]
     return dict(lanes=result, metrics=summarize(rows, ("handshake_us", "open_us", "relay_us", "duplex_mbps")),
                 cohort_duplex_mbps=16*size*count*lanes*1000/(latest-earliest),
-                concurrent_span_ns=overlap, verified_duplex_bytes=2*size*count*lanes)
+                concurrent_span_ns=overlap, all_lanes_active_ns=all_active,
+                verified_duplex_bytes=2*size*count*lanes)
 
 
 def summarize(rows, fields):
