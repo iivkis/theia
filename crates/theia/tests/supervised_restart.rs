@@ -371,8 +371,8 @@ async fn real_supervisor_prepares_then_switches_h2_h3_and_drains_old_sessions() 
         )
         .unwrap();
         // Keep actual authenticated H2 and H3 tunnels alive through cutover.
-        let h2_tunnel = old_h2.open(address.clone(), echo_port).await.unwrap();
-        let h3_tunnel = old_h3.open(address.clone(), echo_port).await.unwrap();
+        let h2_tunnel = old_h2.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
+        let h3_tunnel = old_h3.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
         assert!(!check_rollback(env_key, &endpoint, 1));
         rollback(env_key, &endpoint, 1, false);
 
@@ -456,8 +456,8 @@ async fn real_supervisor_prepares_then_switches_h2_h3_and_drains_old_sessions() 
             roots.clone(),
         )
         .unwrap();
-        assert!(new_h2.open(address.clone(), echo_port).await.is_ok());
-        assert!(new_h3.open(address.clone(), echo_port).await.is_ok());
+        assert!(new_h2.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
+        assert!(new_h3.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
 
         // Previous authenticated tunnels can finish within bounded drain.
         let (mut h2_app, h2_local) = tokio::io::duplex(256);
@@ -479,8 +479,8 @@ async fn real_supervisor_prepares_then_switches_h2_h3_and_drains_old_sessions() 
 
         // Neither accepting NEW old connections nor approving NEW requests
         // over existing old connections is allowed after commit.
-        assert!(old_h2.open(address.clone(), echo_port).await.is_err());
-        assert!(old_h3.open(address.clone(), echo_port).await.is_err());
+        assert!(old_h2.open(address.clone(), echo_port, fixture_digest()).await.is_err());
+        assert!(old_h3.open(address.clone(), echo_port, fixture_digest()).await.is_err());
 
         // The protected IPC preflight and CAS controller must now belong to
         // generation 2, so ordinary auth-only Apply continues working.
@@ -512,8 +512,8 @@ async fn real_supervisor_prepares_then_switches_h2_h3_and_drains_old_sessions() 
             roots,
         )
         .unwrap();
-        assert!(rotated_h2.open(address.clone(), echo_port).await.is_ok());
-        assert!(rotated_h3.open(address, echo_port).await.is_ok());
+        assert!(rotated_h2.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
+        assert!(rotated_h3.open(address, echo_port, fixture_digest()).await.is_ok());
         echo_task.abort();
         drop(server);
     })
@@ -655,8 +655,8 @@ async fn same_port_tls_identity_rotation_preserves_h2_h3_and_rejects_invalid_can
             roots.clone(),
         )
         .unwrap();
-        let h2_tunnel = previous_h2.open(address.clone(), echo_port).await.unwrap();
-        let h3_tunnel = previous_h3.open(address.clone(), echo_port).await.unwrap();
+        let h2_tunnel = previous_h2.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
+        let h3_tunnel = previous_h3.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
         assert!(!check_rollback(env_key, &endpoint, 1));
         rollback(env_key, &endpoint, 1, false);
 
@@ -726,8 +726,8 @@ async fn same_port_tls_identity_rotation_preserves_h2_h3_and_rejects_invalid_can
             new_roots,
         )
         .unwrap();
-        assert!(new_h2.open(address.clone(), echo_port).await.is_ok());
-        assert!(new_h3.open(address.clone(), echo_port).await.is_ok());
+        assert!(new_h2.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
+        assert!(new_h3.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
 
         // Previously authenticated streams remain alive across the same-port
         // TLS swap. This is NEW handshakes-only, not hard revoke/migration.
@@ -808,8 +808,8 @@ async fn same_port_tls_identity_rotation_preserves_h2_h3_and_rejects_invalid_can
         // Keep open authenticated tunnels on the identity about to be
         // retired by rollback. Neither H2 nor QUIC sessions are migrated
         // or aborted just because new handshakes switch certificates.
-        let still_h2 = restored_h2.open(address.clone(), echo_port).await.unwrap();
-        let still_h3 = restored_h3.open(address.clone(), echo_port).await.unwrap();
+        let still_h2 = restored_h2.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
+        let still_h3 = restored_h3.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
 
         // The second same-port TLS rotation supersedes the older undo.
         // Corrupt the previous certificate on disk AFTER the CAS. Rollback
@@ -842,8 +842,8 @@ async fn same_port_tls_identity_rotation_preserves_h2_h3_and_rejects_invalid_can
             previous_only,
         )
         .unwrap();
-        assert!(recovered_h2.open(address.clone(), echo_port).await.is_ok());
-        assert!(recovered_h3.open(address.clone(), echo_port).await.is_ok());
+        assert!(recovered_h2.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
+        assert!(recovered_h3.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
         let (mut h2_app, h2_local) = tokio::io::duplex(128);
         let h2_task = tokio::spawn(async move { still_h2.relay(h2_local).await });
         h2_app.write_all(b"old-alive!").await.unwrap();
@@ -1025,8 +1025,8 @@ async fn native_live_quota_contraction_and_growth_hold_h2_h3_session_permits() {
             roots.clone(),
         )
         .unwrap();
-        let old_tunnel_h2 = old_h2.open(address.clone(), echo_port).await.unwrap();
-        let old_tunnel_h3 = old_h3.open(address.clone(), echo_port).await.unwrap();
+        let old_tunnel_h2 = old_h2.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
+        let old_tunnel_h3 = old_h3.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
 
         // Wrong SHA, invalid limit, and non-quota changes fail without
         // changing either bound listener, revision or held tunnel.
@@ -1069,14 +1069,14 @@ async fn native_live_quota_contraction_and_growth_hold_h2_h3_session_permits() {
 
         // Two existing transport connections and two fully authenticated
         // streams are still held while the new configured cap is ONE.
-        let try_h2 = old_h2.open(address.clone(), echo_port);
+        let try_h2 = old_h2.open(address.clone(), echo_port, fixture_digest());
         assert!(
             timeout(Duration::from_secs(3), try_h2)
                 .await
                 .map_or(true, |attempt| attempt.is_err()),
             "H2 admission must fail while existing occupancy exceeds cap"
         );
-        let try_h3 = old_h3.open(address.clone(), echo_port);
+        let try_h3 = old_h3.open(address.clone(), echo_port, fixture_digest());
         assert!(
             timeout(Duration::from_secs(3), try_h3)
                 .await
@@ -1097,8 +1097,8 @@ async fn native_live_quota_contraction_and_growth_hold_h2_h3_session_permits() {
         let grown_sha = save(&config, &grown);
         quota_apply(env_key, &endpoint, 2, &grown_sha, true);
         assert!(revision(env_key, &endpoint, 3));
-        let more_h2 = old_h2.open(address.clone(), echo_port).await.unwrap();
-        let more_h3 = old_h3.open(address.clone(), echo_port).await.unwrap();
+        let more_h2 = old_h2.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
+        let more_h3 = old_h3.open(address.clone(), echo_port, fixture_digest()).await.unwrap();
 
         // Every pre-quota-change authenticated tunnel still relays bytes.
         let (mut old_h2_app, old_h2_local) = tokio::io::duplex(256);
@@ -1150,10 +1150,14 @@ async fn native_live_quota_contraction_and_growth_hold_h2_h3_session_permits() {
             roots,
         )
         .unwrap();
-        assert!(new_h2.open(address.clone(), echo_port).await.is_ok());
-        assert!(new_h3.open(address, echo_port).await.is_ok());
+        assert!(new_h2.open(address.clone(), echo_port, fixture_digest()).await.is_ok());
+        assert!(new_h3.open(address, echo_port, fixture_digest()).await.is_ok());
         echo_task.abort();
     })
     .await
     .expect("live quota resize native E2E must finish without hanging");
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }
