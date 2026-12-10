@@ -309,8 +309,12 @@ impl FlowLease {
         self.policy
             .wait_revoked(|| {
                 self.check_pending()?;
-                if let Some(action) = self.actual_action()? {
-                    self.check_live(action)?;
+                match self.actual_action()? {
+                    Some(action) => self.check_live(action)?,
+                    None if !self.table.allow_redirect => {
+                        self.check_live(self.identity.configured)?;
+                    }
+                    None => {}
                 }
                 Ok(())
             })
@@ -516,6 +520,63 @@ mod tests {
         let flow = begin(&table, &policy, PacketAction::Modify).unwrap();
         assert!(flow.commit(PacketAction::Modify).is_err());
         flow.commit(PacketAction::Redirect).unwrap();
+    }
+
+    #[test]
+    fn first_payload_writers_share_irreversible_action_for_tcp_and_udp() {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            for allow_redirect in [false, true] {
+                let (_, engine) = setup();
+                let table = Arc::new(if allow_redirect {
+                    FlowTable::new(1)
+                } else {
+                    FlowTable::local_only(1)
+                });
+                let flow = table.begin(
+                    engine.clone(), protocol, Address::Dns("example.org".into()),
+                    443, [1; 32], PacketAction::Modify,
+                ).unwrap();
+                let mut upload = FirstSend::new(Some(&flow), PacketAction::Modify);
+                let mut download = FirstSend::new(Some(&flow), PacketAction::Modify);
+                let mut redirect = FirstSend::new(Some(&flow), PacketAction::Redirect);
+                assert!(flow.check_delivery().is_err());
+                // A server-first payload attempt is irreversible even if
+                // the subsequent syscall fails or never completes.
+                download.attempt().unwrap();
+                assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Modify));
+                assert_eq!(redirect.attempt(), Err(denied()));
+                upload.attempt().unwrap();
+                engine.set_enabled(false);
+                assert_eq!(upload.attempt(), Err(denied()));
+                assert_eq!(download.attempt(), Err(denied()));
+                assert_eq!(redirect.attempt(), Err(denied()));
+                engine.set_enabled(true);
+                assert_eq!(redirect.attempt(), Err(denied()));
+                drop(flow);
+                let fresh = table.begin(
+                    engine.clone(), protocol, Address::Dns("example.org".into()),
+                    443, [1; 32], PacketAction::Modify,
+                ).unwrap();
+                let mut fallback = FirstSend::new(Some(&fresh), PacketAction::Redirect);
+                assert_eq!(fallback.attempt().is_ok(), allow_redirect);
+                if allow_redirect {
+                    assert_eq!(fresh.commit(PacketAction::Modify), Err(denied()));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_local_modify_has_no_consent_fallback() {
+        let (_, engine) = setup();
+        let table = Arc::new(FlowTable::local_only(1));
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        assert_eq!(
+            flow.guard(async { panic!("unconsented local operation polled") }).await,
+            Err::<(), _>(denied())
+        );
+        assert!(flow.actual_action().unwrap().is_none());
     }
 
     #[test]

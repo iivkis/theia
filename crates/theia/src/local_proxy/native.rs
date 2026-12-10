@@ -1044,7 +1044,7 @@ impl NativeIngress {
                     }
                     Ok::<(),ClientError>(())
                 };
-                supervise_native_udp(relay,feed,reverse).await
+                flow.guard(supervise_native_udp(relay,feed,reverse)).await
             }=>result,
         }
     }
@@ -2103,14 +2103,16 @@ impl NativeIngress {
             () = self.stopped() => Err(ClientError::Open(ErrorCode::PolicyDenied)),
             result = async {
                 let (carrier, flow, address, snapshot, configured) = self.redirect_selection(key).await?;
-                if configured == crate::routing::PacketAction::Modify
-                    && self.native_modify_enabled()? {
-                    let registrar = self.registrar()?.ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
-                    return crate::routing::carrier_socket::scope(Some(registrar),
-                        self.relay_unified_tcp(key, stream, carrier, address, &snapshot, &flow)).await;
-                }
-                let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open(address, key.destination.port())).await?;
-                tunnel.relay_guarded(stream, Some(&flow)).await
+                flow.guard(async {
+                    if configured == crate::routing::PacketAction::Modify
+                        && self.native_modify_enabled()? {
+                        let registrar = self.registrar()?.ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
+                        return crate::routing::carrier_socket::scope(Some(registrar),
+                            self.relay_unified_tcp(key, stream, carrier, address, &snapshot, &flow)).await;
+                    }
+                    let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open(address, key.destination.port())).await?;
+                    tunnel.relay_guarded(stream, Some(&flow)).await
+                }).await
             } => result,
         }
     }
@@ -2542,7 +2544,7 @@ impl NativeIngress {
                     }
                     Ok::<(), ClientError>(())
                 };
-                supervise_native_udp(relay, feed, replies).await
+                flow.guard(supervise_native_udp(relay, feed, replies)).await
             } => result,
         }
     }
@@ -3029,7 +3031,7 @@ impl NativeIngress {
                     }
                     Ok::<(),ClientError>(())
                 };
-                supervise_native_udp(relay, feed, replies).await
+                flow.guard(supervise_native_udp(relay, feed, replies)).await
             }) => result,
         }
     }

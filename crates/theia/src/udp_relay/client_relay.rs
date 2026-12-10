@@ -487,14 +487,13 @@ async fn relay_local_batch(
 ) -> Result<(), LocalRelayError> {
     let live = || authority.check();
     use crate::routing::{flow::FirstSend, PacketAction};
-    let mut first_send = FirstSend::new(
-        flow,
-        if verification_deadline.is_some() {
-            PacketAction::Modify
-        } else {
-            PacketAction::Pass
-        },
-    );
+    let action = if verification_deadline.is_some() {
+        PacketAction::Modify
+    } else {
+        PacketAction::Pass
+    };
+    let mut first_send = FirstSend::new(flow, action);
+    let mut first_delivery = FirstSend::new(flow, action);
     let traffic = authority
         .production()
         .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
@@ -578,14 +577,7 @@ async fn relay_local_batch(
                 crate::traffic::udp_peer_reply();
             }
             live()?;
-            if let Some(flow) = flow {
-                flow.commit(if verification_deadline.is_some() {
-                    PacketAction::Modify
-                } else {
-                    PacketAction::Pass
-                })
-                .map_err(LocalRelayError::Application)?;
-            }
+            first_delivery.attempt().map_err(LocalRelayError::Application)?;
             if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
                 .map_err(LocalRelayError::Application)?
             {
@@ -613,7 +605,13 @@ async fn relay_stun(
     authority: RelayAuthority<'_>,
 ) -> Result<(), LocalRelayError> {
     let live = || authority.check();
-    use crate::routing::dpi::udp::{prepare_binding, BindingStrategy, BindingTransactions};
+    use crate::routing::{
+        dpi::udp::{prepare_binding, BindingStrategy, BindingTransactions},
+        flow::FirstSend,
+        PacketAction,
+    };
+    let mut first_send = FirstSend::new(flow, PacketAction::Modify);
+    let mut first_delivery = FirstSend::new(flow, PacketAction::Modify);
     let traffic = authority
         .production()
         .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
@@ -632,10 +630,7 @@ async fn relay_stun(
         return Err(LocalRelayError::Application(ClientError::Protocol));
     }
     live()?;
-    if let Some(flow) = flow {
-        flow.commit(crate::routing::PacketAction::Modify)
-            .map_err(LocalRelayError::Application)?;
-    }
+    first_send.attempt().map_err(LocalRelayError::Application)?;
     timeout(FIRST_RESPONSE, send_datagram(socket, &packet))
         .await
         .map_err(|_| LocalRelayError::Peer(ClientError::Timeout))?
@@ -664,10 +659,7 @@ async fn relay_stun(
             let packet = prepare_binding(&data, BindingStrategy::Fingerprint)
                 .ok_or(LocalRelayError::Application(ClientError::Protocol))?;
             live()?;
-            if let Some(flow) = flow {
-                flow.commit(crate::routing::PacketAction::Modify)
-                    .map_err(LocalRelayError::Application)?;
-            }
+            first_send.attempt().map_err(LocalRelayError::Application)?;
             send_datagram(socket, &packet)
                 .await
                 .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
@@ -703,10 +695,7 @@ async fn relay_stun(
                 crate::traffic::udp_peer_reply();
             }
             live()?;
-            if let Some(flow) = flow {
-                flow.commit(crate::routing::PacketAction::Modify)
-                    .map_err(LocalRelayError::Application)?;
-            }
+            first_delivery.attempt().map_err(LocalRelayError::Application)?;
             if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
                 .map_err(LocalRelayError::Application)?
             {
