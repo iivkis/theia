@@ -1343,7 +1343,7 @@ impl<T> RelayOutcome<T> {
     pub(crate) fn require_local(self) -> Result<(), ClientError> {
         match self {
             Self::Finished => Ok(()),
-            Self::Fallback { .. } => Err(stale_policy()),
+            Self::Fallback { .. } => Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied)),
         }
     }
 }
