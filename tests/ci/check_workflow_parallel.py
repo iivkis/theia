@@ -362,6 +362,38 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
          "--shard ${{ matrix.shard }} --shards 5", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
+# The extra dependency family cache must be exact, dependency-only and
+# written by the existing successful Windows shard 1, not a new job.
+rustls_plan = required_step(cov, "Plan exact vendored rustls dependency cache")
+rustls_restore = required_step(cov, "Restore exact instrumented rustls dependency family")
+rustls_activate = required_step(cov, "Activate exact vendored dependency freshness")
+rustls_save = required_step(cov, "Save exact instrumented rustls family from trusted coverage producer")
+contains(rustls_plan, "if: runner.os == 'Windows'", "id: coverage-rustls-plan",
+         "python scripts/ci-coverage-rustls-cache.py plan")
+contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'",
+         "actions/cache/restore@v4", "id: coverage-rustls",
+         "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
+         "windows-instrumented-rustls-v1-llvm-cov-0.9.1-",
+         "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
+         "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
+require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
+contains(rustls_activate, "if: runner.os == 'Windows' && steps.coverage-rustls.outputs.cache-hit == 'true'",
+         "CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}",
+         "CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}",
+         "python scripts/ci-coverage-rustls-cache.py activate")
+contains(rustls_save, "if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
+         "actions/cache/save@v4", "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
+         "key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}")
+require(cov.index("uses: Swatinem/rust-cache@v2") <
+        cov.index("Plan exact vendored rustls dependency cache") <
+        cov.index("Restore exact instrumented rustls dependency family") <
+        cov.index("Activate exact vendored dependency freshness") <
+        cov.index("cargo llvm-cov clean --profraw-only"),
+        "exact dependency cache must replace broad variants before fresh native counters")
+require(cov.index("Normalize exact-SHA native line evidence") <
+        cov.index("Save exact instrumented rustls family from trusted coverage producer"),
+        "only successful exact evidence producer may publish dependency cache")
+contains(job("specification"), "test_ci_coverage_rustls_cache.py")
 require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
         and workflow.index("  coverage-native:\n") < workflow.index("  access-key-build:\n"),
         "submit the longest coverage lanes first without adding a gate")
