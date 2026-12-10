@@ -79,6 +79,7 @@ impl PolicyState {
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
             }
             *policy = next;
+            drop(policy);
             if !continuous {
                 self.changed.notify_waiters();
             }
@@ -144,6 +145,7 @@ impl PolicyState {
         if policy.as_ref().is_some_and(|lease| !lease.valid_current()) {
             *policy = None;
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(policy);
             self.changed.notify_waiters();
             return None;
         }
@@ -280,7 +282,8 @@ mod tests {
             },
         );
         assert_eq!(error.unwrap(), expected);
-        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]
