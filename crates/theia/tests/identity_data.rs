@@ -297,10 +297,11 @@ async fn wrong_identity_wrong_grant_and_wrong_route_never_dial_target() {
             let client =
                 FixtureClient::new(remote, &URL_SAFE_NO_PAD.encode(TOKEN), wrong_route, branch)
                     .unwrap();
-            assert!(matches!(
-                client.open(addr.clone(), port).await,
-                Err(ClientError::Rejected(404))
-            ));
+            match client.open(addr.clone(), port).await {
+                Err(ClientError::Rejected(404)) => {}
+                Err(error) => panic!("{branch:?}: wrong route returned {error:?}, expected HTTP 404"),
+                Ok(_) => panic!("{branch:?}: wrong route unexpectedly opened a tunnel"),
+            }
         }
         assert!(timeout(Duration::from_millis(250), target.accept())
             .await
