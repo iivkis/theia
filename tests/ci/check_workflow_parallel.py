@@ -246,7 +246,7 @@ contains(job("rust-tests"), "Linux all-feature Clippy", "if: matrix.shard == 1\n
 contains(job("windows-smoke"), "Cross-logon Windows pipe kernel-denial E2E (mandatory)\n        if: matrix.shard == 1",
          "windows-cross-sid-ci.ps1")
 f14, cross = job("f14-build"), job("f14-cross-host")
-contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
+contains(f14, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "cargo tree --locked -p theia -e normal,build",
          "Build genuine Linux server for Windows cross-OS F-14 E2E",
          "Stage Windows E2E binaries from Cargo JSON artifact paths",
@@ -256,8 +256,22 @@ contains(f14, "os: [ubuntu-24.04, windows-latest]", "fail-fast: false",
          "$bins = @($testEvents | Where-Object", "if ($bins.Count -eq 0)",
          "$_.profile.test -eq $false", "$_.target.kind -contains 'bin'",
          "save-if: false", "actions/upload-artifact@v4",
-         "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows'\n        shell: powershell",
+         "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows' && matrix.lane == 'native'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+# Exact lane inventory: no optional or extra artifact-producing jobs.
+matrix_rows = re.findall(
+    r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", f14)
+require(matrix_rows == [
+    ("ubuntu-24.04", "native", "F-14 native build (ubuntu-24.04)"),
+    ("windows-latest", "native", "F-14 native build (windows-latest)"),
+    ("windows-latest", "server-profile", "F-14 isolated Windows server (windows-latest)"),
+], "native F-14 matrix must include independent isolated Windows server")
+contains(job("ci-gate"), '"F-14 isolated Windows server (windows-latest)",')
+require(f14.count("save-if: false") == 1 and "cache-mode: write" not in f14,
+        "all F-14 lanes restore dependency cache read-only")
+for artifact in ("f14-windows-compiled", "f14-windows-boringssl"):
+    contains(f14, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
+                  "        with:\n          name: " + artifact)
 def required_step(payload, name):
     match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
     require(match is not None, "missing isolated profile check: " + name)
@@ -272,10 +286,9 @@ contains(linux_step, "if: runner.os == 'Linux'", "for role in server client; do"
          'cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json',
          'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"',
          "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
-windows_smoke = job("windows-smoke")
 for role, payload, condition in (
-    ("client", f14, "if: runner.os == 'Windows'"),
-    ("server", windows_smoke, "if: matrix.shard == 2"),
+    ("client", f14, "if: runner.os == 'Windows' && matrix.lane == 'native'"),
+    ("server", f14, "if: runner.os == 'Windows' && matrix.lane == 'server-profile'"),
 ):
     name = f"Compile-check isolated Windows {role} profile"
     step = required_step(payload, name)
@@ -289,9 +302,14 @@ for role, payload, condition in (
 require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)") <
         f14.index("Compile-check isolated Windows client profile"),
         "preserve mandatory installer and early artifact publication")
-require(windows_smoke.index("Native Windows integration tests") <
-        windows_smoke.index("Compile-check isolated Windows server profile"),
-        "retain integration tests before independent server compilation")
+for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
+             "Stage exact native BoringSSL libraries and patched headers for Clippy"):
+    contains(required_step(f14, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
+for name in ("Verify native product graph has no Quinn packages",
+             "Verify isolated dependency profiles on Linux and Windows"):
+    contains(required_step(f14, name), "if: matrix.lane == 'native'")
+require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
+        "do not serialize isolated server compilation after integration tests")
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
          "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",
