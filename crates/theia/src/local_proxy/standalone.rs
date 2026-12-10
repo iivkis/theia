@@ -1412,7 +1412,7 @@ async fn relay_udp(
         first = queued.recv() => match first { Some(first) => first, None => return Ok(()) },
     };
     let mut observer = dpi::udp::Observer::default();
-    let strategy = super::egress::udp_strategy(
+    let strategy = UdpStrategy::select(
         &address,
         port,
         &observer.outgoing(&first),

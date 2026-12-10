@@ -132,7 +132,65 @@ pub(crate) enum UdpStrategy {
     StunBinding(udp::BindingStrategy),
 }
 
+/// A prepared first application datagram, not authorization or probe evidence.
+/// Both variants contain a real transformation; Direct is not representable.
+pub(crate) enum UdpFirstFlight {
+    Quic(Vec<Vec<u8>>),
+    StunFingerprint(Vec<u8>),
+}
+
 impl UdpStrategy {
+    /// Shared applicability check for SmartTheia and standalone Proxy/TUN.
+    /// Classification is only a hint; the original first datagram must itself
+    /// admit the exact transformation. Callers still own policy and evidence.
+    pub(crate) fn select(
+        address: &crate::protocol::Address,
+        port: u16,
+        candidate: &udp::Candidate,
+        first: &[u8],
+        stun_enabled: bool,
+    ) -> Option<Self> {
+        use crate::{protocol::Address, quic_core::wire::Version};
+        let Address::Dns(name) = address else {
+            return None;
+        };
+        let strategy = match candidate {
+            udp::Candidate::QuicH3(sni)
+                if port == 443 && super::domain_name(name).as_deref() == Ok(sni.as_str()) =>
+            {
+                Self::Quic(Version::V1)
+            }
+            udp::Candidate::QuicV2H3(sni)
+                if port == 443 && super::domain_name(name).as_deref() == Ok(sni.as_str()) =>
+            {
+                Self::Quic(Version::V2)
+            }
+            udp::Candidate::StunBinding if port == 3478 && stun_enabled => {
+                Self::StunBinding(udp::BindingStrategy::Fingerprint)
+            }
+            _ => return None,
+        };
+        // QUIC transform compares the canonical SNI, not the caller's spelling.
+        let name = match candidate {
+            udp::Candidate::QuicH3(sni) | udp::Candidate::QuicV2H3(sni) => sni,
+            _ => name,
+        };
+        strategy.prepare_first(name, first)?;
+        Some(strategy)
+    }
+
+    pub(crate) fn prepare_first(self, name: &str, first: &[u8]) -> Option<UdpFirstFlight> {
+        match self {
+            Self::Quic(version) => {
+                transform_quic_initial(first, name, version).map(UdpFirstFlight::Quic)
+            }
+            Self::StunBinding(udp::BindingStrategy::Fingerprint) => {
+                udp::modified_binding(first).map(UdpFirstFlight::StunFingerprint)
+            }
+            Self::StunBinding(udp::BindingStrategy::Plain) => None,
+        }
+    }
+
     pub(crate) fn id(self) -> &'static str {
         use crate::quic_core::wire::Version;
         match self {
@@ -236,6 +294,10 @@ impl VerifiedUdp {
                 .engine
                 .udp_current(&self.key, self.strategy.probe(), &self.lease))
     }
+    pub(crate) fn prepare_first(&self, first: &[u8]) -> Option<UdpFirstFlight> {
+        self.strategy.prepare_first(&self.key.name, first)
+    }
+
     pub(crate) fn quic_batch(&self, first: &[u8]) -> Option<Vec<Vec<u8>>> {
         let UdpStrategy::Quic(version) = self.strategy else {
             return None;
@@ -1798,6 +1860,70 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn udp_first_flight_binds_classification_version_domain_and_real_change() {
+        use crate::{protocol::Address, quic_core::wire::Version, reality_quic_wire as wire};
+        let name = "example.org";
+        let address = Address::Dns(name.into());
+        let hello = packet_test_quic_hello(name);
+        for (version, candidate, wrong) in [
+            (Version::V1, udp::Candidate::QuicH3(name.into()), Version::V2),
+            (Version::V2, udp::Candidate::QuicV2H3(name.into()), Version::V1),
+        ] {
+            let first = wire::test_initial(version.wire(), &hello);
+            let strategy = UdpStrategy::Quic(version);
+            assert!(UdpStrategy::select(&address, 443, &candidate, &first, false) == Some(strategy));
+            let Some(UdpFirstFlight::Quic(parts)) = strategy.prepare_first(name, &first) else {
+                panic!("expected actual QUIC modification");
+            };
+            assert_eq!(parts.len(), 1);
+            assert_ne!(parts[0], first);
+            assert_eq!(parts[0].len(), first.len());
+            assert_eq!(wire::long(&parts[0]).unwrap().version, version.wire());
+            assert!(strategy.prepare_first(name, &parts[0]).is_none());
+            assert!(UdpStrategy::Quic(wrong).prepare_first(name, &first).is_none());
+            assert!(UdpStrategy::select(&address, 8443, &candidate, &first, true).is_none());
+            assert!(UdpStrategy::select(&Address::Dns("wrong.example".into()), 443, &candidate, &first, true).is_none());
+            assert!(UdpStrategy::select(&Address::V4([192, 0, 2, 1]), 443, &candidate, &first, true).is_none());
+            let wrong_candidate = match wrong {
+                Version::V1 => udp::Candidate::QuicH3(name.into()),
+                Version::V2 => udp::Candidate::QuicV2H3(name.into()),
+            };
+            assert!(UdpStrategy::select(&address, 443, &wrong_candidate, &first, true).is_none());
+            let mut damaged = first;
+            damaged[100] ^= 1;
+            assert!(strategy.prepare_first(name, &damaged).is_none());
+        }
+    }
+
+    #[test]
+    fn udp_first_flight_stun_requires_consent_and_noop_is_not_modify() {
+        use crate::protocol::Address;
+        let name = "example.org";
+        let address = Address::Dns(name.into());
+        let candidate = udp::Candidate::StunBinding;
+        let mut first = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        first.extend([7; 12]);
+        let strategy = UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint);
+        assert!(UdpStrategy::select(&address, 3478, &candidate, &first, true) == Some(strategy));
+        assert!(UdpStrategy::select(&address, 3478, &candidate, &first, false).is_none());
+        assert!(UdpStrategy::select(&address, 443, &candidate, &first, true).is_none());
+        assert!(UdpStrategy::select(&address, 3478, &udp::Candidate::Stun, &first, true).is_none());
+        assert!(UdpStrategy::select(&Address::V4([192, 0, 2, 1]), 3478, &candidate, &first, true).is_none());
+        let Some(UdpFirstFlight::StunFingerprint(changed)) = strategy.prepare_first(name, &first) else {
+            panic!("expected actual Binding modification");
+        };
+        assert_eq!(changed.len(), 28);
+        assert_eq!(&changed[4..20], &first[4..20]);
+        assert_eq!(&changed[20..24], &[0x80, 0x28, 0, 4]);
+        assert!(strategy.prepare_first(name, &changed).is_none());
+        assert!(UdpStrategy::StunBinding(udp::BindingStrategy::Plain).prepare_first(name, &first).is_none());
+        let mut credential = first;
+        credential[3] = 8;
+        credential.extend([0, 6, 0, 1, b'x', 0, 0, 0]);
+        assert!(strategy.prepare_first(name, &credential).is_none());
+    }
     #[test]
     fn udp_evidence_does_not_cross_protocol_versions() {
         use crate::quic_core::wire::Version;
