@@ -327,7 +327,9 @@ require(cross.index("Provision exact Ubuntu guest and prove separate Linux VM ke
 require("additional-packages:" not in cross, "avoid unconditional WSL apt update")
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")
-contains(cov, 'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
+contains(cov, 'PYTHONIOENCODING: "utf-8"',
+         "runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}",
+         'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
          'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
 contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
