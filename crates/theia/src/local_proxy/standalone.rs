@@ -1149,25 +1149,22 @@ async fn send_udp(
     let send = async {
         let mut first_send = authorization
             .map(|(flow, action)| crate::routing::flow::FirstSend::new(Some(flow), action));
-        loop {
-            socket.writable().await.map_err(|_| ClientError::Io)?;
-            if !live() {
-                return Err(denied());
-            }
-            if let Some(send) = &mut first_send {
-                send.attempt()?;
-            }
-            let result = if let Some(destination) = destination {
-                socket.try_send_to(bytes, destination)
-            } else {
-                socket.try_send(bytes)
-            };
-            match result {
-                Ok(n) if n == bytes.len() => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                _ => return Err(ClientError::Io),
-            }
-        }
+        udp_relay::send_checked(
+            socket,
+            bytes,
+            destination,
+            || {
+                if !live() {
+                    return Err(denied());
+                }
+                if let Some(send) = &mut first_send {
+                    send.attempt()?;
+                }
+                Ok(())
+            },
+            |_| ClientError::Io,
+        )
+        .await
     };
     tokio::select! {
         biased;
