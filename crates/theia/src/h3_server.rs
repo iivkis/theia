@@ -2,7 +2,7 @@
 //! Reuses H2's inbound context, admission, authorization, quota and DNS ACL.
 use crate::{
     diagnostics::{self, Value},
-    protocol::{self, Decoder, Direction, ErrorCode, Frame, Role, Session},
+    protocol::{self, Decoder, Frame},
     server::{self, GenerationPhase, ServerContext, ServerError},
 };
 use bytes::{Buf, Bytes};
@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, net::TcpStream, sync::watch, task::JoinSet, time::timeout};
+use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -607,7 +607,10 @@ async fn handle_request<S: CarrierStream>(
     peer: IpAddr,
     binding: Option<&crate::channel_binding::Admission>,
     phase: &watch::Receiver<GenerationPhase>,
-) {
+) where
+    <S as quic::BidiStream<Bytes>>::SendStream: Send,
+    <S as quic::BidiStream<Bytes>>::RecvStream: quic::RecvStream<Buf = Bytes> + Send,
+{
     let session_id = diagnostics::next_id();
     crate::diag!(
         Trace,
@@ -668,7 +671,10 @@ async fn handle_split_request<S: CarrierStream>(
     pair: &SplitPair<S>,
     binding: Option<&crate::channel_binding::Admission>,
     phase: &watch::Receiver<GenerationPhase>,
-) {
+) where
+    <S as quic::BidiStream<Bytes>>::SendStream: Send,
+    <S as quic::BidiStream<Bytes>>::RecvStream: quic::RecvStream<Buf = Bytes> + Send,
+{
     let Some(leg) = context.split_leg(&request) else {
         reject_split(&mut stream, StatusCode::NOT_FOUND).await;
         return;
@@ -724,7 +730,7 @@ async fn handle_split_request<S: CarrierStream>(
     drop(permit);
 }
 
-async fn relay_request<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
+async fn relay_request<T: quic::SendStream<Bytes> + Send, R: quic::RecvStream<Buf = Bytes> + Send>(
     mut tx: RequestStream<T, Bytes>,
     mut rx: RequestStream<R, Bytes>,
     context: &ServerContext,
@@ -734,7 +740,11 @@ async fn relay_request<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
 ) {
     // The bounded handshake, dial, send and shared idle deadlines remain.
     // A progressing relay has no absolute session-age limit.
-    let result = handle_frames(&mut tx, &mut rx, context, session_id, permit, phase).await;
+    let result = crate::xhttp::server_session::handle_frames(
+        &mut H3Reader { decoder: Incoming::default(), stream: &mut rx },
+        &mut H3Writer(&mut tx),
+        context, session_id, permit, phase,
+    ).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -844,337 +854,24 @@ async fn send<S: quic::SendStream<Bytes>>(
         .map_err(|_| ServerError::Io)
 }
 
-async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
-    tx: &mut RequestStream<T, Bytes>,
-    rx: &mut RequestStream<R, Bytes>,
-    context: &ServerContext,
-    session_id: u64,
-    permit: &crate::server::SessionPermit,
-    phase: &watch::Receiver<GenerationPhase>,
-) -> Result<(), ServerError> {
-    let mut incoming = Incoming::default();
-    let mut state = Session::new(Role::Server);
-    let (address, port) = timeout(HANDSHAKE_TIMEOUT, async {
-        let hello = incoming.next(rx).await?.ok_or(ServerError::Protocol)?;
-        state
-            .apply(Direction::Receive, &hello)
-            .map_err(|_| ServerError::Protocol)?;
-        let Frame::Hello { capabilities, .. } = hello else {
-            return Err(ServerError::Protocol);
-        };
-        let ack = Frame::HelloAck {
-            version: protocol::VERSION,
-            accepted_capabilities: capabilities & protocol::CAP_PADDING,
-        };
-        state
-            .apply(Direction::Send, &ack)
-            .map_err(|_| ServerError::Protocol)?;
-        send(tx, &ack).await?;
-        if let Some(padding) = context.padding_frame(capabilities & protocol::CAP_PADDING)? {
-            state
-                .apply(Direction::Send, &padding)
-                .map_err(|_| ServerError::Protocol)?;
-            send(tx, &padding).await?;
-        }
-        let open = loop {
-            let frame = incoming.next(rx).await?.ok_or(ServerError::Protocol)?;
-            state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            if matches!(frame, Frame::Padding(_)) {
-                tokio::task::yield_now().await;
-                continue;
-            }
-            break frame;
-        };
-        match open {
-            Frame::OpenTcp { address, port } | Frame::OpenUdp { address, port } => {
-                Ok::<_, ServerError>((address, port))
-            }
-            _ => Err(ServerError::Protocol),
-        }
-    })
-    .await
-    .map_err(|_| ServerError::TimedOut)??;
-
-    crate::diag!(
-        Trace,
-        "server.h3",
-        "hello_and_open_validated",
-        "session" = Value::Count(session_id)
-    );
-    // Dial only a shared-policy vetted address. Detect early body/EOF/reset
-    // while connecting; a client is not allowed to send DATA before OPEN_OK.
-    let udp = state.udp();
-    let dial = tokio::select! {
-            biased;
-            next = async {
-                loop {
-                    match incoming.next(rx).await? {
-                        Some(frame @ Frame::Padding(_)) => {
-                            state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
-                            tokio::task::yield_now().await;
-                        }
-                        _ => return Err::<(), ServerError>(ServerError::Protocol),
-                    }
-                }
-            } => {
-                next?;
-                return Err(ServerError::Protocol);
-            }
-            result = context.dial_open(&address, port, udp, permit, phase) => result,
-    };
-    let dial = dial.and_then(|target| {
-        if context.open_current(permit, phase) {
-            Ok(target)
-        } else {
-            Err(ErrorCode::PolicyDenied)
-        }
-    });
-    let tcp = match dial {
-        Ok(tcp) => tcp,
-        Err(code) => {
-            crate::diag!(
-                Warn,
-                "server.h3",
-                "target_dial_rejected",
-                "session" = Value::Count(session_id),
-                "code" = Value::Count(code as u64)
-            );
-            let failure = Frame::OpenError(code);
-            state
-                .apply(Direction::Send, &failure)
-                .map_err(|_| ServerError::Protocol)?;
-            return send(tx, &failure).await;
-        }
-    };
-    state
-        .apply(Direction::Send, &Frame::OpenOk)
-        .map_err(|_| ServerError::Protocol)?;
-    send(tx, &Frame::OpenOk).await?;
-    crate::diag!(
-        Debug,
-        "server.h3",
-        "open_ok_sent",
-        "session" = Value::Count(session_id)
-    );
-    context.guard_payload(permit, async {
-        match tcp {
-            crate::udp_relay::Target::Tcp(tcp) => relay(tcp, tx, rx, incoming, state, session_id, context, permit).await,
-            crate::udp_relay::Target::Udp(udp) => relay_udp(udp, tx, rx, incoming, state, context, permit).await,
-        }
-    }).await
+struct H3Reader<'a, R> {
+    decoder: Incoming,
+    stream: &'a mut RequestStream<R, Bytes>,
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn relay<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
-    tcp: TcpStream,
-    tx: &mut RequestStream<T, Bytes>,
-    rx: &mut RequestStream<R, Bytes>,
-    mut incoming: Incoming,
-    mut state: Session,
-    session_id: u64,
-    context: &ServerContext,
-    permit: &crate::server::SessionPermit,
-) -> Result<(), ServerError> {
-    let traffic = crate::traffic::enter(crate::Role::Server, true);
-    let (mut read, mut write) = tcp.into_split();
-    let mut upload_state = state.clone();
-    let mut download_state = state.clone();
-    let activity = crate::relay_liveness::Activity::new();
-    let (download_done, download_finished) = tokio::sync::oneshot::channel();
-    let upload = async {
-        loop {
-            let frame = incoming.next(rx).await?.ok_or(ServerError::Protocol)?;
-            upload_state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            match frame {
-                Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Data(data) => {
-                    crate::diag!(
-                        Trace,
-                        "server.h3",
-                        "upload_frame",
-                        "session" = Value::Count(session_id),
-                        "bytes" = Value::Count(data.len() as u64)
-                    );
-                    context.check_payload(permit)?;
-                    timeout(IDLE_TIMEOUT, write.write_all(&data))
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
-                    traffic.upload(data.len());
-                    activity.data(data.len());
-                }
-                Frame::Fin => {
-                    crate::diag!(
-                        Debug,
-                        "server.h3",
-                        "upload_fin",
-                        "session" = Value::Count(session_id)
-                    );
-                    timeout(IDLE_TIMEOUT, write.shutdown())
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
-                    activity.half_closed();
-                    break;
-                }
-                _ => return Err(ServerError::Protocol),
-            }
-        }
-        if crate::relay_liveness::receive_tail(
-            async {
-                loop {
-                    let frame = incoming.next(rx).await?;
-                    if let Some(padding @ Frame::Padding(_)) = &frame {
-                        if activity.both_finished() {
-                            return Err(ServerError::Protocol);
-                        }
-                        upload_state
-                            .apply(Direction::Receive, padding)
-                            .map_err(|_| ServerError::Protocol)?;
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    return Ok(frame);
-                }
-            },
-            download_finished,
-            ServerError::TimedOut,
-        )
-        .await?
-        .is_some()
-        {
-            return Err(ServerError::Protocol);
-        }
-        Ok::<(), ServerError>(())
-    };
-    let download = async {
-        let mut buffer = [0; crate::relay_batch::MAX_BATCH];
-        let mut batch = crate::relay_batch::ReadyBatch::default();
-        loop {
-            let n = batch
-                .read(&mut read, &mut buffer)
-                .await
-                .map_err(|_| ServerError::Io)?;
-            let frame = if n == 0 {
-                Frame::Fin
-            } else {
-                Frame::Data(buffer[..n].to_vec())
-            };
-            crate::diag!(
-                Trace,
-                "server.h3",
-                "download_frame",
-                "session" = Value::Count(session_id),
-                "bytes" = Value::Count(n as u64),
-                "fin" = Value::Flag(n == 0)
-            );
-            download_state
-                .apply(Direction::Send, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            context.check_payload(permit)?;
-            send(tx, &frame).await?;
-            if n == 0 {
-                activity.half_closed();
-                let _ = download_done.send(());
-                return Ok::<(), ServerError>(());
-            }
-            traffic.download(n);
-            activity.data(n);
-        }
-    };
-    activity
-        .run(upload, download, ServerError::TimedOut)
-        .await?;
-    state
-        .apply(Direction::Receive, &Frame::Fin)
-        .map_err(|_| ServerError::Protocol)?;
-    state
-        .apply(Direction::Send, &Frame::Fin)
-        .map_err(|_| ServerError::Protocol)?;
-    state.finish().map_err(|_| ServerError::Protocol)
-}
-
-async fn relay_udp<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
-    socket: tokio::net::UdpSocket,
-    tx: &mut RequestStream<T, Bytes>,
-    rx: &mut RequestStream<R, Bytes>,
-    mut decoder: Incoming,
-    state: Session,
-    context: &ServerContext,
-    permit: &crate::server::SessionPermit,
-) -> Result<(), ServerError> {
-    let traffic = crate::traffic::enter_udp(crate::Role::Server, true, false);
-    let mut rx_state = state.clone();
-    let mut tx_state = state;
-    let activity = crate::udp_relay::Activity::new();
-    let writing = std::sync::atomic::AtomicBool::new(false);
-    let upload = async {
-        loop {
-            let frame = decoder.next(rx).await?.ok_or(ServerError::Protocol)?;
-            rx_state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            match frame {
-                Frame::Datagram(data) => {
-                    context.check_payload(permit)?;
-                    crate::udp_relay::send_datagram(&socket, &data)
-                        .await
-                        .map_err(|_| ServerError::Io)?;
-                    traffic.upload(data.len());
-                    activity.touch();
-                }
-                Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Fin => {
-                    // The protocol FIN can arrive before the HTTP/3 request
-                    // stream FIN. Do not send STOP_SENDING while the peer is
-                    // still committing its graceful transport close.
-                    let tail = timeout(CLOSE_TIMEOUT, decoder.next(rx))
-                        .await
-                        .map_err(|_| ServerError::TimedOut)??;
-                    if tail.is_some() {
-                        return Err(ServerError::Protocol);
-                    }
-                    return Ok::<(), ServerError>(());
-                }
-                _ => return Err(ServerError::Protocol),
-            }
-        }
-    };
-    let download = async {
-        let mut buf = vec![0; crate::protocol::MAX_DATAGRAM + 1];
-        loop {
-            let n = socket.recv(&mut buf).await.map_err(|_| ServerError::Io)?;
-            if n > crate::protocol::MAX_DATAGRAM {
-                continue;
-            }
-            let frame = Frame::Datagram(buf[..n].to_vec());
-            tx_state
-                .apply(Direction::Send, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            writing.store(true, std::sync::atomic::Ordering::Relaxed);
-            context.check_payload(permit)?;
-            send(tx, &frame).await?;
-            writing.store(false, std::sync::atomic::Ordering::Relaxed);
-            traffic.download(n);
-            activity.touch();
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), ServerError>(())
-    };
-    // UDP FIN terminates the association (no TCP-style half close).
-    let result = tokio::select! { result=upload=>result, result=download=>result, ()=activity.expire()=>Ok(()) };
-    if writing.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(ServerError::TimedOut);
+impl<R: quic::RecvStream<Buf = Bytes> + Send> crate::xhttp::server_session::Reader for H3Reader<'_, R> {
+    async fn next(&mut self) -> Result<Option<Frame>, ServerError> {
+        self.decoder.next(self.stream).await
     }
-    result?;
-    let frame = Frame::Fin;
-    tx_state
-        .apply(Direction::Send, &frame)
-        .map_err(|_| ServerError::Protocol)?;
-    send(tx, &frame).await?;
-    Ok(())
 }
+struct H3Writer<'a, T>(&'a mut RequestStream<T, Bytes>);
+impl<T: quic::SendStream<Bytes> + Send> crate::xhttp::server_session::Writer for H3Writer<'_, T> {
+    const H3: bool = true;
+    async fn send(&mut self, frame: &Frame) -> Result<(), ServerError> {
+        send(self.0, frame).await
+    }
+    async fn reset(&mut self) -> ServerError {
+        std::future::pending().await
+    }
+}
+
+
