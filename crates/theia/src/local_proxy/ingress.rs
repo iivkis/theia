@@ -702,11 +702,7 @@ async fn udp_association(
                     };
                     // On clean termination drain accepted responses instead
                     // of cancelling the downstream queue when relay returns.
-                    tokio::select! {
-                        biased;
-                        result=flow.wait_revoked()=>result,
-                        result=async { tokio::try_join!(relay, deliver).map(|_| ()) }=>result,
-                    }
+                    flow.guard(async { tokio::try_join!(relay, deliver).map(|_| ()) }).await
                 });
             }
         }

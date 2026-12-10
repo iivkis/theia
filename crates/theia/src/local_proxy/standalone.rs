@@ -630,6 +630,22 @@ fn publish_tcp_permit(
     })
 }
 
+async fn copy_scoped_tcp(
+    local: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    origin: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> Result<(), ClientError> {
+    tokio::io::copy_bidirectional(local, origin)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                denied()
+            } else {
+                ClientError::Io
+            }
+        })
+}
+
 #[cfg(target_arch = "x86_64")]
 async fn copy_native_tcp(
     local: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
@@ -639,10 +655,8 @@ async fn copy_native_tcp(
     tokio::select! {
         biased;
         _ = revoked(live) => Err(denied()),
-        result = timeout(Duration::from_secs(60), tokio::io::copy_bidirectional(local, origin)) =>
-            result.map_err(|_| ClientError::Timeout)?.map(|_| ()).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { ClientError::Io }
-            }),
+        result = timeout(Duration::from_secs(60), copy_scoped_tcp(local, origin)) =>
+            result.map_err(|_| ClientError::Timeout)?,
     }
 }
 
@@ -738,7 +752,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let mut origin = GuardedIo::new(origin, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.uploaded);
-            let result = copy_native_tcp(&mut local, &mut origin, &live).await;
+            let result = flow.guard(copy_native_tcp(&mut local, &mut origin, &live)).await;
             life.drained = result.is_ok();
             result
         }
@@ -1063,9 +1077,7 @@ async fn handle(
             let mut local = GuardedIo::new(local, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.downloaded);
-            tokio::io::copy_bidirectional(&mut local, &mut origin)
-                .await
-                .map_err(|_| ClientError::Io)?;
+            copy_scoped_tcp(&mut local, &mut origin).await?;
         } else {
             if !live() {
                 return Err(denied());
@@ -1078,9 +1090,7 @@ async fn handle(
             let mut local = GuardedIo::new(socket, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.downloaded);
-            tokio::io::copy_bidirectional(&mut local, &mut origin)
-                .await
-                .map_err(|_| ClientError::Io)?;
+            copy_scoped_tcp(&mut local, &mut origin).await?;
         }
         Ok(())
     };
@@ -1089,8 +1099,9 @@ async fn handle(
         _ = revoked(&live) => Err(denied()),
         // Conservative bound for this initial standalone relay; domain pins
         // usually expire earlier. Never extend a lease silently.
-        result = timeout(Duration::from_secs(60), operation) =>
-            result.map_err(|_| ClientError::Timeout)?,
+        result = flow.guard(async {
+            timeout(Duration::from_secs(60), operation).await.map_err(|_| ClientError::Timeout)?
+        }) => result,
     }
 }
 
@@ -1128,19 +1139,22 @@ async fn send_udp(
     bytes: &[u8],
     destination: Option<SocketAddr>,
     live: &(dyn Fn() -> bool + Sync),
-    pass: Option<&FlowLease>,
+    authorization: Option<(&FlowLease, PacketAction)>,
 ) -> Result<(), ClientError> {
     if bytes.len() > crate::protocol::MAX_DATAGRAM {
         return Err(ClientError::Protocol);
     }
     let send = async {
+        let mut first_send = authorization.map(|(flow, action)| {
+            crate::routing::flow::FirstSend::new(Some(flow), action)
+        });
         loop {
             socket.writable().await.map_err(|_| ClientError::Io)?;
             if !live() {
                 return Err(denied());
             }
-            if let Some(flow) = pass {
-                flow.commit(PacketAction::Pass)?;
+            if let Some(send) = &mut first_send {
+                send.attempt()?;
             }
             let result = if let Some(destination) = destination {
                 socket.try_send_to(bytes, destination)
@@ -1452,12 +1466,12 @@ async fn relay_udp(
     )?);
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
     let (origin, _admission) = udp_origin(&target, &live).await?;
-    send_udp(&origin, &first, None, &live, Some(&flow)).await?;
+    send_udp(&origin, &first, None, &live, Some((&flow, PacketAction::Pass))).await?;
     runtime
         .control
         .uploaded
         .fetch_add(first.len() as u64, Ordering::Relaxed);
-    connected_udp_loop(
+    flow.guard(connected_udp_loop(
         &runtime,
         &target,
         &flow,
@@ -1468,7 +1482,7 @@ async fn relay_udp(
         &mut queued,
         PacketAction::Pass,
         ConnectedUdp::ProductionPass,
-    )
+    ))
     .await
 }
 
@@ -1515,7 +1529,7 @@ async fn connected_udp_loop(
                     }
                     _ => std::borrow::Cow::Borrowed(data.as_slice()),
                 };
-                send_udp(origin, &wire, None, &live, production.then_some(flow.as_ref())).await?;
+                send_udp(origin, &wire, None, &live, Some((flow.as_ref(), action))).await?;
                 if production {
                     runtime.control.uploaded.fetch_add(data.len() as u64, Ordering::Relaxed);
                     activity.touch();
@@ -1609,10 +1623,10 @@ async fn modify_udp(
     tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),
-        result = async {
+        result = flow.guard(async {
             tokio::try_join!(udp_relay::relay_standalone_verified(Box::new(verified), first, queued, tx, &flow), down)?;
             Ok(())
-        } => result,
+        }) => result,
     }
 }
 

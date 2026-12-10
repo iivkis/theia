@@ -442,7 +442,7 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;
             reservation.emitted(native.incarnation, &target, false)?;
             let mut app = GuardedIo::new(stream, &live).with_flow(&flow, action);
-            copy_native_tcp(&mut app, &mut origin, &live).await
+            flow.guard(copy_native_tcp(&mut app, &mut origin, &live)).await
         } => result,
     };
     life.drained = result.is_ok();
@@ -555,13 +555,13 @@ pub(super) async fn relay_udp(
         return tokio::select! {
             biased;
             _ = revoked(&live) => Err(denied()),
-            result = async {
+            result = flow.guard(async {
                 tokio::try_join!(
                     udp_relay::relay_diagnostic_modify(&origin, name, strategy, first, queued, tx, &flow, &check, &emitted),
                     down,
                 )?;
                 Ok(())
-            } => result,
+            }) => result,
         };
     }
     let parts = udp_first(column, &native.address, &first)?;
@@ -570,9 +570,8 @@ pub(super) async fn relay_udp(
     if stun && !transactions.admit(&first) {
         return Err(denied());
     }
-    flow.commit(action)?;
     for part in &parts {
-        send_udp(&origin, part, None, &live, None).await?;
+        send_udp(&origin, part, None, &live, Some((&flow, action))).await?;
     }
     reservation.emitted(native.incarnation, &target, column.modifies())?;
     let binding = stun.then_some((
@@ -583,7 +582,7 @@ pub(super) async fn relay_udp(
             BindingStrategy::Plain
         },
     ));
-    connected_udp_loop(
+    flow.guard(connected_udp_loop(
         &runtime,
         &target,
         &flow,
@@ -594,7 +593,7 @@ pub(super) async fn relay_udp(
         &mut queued,
         action,
         ConnectedUdp::Diagnostic(binding),
-    )
+    ))
     .await
 }
 

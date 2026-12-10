@@ -1073,6 +1073,7 @@ async fn udp_https(
             local_selected.set(matches!(&routed.tunnel, crate::udp_relay::Tunnel::VerifiedLocal(..)));
             if !local_selected.get() && !matches!(observed.load(Ordering::Relaxed) >> 2, 2 | 3) { return Err(ClientError::Protocol); }
             let super::RoutedUdp { tunnel, flow } = routed;
+            let local_guard = tunnel.local_delivery_guard();
             let (upload, upload_rx) = tokio::sync::mpsc::channel(8);
             let (download, mut download_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
             let relay = tunnel.relay_guarded(upload_rx, download, Some(&flow));
@@ -1086,6 +1087,10 @@ async fn udp_https(
                         }
                         packet = download_rx.recv() => {
                             let packet = packet.ok_or(ClientError::Io)?;
+                            flow.check_delivery()?;
+                            if flow.actual_action()? == Some(crate::routing::PacketAction::Modify) {
+                                if let Some(guard) = &local_guard { guard.check()?; }
+                            }
                             if bridge.send(&packet).await.map_err(|_| ClientError::Io)? != packet.len() { return Err(ClientError::Io); }
                         }
                     }
@@ -1093,12 +1098,13 @@ async fn udp_https(
                 #[allow(unreachable_code)]
                 Ok::<(), ClientError>(())
             };
-            tokio::select! {
-                biased;
-                result = flow.wait_revoked() => result,
-                result = relay => result,
-                result = forward => result,
-            }
+            flow.guard(async {
+                tokio::select! {
+                    biased;
+                    result = relay => result,
+                    result = forward => result,
+                }
+            }).await
         };
         let app = async {
             let server_name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;

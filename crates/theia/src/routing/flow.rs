@@ -309,8 +309,12 @@ impl FlowLease {
         self.policy
             .wait_revoked(|| {
                 self.check_pending()?;
-                if let Some(action) = self.actual_action()? {
-                    self.check_live(action)?;
+                match self.actual_action()? {
+                    Some(action) => self.check_live(action)?,
+                    None if !self.table.allow_redirect => {
+                        self.check_live(self.identity.configured)?;
+                    }
+                    None => {}
                 }
                 Ok(())
             })
@@ -516,6 +520,98 @@ mod tests {
         let flow = begin(&table, &policy, PacketAction::Modify).unwrap();
         assert!(flow.commit(PacketAction::Modify).is_err());
         flow.commit(PacketAction::Redirect).unwrap();
+    }
+
+    #[test]
+    fn first_payload_writers_share_irreversible_action_for_tcp_and_udp() {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            for allow_redirect in [false, true] {
+                let (_, engine) = setup();
+                let table = Arc::new(if allow_redirect {
+                    FlowTable::new(1)
+                } else {
+                    FlowTable::local_only(1)
+                });
+                let flow = table.begin(
+                    engine.clone(), protocol, Address::Dns("example.org".into()),
+                    443, [1; 32], PacketAction::Modify,
+                ).unwrap();
+                let mut upload = FirstSend::new(Some(&flow), PacketAction::Modify);
+                let mut download = FirstSend::new(Some(&flow), PacketAction::Modify);
+                let mut redirect = FirstSend::new(Some(&flow), PacketAction::Redirect);
+                assert!(flow.check_delivery().is_err());
+                // A server-first payload attempt is irreversible even if
+                // the subsequent syscall fails or never completes.
+                download.attempt().unwrap();
+                assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Modify));
+                assert_eq!(redirect.attempt(), Err(denied()));
+                upload.attempt().unwrap();
+                engine.set_enabled(false);
+                assert_eq!(upload.attempt(), Err(denied()));
+                assert_eq!(download.attempt(), Err(denied()));
+                assert_eq!(redirect.attempt(), Err(denied()));
+                engine.set_enabled(true);
+                assert_eq!(redirect.attempt(), Err(denied()));
+                drop(flow);
+                let fresh = table.begin(
+                    engine.clone(), protocol, Address::Dns("example.org".into()),
+                    443, [1; 32], PacketAction::Modify,
+                ).unwrap();
+                let mut fallback = FirstSend::new(Some(&fresh), PacketAction::Redirect);
+                assert_eq!(fallback.attempt().is_ok(), allow_redirect);
+                if allow_redirect {
+                    assert_eq!(fresh.commit(PacketAction::Modify), Err(denied()));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_peer_first_commits_before_delivery_and_revokes_idle_relay() {
+        use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+        let (table, engine) = setup();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        peer.connect(socket.local_addr().unwrap()).await.unwrap();
+        let flow = table.begin(
+            engine.clone(), Protocol::Udp, Address::V4([127, 0, 0, 1]),
+            peer.local_addr().unwrap().port(), [1; 32], PacketAction::Pass,
+        ).unwrap();
+        let (_upload, upload) = mpsc::channel(1);
+        let (download, mut received) = mpsc::channel(1);
+        let (result, ()) = timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                flow.guard(crate::udp_relay::Tunnel::Direct(socket).relay_guarded(
+                    upload, download, Some(&flow),
+                )),
+                async {
+                    assert!(flow.check_delivery().is_err());
+                    peer.send(b"server-first").await.unwrap();
+                    assert_eq!(received.recv().await.unwrap().as_slice(), b"server-first");
+                    assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
+                    assert!(flow.check_delivery().is_ok());
+                    assert_eq!(flow.commit(PacketAction::Redirect), Err(denied()));
+                    engine.authorize_policy(None);
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(flow.check_delivery().is_err());
+        assert!(received.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_local_modify_has_no_consent_fallback() {
+        let (_, engine) = setup();
+        let table = Arc::new(FlowTable::local_only(1));
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        assert_eq!(
+            flow.guard(async { panic!("unconsented local operation polled") }).await,
+            Err::<(), _>(denied())
+        );
+        assert!(flow.actual_action().unwrap().is_none());
     }
 
     #[test]
@@ -830,6 +926,48 @@ mod tests {
                 .await,
             Err::<(), _>(denied())
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_bidirectional_relay_drops_both_directions_on_revocation() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        flow.commit(PacketAction::Redirect).unwrap();
+
+        async fn direction(
+            started: tokio::sync::oneshot::Sender<()>,
+            lifetime: tokio::sync::oneshot::Sender<()>,
+        ) -> Result<(), ClientError> {
+            let _lifetime = lifetime;
+            started.send(()).unwrap();
+            std::future::pending().await
+        }
+
+        let (up_started, up_ready) = tokio::sync::oneshot::channel();
+        let (down_started, down_ready) = tokio::sync::oneshot::channel();
+        let (up_live, up_closed) = tokio::sync::oneshot::channel();
+        let (down_live, down_closed) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                flow.guard(async {
+                    tokio::try_join!(
+                        direction(up_started, up_live),
+                        direction(down_started, down_live)
+                    )
+                    .map(|_| ())
+                }),
+                async {
+                    up_ready.await.unwrap();
+                    down_ready.await.unwrap();
+                    engine.authorize_policy(None);
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(up_closed.await.is_err());
+        assert!(down_closed.await.is_err());
     }
 
     #[test]
