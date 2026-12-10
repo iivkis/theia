@@ -1,4 +1,6 @@
-# Explicit elevated installation of the standalone F-20 machine owner.
+# Explicit elevated installation of the Theia Anti-DPI TUN machine owner.
+# Registered SCM, registry, installation-root and marker names are protected
+# ownership identities. Keep their exact bytes in sync with native recovery.
 # Requires Windows PowerShell 5.1 x64. No capture, WFP, route or DNS changes.
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
