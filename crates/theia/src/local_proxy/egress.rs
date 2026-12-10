@@ -184,7 +184,8 @@ async fn route_egress(
         action.packet_action(),
     )?;
     authorization.check()?;
-    let egress = match action.packet_action() {
+    let egress = flow.guard(async {
+        Ok(match action.packet_action() {
         PacketAction::Pass => request.direct(address, port, pinned).await?,
         PacketAction::Redirect => request.redirect(carrier, address, port).await?,
         PacketAction::Modify => {
@@ -211,7 +212,8 @@ async fn route_egress(
             }
         }
         PacketAction::Drop => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
-    };
+        })
+    }).await?;
     authorization.check()?;
     flow.check_pending()?;
     Ok((egress, flow))

@@ -24,6 +24,7 @@ pub(crate) struct PolicyState {
     stun_enabled: AtomicBool,
     policy: std::sync::Mutex<Option<LocalPolicy>>,
     policy_epoch: AtomicU64,
+    changed: tokio::sync::Notify,
     #[cfg(windows)]
     local: Option<LocalAuthority>,
 }
@@ -47,15 +48,19 @@ impl PolicyState {
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        if self.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            self.changed.notify_waiters();
+        }
     }
 
     pub(crate) fn set_stun_enabled(&self, enabled: bool) {
-        self.stun_enabled.store(enabled, Ordering::Relaxed);
+        if self.stun_enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            self.changed.notify_waiters();
+        }
     }
 
     pub(crate) fn stun_enabled(&self) -> bool {
-        self.enabled() && self.stun_enabled.load(Ordering::Relaxed)
+        self.enabled() && self.stun_enabled.load(Ordering::Acquire)
     }
 
     pub(super) fn authorize_policy(&self, lease: Option<LocalPolicy>) {
@@ -74,6 +79,32 @@ impl PolicyState {
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
             }
             *policy = next;
+            if !continuous {
+                self.changed.notify_waiters();
+            }
+        }
+    }
+
+    /// The caller supplies its exact policy/flow/socket check. Notifications
+    /// accelerate in-process changes; disk floor, TTL, OS scope and external
+    /// ownership still need periodic validation even without a notification.
+    pub(super) async fn wait_revoked(
+        &self,
+        check: impl Fn() -> Result<(), ClientError>,
+    ) -> ClientError {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Register before checking so a concurrent revoke cannot fall
+            // between the check and the wait. Never treat a wake as authority.
+            let _ = changed.as_mut().enable();
+            if let Err(error) = check() {
+                return error;
+            }
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
         }
     }
 
@@ -86,6 +117,7 @@ impl PolicyState {
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.authorize_policy(None);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn policy_current(&self, digest: [u8; 32]) -> bool {
@@ -100,6 +132,7 @@ impl PolicyState {
             }
             if !(local.live)() {
                 self.retired.store(true, Ordering::Release);
+                self.changed.notify_waiters();
                 return None;
             }
             return (local.digest == digest).then_some(1);
@@ -111,6 +144,7 @@ impl PolicyState {
         if policy.as_ref().is_some_and(|lease| !lease.valid_current()) {
             *policy = None;
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+            self.changed.notify_waiters();
             return None;
         }
         policy
@@ -132,7 +166,7 @@ impl PolicyState {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub(crate) fn pin(self: &Arc<Self>, digest: [u8; 32]) -> Result<PolicyLease, ClientError> {
@@ -170,6 +204,13 @@ impl PolicyLease {
         }
         Ok(())
     }
+    pub(super) async fn wait_revoked(
+        &self,
+        check: impl Fn() -> Result<(), ClientError>,
+    ) -> ClientError {
+        self.state.wait_revoked(check).await
+    }
+
     pub(crate) fn modify_enabled(&self) -> bool {
         self.state.enabled()
     }

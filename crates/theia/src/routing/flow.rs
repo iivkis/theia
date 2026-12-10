@@ -305,13 +305,27 @@ impl FlowLease {
 
     /// Idle flows must close on expiry, digest/consent revocation or runtime
     /// retirement even when neither side is sending application bytes.
-    pub(crate) async fn wait_revoked(&self) -> Result<(), ClientError> {
-        loop {
+    pub(crate) async fn wait_revoked(&self) -> ClientError {
+        self.policy.wait_revoked(|| {
             self.check_pending()?;
             if let Some(action) = self.actual_action()? {
                 self.check_live(action)?;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(())
+        }).await
+    }
+
+    /// Cancel owned egress work or an idle relay on revocation. A pending
+    /// Modify flow may still use the existing permitted SmartTheia fallback;
+    /// after commitment the selected action's consent is mandatory.
+    pub(crate) async fn guard<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        tokio::select! {
+            biased;
+            error = self.wait_revoked() => Err(error),
+            result = operation => result,
         }
     }
 
@@ -733,11 +747,62 @@ mod tests {
                 )));
             },
         );
-        assert_eq!(revoked.unwrap(), Err(denied()));
+        assert_eq!(revoked.unwrap(), denied());
         assert_eq!(flow.check_delivery(), Err(denied()));
         drop(flow);
         let fresh = begin(&table, &engine, PacketAction::Redirect).unwrap();
         assert!(fresh.commit(PacketAction::Redirect).is_ok());
+    }
+
+
+    #[tokio::test]
+    async fn policy_revocation_wakes_all_waiters_before_periodic_check() {
+        use std::{future::Future, sync::atomic::{AtomicUsize, Ordering}, task::{Context, Poll, Wake, Waker}};
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        let first = Arc::new(Counter(AtomicUsize::new(0)));
+        let second = Arc::new(Counter(AtomicUsize::new(0)));
+        let first_waker = Waker::from(first.clone());
+        let second_waker = Waker::from(second.clone());
+        let mut a = Box::pin(flow.wait_revoked());
+        let mut b = Box::pin(flow.guard(std::future::pending::<Result<(), ClientError>>()));
+        assert!(a.as_mut().poll(&mut Context::from_waker(&first_waker)).is_pending());
+        assert!(b.as_mut().poll(&mut Context::from_waker(&second_waker)).is_pending());
+        engine.authorize_policy(None);
+        engine.authorize_policy(Some(super::super::client_state::LocalPolicy::fixture([1; 32])));
+        assert!(first.0.load(Ordering::SeqCst) > 0);
+        assert!(second.0.load(Ordering::SeqCst) > 0);
+        assert_eq!(a.as_mut().poll(&mut Context::from_waker(&first_waker)), Poll::Ready(denied()));
+        assert_eq!(b.as_mut().poll(&mut Context::from_waker(&second_waker)), Poll::Ready(Err(denied())));
+    }
+
+    #[tokio::test]
+    async fn flow_guard_prioritizes_revoked_policy_and_committed_modify_consent() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        // Pending SmartTheia Modify retains its permitted pre-send fallback.
+        assert_eq!(flow.guard(async { Ok(7) }).await, Ok(7));
+        assert!(flow.commit(PacketAction::Modify).is_err());
+        engine.set_enabled(true);
+        flow.commit(PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        assert_eq!(flow.guard(async { panic!("revoked operation polled") }).await, Err::<(), _>(denied()));
+        drop(flow);
+        let pass = begin(&table, &engine, PacketAction::Pass).unwrap();
+        pass.commit(PacketAction::Pass).unwrap();
+        assert_eq!(pass.guard(async { Ok(8) }).await, Ok(8));
+        engine.retire();
+        assert_eq!(pass.guard(async { panic!("retired operation polled") }).await, Err::<(), _>(denied()));
     }
 
     #[test]

@@ -632,11 +632,7 @@ impl RoutedTcp {
         self.tunnel.open_code()
     }
     async fn relay(self, socket: TcpStream) -> Result<(), ClientError> {
-        tokio::select! {
-            biased;
-            result = self.flow.wait_revoked() => result,
-            result = self.tunnel.relay_guarded(socket, Some(&self.flow)) => result,
-        }
+        self.flow.guard(self.tunnel.relay_guarded(socket, Some(&self.flow))).await
     }
 
     async fn relay_http(self, socket: TcpStream, request: Vec<u8>) -> Result<(), ClientError> {
@@ -658,11 +654,7 @@ impl RoutedTcp {
                 ProxyTunnel::Dpi(_) => Err(ClientError::Protocol),
             }
         };
-        tokio::select! {
-            biased;
-            result = self.flow.wait_revoked() => result,
-            result = relay => result,
-        }
+        self.flow.guard(relay).await
     }
 }
 

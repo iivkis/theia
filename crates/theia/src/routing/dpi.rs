@@ -345,10 +345,7 @@ impl VerifiedUdp {
     }
 
     pub(crate) async fn wait_revoked(&self) -> Result<(), ClientError> {
-        loop {
-            self.check_live()?;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        Err(self.engine.policy.wait_revoked(|| self.check_live()).await)
     }
 
     pub(crate) fn failed(&self) {
