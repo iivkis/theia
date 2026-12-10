@@ -446,13 +446,15 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("fn udp_strategy(", egress)
         self.assertIn("prepared: crate::routing::dpi::UdpFirstFlight", relay)
         self.assertNotIn("stun: bool,", relay)
-        self.assertLess(relay.index("drop(fallback);"),
-                        relay.index("relay_verified_selected(verified, first, upload, download, flow, prepared)"))
+        selected = relay.split("async fn relay_selected(", 1)[0]
+        call = re.search(r"relay_verified_selected\(\s*verified,\s*first,\s*upload,\s*download,\s*flow,\s*prepared,?\s*\)", selected)
+        self.assertIsNotNone(call)
+        self.assertLess(selected.index("drop(fallback);"), call.start())
         standalone = relay.split("pub(crate) async fn relay_standalone_verified", 1)[1].split(
             "async fn relay_verified_selected", 1)[0]
         self.assertIn("flow.check_pending()?", standalone)
         self.assertIn("verified.check_live()?", standalone)
-        self.assertIn("verified.prepare_first(&first)", standalone)
+        self.assertRegex(standalone, r"verified\s*\.prepare_first\(&first\)")
         self.assertIn("ErrorCode::PolicyDenied", standalone)
         self.assertNotIn("fallback", standalone)
         self.assertIn("if !authority.stun_valid(&first, &packet)", relay)
