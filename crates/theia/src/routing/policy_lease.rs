@@ -31,6 +31,21 @@ pub(crate) struct PolicyState {
     local: Option<LocalAuthority>,
 }
 
+/// Exact consent for a prepared local strategy. The STUN grant is separate
+/// from the general Modify grant, and unrelated QUIC/TCP need not pin it.
+#[derive(Clone, Copy)]
+pub(super) struct ConsentWitness {
+    modify: u64,
+    stun: Option<u64>,
+}
+
+impl ConsentWitness {
+    pub(super) fn current(self, state: &PolicyState) -> bool {
+        state.modify_consent() == Some(self.modify)
+            && self.stun.is_none_or(|generation| state.stun_consent() == Some(generation))
+    }
+}
+
 impl PolicyState {
     /// A standalone authority is not a server snapshot. Its immutable
     /// guard owns the exact local publication, DNS pins and session scope.
@@ -85,6 +100,14 @@ impl PolicyState {
 
     pub(super) fn stun_consent(&self) -> Option<u64> {
         Self::consent_generation(&self.stun_enabled)
+    }
+
+    pub(super) fn consent(&self, stun: bool) -> Option<ConsentWitness> {
+        let witness = ConsentWitness {
+            modify: self.modify_consent()?,
+            stun: if stun { Some(self.stun_consent()?) } else { None },
+        };
+        witness.current(self).then_some(witness)
     }
 
     pub(crate) fn stun_enabled(&self) -> bool {
@@ -260,6 +283,7 @@ impl PolicyLease {
         self.state.modify_consent()
     }
 
+    #[cfg(test)]
     pub(crate) fn modify_enabled(&self) -> bool {
         self.modify_consent().is_some()
     }
@@ -356,6 +380,40 @@ mod tests {
             .guard(async { panic!("stale operation polled") })
             .await;
         assert!(stale.is_err());
+    }
+
+    #[test]
+    fn consent_generations_are_independent_and_never_reused() {
+        let state = PolicyState::default();
+        assert!(state.consent(false).is_none());
+        state.set_enabled(true);
+        assert!(state.consent(true).is_none());
+        state.set_stun_enabled(true);
+        let general = state.consent(false).unwrap();
+        let stun = state.consent(true).unwrap();
+        state.set_enabled(true);
+        state.set_stun_enabled(true);
+        assert!(general.current(&state) && stun.current(&state));
+        state.set_stun_enabled(false);
+        state.set_stun_enabled(true);
+        assert!(general.current(&state));
+        assert!(!stun.current(&state));
+        let fresh = state.consent(true).unwrap();
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert!(!general.current(&state) && !fresh.current(&state));
+        assert!(state.consent(true).unwrap().current(&state));
+    }
+
+    #[test]
+    fn consent_generation_exhaustion_stays_disabled() {
+        let state = PolicyState::default();
+        state.enabled.store(u64::MAX - 2, Ordering::Release);
+        let witness = state.consent(false).unwrap();
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert!(!witness.current(&state));
+        assert!(state.consent(false).is_none());
     }
 
     #[test]
