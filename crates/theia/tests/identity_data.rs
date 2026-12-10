@@ -299,7 +299,9 @@ async fn wrong_identity_wrong_grant_and_wrong_route_never_dial_target() {
                     .unwrap();
             match client.open(addr.clone(), port).await {
                 Err(ClientError::Rejected(404)) => {}
-                Err(error) => panic!("{branch:?}: wrong route returned {error:?}, expected HTTP 404"),
+                Err(error) => {
+                    panic!("{branch:?}: wrong route returned {error:?}, expected HTTP 404")
+                }
                 Ok(_) => panic!("{branch:?}: wrong route unexpectedly opened a tunnel"),
             }
         }
