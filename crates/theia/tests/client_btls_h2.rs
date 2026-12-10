@@ -3,7 +3,7 @@
 //! The default binary and H3 transport never select this experiment.
 #![cfg(feature = "experimental-btls-h2")]
 
-#[path = "../../../spikes/m0_1/src/client_hello.rs"]
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
 mod client_hello;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

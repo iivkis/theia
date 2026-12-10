@@ -223,7 +223,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("congestion::BbrConfig", source)
         self.assertIn("h3_client_has_split", source)
         self.assertNotIn("mod theia", source)
-        # M1.1 will add a root workspace; do not make this spike test a future CI blocker.
+        # The root workspace owns product tests; this isolated spike remains optional.
         root_manifest = ROOT / "Cargo.toml"
         if root_manifest.is_file():
             workspace = tomllib.loads(root_manifest.read_text(encoding="utf-8")).get("workspace", {})

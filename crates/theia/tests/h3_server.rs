@@ -463,14 +463,14 @@ fn production_h3_client_rejects_invalid_configuration() {
     ));
 }
 
-/// F-18 negative architectural evidence: the *current* conventional H3
+/// REALITY negative architectural evidence: the *current* conventional H3
 /// listener accepts fully authenticated QUIC/TLS before knowing the bearer,
 /// and an unauthorized active probe can read its HTTP 401 response. This is
 /// a deliberately red readiness *claim*, not a failing CI assertion: the
 /// existing server must preserve strict bearer denial and must not pretend
 /// it provides REALITY-like anti-probing before TLS/HTTP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn f18_current_h3_active_probe_sees_unauthorized_response_but_no_tunnel() {
+async fn conventional_h3_active_probe_sees_unauthorized_response_but_no_tunnel() {
     timeout(Duration::from_secs(15), async {
         let (endpoint, remote, server) = fixture(false);
         let conn = quinn_reference::connect(&endpoint, remote, "localhost")

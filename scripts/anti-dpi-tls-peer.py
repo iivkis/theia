@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent, loopback-only OpenSSL record observer for F-15.
+"""Independent, loopback-only OpenSSL record observer for Anti-DPI.
 
 This is a deliberately narrow synthetic policy: reject a ClientHello carried
 in one TLS record. It is not a model or claim about any commercial DPI.

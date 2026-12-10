@@ -214,7 +214,7 @@ class CoverageTests(unittest.TestCase):
 
     def test_kernel_coverage_verifier_rejects_missing_or_zero_actual_counts(self):
         kernel_spec = importlib.util.spec_from_file_location(
-            "f15_kernel_tests", ROOT / "scripts/network-kernel-tests.py")
+            "network_kernel_tests", ROOT / "scripts/network-kernel-tests.py")
         kernel = importlib.util.module_from_spec(kernel_spec)
         kernel_spec.loader.exec_module(kernel)
         anchors = [

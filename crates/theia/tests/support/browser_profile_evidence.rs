@@ -8,9 +8,9 @@ pub fn emit(name: &str, json: &str) {
             .write(true)
             .create_new(true)
             .open(path)
-            .expect("create fresh bounded F-13 observation");
+            .expect("create fresh bounded browser-profile observation");
         file.write_all(json.as_bytes())
-            .expect("write sanitized F-13 observation");
-        file.sync_all().expect("flush sanitized F-13 observation");
+            .expect("write sanitized browser-profile observation");
+        file.sync_all().expect("flush sanitized browser-profile observation");
     }
 }

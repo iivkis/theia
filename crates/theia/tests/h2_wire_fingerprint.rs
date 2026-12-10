@@ -2,7 +2,7 @@
 //! the production H2Client, including its optional BoringSSL TLS backend.
 //! Capture occurs *after* a verified TLS1.3 handshake on test-only loopback.
 //! No TLS secrets, authorization values, HPACK block or raw frames are logged.
-#[path = "../../../spikes/m0_1/src/client_hello.rs"]
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
 mod client_hello;
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
@@ -279,7 +279,7 @@ async fn measure(backend: Backend) -> Observation {
     .expect("bounded H2 wire fingerprint loopback")
 }
 
-/// F-13: measure the experimental H2Client adapter directly, outside
+/// Measure the experimental H2Client adapter directly, outside
 /// product security-mode selection, with verified TLS1.3/CA/SNI/ALPN. Both default and
 /// named profiles use the real HTTP/2 request and never return OPEN_OK on 403.
 #[cfg(feature = "experimental-btls-h2")]
