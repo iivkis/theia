@@ -123,6 +123,48 @@ class RustlsCacheTests(unittest.TestCase):
                 lib = root / cache.TARGET / "deps" / f"lib{package.replace('-', '_')}-{HASH}.rlib"
                 self.assertEqual(lib.read_bytes(), package.encode())
 
+    def seed_modern_family(self, root):
+        for package in cache.FAMILY:
+            unit = root / cache.TARGET / "build" / package / HASH
+            output = unit / "out" / f"lib{package.replace('-', '_')}-{HASH}.rlib"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(package.encode())
+            fingerprint = unit / "fingerprint"
+            fingerprint.mkdir()
+            (fingerprint / "lib-fixture").write_bytes(b"fingerprint")
+
+    def test_cargo_1100_layout_roundtrip_without_workspace_or_unrelated_units(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.seed_modern_family(root)
+            foreign = root / cache.TARGET / "build" / "theia" / HASH / "out"
+            foreign.mkdir(parents=True)
+            (foreign / "theia.exe").write_bytes(b"product")
+            unrelated = root / cache.TARGET / "build" / "rustls-webpki" / HASH
+            unrelated.mkdir(parents=True)
+            cache.stage(root)
+            bundle = root / cache.BUNDLE
+            self.assertEqual(set(p.name for p in (bundle / "build").iterdir()), set(cache.FAMILY))
+            cache.purge_family(root)
+            cache.restore(root)
+            for package in cache.FAMILY:
+                unit = root / cache.TARGET / "build" / package / HASH
+                self.assertEqual((unit / "fingerprint" / "lib-fixture").read_bytes(),
+                                 b"fingerprint")
+                self.assertEqual((unit / "out" / f"lib{package.replace('-', '_')}-{HASH}.rlib").read_bytes(),
+                                 package.encode())
+            self.assertTrue(unrelated.is_dir())
+            self.assertEqual((foreign / "theia.exe").read_bytes(), b"product")
+
+    def test_cargo_1100_unknown_unit_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.seed_modern_family(root)
+            (root / cache.TARGET / "build" / "rustls" / "unknown").mkdir()
+            with self.assertRaises(ValueError):
+                cache.stage(root)
+            self.assertFalse((root / cache.BUNDLE).exists())
+
     def test_incomplete_or_foreign_bundle_rejected_before_target_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
