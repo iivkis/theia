@@ -232,7 +232,7 @@ impl TcpFirstFlight {
         Some(Self { wire, original_len: first.len() })
     }
 
-    fn wire(&self) -> &[u8] {
+    pub(crate) fn wire(&self) -> &[u8] {
         &self.wire
     }
 }

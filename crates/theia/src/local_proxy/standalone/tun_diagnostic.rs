@@ -1272,10 +1272,10 @@ mod tests {
         let mut tcp_outputs = Vec::new();
         for strategy in dpi::Strategy::ALL {
             diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
-                let output = dpi::transform_tcp(payload, name, strategy).unwrap();
-                assert_ne!(output, payload);
-                assert!(dpi::transform_tcp(payload, "wrong.example.org", strategy).is_none());
-                tcp_outputs.push(output);
+                let prepared = dpi::TcpFirstFlight::prepare(payload, name, strategy).unwrap();
+                assert_ne!(prepared.wire(), payload);
+                assert!(dpi::TcpFirstFlight::prepare(payload, "wrong.example.org", strategy).is_none());
+                tcp_outputs.push(prepared.wire().to_vec());
             });
         }
         assert_ne!(tcp_outputs[0], tcp_outputs[1]);
