@@ -395,7 +395,7 @@ contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PER
 linker_prepare = (ROOT / "scripts/ci-rust-toolchain.py").read_text(encoding="utf-8")
 contains(linker_prepare, "def install_linux_linker():", "Unable to locate package libbpf-dev",
          "APT::Update::Error-Mode=any", "linker = pool.submit(install_linux_linker)")
-require(ci.count("run: python scripts/ci-rust-toolchain.py linker") == 2,
+require(workflow.count("run: python scripts/ci-rust-toolchain.py linker") == 2,
         "both direct native Linux provisioning paths must repair missing APT metadata")
 coverage_tui = (ROOT / "scripts/ci-coverage-tui.py").read_text(encoding="utf-8")
 contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked"',
