@@ -914,6 +914,7 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     );
     // Dial only a shared-policy vetted address. Detect early body/EOF/reset
     // while connecting; a client is not allowed to send DATA before OPEN_OK.
+    let udp = state.udp();
     let dial = tokio::select! {
             biased;
             next = async {
@@ -930,10 +931,10 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
                 next?;
                 return Err(ServerError::Protocol);
             }
-            result = context.dial_open(&address, port, state.udp(), permit, phase) => result,
+            result = context.dial_open(&address, port, udp, permit, phase) => result,
     };
     let dial = dial.and_then(|target| {
-        if !server::generation_draining(phase) && context.permit_current(permit) {
+        if context.open_current(permit, phase) {
             Ok(target)
         } else {
             Err(ErrorCode::PolicyDenied)

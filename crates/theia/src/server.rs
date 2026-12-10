@@ -607,6 +607,14 @@ impl ServerContext {
 
     /// Common OPEN/dial authorization for H2 and H3. The exact publication
     /// admitted at HTTP is used for DNS and ACL; no late policy substitution.
+    pub(crate) fn open_current(
+        &self,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
+    ) -> bool {
+        !generation_draining(phase) && self.permit_current(permit)
+    }
+
     pub(crate) async fn dial_open(
         &self,
         address: &Address,
@@ -615,7 +623,7 @@ impl ServerContext {
         permit: &SessionPermit,
         phase: &watch::Receiver<GenerationPhase>,
     ) -> Result<crate::udp_relay::Target, ErrorCode> {
-        let authorized = || !generation_draining(phase) && self.permit_current(permit);
+        let authorized = || self.open_current(permit, phase);
         if !authorized() {
             return Err(ErrorCode::PolicyDenied);
         }
@@ -1747,6 +1755,7 @@ async fn handle_frames(
         "hello_and_open_validated",
         "session" = Value::Count(session_id)
     );
+    let udp = state.udp();
     let dial = tokio::select! {
             biased;
             next = async {
@@ -1763,13 +1772,13 @@ async fn handle_frames(
                 next?;
                 return Err(ServerError::Protocol);
             }
-            result = context.dial_open(&address, port, state.udp(), permit, phase) => result,
+            result = context.dial_open(&address, port, udp, permit, phase) => result,
             _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
                 return Err(ServerError::Http2);
             }
     };
     let dial = dial.and_then(|target| {
-        if !generation_draining(phase) && context.permit_current(permit) {
+        if context.open_current(permit, phase) {
             Ok(target)
         } else {
             Err(ErrorCode::PolicyDenied)
@@ -5134,6 +5143,57 @@ mod hardening_tests {
 
     fn live_bearer(byte: u8) -> String {
         format!("Bearer {}", URL_SAFE_NO_PAD.encode([byte; 32]))
+    }
+
+    #[tokio::test]
+    async fn routing_publication_revokes_idle_payload_without_revoking_auth_only_apply() {
+        let document = live_auth_fixture();
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (a, _) = live_auth_contexts(&control, &document);
+        let permit = a.authorize(Some(&live_bearer(7))).unwrap();
+        let (phase_owner, phase) = watch::channel(GenerationPhase::Active);
+        assert!(a.open_current(&permit, &phase));
+        assert_eq!(a.check_payload(&permit), Ok(()));
+
+        let mut candidate = document.clone();
+        candidate.server.users[0].disabled = true;
+        control.publish(control.stage(&candidate, 1).unwrap()).unwrap();
+        assert!(!a.open_current(&permit, &phase));
+        assert_eq!(a.check_payload(&permit), Ok(()));
+        assert_eq!(a.guard_payload(&permit, async { Ok(7) }).await, Ok(7));
+
+        candidate.server.policy.routing = Some(crate::routing::Settings {
+            revision: 2,
+            geodata_directory: None,
+            rules: Vec::new(),
+            diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
+            datasets: None,
+        });
+        let staged = control.stage(&candidate, 2).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (live, closed) = tokio::sync::oneshot::channel::<()>();
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                a.guard_payload(&permit, async {
+                    let _live = live;
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), ServerError>>().await
+                }),
+                async {
+                    ready.await.unwrap();
+                    assert_eq!(control.publish(staged), Ok(3));
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(ServerError::PolicyDenied));
+        assert!(closed.await.is_err());
+        assert_eq!(a.check_payload(&permit), Err(ServerError::PolicyDenied));
+        assert_eq!(
+            a.guard_payload(&permit, async { panic!("revoked payload polled") }).await,
+            Err::<(), _>(ServerError::PolicyDenied)
+        );
+        phase_owner.send_replace(GenerationPhase::Drain);
+        assert!(!a.open_current(&permit, &phase));
     }
 
     #[test]
