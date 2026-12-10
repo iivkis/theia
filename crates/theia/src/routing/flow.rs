@@ -503,22 +503,33 @@ impl Drop for FlowLease {
     }
 }
 
-/// Revalidate on every poll, including a write that previously returned
+/// Revalidate on every poll, including I/O that previously returned
 /// Pending. No authorization lock is held across an I/O wait.
-pub(super) async fn write_once_checked<E>(
-    output: &mut (impl tokio::io::AsyncWrite + Unpin),
-    bytes: &[u8],
+pub(super) async fn poll_io_checked<T, E>(
+    mut operation: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
     mut check: impl FnMut() -> Result<(), E>,
     io_error: impl Fn(std::io::Error) -> E,
-) -> Result<usize, E> {
+) -> Result<T, E> {
     std::future::poll_fn(|cx| {
         if let Err(error) = check() {
             return std::task::Poll::Ready(Err(error));
         }
-        std::pin::Pin::new(&mut *output)
-            .poll_write(cx, bytes)
-            .map(|result| result.map_err(&io_error))
+        operation(cx).map(|result| result.map_err(&io_error))
     })
+    .await
+}
+
+pub(super) async fn write_once_checked<E>(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<usize, E> {
+    poll_io_checked(
+        |cx| std::pin::Pin::new(&mut *output).poll_write(cx, bytes),
+        check,
+        io_error,
+    )
     .await
 }
 
