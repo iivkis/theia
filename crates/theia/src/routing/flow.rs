@@ -219,6 +219,11 @@ impl FlowTable {
             return Err(denied());
         }
         policy.check()?;
+        let modify_witness = if !self.allow_redirect && configured == PacketAction::Modify {
+            OnceLock::from(policy.modify_consent().ok_or_else(denied)?)
+        } else {
+            OnceLock::new()
+        };
         let digest = policy.digest();
         let identity = Identity {
             protocol,
@@ -256,6 +261,7 @@ impl FlowTable {
             id,
             identity,
             policy,
+            modify_witness,
         })
     }
 }
@@ -272,6 +278,9 @@ pub(crate) struct FlowLease {
     id: u64,
     identity: Identity,
     policy: PolicyLease,
+    // Standalone pins at admission; SmartTheia pins at Modify commitment.
+    // Once set, no consent transition may reauthorize this flow.
+    modify_witness: OnceLock<u64>,
 }
 
 impl FlowLease {
@@ -287,10 +296,19 @@ impl FlowLease {
 
     pub(crate) fn check_live(&self, action: PacketAction) -> Result<(), ClientError> {
         self.check_pending()?;
-        if action == PacketAction::Modify && !self.policy.modify_enabled() {
-            return Err(denied());
+        if action == PacketAction::Modify {
+            self.check_modify_consent()?;
         }
         Ok(())
+    }
+
+    fn check_modify_consent(&self) -> Result<u64, ClientError> {
+        let current = self.policy.modify_consent().ok_or_else(denied)?;
+        match self.modify_witness.get() {
+            Some(witness) if *witness == current => Ok(current),
+            None if self.table.allow_redirect => Ok(current),
+            _ => Err(denied()),
+        }
     }
 
     pub(crate) fn actual_action(&self) -> Result<Option<PacketAction>, ClientError> {
@@ -417,7 +435,13 @@ impl FlowLease {
         {
             return Err(denied());
         }
-        self.check_live(action)?;
+        self.check_pending()?;
+        if action == PacketAction::Modify {
+            let generation = self.check_modify_consent()?;
+            if *self.modify_witness.get_or_init(|| generation) != generation {
+                return Err(denied());
+            }
+        }
         entry.committed = Some(action);
         Ok(())
     }
@@ -628,6 +652,75 @@ mod tests {
         assert_eq!(result, Err(denied()));
         assert!(flow.check_delivery().is_err());
         assert!(received.recv().await.is_none());
+    }
+
+    #[test]
+    fn committed_modify_cannot_survive_a_consent_off_on_transition() {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            for allow_redirect in [false, true] {
+                let (_, engine) = setup();
+                let table = Arc::new(if allow_redirect {
+                    FlowTable::new(1)
+                } else {
+                    FlowTable::local_only(1)
+                });
+                let flow = table
+                    .begin(
+                        engine.clone(),
+                        protocol,
+                        Address::Dns("example.org".into()),
+                        443,
+                        [1; 32],
+                        PacketAction::Modify,
+                    )
+                    .unwrap();
+                let mut send = FirstSend::new(Some(&flow), PacketAction::Modify);
+                send.attempt().unwrap();
+                engine.set_enabled(true);
+                assert!(send.attempt().is_ok(), "idempotent consent must not revoke");
+                engine.set_enabled(false);
+                engine.set_enabled(true);
+                assert_eq!(send.attempt(), Err(denied()));
+                assert_eq!(flow.check_delivery(), Err(denied()));
+                assert_eq!(flow.commit(PacketAction::Modify), Err(denied()));
+                assert_eq!(flow.commit(PacketAction::Redirect), Err(denied()));
+                assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Modify));
+                drop(flow);
+                let fresh = begin(&table, &engine, PacketAction::Modify).unwrap();
+                fresh.commit(PacketAction::Modify).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_pending_modify_cannot_revive_after_consent_toggle() {
+        let (_, engine) = setup();
+        let table = Arc::new(FlowTable::local_only(1));
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        engine.set_enabled(true);
+        assert_eq!(flow.commit(PacketAction::Modify), Err(denied()));
+        assert_eq!(
+            flow.guard(async { panic!("revoked local operation polled") })
+                .await,
+            Err::<(), _>(denied())
+        );
+        assert!(flow.actual_action().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn committed_idle_modify_detects_unobserved_consent_revocation() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        flow.commit(PacketAction::Modify).unwrap();
+        engine.set_enabled(false);
+        engine.set_enabled(true);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), flow.wait_revoked())
+                .await
+                .unwrap(),
+            denied()
+        );
     }
 
     #[tokio::test]

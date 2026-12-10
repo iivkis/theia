@@ -19,14 +19,31 @@ struct LocalAuthority {
 
 #[derive(Default)]
 pub(crate) struct PolicyState {
-    enabled: AtomicBool,
+    // Low bit is consent; every transition changes the generation in the
+    // same atomic word. A revoke/re-enable cannot be missed by a live flow.
+    enabled: AtomicU64,
     retired: AtomicBool,
-    stun_enabled: AtomicBool,
+    stun_enabled: AtomicU64,
     policy: std::sync::Mutex<Option<LocalPolicy>>,
     policy_epoch: AtomicU64,
     changed: tokio::sync::Notify,
     #[cfg(windows)]
     local: Option<LocalAuthority>,
+}
+
+/// Exact consent for a prepared local strategy. The STUN grant is separate
+/// from the general Modify grant, and unrelated QUIC/TCP need not pin it.
+#[derive(Clone, Copy)]
+pub(super) struct ConsentWitness {
+    modify: u64,
+    stun: Option<u64>,
+}
+
+impl ConsentWitness {
+    pub(super) fn current(self, state: &PolicyState) -> bool {
+        state.modify_consent() == Some(self.modify)
+            && self.stun.is_none_or(|generation| state.stun_consent() == Some(generation))
+    }
 }
 
 impl PolicyState {
@@ -39,28 +56,62 @@ impl PolicyState {
         stun: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            enabled: AtomicBool::new(true),
-            stun_enabled: AtomicBool::new(stun),
+            enabled: AtomicU64::new(1),
+            stun_enabled: AtomicU64::new(u64::from(stun)),
             policy_epoch: AtomicU64::new(1),
             local: Some(LocalAuthority { digest, live }),
             ..Self::default()
         })
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        if self.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+    fn set_consent(&self, state: &AtomicU64, enabled: bool) {
+        // Reserve the largest even value as permanently disabled on
+        // exhaustion; never wrap a generation into an old authorization.
+        if state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if current == u64::MAX - 1 || (current & 1 != 0) == enabled {
+                    None
+                } else {
+                    Some(current + 1)
+                }
+            })
+            .is_ok()
+        {
             self.changed.notify_waiters();
         }
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.set_consent(&self.enabled, enabled);
     }
 
     pub(crate) fn set_stun_enabled(&self, enabled: bool) {
-        if self.stun_enabled.swap(enabled, Ordering::AcqRel) != enabled {
-            self.changed.notify_waiters();
-        }
+        self.set_consent(&self.stun_enabled, enabled);
+    }
+
+    fn consent_generation(state: &AtomicU64) -> Option<u64> {
+        let current = state.load(Ordering::Acquire);
+        (current & 1 != 0).then_some(current)
+    }
+
+    fn modify_consent(&self) -> Option<u64> {
+        Self::consent_generation(&self.enabled)
+    }
+
+    fn stun_consent(&self) -> Option<u64> {
+        Self::consent_generation(&self.stun_enabled)
+    }
+
+    pub(super) fn consent(&self, stun: bool) -> Option<ConsentWitness> {
+        let witness = ConsentWitness {
+            modify: self.modify_consent()?,
+            stun: if stun { Some(self.stun_consent()?) } else { None },
+        };
+        witness.current(self).then_some(witness)
     }
 
     pub(crate) fn stun_enabled(&self) -> bool {
-        self.enabled() && self.stun_enabled.load(Ordering::Acquire)
+        self.enabled() && self.stun_consent().is_some()
     }
 
     pub(super) fn authorize_policy(&self, lease: Option<LocalPolicy>) {
@@ -168,7 +219,7 @@ impl PolicyState {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.modify_consent().is_some()
     }
 
     pub(crate) fn pin(self: &Arc<Self>, digest: [u8; 32]) -> Result<PolicyLease, ClientError> {
@@ -228,9 +279,10 @@ impl PolicyLease {
         Ok(result)
     }
 
-    pub(crate) fn modify_enabled(&self) -> bool {
-        self.state.enabled()
+    pub(super) fn modify_consent(&self) -> Option<u64> {
+        self.state.modify_consent()
     }
+
 }
 
 #[cfg(test)]
@@ -327,6 +379,40 @@ mod tests {
     }
 
     #[test]
+    fn consent_generations_are_independent_and_never_reused() {
+        let state = PolicyState::default();
+        assert!(state.consent(false).is_none());
+        state.set_enabled(true);
+        assert!(state.consent(true).is_none());
+        state.set_stun_enabled(true);
+        let general = state.consent(false).unwrap();
+        let stun = state.consent(true).unwrap();
+        state.set_enabled(true);
+        state.set_stun_enabled(true);
+        assert!(general.current(&state) && stun.current(&state));
+        state.set_stun_enabled(false);
+        state.set_stun_enabled(true);
+        assert!(general.current(&state));
+        assert!(!stun.current(&state));
+        let fresh = state.consent(true).unwrap();
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert!(!general.current(&state) && !fresh.current(&state));
+        assert!(state.consent(true).unwrap().current(&state));
+    }
+
+    #[test]
+    fn consent_generation_exhaustion_stays_disabled() {
+        let state = PolicyState::default();
+        state.enabled.store(u64::MAX - 2, Ordering::Release);
+        let witness = state.consent(false).unwrap();
+        state.set_enabled(false);
+        state.set_enabled(true);
+        assert!(!witness.current(&state));
+        assert!(state.consent(false).is_none());
+    }
+
+    #[test]
     fn revocation_and_republication_cannot_revive_a_lease() {
         let authority = Arc::new(PolicyState::default());
         let digest = [7; 32];
@@ -334,7 +420,7 @@ mod tests {
         let lease = authority.pin(digest).unwrap();
         authority.set_enabled(false);
         assert!(lease.check().is_ok());
-        assert!(!lease.modify_enabled());
+        assert!(lease.modify_consent().is_none());
         authority.authorize_policy(None);
         authority.authorize_policy(Some(LocalPolicy::fixture(digest)));
         assert!(lease.check().is_err());
