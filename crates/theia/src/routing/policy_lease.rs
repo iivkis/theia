@@ -70,7 +70,7 @@ impl PolicyState {
         // Reserve the largest even value as permanently disabled on
         // exhaustion; never wrap a generation into an old authorization.
         if state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 if current == u64::MAX - 1 || (current & 1 != 0) == enabled {
                     None
                 } else {

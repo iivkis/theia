@@ -219,7 +219,21 @@ pub(super) async fn probe_stun_observed(
         return Err(super::stale_policy());
     }
     let started = Instant::now();
-    if let Err(error) = crate::udp_relay::send_datagram(socket, &packet).await {
+    if let Err(error) = crate::udp_relay::send_checked(
+        socket,
+        &packet,
+        None,
+        || {
+            if live() {
+                Ok(())
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        },
+        std::convert::identity,
+    )
+    .await
+    {
         return if error.kind() == std::io::ErrorKind::PermissionDenied {
             Err(super::stale_policy())
         } else {

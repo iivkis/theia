@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
 };
 
@@ -449,26 +449,41 @@ async fn copy_direction(
             .await
             .map_err(|_| DirectRelayError::io(!upload))?;
         if count == 0 {
-            output
-                .shutdown()
-                .await
-                .map_err(|_| DirectRelayError::io(upload))?;
+            super::flow::poll_io_checked(
+                |cx| std::pin::Pin::new(&mut output).poll_shutdown(cx),
+                || {
+                    if let Some(check) = scope {
+                        check().map_err(|error| DirectRelayError { error, peer: false })?;
+                    }
+                    if let Some(flow) = flow {
+                        flow.check_live(action)
+                            .map_err(|error| DirectRelayError { error, peer: false })?;
+                    }
+                    Ok(())
+                },
+                |_| DirectRelayError::io(upload),
+            )
+            .await?;
             activity.half_closed();
             return Ok(());
         }
         // Either direction may be first (server-first protocols).
         let mut pending = &bytes[..count];
         while !pending.is_empty() {
-            if let Some(check) = scope {
-                check().map_err(|error| DirectRelayError { error, peer: false })?;
-            }
-            first_send
-                .attempt()
-                .map_err(|error| DirectRelayError { error, peer: false })?;
-            let n = output
-                .write(pending)
-                .await
-                .map_err(|_| DirectRelayError::io(upload))?;
+            let n = super::flow::write_once_checked(
+                &mut output,
+                pending,
+                || {
+                    if let Some(check) = scope {
+                        check().map_err(|error| DirectRelayError { error, peer: false })?;
+                    }
+                    first_send
+                        .attempt()
+                        .map_err(|error| DirectRelayError { error, peer: false })
+                },
+                |_| DirectRelayError::io(upload),
+            )
+            .await?;
             if n == 0 {
                 return Err(DirectRelayError::io(upload));
             }
@@ -642,6 +657,7 @@ async fn relay_direct_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     #[tokio::test]
     async fn local_policy_lease_fails_closed_on_expiry_refresh_and_digest_change() {
         let cache = Cache::new("scope".into(), None);
@@ -878,11 +894,33 @@ mod tests {
         let mut received = [0; 5];
         server.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"hello");
-        server.write_all(b"world").await.unwrap();
-        peer.read_exact(&mut received).await.unwrap();
-        assert_eq!(&received, b"world");
+        // EOF in upload must reach the peer without cancelling download.
         peer.shutdown().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), server.read(&mut received))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        server.write_all(b"world").await.unwrap();
         server.shutdown().await.unwrap();
-        assert!(task.await.unwrap().is_ok());
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, b"world");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), peer.read(&mut received))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
     }
 }

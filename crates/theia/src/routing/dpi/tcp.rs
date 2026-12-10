@@ -3,7 +3,7 @@ use super::tls::{self, Flight};
 use crate::net::error::ClientError;
 use std::{io, net::SocketAddr};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
 };
 
@@ -21,8 +21,10 @@ pub(super) async fn write_checked(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
     while !bytes.is_empty() {
-        check()?;
-        let n = socket.write(bytes).await.map_err(|_| ClientError::Io)?;
+        let n = crate::routing::flow::write_once_checked(
+            socket, bytes, check, |_| ClientError::Io,
+        )
+        .await?;
         if n == 0 {
             return Err(ClientError::Io);
         }

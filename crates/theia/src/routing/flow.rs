@@ -320,17 +320,19 @@ impl FlowLease {
         Ok(entry.committed)
     }
 
-    /// Check again at the real SOCKS UDP socket, after a bounded relay queue.
-    pub(crate) fn check_delivery(&self) -> Result<(), ClientError> {
-        self.check_live(self.actual_action()?.ok_or_else(denied)?)
+    /// Reauthorize at the real output boundary, returning the committed
+    /// action with one identity lookup for strategy-specific checks.
+    pub(crate) fn check_delivery(&self) -> Result<PacketAction, ClientError> {
+        let action = self.actual_action()?.ok_or_else(denied)?;
+        self.check_live(action)?;
+        Ok(action)
     }
 
     fn check_guard(&self) -> Result<(), ClientError> {
-        self.check_pending()?;
         match self.actual_action()? {
             Some(action) => self.check_live(action),
             None if !self.table.allow_redirect => self.check_live(self.identity.configured),
-            None => Ok(()),
+            None => self.check_pending(),
         }
     }
 
@@ -360,18 +362,18 @@ impl FlowLease {
         }
     }
 
-    /// Check a live native flow against its pinned policy and configured
-    /// action without committing payload. This is not a kernel identity.
+    /// Resolve the exact native ownership entry and committed action
+    /// under one table lock. Never retain the lock across external checks.
     #[cfg(any(
         target_os = "linux",
         all(target_os = "windows", target_arch = "x86_64")
     ))]
-    pub(crate) fn check_native(
+    fn native_action(
         &self,
         mut key: FlowKey,
         digest: [u8; 32],
         configured: PacketAction,
-    ) -> Result<(), ClientError> {
+    ) -> Result<Option<PacketAction>, ClientError> {
         key.interface = 0;
         if self.identity.native != Some(key)
             || self.identity.digest != digest
@@ -380,15 +382,56 @@ impl FlowLease {
             return Err(denied());
         }
         let state = self.table.state.lock().map_err(|_| denied())?;
-        if state.native.get(&key) != Some(&self.id)
-            || !state
-                .entries
-                .get(&self.id)
-                .is_some_and(|entry| entry.identity == self.identity)
-        {
+        let entry = state.entries.get(&self.id).ok_or_else(denied)?;
+        if state.native.get(&key) != Some(&self.id) || entry.identity != self.identity {
             return Err(denied());
         }
+        Ok(entry.committed)
+    }
+
+    /// Check a live native flow without committing payload. This is not a
+    /// kernel identity; the platform adapter owns its separate incarnation.
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    pub(crate) fn check_native(
+        &self,
+        key: FlowKey,
+        digest: [u8; 32],
+        configured: PacketAction,
+    ) -> Result<(), ClientError> {
+        self.native_action(key, digest, configured)?;
         self.check_pending()
+    }
+
+    /// Local TUN output: empty TCP control frames may precede commitment;
+    /// application payload requires the exact, irreversible local action.
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(test, target_os = "linux")))]
+    pub(crate) fn check_native_io(
+        &self,
+        key: FlowKey,
+        digest: [u8; 32],
+        configured: PacketAction,
+        payload: bool,
+    ) -> Result<(), ClientError> {
+        if self.table.allow_redirect {
+            return Err(denied());
+        }
+        match self.native_action(key, digest, configured)? {
+            Some(action) if action == configured => self.check_live(action),
+            None if !payload && self.identity.protocol == Protocol::Tcp => self.check_live(configured),
+            _ => Err(denied()),
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn check_native_delivery(
+        &self,
+        key: FlowKey,
+        digest: [u8; 32],
+    ) -> Result<(), ClientError> {
+        self.check_native_io(key, digest, self.identity.configured, true)
     }
 
     #[cfg(any(
@@ -460,6 +503,36 @@ impl Drop for FlowLease {
     }
 }
 
+/// Revalidate on every poll, including I/O that previously returned
+/// Pending. No authorization lock is held across an I/O wait.
+pub(super) async fn poll_io_checked<T, E>(
+    mut operation: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
+    mut check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<T, E> {
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        operation(cx).map(|result| result.map_err(&io_error))
+    })
+    .await
+}
+
+pub(super) async fn write_once_checked<E>(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<usize, E> {
+    poll_io_checked(
+        |cx| std::pin::Pin::new(&mut *output).poll_write(cx, bytes),
+        check,
+        io_error,
+    )
+    .await
+}
+
 /// A cheap local latch, used directly at the actual egress writer.
 /// Only the first send acquires the shared table lock. Native writes
 /// also revalidate the pinned policy on each subsequent attempt.
@@ -516,6 +589,34 @@ mod tests {
             [1; 32],
             action,
         )
+    }
+
+    #[tokio::test]
+    async fn pending_tcp_write_rechecks_before_polling_writer_again() {
+        use std::{future::Future, task::{Context, Poll, Waker}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Pass).unwrap();
+        let (mut output, mut peer) = tokio::io::duplex(1);
+        output.write_all(b"a").await.unwrap();
+        let mut first = FirstSend::new(Some(&flow), PacketAction::Pass);
+        let mut write = Box::pin(write_once_checked(
+            &mut output,
+            b"b",
+            || first.attempt(),
+            |_| ClientError::Io,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
+        engine.retire();
+        let mut byte = [0; 1];
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"a");
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Ready(Err(denied())));
+        drop(write);
+        drop(output);
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
     }
 
     #[test]
@@ -912,6 +1013,38 @@ mod tests {
         assert!(table
             .begin_native(engine, key, [1; 32], PacketAction::Redirect)
             .is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn native_io_requires_exact_tuple_action_and_payload_commitment() {
+        for transport in [super::super::packet::Transport::Tcp, super::super::packet::Transport::Udp] {
+            let (_, engine) = setup();
+            let table = Arc::new(FlowTable::local_only(1));
+            let key = FlowKey {
+                source: "192.0.2.1:1234".parse().unwrap(),
+                destination: "198.51.100.1:443".parse().unwrap(),
+                transport,
+                interface: 1,
+            };
+            let flow = table.begin_native(engine.clone(), key, [1; 32], PacketAction::Modify).unwrap();
+            assert_eq!(
+                flow.check_native_io(key, [1; 32], PacketAction::Modify, false).is_ok(),
+                transport == super::super::packet::Transport::Tcp
+            );
+            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true), Err(denied()));
+            flow.commit(PacketAction::Modify).unwrap();
+            assert!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true).is_ok());
+            assert_eq!(flow.check_native_io(key, [2; 32], PacketAction::Modify, true), Err(denied()));
+            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Pass, true), Err(denied()));
+            let mut other = key;
+            other.source.set_port(1235);
+            assert_eq!(flow.check_native_io(other, [1; 32], PacketAction::Modify, true), Err(denied()));
+            engine.set_enabled(false);
+            engine.set_enabled(true);
+            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true), Err(denied()));
+            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, false), Err(denied()));
+        }
     }
 
     #[test]
