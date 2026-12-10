@@ -76,6 +76,18 @@ class RoleSourcesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 role_sources.verify_sources("src/lib.rs", role)
 
+    def test_xhttp_shared_module_and_role_specific_sessions(self):
+        for role, foreign in (("server", ("xhttp/session.rs", "xhttp/slots.rs")),
+                              ("client", ("xhttp/server_session.rs",))):
+            source = self.dep_text(role)
+            self.assertIn("xhttp/mod.rs", role_sources.verify_sources(source, role))
+            for path in foreign:
+                with self.subTest(role=role, path=path), self.assertRaises(ValueError):
+                    role_sources.verify_sources(source + " src/" + path, role)
+            required_session = "xhttp/server_session.rs" if role == "server" else "xhttp/session.rs"
+            with self.assertRaises(ValueError):
+                role_sources.verify_sources(source.replace("crates/theia/src/" + required_session, ""), role)
+
     def test_platform_and_role_specific_sources(self):
         for role in ("server", "client"):
             windows = role_sources.WINDOWS_COMMON | (role_sources.WINDOWS_CLIENT if role == "client" else set())

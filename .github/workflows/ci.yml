@@ -186,10 +186,11 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
     env:
       CARGO_INCREMENTAL: "0"
-      # LLVM region maps do not require DWARF/PDB symbols. Keep all five
-      # Windows lanes on the same dependency profile; Linux is unchanged.
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}
+      # Preserve the measured warm dependency-cache profile. A global
+      # debug=0 switch forced every Windows lane to rebuild dependencies.
+      # The scoped Windows package overrides below remain unchanged.
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v4
         with:

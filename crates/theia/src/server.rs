@@ -4965,7 +4965,11 @@ mod hardening_tests {
             diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
             datasets: None,
         });
-        let staged = control.stage(&candidate, 1).unwrap();
+        // Routing edits use managed preflight and the shared-cell rebase,
+        // not the intentionally auth-only structural stage.
+        assert!(matches!(control.stage(&candidate, 1), Err(crate::live_auth::LiveAuthError::RequiresRestart)));
+        crate::reload_preflight::assess_managed_reload(&document, &candidate).unwrap();
+        let (_, staged) = control.prepare_tls_rebase(&candidate, 1).unwrap();
         let (result, ()) = timeout(Duration::from_secs(3), async {
             tokio::join!(
                 crate::xhttp::server_session::handle_frames(
@@ -5022,7 +5026,11 @@ mod hardening_tests {
             diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
             datasets: None,
         });
-        let staged = control.stage(&candidate, 2).unwrap();
+        // Routing edits use managed preflight and the shared-cell rebase,
+        // not the intentionally auth-only structural stage.
+        assert!(matches!(control.stage(&candidate, 2), Err(crate::live_auth::LiveAuthError::RequiresRestart)));
+        crate::reload_preflight::assess_managed_reload(&document, &candidate).unwrap();
+        let (_, staged) = control.prepare_tls_rebase(&candidate, 2).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (live, closed) = tokio::sync::oneshot::channel::<()>();
         let (result, ()) = timeout(Duration::from_secs(2), async {

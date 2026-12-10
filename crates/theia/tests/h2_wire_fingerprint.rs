@@ -198,6 +198,14 @@ async fn measure(backend: Backend) -> Observation {
                 .expect("first request stream");
             assert_eq!(request.method(), http::Method::POST);
             assert_eq!(request.uri().path(), "/v1/theia-example/session");
+            let headers = request.headers();
+            assert_eq!(headers.len(), 3);
+            assert_eq!(headers.get_all("theia-routing-digest").iter().count(), 1);
+            let expected: String = fixture_digest().iter().map(|b| format!("{b:02x}")).collect();
+            assert!(headers.get("theia-routing-digest").is_some_and(|v| v.as_bytes() == expected.as_bytes()),
+                "the actual TLS/H2 request must carry the pinned digest");
+            assert!(headers.contains_key(http::header::AUTHORIZATION));
+            assert!(headers.contains_key(http::header::CONTENT_TYPE));
 
             let observation = {
                 let mut state = capture.lock().unwrap();
@@ -306,7 +314,7 @@ async fn named_browser_h2_profile_has_measured_distinct_bounded_first_flight() {
     );
     assert!(observed.connection_window_updates.is_empty());
     assert!(!observed.request_end_stream);
-    assert_eq!(observed.ordinary_fields, 2);
+    assert_eq!(observed.ordinary_fields, 3);
 }
 
 /// Compare exactly the same shipping HTTP/2 engine as the default browser
@@ -328,7 +336,7 @@ async fn real_default_h2_settings_and_pseudo_headers_are_measured() {
     );
     assert!(observed.frames_before_headers.is_empty());
     assert!(observed.connection_window_updates.is_empty());
-    assert_eq!(observed.ordinary_fields, 2); // content type and bearer names
+    assert_eq!(observed.ordinary_fields, 3); // content type, bearer and routing digest
 }
 
 #[cfg(feature = "experimental-btls-h2")]
@@ -356,7 +364,7 @@ async fn real_experimental_btls_and_rustls_share_h2_engine_not_chrome_profile() 
     eprintln!(
         "M3.4f control: minimal Go H2 SETTINGS={go_probe_settings:?}, pseudo_names={go_probe_pseudo:?}; Go uTLS HelloChrome_133 only defines TCP/TLS, not Chrome H2 SETTINGS. F-13 blocked."
     );
-    assert_eq!(btls.ordinary_fields, 2);
+    assert_eq!(btls.ordinary_fields, 3);
 }
 
 fn fixture_digest() -> [u8; 32] {
