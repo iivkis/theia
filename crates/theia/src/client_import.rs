@@ -1,4 +1,4 @@
-//! F-14 client import: local-only invitation input and a private, create-new
+//! Access-key client import: local-only invitation input and a private, create-new
 //! bearer file. No network, account activation or Windows proxy operations.
 //! A caller must perform strict typed TOML validation and guarded commit.
 use crate::invite::Invitation;

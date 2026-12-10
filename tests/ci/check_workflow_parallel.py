@@ -149,7 +149,7 @@ dev_merge = ("github.event.pull_request.merged == true && github.event.pull_requ
 spec, gate = job("specification"), job("ci-gate")
 contains(spec, "if: " + dev_merge, "fetch-depth: 2", 'test "$MERGED_SHA" = "$GITHUB_SHA"',
          'test "$(git rev-parse HEAD)" = "$MERGED_SHA"', "python3 -m compileall -q scripts tests",
-         "python3 -m unittest discover -s tests/ci -p 'test_f14_*.py'", "test_ci_coverage.py",
+         "python3 tests/ci/test_access_key_guest_ip.py", "test_ci_coverage.py",
          "test_ci_scope.py", "test_ci_timing.py", "test_independent_h2_probe.py",
          "test_ci_boringssl.py", "test_ci_rust_toolchain.py",
          "python3 scripts/ci-rust-toolchain.py record",

@@ -1,4 +1,4 @@
-//! Native persistent WFP baseline for F-20, independent of any Wintun
+//! Native persistent WFP baseline for local Anti-DPI, independent of any Wintun
 //! handle or process lifetime. The owner must durably persist the plan
 //! before installing it and retain it until confirmed release.
 //! No product activation here: the machine owner must establish the

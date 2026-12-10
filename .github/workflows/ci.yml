@@ -56,7 +56,7 @@ jobs:
       - name: Preflight syntax and access-key guest network regression before Rust
         run: |
           python3 -m compileall -q scripts tests
-          python3 -m unittest discover -s tests/ci -p 'test_f14_*.py'
+          python3 tests/ci/test_access_key_guest_ip.py
           python3 -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
