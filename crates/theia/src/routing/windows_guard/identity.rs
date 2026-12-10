@@ -4,6 +4,8 @@
 //! so the isolated server can reject access to protected machine state.
 //! Wire markers and cryptographic domains are separate protocol contracts.
 
+pub(super) const INSTALLED_CLIENT_EXE: &str = "theia-client.exe";
+pub(super) const PREVIOUS_CLIENT_EXE: &str = "previous-theia-client.exe";
 pub(super) const SERVICE_NAME: &str = "TheiaAntiDpiOwner";
 // Windows derives the service SID from SHA-1 of uppercase UTF-16LE SCM name.
 pub(super) const SERVICE_SID: &str =
@@ -22,6 +24,8 @@ mod tests {
 
     #[test]
     fn installed_names_match_current_namespace() {
+        assert_eq!(INSTALLED_CLIENT_EXE, "theia-client.exe");
+        assert_eq!(PREVIOUS_CLIENT_EXE, "previous-theia-client.exe");
         assert_eq!(SERVICE_NAME, "TheiaAntiDpiOwner");
         assert_eq!(
             SERVICE_SID,
@@ -36,7 +40,10 @@ mod tests {
             r"Global\Theia-Anti-DPI-Machine-Owner-V1"
         );
         assert_eq!(MACHINE_CONTROL_PIPE, r"\\.\pipe\theia-anti-dpi-machine-v1");
-        assert_eq!(MACHINE_DIAGNOSTIC_PIPE, r"\\.\pipe\theia-anti-dpi-machine-diagnostic-v2");
+        assert_eq!(
+            MACHINE_DIAGNOSTIC_PIPE,
+            r"\\.\pipe\theia-anti-dpi-machine-diagnostic-v1"
+        );
         assert_eq!(UI_BROKER_PIPE_PREFIX, r"\\.\pipe\theia-anti-dpi-ui-");
         assert_eq!(SETUP_PENDING_MARKER, b"theia-anti-dpi-setup-v1");
     }

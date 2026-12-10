@@ -59,6 +59,14 @@ function Assert-InstalledSecurity {
     if ((Get-ItemPropertyValue -LiteralPath $serviceKey -Name ServiceSidType) -ne 1) {
         throw 'SCM service SID was not restored to unrestricted.'
     }
+    # Independent Windows service SID derivation: check the value the
+    # WFP registrar pins, not just the SCM SID type flag.
+    $sidOutput = @(& $sc showsid $service)
+    if ($LASTEXITCODE -ne 0) { throw 'SCM service SID readback failed.' }
+    $sidMatches = @([regex]::Matches(($sidOutput -join "`n"), 'S-1-5-80-(?:[0-9]+-){4}[0-9]+\b') | ForEach-Object { $_.Value })
+    if ($sidMatches.Count -ne 1 -or $sidMatches[0] -cne 'S-1-5-80-1096888707-639464780-3898127199-824575990-260445926') {
+        throw 'SCM-derived SID differs from the exact WFP owner identity.'
+    }
     $sdOutput = @(& $sc sdshow $service)
     if ($LASTEXITCODE -ne 0) { throw 'SCM security descriptor readback failed.' }
     $sddl = @($sdOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(O:|G:|D:)' })

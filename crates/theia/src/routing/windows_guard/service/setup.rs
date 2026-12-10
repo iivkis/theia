@@ -5,6 +5,7 @@
 mod broker;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
 
+use super::super::identity::{INSTALLED_CLIENT_EXE, PREVIOUS_CLIENT_EXE};
 use super::{
     digest, hex,
     installation::{self, ServiceHandle},
@@ -696,9 +697,9 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     if std::fs::read_dir(&ledger)?.next().is_some() {
         return Err(denied());
     }
-    let source = stage.join("theia-client.exe");
-    let destination = root.join("theia-client.exe");
-    let backup = stage.join("previous-theia-client.exe");
+    let source = stage.join(INSTALLED_CLIENT_EXE);
+    let destination = root.join(INSTALLED_CLIENT_EXE);
+    let backup = stage.join(PREVIOUS_CLIENT_EXE);
     if protected_image_hash(&source)? != new
         || protected_image_hash(&destination)? != old
         || protected_image_hash(&backup)? != old
@@ -1037,7 +1038,7 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         }
     })?;
     let _directory = stage("root_acl", || installation::protected(&root, true))?;
-    let image = root.join("theia-client.exe");
+    let image = root.join(INSTALLED_CLIENT_EXE);
     let mut file = stage("image_acl", || installation::protected(&image, false))?;
     stage("image_digest", || {
         let mut bytes = Vec::new();
@@ -1323,7 +1324,7 @@ mod tests {
         }
         let root = Scratch(root);
         let path = root.0.join("anti-dpi.toml");
-        let image = root.0.join("theia-client.exe");
+        let image = root.0.join(INSTALLED_CLIENT_EXE);
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"reviewed image").unwrap();
         let plan = Plan {
