@@ -27,29 +27,8 @@ pub(crate) async fn direct(
         return Err(ClientError::Protocol);
     }
     timeout(Duration::from_secs(15), async {
-        let candidates: Vec<SocketAddr> = if let Some(ips) = pinned {
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect()
-        } else {
-            match address {
-                Address::V4(ip) => vec![SocketAddr::from((ip, port))],
-                Address::V6(ip) => vec![SocketAddr::from((ip, port))],
-                Address::Dns(name) => tokio::net::lookup_host((name.as_str(), port))
-                    .await
-                    .map_err(|_| ClientError::Open(ErrorCode::DialFailed))?
-                    .take(65)
-                    .collect(),
-            }
-        };
-        if candidates.len() > 64 {
-            return Err(ClientError::Open(ErrorCode::ResourceLimit));
-        }
-        for addr in candidates {
-            if addr.ip().is_unspecified()
-                || addr.ip().is_multicast()
-                || addr.ip() == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
-            {
+        for addr in crate::net::address::direct_candidates(address, port, pinned).await? {
+            if addr.ip() == IpAddr::V4(std::net::Ipv4Addr::BROADCAST) {
                 continue;
             }
             if let Ok(socket) = connect(addr).await {

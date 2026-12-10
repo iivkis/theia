@@ -44,3 +44,71 @@ fn allowed_v4(ip: Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 2)
         || (a == 255 && b == 255 && c == 255 && d == 255))
 }
+
+/// Resolve only an already-authorized SmartTheia direct route. A supplied
+/// pin set (including an empty set) is authoritative: never resolve the
+/// hostname again. Standalone Anti-DPI instead uses protected DoH pins and
+/// its public-address ACL. Protocol-specific socket admission stays with
+/// the caller, including UDP's broadcast prohibition.
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) async fn direct_candidates(
+    address: crate::protocol::Address,
+    port: u16,
+    pinned: Option<Vec<IpAddr>>,
+) -> Result<Vec<std::net::SocketAddr>, crate::net::error::ClientError> {
+    use crate::{net::error::ClientError, protocol::{Address, ErrorCode}};
+    use std::net::SocketAddr;
+    const MAX_CANDIDATES: usize = 64;
+    if port == 0 {
+        return Err(ClientError::Protocol);
+    }
+    let candidates: Vec<SocketAddr> = if let Some(ips) = pinned {
+        if ips.len() > MAX_CANDIDATES {
+            return Err(ClientError::Open(ErrorCode::ResourceLimit));
+        }
+        ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    } else {
+        match address {
+            Address::V4(ip) => vec![SocketAddr::from((ip, port))],
+            Address::V6(ip) => vec![SocketAddr::from((ip, port))],
+            Address::Dns(name) => tokio::net::lookup_host((name.as_str(), port))
+                .await
+                .map_err(|_| ClientError::Open(ErrorCode::DialFailed))?
+                .take(MAX_CANDIDATES + 1)
+                .collect(),
+        }
+    };
+    if candidates.len() > MAX_CANDIDATES {
+        return Err(ClientError::Open(ErrorCode::ResourceLimit));
+    }
+    Ok(candidates.into_iter()
+        .filter(|addr| !addr.ip().is_unspecified() && !addr.ip().is_multicast())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{net::error::ClientError, protocol::{Address, ErrorCode}};
+    use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn direct_candidates_preserve_pins_order_and_never_resolve_an_empty_pin_set() {
+        let v6: IpAddr = "::1".parse().unwrap();
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        // Invalid DNS name is intentional: any implicit lookup is a failure.
+        let name = Address::Dns("not a hostname".into());
+        let pins = vec![v6, "0.0.0.0".parse().unwrap(), v4, "224.0.0.1".parse().unwrap()];
+        assert_eq!(direct_candidates(name.clone(), 443, Some(pins)).await.unwrap(),
+                   vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)]);
+        assert!(direct_candidates(name.clone(), 443, Some(Vec::new())).await.unwrap().is_empty());
+        assert!(matches!(direct_candidates(name.clone(), 443, Some(vec![v4; 65])).await,
+                         Err(ClientError::Open(ErrorCode::ResourceLimit))));
+        assert!(matches!(direct_candidates(name, 0, Some(vec![v4])).await,
+                         Err(ClientError::Protocol)));
+        assert_eq!(direct_candidates(Address::V4([127, 0, 0, 1]), 80, None).await.unwrap(),
+                   vec![SocketAddr::new(v4, 80)]);
+        assert_eq!(direct_candidates(Address::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 80, None).await.unwrap(),
+                   vec![SocketAddr::new(v6, 80)]);
+    }
+}

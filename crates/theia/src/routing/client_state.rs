@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -394,28 +394,7 @@ pub(crate) async fn dial_direct(
         return Err(ClientError::Protocol);
     }
     tokio::time::timeout(DIAL, async {
-        let candidates = if let Some(ips) = pinned {
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, port))
-                .collect::<Vec<_>>()
-        } else {
-            match address {
-                Address::V4(ip) => vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port)],
-                Address::V6(ip) => vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port)],
-                Address::Dns(name) => tokio::net::lookup_host((name.as_str(), port))
-                    .await
-                    .map_err(|_| ClientError::Open(ErrorCode::DialFailed))?
-                    .take(65)
-                    .collect(),
-            }
-        };
-        if candidates.len() > 64 {
-            return Err(ClientError::Open(ErrorCode::ResourceLimit));
-        }
-        for addr in candidates {
-            if addr.ip().is_unspecified() || addr.ip().is_multicast() {
-                continue;
-            }
+        for addr in crate::net::address::direct_candidates(address, port, pinned).await? {
             if let Ok(socket) = super::carrier_socket::connect_plain_tcp(addr).await {
                 return Ok(socket);
             }

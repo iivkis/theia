@@ -362,24 +362,19 @@ impl PreparedPolicy {
         {
             return Decision::Drop;
         }
-        let mut selected = None;
-        for &ip in addresses {
-            let ip = canonical_ip(ip);
-            if !allowed_destination(ip, false) {
-                return Decision::Drop;
-            }
-            let decision = self
-                .policy
-                .classify(Evidence::Known(name), Evidence::Known(ip))
-                .map_or(Decision::Drop, local_decision);
-            if matches!(decision, Decision::Drop | Decision::Unresolved)
-                || selected.is_some_and(|previous| previous != decision)
-            {
-                return Decision::Drop;
-            }
-            selected = Some(decision);
+        // The role-specific public-address ACL applies to the whole set
+        // before selecting a common route. The shared policy classifier
+        // preserves unknown application evidence and local default Pass.
+        if addresses.iter().any(|&ip| !allowed_destination(canonical_ip(ip), false)) {
+            return Decision::Drop;
         }
-        selected.unwrap_or(Decision::Drop)
+        match self.policy.classify_resolved(name, addresses, Action::Direct)
+            .map_or(Decision::Drop, local_decision)
+        {
+            Decision::Pass => Decision::Pass,
+            Decision::Modify => Decision::Modify,
+            Decision::Drop | Decision::Unresolved => Decision::Drop,
+        }
     }
 }
 

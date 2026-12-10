@@ -1717,6 +1717,8 @@ mod native_admission_tests {
         let origin = connected.unwrap();
         let (mut peer, _) = accepted.unwrap();
         let (client, mut app) = tokio::io::duplex(128);
+        // A fixed synthetic wire fixture independently exercises the committed
+        // relay boundary, rather than deriving expected bytes from preparation.
         let wire = b"exact transformed bytes".to_vec();
         let emitted = AtomicUsize::new(0);
         let record = [21, 3, 3, 0, 2, 2, 40];
@@ -1727,8 +1729,10 @@ mod native_admission_tests {
         let relay = relay_modified_stream(
             client,
             origin,
-            wire.len(),
-            wire.clone(),
+            TcpFirstFlight {
+                original_len: wire.len(),
+                wire: wire.clone(),
+            },
             None,
             &|| Ok(()),
             &mark,
