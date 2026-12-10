@@ -5,6 +5,7 @@
 //! control-plane, live permits and capture before opening admission.
 
 mod continuity;
+mod identity;
 pub mod journal;
 mod link_control;
 pub mod owner;
@@ -13,6 +14,7 @@ pub mod recovery;
 pub mod registrar;
 pub mod service;
 
+use identity::PERSISTENT_GUARD_IDENTITY;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{ffi::c_void, io, ptr};
@@ -36,9 +38,6 @@ use windows_sys::{
     },
 };
 
-// The registered WFP name is checked on readback and recovery; it is
-// deliberately not the public product name.
-const PERSISTENT_GUARD_IDENTITY: &str = "Theia F-20 persistent machine guard v1";
 const BLOCK_WEIGHT: u64 = 0x1000_0000_0000_0000;
 const SUB_WEIGHT: u16 = 0x8a00;
 const COUNT: usize = 24;
