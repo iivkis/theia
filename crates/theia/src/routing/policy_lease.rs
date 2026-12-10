@@ -211,6 +211,21 @@ impl PolicyLease {
         self.state.wait_revoked(check).await
     }
 
+    /// Protect authenticated resolution before a flow exists. Keep the
+    /// exact publication pinned throughout the operation, not just its digest.
+    pub(crate) async fn guard<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let result = tokio::select! {
+            biased;
+            error = self.wait_revoked(|| self.check()) => return Err(error),
+            result = operation => result?,
+        };
+        self.check()?;
+        Ok(result)
+    }
+
     pub(crate) fn modify_enabled(&self) -> bool {
         self.state.enabled()
     }
@@ -237,6 +252,63 @@ mod tests {
         assert!(lease.check().is_err());
         alive.store(true, Ordering::Release);
         assert!(authority.pin([8; 32]).is_err());
+    }
+
+
+    #[tokio::test(start_paused = true)]
+    async fn external_validity_is_checked_without_in_process_notification() {
+        use std::time::Duration;
+        let authority = Arc::new(PolicyState::default());
+        let digest = [7; 32];
+        authority.authorize_policy(Some(LocalPolicy::fixture(digest)));
+        let lease = authority.pin(digest).unwrap();
+        let external_live = AtomicBool::new(true);
+        let expected = ClientError::Open(crate::protocol::ErrorCode::PolicyDenied);
+        let started = tokio::time::Instant::now();
+        let (error, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), lease.wait_revoked(|| {
+                lease.check()?;
+                if !external_live.load(Ordering::Acquire) {
+                    return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
+                }
+                Ok(())
+            })),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                external_live.store(false, Ordering::Release);
+                // No notification: model disk/OS scope changing outside PolicyState.
+            },
+        );
+        assert_eq!(error.unwrap(), expected);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_guard_cancels_pending_resolution_and_rejects_republication() {
+        use std::time::Duration;
+        let authority = Arc::new(PolicyState::default());
+        let digest = [7; 32];
+        authority.authorize_policy(Some(LocalPolicy::fixture(digest)));
+        let lease = authority.pin(digest).unwrap();
+        let expected = ClientError::Open(crate::protocol::ErrorCode::PolicyDenied);
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let pending = async move {
+            let _sender = sender;
+            std::future::pending::<Result<(), ClientError>>().await
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(500), lease.guard(pending)),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                authority.authorize_policy(None);
+                authority.authorize_policy(Some(LocalPolicy::fixture(digest)));
+            },
+        );
+        assert_eq!(result.unwrap(), Err(expected));
+        assert!(receiver.await.is_err(), "owned resolver future must be dropped");
+        assert!(authority.pin(digest).unwrap().guard(async { Ok(7) }).await.is_ok());
+        let stale: Result<(), ClientError> = lease.guard(async { panic!("stale operation polled") }).await;
+        assert!(stale.is_err());
     }
 
     #[test]

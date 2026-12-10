@@ -59,7 +59,9 @@ async fn route_decision(
                 // Resolve only over the verified control channel when an IP
                 // rule can precede the domain decision. Never locally resolve
                 // a potentially proxied hostname.
-                let ips = carrier.resolve_routing(name, snapshot.digest()).await?;
+                let ips = authorization
+                    .guard(carrier.resolve_routing(name, snapshot.digest()))
+                    .await?;
                 let action = policy
                     .classify_resolved(name, &ips, Action::Allowed)
                     .map_err(|_| denied())?
