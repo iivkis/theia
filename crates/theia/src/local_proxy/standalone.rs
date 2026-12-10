@@ -752,7 +752,9 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let mut origin = GuardedIo::new(origin, &live)
                 .with_flow(&flow, PacketAction::Pass)
                 .counted(&runtime.control.uploaded);
-            let result = flow.guard(copy_native_tcp(&mut local, &mut origin, &live)).await;
+            let result = flow
+                .guard(copy_native_tcp(&mut local, &mut origin, &live))
+                .await;
             life.drained = result.is_ok();
             result
         }
@@ -1145,9 +1147,8 @@ async fn send_udp(
         return Err(ClientError::Protocol);
     }
     let send = async {
-        let mut first_send = authorization.map(|(flow, action)| {
-            crate::routing::flow::FirstSend::new(Some(flow), action)
-        });
+        let mut first_send = authorization
+            .map(|(flow, action)| crate::routing::flow::FirstSend::new(Some(flow), action));
         loop {
             socket.writable().await.map_err(|_| ClientError::Io)?;
             if !live() {
@@ -1466,7 +1467,14 @@ async fn relay_udp(
     )?);
     let live = || target.live(&runtime) && flow.check_live(PacketAction::Pass).is_ok();
     let (origin, _admission) = udp_origin(&target, &live).await?;
-    send_udp(&origin, &first, None, &live, Some((&flow, PacketAction::Pass))).await?;
+    send_udp(
+        &origin,
+        &first,
+        None,
+        &live,
+        Some((&flow, PacketAction::Pass)),
+    )
+    .await?;
     runtime
         .control
         .uploaded

@@ -577,7 +577,9 @@ async fn relay_local_batch(
                 crate::traffic::udp_peer_reply();
             }
             live()?;
-            first_delivery.attempt().map_err(LocalRelayError::Application)?;
+            first_delivery
+                .attempt()
+                .map_err(LocalRelayError::Application)?;
             if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
                 .map_err(LocalRelayError::Application)?
             {
@@ -695,7 +697,9 @@ async fn relay_stun(
                 crate::traffic::udp_peer_reply();
             }
             live()?;
-            first_delivery.attempt().map_err(LocalRelayError::Application)?;
+            first_delivery
+                .attempt()
+                .map_err(LocalRelayError::Application)?;
             if deliver_metered(&download, || buf[..n].to_vec(), authority.production())
                 .map_err(LocalRelayError::Application)?
             {

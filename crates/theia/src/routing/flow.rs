@@ -532,10 +532,16 @@ mod tests {
                 } else {
                     FlowTable::local_only(1)
                 });
-                let flow = table.begin(
-                    engine.clone(), protocol, Address::Dns("example.org".into()),
-                    443, [1; 32], PacketAction::Modify,
-                ).unwrap();
+                let flow = table
+                    .begin(
+                        engine.clone(),
+                        protocol,
+                        Address::Dns("example.org".into()),
+                        443,
+                        [1; 32],
+                        PacketAction::Modify,
+                    )
+                    .unwrap();
                 let mut upload = FirstSend::new(Some(&flow), PacketAction::Modify);
                 let mut download = FirstSend::new(Some(&flow), PacketAction::Modify);
                 let mut redirect = FirstSend::new(Some(&flow), PacketAction::Redirect);
@@ -553,10 +559,16 @@ mod tests {
                 engine.set_enabled(true);
                 assert_eq!(redirect.attempt(), Err(denied()));
                 drop(flow);
-                let fresh = table.begin(
-                    engine.clone(), protocol, Address::Dns("example.org".into()),
-                    443, [1; 32], PacketAction::Modify,
-                ).unwrap();
+                let fresh = table
+                    .begin(
+                        engine.clone(),
+                        protocol,
+                        Address::Dns("example.org".into()),
+                        443,
+                        [1; 32],
+                        PacketAction::Modify,
+                    )
+                    .unwrap();
                 let mut fallback = FirstSend::new(Some(&fresh), PacketAction::Redirect);
                 assert_eq!(fallback.attempt().is_ok(), allow_redirect);
                 if allow_redirect {
@@ -574,16 +586,24 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
         peer.connect(socket.local_addr().unwrap()).await.unwrap();
-        let flow = table.begin(
-            engine.clone(), Protocol::Udp, Address::V4([127, 0, 0, 1]),
-            peer.local_addr().unwrap().port(), [1; 32], PacketAction::Pass,
-        ).unwrap();
+        let flow = table
+            .begin(
+                engine.clone(),
+                Protocol::Udp,
+                Address::V4([127, 0, 0, 1]),
+                peer.local_addr().unwrap().port(),
+                [1; 32],
+                PacketAction::Pass,
+            )
+            .unwrap();
         let (_upload, upload) = mpsc::channel(1);
         let (download, mut received) = mpsc::channel(1);
         let (result, ()) = timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(
                 flow.guard(crate::udp_relay::Tunnel::Direct(socket).relay_guarded(
-                    upload, download, Some(&flow),
+                    upload,
+                    download,
+                    Some(&flow),
                 )),
                 async {
                     assert!(flow.check_delivery().is_err());
@@ -595,7 +615,9 @@ mod tests {
                     engine.authorize_policy(None);
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, Err(denied()));
         assert!(flow.check_delivery().is_err());
         assert!(received.recv().await.is_none());
@@ -608,7 +630,8 @@ mod tests {
         let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
         engine.set_enabled(false);
         assert_eq!(
-            flow.guard(async { panic!("unconsented local operation polled") }).await,
+            flow.guard(async { panic!("unconsented local operation polled") })
+                .await,
             Err::<(), _>(denied())
         );
         assert!(flow.actual_action().unwrap().is_none());
