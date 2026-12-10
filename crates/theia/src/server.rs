@@ -654,6 +654,7 @@ impl ServerContext {
         &self,
         request: &Request<T>,
         peer: IpAddr,
+        binding: Option<&crate::channel_binding::Admission>,
     ) -> Result<SessionPermit, StatusCode> {
         if !self.peer_budget.admit(peer, Instant::now()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -703,7 +704,28 @@ impl ServerContext {
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok());
-        self.authorize(auth).map_err(AuthFailure::status)
+        let permit = self.authorize(auth).map_err(AuthFailure::status)?;
+        self.authorize_tunnel_digest(permit, &[request], binding)
+    }
+
+    fn authorize_tunnel_digest<T>(
+        &self,
+        permit: SessionPermit,
+        requests: &[&Request<T>],
+        binding: Option<&crate::channel_binding::Admission>,
+    ) -> Result<SessionPermit, StatusCode> {
+        if !crate::channel_binding::admit(binding, requests) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let expected = permit.routing.snapshot.digest();
+        let mut matches = true;
+        for request in requests {
+            matches &= crate::routing::exchange::parse_request_digest(request.headers())? == expected;
+        }
+        if !matches || !self.permit_current(&permit) {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(permit)
     }
 
     pub(crate) fn allows_native_lab(&self) -> bool {
@@ -726,11 +748,12 @@ impl ServerContext {
         }
     }
 
-    pub(crate) fn authorize_split_pair<U, D>(
+    pub(crate) fn authorize_split_pair<T>(
         &self,
-        upload: &Request<U>,
-        download: &Request<D>,
+        upload: &Request<T>,
+        download: &Request<T>,
         peer: IpAddr,
+        binding: Option<&crate::channel_binding::Admission>,
     ) -> Result<SessionPermit, StatusCode> {
         use crate::split_http::{self, Leg};
         if !self.peer_budget.admit(peer, Instant::now()) {
@@ -761,8 +784,8 @@ impl ServerContext {
             return Err(StatusCode::UNAUTHORIZED);
         }
         // Exactly one authorization snapshot and quota permit for both legs.
-        self.authorize(up.to_str().ok())
-            .map_err(AuthFailure::status)
+        let permit = self.authorize(up.to_str().ok()).map_err(AuthFailure::status)?;
+        self.authorize_tunnel_digest(permit, &[upload, download], binding)
     }
 
     /// Raw token digest is the SHA-256 of exactly 32 decoded bytes, not the
@@ -1463,7 +1486,7 @@ async fn handle_request(
         "request_received",
         "session" = Value::Count(session_id)
     );
-    let permit = match context.authorize_request(&request, peer) {
+    let permit = match context.authorize_request(&request, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             crate::diag!(
@@ -1476,9 +1499,6 @@ async fn handle_request(
             return reject(&mut respond, status).await;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&request]) {
-        return reject(&mut respond, StatusCode::UNAUTHORIZED).await;
-    }
     crate::diag!(
         Debug,
         "server.h2",
@@ -1522,17 +1542,13 @@ async fn handle_split_request(
     else {
         return Ok(());
     };
-    let permit = match context.authorize_split_pair(&upload, &download, peer) {
+    let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             let _ = reject(&mut up, status).await;
             return reject(&mut down, status).await;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&upload, &download]) {
-        let _ = reject(&mut up, StatusCode::UNAUTHORIZED).await;
-        return reject(&mut down, StatusCode::UNAUTHORIZED).await;
-    }
     // GET has no request body or trailers; never dial until its EOF is proven.
     let empty = timeout(HANDSHAKE_TIMEOUT, async {
         download.body_mut().data().await.is_none()

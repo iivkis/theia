@@ -615,7 +615,7 @@ async fn handle_request<S: CarrierStream>(
         "request_received",
         "session" = Value::Count(session_id)
     );
-    let permit = match context.authorize_request(&request, peer) {
+    let permit = match context.authorize_request(&request, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             crate::diag!(
@@ -632,10 +632,6 @@ async fn handle_request<S: CarrierStream>(
             return;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&request]) {
-        reject_split(&mut stream, StatusCode::UNAUTHORIZED).await;
-        return;
-    }
     crate::diag!(
         Debug,
         "server.h3",
@@ -686,7 +682,7 @@ async fn handle_split_request<S: CarrierStream>(
     else {
         return;
     };
-    let permit = match context.authorize_split_pair(&upload, &download, peer) {
+    let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             reject_split(&mut up, status).await;
@@ -694,11 +690,6 @@ async fn handle_split_request<S: CarrierStream>(
             return;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&upload, &download]) {
-        reject_split(&mut up, StatusCode::UNAUTHORIZED).await;
-        reject_split(&mut down, StatusCode::UNAUTHORIZED).await;
-        return;
-    }
     let empty = timeout(HANDSHAKE_TIMEOUT, async {
         down.recv_data().await.is_ok_and(|value| value.is_none())
             && down
