@@ -26,7 +26,9 @@ use windows_sys::Win32::{
     },
 };
 
-const NAME: &str = r"\\.\pipe\theia-f20-machine-v1";
+// Registered control endpoint and response marker are distinct compatibility
+// contracts. Renaming either requires a coordinated ownership cutover.
+const MACHINE_CONTROL_PIPE: &str = r"\\.\pipe\theia-f20-machine-v1";
 const LIMIT: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -117,14 +119,14 @@ pub(super) struct Server {
 impl Server {
     pub(super) fn bind(control: Arc<Control>) -> io::Result<Self> {
         Ok(Self {
-            current: create_named(NAME, true)?,
+            current: create_named(MACHINE_CONTROL_PIPE, true)?,
             control,
         })
     }
     pub(super) async fn serve(mut self) -> io::Result<()> {
         loop {
             self.current.connect().await?;
-            let fresh = create_named(NAME, false)?;
+            let fresh = create_named(MACHINE_CONTROL_PIPE, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
             let _ = timeout(TIMEOUT, handle(stream, &self.control)).await;
         }
@@ -212,7 +214,7 @@ pub(super) fn verified_client(
 }
 
 pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<String> {
-    let mut client = verified_client(service, NAME)?;
+    let mut client = verified_client(service, MACHINE_CONTROL_PIPE)?;
     timeout(TIMEOUT, async {
         write_line(&mut client, request).await?;
         read_line(&mut client).await
@@ -288,7 +290,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!(
-            r"\\.\pipe\theia-f20-ipc-test-{}-{}",
+            r"\\.\pipe\theia-tun-control-ipc-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );

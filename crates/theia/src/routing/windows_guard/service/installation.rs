@@ -29,6 +29,8 @@ use windows_sys::Win32::{
     System::{Services::*, Threading::GetCurrentProcessId},
 };
 
+// SCM name participates in the service SID and protected installation identity.
+// This registered identity is not the public display name.
 pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
 // Durable setup marker; retain its bytes for recovery of an interrupted install.
 pub(super) const SETUP_PENDING_MARKER: &[u8] = b"theia-f20-setup-v1";
@@ -555,7 +557,7 @@ mod setup_tests {
             .unwrap()
             .as_nanos();
         let dir = Scratch(
-            std::env::temp_dir().join(format!("theia-f20-layout-{}-{unique}", std::process::id())),
+            std::env::temp_dir().join(format!("theia-tun-installation-layout-{}-{unique}", std::process::id())),
         );
         std::fs::create_dir(&dir.0).unwrap();
         let root = dir.0.join("TheiaF20");

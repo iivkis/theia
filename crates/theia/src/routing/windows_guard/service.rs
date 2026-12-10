@@ -610,7 +610,7 @@ impl std::fmt::Display for SetupIssue {
             Self::WrongPolicy => "Open the installed Program Files\\TheiaF20\\anti-dpi.toml policy",
             Self::Administrator => "Open the TUN management panel as administrator",
             Self::MissingService => {
-                "TheiaF20Owner is not installed; repair the protected installation"
+                "Theia Anti-DPI TUN service is not installed; repair the protected installation"
             }
             Self::InvalidInstallation => {
                 "Protected TUN installation or service configuration could not be verified"
