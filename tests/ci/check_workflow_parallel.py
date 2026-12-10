@@ -439,8 +439,21 @@ contains(driver, "before_rollback = server.read_bytes()",
 require(driver.index("before_rollback = server.read_bytes()")
         < driver.index("assert time.monotonic() >= replay_deadline")
         < driver.index("test_tunnels(http_port, socks_port, echo_port, parallel=True)")
-        < driver.index('tty.wait("Авторизация восстановлена, новая revision=3")'),
+        < driver.index('rollback_tty.wait("Авторизация восстановлена, новая revision=3")'),
         "nonmutating refusal may overlap replay; confirmed rollback follows real REALITY exchange")
+contains(driver, "def wait_exit(self):", "self.reader.join(timeout=7.0)",
+         'assert self.win.exitstatus == 0', 'assert self.child.returncode == 0',
+         'rollback_tty = Terminal(server_cmd)', 'phase("rollback-terminal-ready")',
+         "client_exit = pool.submit(tty.wait_exit)", "client_exit.result()",
+         "client_drain = pool.submit(tty.close)", "client_drain.result()")
+require(driver.index('phase("rollback-terminal-ready")')
+        < driver.index("assert time.monotonic() >= replay_deadline")
+        < driver.index('tty.wait("Локальный прокси остановлен")', driver.index('phase("reality-exchange")'))
+        < driver.index("client_exit.result()")
+        < driver.index('rollback_tty.send("y")')
+        < driver.index("finish(rollback_tty)")
+        < driver.index("client_drain.result()"),
+        "warm only a separate idle server terminal before replay; zero-status client exit precedes confirmed rollback, both drains joined")
 live = (ROOT / "crates/theia/tests/tunnel_liveness.rs").read_text(encoding="utf-8")
 contains(live, "async fn production_h2_h3_asymmetric_traffic_half_close_and_idle()",
          "for transport in [Transport::H2, Transport::H3]", "cases.spawn(async move", "Case::LongUpload,",
