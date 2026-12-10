@@ -275,6 +275,19 @@ class TerminalLifecycleTests(unittest.TestCase):
         terminal.reader.join.assert_not_called()
         self.assertTrue(terminal.closed)
 
+    def test_conpty_exit_race_does_not_hide_live_child_or_skip_exit_proof(self):
+        terminal = self.terminal()
+        terminal.win.isalive.side_effect = [True, False]
+        terminal.win.terminate.side_effect = PermissionError(5, "denied")
+        terminal.close(expect_success=False)
+        self.assertTrue(terminal.closed)
+        terminal = self.terminal()
+        terminal.win.isalive.return_value = True
+        terminal.win.terminate.side_effect = PermissionError(5, "denied")
+        with self.assertRaises(PermissionError):
+            terminal.close(expect_success=False)
+        self.assertFalse(terminal.closed)
+
     def test_failed_forced_cleanup_is_not_silently_accepted(self):
         terminal = self.terminal()
         terminal.win.isalive.return_value = True
