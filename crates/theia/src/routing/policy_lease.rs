@@ -94,11 +94,11 @@ impl PolicyState {
         (current & 1 != 0).then_some(current)
     }
 
-    pub(super) fn modify_consent(&self) -> Option<u64> {
+    fn modify_consent(&self) -> Option<u64> {
         Self::consent_generation(&self.enabled)
     }
 
-    pub(super) fn stun_consent(&self) -> Option<u64> {
+    fn stun_consent(&self) -> Option<u64> {
         Self::consent_generation(&self.stun_enabled)
     }
 
@@ -283,10 +283,6 @@ impl PolicyLease {
         self.state.modify_consent()
     }
 
-    #[cfg(test)]
-    pub(crate) fn modify_enabled(&self) -> bool {
-        self.modify_consent().is_some()
-    }
 }
 
 #[cfg(test)]
@@ -424,7 +420,7 @@ mod tests {
         let lease = authority.pin(digest).unwrap();
         authority.set_enabled(false);
         assert!(lease.check().is_ok());
-        assert!(!lease.modify_enabled());
+        assert!(lease.modify_consent().is_none());
         authority.authorize_policy(None);
         authority.authorize_policy(Some(LocalPolicy::fixture(digest)));
         assert!(lease.check().is_err());
