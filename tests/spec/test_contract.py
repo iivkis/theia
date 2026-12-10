@@ -430,6 +430,20 @@ class SpecContractTests(unittest.TestCase):
                       read("crates/theia/tests/h3_server.rs"))
         self.assertIn("browser bypassed the Theia SOCKS5 path", read("tests/e2e/chromium_socks.py"))
 
+    def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
+        prefix = "crates/theia/src/"
+        policy = read(prefix + "routing.rs")
+        local = read(prefix + "anti_dpi.rs")
+        egress = read(prefix + "local_proxy/egress.rs")
+        self.assertIn("pub(crate) fn classify_resolved(", policy)
+        self.assertIn("Classification::Default => default", policy)
+        self.assertIn("Classification::Unresolved => return Ok(Classification::Unresolved)", policy)
+        self.assertRegex(local, r"\.classify_resolved\(name, addresses, Action::Direct\)")
+        self.assertIn("allowed_destination(canonical_ip(ip), false)", local)
+        self.assertEqual(egress.count(".classify_resolved(name, &ips, Action::Allowed)"), 2)
+        self.assertIn("authorization.check()?", egress)
+        self.assertIn("resolved_set_consensus_preserves_role_defaults_and_unknown_evidence", policy)
+
     def test_shared_tcp_first_flight_and_local_only_relay_contract(self):
         prefix = "crates/theia/src/"
         dpi = read(prefix + "routing/dpi.rs")

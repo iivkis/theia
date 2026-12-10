@@ -863,6 +863,32 @@ impl Policy {
         Ok(Classification::Default)
     }
 
+    /// Classify every resolved address under the same ordered client policy.
+    /// The caller supplies its role-specific default, not an authorization:
+    /// SmartTheia defaults to Redirect, standalone defaults to Pass.
+    /// Unknown application evidence stays unknown. Empty or unresolved sets
+    /// cannot authorize a dial, and heterogeneous actions are blocked.
+    pub(crate) fn classify_resolved(
+        &self,
+        name: &str,
+        addresses: &[IpAddr],
+        default: Action,
+    ) -> Result<Classification, RoutingError> {
+        let mut selected = None;
+        for &ip in addresses {
+            let action = match self.classify(Evidence::Known(name), Evidence::Known(ip))? {
+                Classification::Matched(action) => action,
+                Classification::Default => default,
+                Classification::Unresolved => return Ok(Classification::Unresolved),
+            };
+            if selected.is_some_and(|previous| previous != action) {
+                return Ok(Classification::Matched(Action::Blocked));
+            }
+            selected = Some(action);
+        }
+        Ok(selected.map_or(Classification::Unresolved, Classification::Matched))
+    }
+
     /// Server-side destination projection. The server independently checks
     /// known domain/IP restrictions and cannot authenticate a client process.
     /// Client routing must use classify_with_application (or classify for
@@ -1030,6 +1056,47 @@ mod tests {
             Policy::validate_rules(&[first]),
             Err(RoutingError::InvalidApplication)
         );
+    }
+
+
+    #[test]
+    fn resolved_set_consensus_preserves_role_defaults_and_unknown_evidence() {
+        let v4: IpAddr = "1.1.1.1".parse().unwrap();
+        let v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let mapped: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
+        let name = "example.org";
+        let empty = Policy::compile(&[], &[], &[]).unwrap();
+        for default in [Action::Direct, Action::Allowed] {
+            assert_eq!(empty.classify_resolved(name, &[v4, v6], default),
+                       Ok(Classification::Matched(default)));
+            assert_eq!(empty.classify_resolved(name, &[], default),
+                       Ok(Classification::Unresolved));
+            let mixed = Policy::compile(&[rule(Action::DirectDpi, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
+            assert_eq!(mixed.classify_resolved(name, &[v4, mapped], default),
+                       Ok(Classification::Matched(Action::DirectDpi)));
+            for addresses in [[v4, v6], [v6, v4]] {
+                assert_eq!(mixed.classify_resolved(name, &addresses, default),
+                           Ok(Classification::Matched(Action::Blocked)));
+            }
+            let mut app_rule = rule(Action::Blocked, &[], &[]);
+            app_rule.applications.push("sha256:".to_owned() + &"ab".repeat(32));
+            let unknown = Policy::compile(&[app_rule, rule(Action::Direct, &[name], &[])], &[], &[]).unwrap();
+            assert_eq!(unknown.classify_resolved(name, &[v4, v6], default),
+                       Ok(Classification::Unresolved));
+        }
+    }
+
+    #[test]
+    fn resolved_set_default_and_explicit_matching_action_are_equivalent_per_role() {
+        let addresses = ["1.1.1.1".parse().unwrap(), "8.8.8.8".parse().unwrap()];
+        for default in [Action::Direct, Action::Allowed] {
+            let p = Policy::compile(&[rule(default, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
+            assert_eq!(p.classify_resolved("example.org", &addresses, default),
+                       Ok(Classification::Matched(default)));
+            let blocked = Policy::compile(&[rule(Action::Blocked, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
+            assert_eq!(blocked.classify_resolved("example.org", &addresses, default),
+                       Ok(Classification::Matched(Action::Blocked)));
+        }
     }
 
     #[test]

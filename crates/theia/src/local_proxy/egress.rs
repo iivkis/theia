@@ -60,23 +60,13 @@ async fn route_decision(
                 // rule can precede the domain decision. Never locally resolve
                 // a potentially proxied hostname.
                 let ips = carrier.resolve_routing(name, snapshot.digest()).await?;
-                let mut action = None;
-                for ip in &ips {
-                    let selected = policy
-                        .classify(Evidence::Known(name), Evidence::Known(*ip))
-                        .map_err(|_| denied())?
-                        .action()
-                        .ok_or_else(denied)?;
-                    if action.is_some_and(|old| old != selected) {
-                        // Mixed route decisions are ambiguous; do not silently
-                        // downgrade to direct or proxy one of the blocked IPs.
-                        action = Some(Action::Blocked);
-                        break;
-                    }
-                    action = Some(selected);
-                }
+                let action = policy
+                    .classify_resolved(name, &ips, Action::Allowed)
+                    .map_err(|_| denied())?
+                    .action()
+                    .ok_or_else(denied)?;
                 pinned = Some(ips);
-                action.ok_or_else(denied)?
+                action
             }
         },
     };
@@ -246,12 +236,12 @@ async fn modify_ips(
         },
     };
     authorization.check()?;
-    if !ips.iter().all(|ip| {
-        snapshot.policy().classify(
-            crate::routing::Evidence::Known(name),
-            crate::routing::Evidence::Known(*ip),
-        ) == Ok(crate::routing::Classification::Matched(Action::DirectDpi))
-    }) {
+    // Empty is the explicit transient DNS fallback case above. Every
+    // nonempty set must unanimously authorize the exact Modify action.
+    if !ips.is_empty()
+        && snapshot.policy().classify_resolved(name, &ips, Action::Allowed)
+            != Ok(crate::routing::Classification::Matched(Action::DirectDpi))
+    {
         return Err(ClientError::Open(ErrorCode::PolicyDenied));
     }
     Ok(ips)
