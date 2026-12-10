@@ -432,11 +432,11 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
             if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
             if let Some(strategy) = strategy {
-                let wire = dpi::transform_tcp(&prefix, &reservation.name, strategy)
+                let prepared = dpi::TcpFirstFlight::prepare(&prefix, &reservation.name, strategy)
                     .ok_or_else(denied)?;
                 let check = || if live() { Ok(()) } else { Err(denied()) };
                 let emitted = || reservation.emitted(native.incarnation, &target, true);
-                return dpi::relay_diagnostic_modify(stream, origin, prefix.len(), wire, &flow, &check, &emitted).await;
+                return dpi::relay_diagnostic_modify(stream, origin, prepared, &flow, &check, &emitted).await;
             }
             let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
             origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;
@@ -1272,10 +1272,10 @@ mod tests {
         let mut tcp_outputs = Vec::new();
         for strategy in dpi::Strategy::ALL {
             diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
-                let output = dpi::transform_tcp(payload, name, strategy).unwrap();
-                assert_ne!(output, payload);
-                assert!(dpi::transform_tcp(payload, "wrong.example.org", strategy).is_none());
-                tcp_outputs.push(output);
+                let prepared = dpi::TcpFirstFlight::prepare(payload, name, strategy).unwrap();
+                assert_ne!(prepared.wire(), payload);
+                assert!(dpi::TcpFirstFlight::prepare(payload, "wrong.example.org", strategy).is_none());
+                tcp_outputs.push(prepared.wire().to_vec());
             });
         }
         assert_ne!(tcp_outputs[0], tcp_outputs[1]);

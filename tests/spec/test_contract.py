@@ -430,6 +430,25 @@ class SpecContractTests(unittest.TestCase):
                       read("crates/theia/tests/h3_server.rs"))
         self.assertIn("browser bypassed the Theia SOCKS5 path", read("tests/e2e/chromium_socks.py"))
 
+    def test_shared_tcp_first_flight_and_local_only_relay_contract(self):
+        prefix = "crates/theia/src/"
+        dpi = read(prefix + "routing/dpi.rs")
+        standalone = read(prefix + "local_proxy/standalone.rs")
+        diagnostic = read(prefix + "local_proxy/standalone/tun_diagnostic.rs")
+        probe = read(prefix + "routing/dpi/diagnostic.rs")
+        native = read(prefix + "local_proxy/native.rs")
+        self.assertIn("pub(crate) struct TcpFirstFlight", dpi)
+        self.assertIn("prepared: TcpFirstFlight", dpi)
+        self.assertIn("prepared.original_len", dpi)
+        self.assertIn("TcpFirstFlight::prepare(&prefix", dpi)
+        self.assertIn("tunnel.relay_local(socket, &flow)", standalone)
+        self.assertIn("tunnel.relay_local(stream, &flow)", standalone)
+        self.assertNotIn("RelayOutcome::Fallback", standalone)
+        self.assertIn("TcpFirstFlight::prepare(&prefix", diagnostic)
+        self.assertIn("TcpFirstFlight::prepare(&first", probe)
+        self.assertIn(".require_local()", native)
+        self.assertIn("local_tcp_rejection_drops_uncommitted_prefix_without_peer_write", dpi)
+
     def test_shared_udp_modify_core_keeps_role_authority_and_first_send_boundary(self):
         prefix = "crates/theia/src/"
         dpi = read(prefix + "routing/dpi.rs")

@@ -132,6 +132,50 @@ class CoverageTuiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tui.coverage_windows_integration({"RUNNER_OS": "Linux"}, root, Mock())
 
+
+    def test_windows_coverage_profile_prepared_before_cache_is_reused_and_cleaned(self):
+        env = {"RUNNER_OS": "Windows"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / ".cargo/config.toml"
+            tui.prepare_windows_coverage_profile(env, root)
+            before = path.read_bytes()
+            parsed = tomllib.loads(before.decode("ascii"))
+            self.assertEqual(set(parsed["profile"]["test"]["package"]), {
+                "theia", "rustls", "tokio-rustls", "rustls-platform-verifier",
+                "quinn-proto", "quinn", "h3-quinn",
+            })
+            self.assertTrue(all(v == {"debug": 0}
+                                for v in parsed["profile"]["test"]["package"].values()))
+            self.assertEqual(parsed["profile"]["dev"], parsed["profile"]["test"])
+            with tui.windows_coverage_profile(root):
+                self.assertEqual(path.read_bytes(), before)
+            def execute(command, **kwargs):
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue(kwargs["check"])
+            tui.coverage_windows_integration(env, root, execute)
+            self.assertEqual(path.read_bytes(), before)
+            tui.cleanup_windows_coverage_profile(env, root)
+            self.assertFalse(path.exists())
+
+    def test_prepared_profile_never_overwrites_or_deletes_foreign_config(self):
+        env = {"RUNNER_OS": "Windows"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / ".cargo/config.toml"
+            path.parent.mkdir()
+            path.write_bytes(b"foreign")
+            with self.assertRaises(FileExistsError):
+                tui.prepare_windows_coverage_profile(env, root)
+            with self.assertRaises(ValueError):
+                with tui.windows_coverage_profile(root):
+                    self.fail("unexpected profile accepted")
+            with self.assertRaises(ValueError):
+                tui.cleanup_windows_coverage_profile(env, root)
+            self.assertEqual(path.read_bytes(), b"foreign")
+            with self.assertRaises(ValueError):
+                tui.prepare_windows_coverage_profile({"RUNNER_OS": "Linux"}, root)
+
     def test_linux_runs_once(self):
         execute = Mock(return_value=(0, OK))
         tui.run({"RUNNER_OS": "Linux"}, execute)

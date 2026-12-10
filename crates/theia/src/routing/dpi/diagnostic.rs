@@ -200,13 +200,13 @@ pub(crate) async fn https(
                 {
                     return Err(Failure::Unavailable);
                 }
-                let changed =
-                    super::transform_tcp(&first, name, strategy).ok_or(Failure::Unavailable)?;
+                let prepared = super::TcpFirstFlight::prepare(&first, name, strategy)
+                    .ok_or(Failure::Unavailable)?;
                 if !scoped() {
                     return Err(Failure::Denied);
                 }
                 socket
-                    .write_all(&changed)
+                    .write_all(prepared.wire())
                     .await
                     .map_err(|_| Failure::Network)?;
                 transformed.store(true, Ordering::Release);

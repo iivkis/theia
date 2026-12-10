@@ -53,24 +53,28 @@ def invoke(env):
         return proc.wait(), ANSI.sub("", "".join(retained)) if size <= 1_000_000 else ""
 
 
-# These exact crates are rebuilt in the critical native Windows coverage
-# TUI lane because rustls is a checked-out path dependency. Other cached
-# dependency fingerprints, optimization and release settings stay intact.
+# These exact crates were rebuilt in the critical native Windows coverage
+# TUI lane on cache hits. Keep the override identical in all five Windows
+# coverage shards, including the trusted dependency-cache producer.
+# Other dependency profiles, checks, optimization and release stay intact.
 WINDOWS_TUI_REBUILT_DEPS = (
     "rustls", "tokio-rustls", "rustls-platform-verifier",
     "quinn-proto", "quinn", "h3-quinn",
 )
 
 
-@contextmanager
-def lightweight_tui_debug_info(root, windows_tui=False):
-    # Source-based LLVM coverage uses embedded region/counter maps, not
-    # DWARF/PDB line tables. Only the uncached first-party crate in the
-    # critical TUI/integration shards is changed. In the critical Windows
-    # TUI lane only, also disable line tables for the six dependencies
-    # observed to rebuild on cache hits. Keep all instrumentation, opt
-    # levels, checks and cached unrelated dependency settings unchanged.
-    # Never overwrite an existing Cargo config.
+def profile_bytes(windows_coverage=False):
+    # LLVM coverage regions/counters do not depend on PDB/DWARF line tables.
+    # All Windows coverage lanes use the same dependency profile so the
+    # trusted shard-1 producer and consumers agree on Cargo fingerprints.
+    packages = ("theia", *WINDOWS_TUI_REBUILT_DEPS) if windows_coverage else ("theia",)
+    return "".join(
+        f"[profile.{profile}.package.{package}]\ndebug = 0\n"
+        for profile in ("dev", "test") for package in packages
+    ).encode("ascii")
+
+
+def create_profile(root, windows_coverage=False):
     directory = root / ".cargo"
     created = not directory.exists()
     directory.mkdir(exist_ok=True)
@@ -78,18 +82,58 @@ def lightweight_tui_debug_info(root, windows_tui=False):
     try:
         if (directory / "config").exists():
             raise ValueError("unexpected existing Cargo config")
-        with path.open("x", encoding="utf-8") as config:
-            packages = ("theia", *WINDOWS_TUI_REBUILT_DEPS) if windows_tui else ("theia",)
-            for profile in ("dev", "test"):
-                for package in packages:
-                    config.write(f"[profile.{profile}.package.{package}]\ndebug = 0\n")
-        try:
-            yield
-        finally:
-            path.unlink()
-    finally:
+        with path.open("xb") as config:
+            config.write(profile_bytes(windows_coverage))
+    except BaseException:
         if created:
             directory.rmdir()
+        raise
+    return path, created
+
+
+def check_windows_profile(root):
+    path = root / ".cargo/config.toml"
+    if ((path.parent / "config").exists() or path.is_symlink()
+            or path.read_bytes() != profile_bytes(True)):
+        raise ValueError("unexpected Windows coverage Cargo profile")
+    return path
+
+
+def prepare_windows_coverage_profile(env, root):
+    if env.get("RUNNER_OS") != "Windows":
+        raise ValueError("Windows coverage profile requires native Windows")
+    create_profile(root, windows_coverage=True)
+
+
+def cleanup_windows_coverage_profile(env, root):
+    if env.get("RUNNER_OS") != "Windows":
+        raise ValueError("Windows coverage profile requires native Windows")
+    # Only the exact file created by the successful preparation step is owned.
+    check_windows_profile(root).unlink()
+
+
+@contextmanager
+def lightweight_tui_debug_info(root, windows_tui=False):
+    path, created = create_profile(root, windows_coverage=windows_tui)
+    try:
+        yield
+    finally:
+        path.unlink()
+        if created:
+            path.parent.rmdir()
+
+
+@contextmanager
+def windows_coverage_profile(root):
+    path = root / ".cargo/config.toml"
+    if path.exists() or path.is_symlink():
+        # Workflow prepared the exact same profile BEFORE the cache action.
+        # Do not recreate, remove or silently replace it inside a test wrapper.
+        check_windows_profile(root)
+        yield
+    else:
+        with lightweight_tui_debug_info(root, windows_tui=True):
+            yield
 
 
 def run(env, execute=invoke):
@@ -119,21 +163,27 @@ def coverage_windows_integration(env, root, execute=subprocess.run):
         raise ValueError("mandatory Windows coverage wrapper requires native Windows")
     # LLVM source-based coverage uses embedded region maps, not PDB debug
     # symbols. Keep every integration target, all features and every counter.
-    with lightweight_tui_debug_info(root):
+    with windows_coverage_profile(root):
         execute(WINDOWS_COVERAGE_INTEGRATION, env=dict(env), cwd=root, check=True)
 
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] == ["--native-windows-integration"]:
+        if sys.argv[1:] == ["--prepare-windows-coverage-profile"]:
+            prepare_windows_coverage_profile(os.environ, Path.cwd())
+        elif sys.argv[1:] == ["--cleanup-windows-coverage-profile"]:
+            cleanup_windows_coverage_profile(os.environ, Path.cwd())
+        elif sys.argv[1:] == ["--native-windows-integration"]:
             native_windows_integration(os.environ, Path.cwd())
         elif sys.argv[1:] == ["--coverage-windows-integration"]:
             coverage_windows_integration(os.environ, Path.cwd())
         elif sys.argv[1:]:
             raise ValueError("unknown mandatory test mode")
-        elif os.environ.get("RUNNER_OS") in ("Windows", "Linux"):
-            with lightweight_tui_debug_info(
-                    Path.cwd(), windows_tui=os.environ.get("RUNNER_OS") == "Windows"):
+        elif os.environ.get("RUNNER_OS") == "Windows":
+            with windows_coverage_profile(Path.cwd()):
+                run(os.environ)
+        elif os.environ.get("RUNNER_OS") == "Linux":
+            with lightweight_tui_debug_info(Path.cwd()):
                 run(os.environ)
         else:
             run(os.environ)
