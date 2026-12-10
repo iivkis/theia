@@ -1736,7 +1736,7 @@ impl ConfigDialog {
             });
         }
         let reality = if self.role == Role::Server {
-            "SmartTheia REALITY"
+            "Theia REALITY"
         } else {
             "Импорт ключа Theia"
         };
@@ -1886,7 +1886,7 @@ impl ConfigDialog {
             "Клиент"
         };
         let reality = if self.role == Role::Server {
-            "SmartTheia REALITY  ·  мастер подбора, без своего сертификата"
+            "Theia REALITY  ·  мастер подбора, без своего сертификата"
         } else {
             "Импорт ключа Theia · Own-TLS или REALITY"
         };

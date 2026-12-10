@@ -2,10 +2,10 @@
 //! test. This is a research comparison with Theia's measured H2 baseline.
 //! Chromium trusts only the generated loopback fixture SPKI. This does not
 //! establish browser PKI parity; production Theia still verifies PKI.
-#[path = "../../../spikes/m0_1/src/client_hello.rs"]
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
 mod client_hello;
-#[path = "support/f13_evidence.rs"]
-mod f13_evidence;
+#[path = "support/browser_profile_evidence.rs"]
+mod browser_profile_evidence;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
 
@@ -25,7 +25,7 @@ fn emit_tls(name: &str, capture: &Arc<Mutex<Capture>>) {
         summary.sni_present, summary.supported_versions.contains(&0x0304),
         summary.alpn.iter().any(|alpn| alpn.as_slice() == b"h2")
     );
-    f13_evidence::emit(name, &json);
+    browser_profile_evidence::emit(name, &json);
 }
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -224,7 +224,7 @@ async fn actual_chromium_h2_settings_and_pseudo_order_reference() {
             String::from_utf8_lossy(&process.stderr)
         );
         let observation: Observation = server.await.expect("Chromium TLS H2 server task");
-        f13_evidence::emit("browser-h2-http.json", &observation.sanitized_json());
+        browser_profile_evidence::emit("browser-h2-http.json", &observation.sanitized_json());
         // Pin stable first-flight semantics of the *actual* Chromium
         // 159.0.8154.6 bundled by Playwright 1.65.2, observed identically
         // on native Linux/Windows. An upgrade must be reviewed deliberately.

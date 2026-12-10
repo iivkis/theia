@@ -1,7 +1,7 @@
 //! M3.4a: observe the real production H2 client on a TCP socket, not an
 //! engine-only rustls fixture. This is a negative browser-profile control,
 //! not a claim that the application impersonates Chrome.
-#[path = "../../../spikes/m0_1/src/client_hello.rs"]
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
 mod client_hello;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

@@ -224,7 +224,7 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
         let _image = installation::protected(&root.join("theia.exe"), false)?;
         root.join("logs")
     } else {
-        parent.join("TheiaF20Logs")
+        parent.join(crate::windows_paths::MACHINE_LOG_DIR)
     };
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
@@ -292,7 +292,7 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
 /// requests elevation, creates an installation, or uses caller paths.
 pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
     let root = installation::root()?;
-    let bootstrap = root.parent().ok_or_else(denied)?.join("TheiaF20Logs");
+    let bootstrap = root.parent().ok_or_else(denied)?.join(crate::windows_paths::MACHINE_LOG_DIR);
     let mut exports = Vec::new();
     let mut last_error = None;
     for directory in [root.join("logs"), bootstrap] {
@@ -521,7 +521,7 @@ pub(crate) fn machine_state_parent(path: &std::path::Path) -> io::Result<Option<
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let actual = std::fs::canonicalize(parent)?;
-    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?.join("TheiaF20");
+    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?.join(crate::windows_paths::MACHINE_DIR);
     let ledger = expected.join("ledger");
     let same = |a: &std::path::Path, b: &std::path::Path| {
         a.as_os_str()
@@ -610,7 +610,7 @@ impl std::fmt::Display for SetupIssue {
             Self::WrongPolicy => "Open the installed Program Files\\TheiaF20\\anti-dpi.toml policy",
             Self::Administrator => "Open the TUN management panel as administrator",
             Self::MissingService => {
-                "TheiaF20Owner is not installed; repair the protected installation"
+                "Theia Anti-DPI TUN service is not installed; repair the protected installation"
             }
             Self::InvalidInstallation => {
                 "Protected TUN installation or service configuration could not be verified"

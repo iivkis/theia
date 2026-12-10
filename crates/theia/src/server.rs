@@ -5109,7 +5109,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_staged_auth_is_invisible_until_atomic_publish_to_all_inbounds() {
+    fn staged_auth_is_invisible_until_atomic_publish_to_all_inbounds() {
         use crate::live_auth::LiveAuthorization;
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();
@@ -5162,7 +5162,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_failed_candidate_stale_cas_and_foreign_stage_never_change_revision() {
+    fn failed_candidate_stale_cas_and_foreign_stage_never_change_revision() {
         use crate::live_auth::{LiveAuthError, LiveAuthorization};
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();
@@ -5205,7 +5205,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_rotating_token_does_not_reset_per_user_quota_or_existing_permit() {
+    fn rotating_token_does_not_reset_per_user_quota_or_existing_permit() {
         use crate::live_auth::LiveAuthorization;
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();
@@ -5373,7 +5373,7 @@ mod hardening_tests {
             let cert = rcgen::generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
             fs::write(directory.0.join("cert.pem"), cert.cert.pem()).unwrap();
             fs::write(directory.0.join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/e2e/f18_independent_reference.py");
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/e2e/reality_independent_reference.py");
             let mut child = Process(Command::new("python")
                 .arg(script).arg(&directory.0).arg(address.to_string()).spawn().unwrap());
             let ready = directory.0.join("reference-port");

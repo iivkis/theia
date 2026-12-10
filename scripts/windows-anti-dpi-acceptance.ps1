@@ -17,7 +17,7 @@ if ($os.Caption -notlike "*$edition*") { throw 'Unrecognized desktop edition.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Evidence = [IO.Path]::GetFullPath($Evidence)
 if (Test-Path -LiteralPath $Evidence) { throw 'Evidence already exists.' }
-$fixture = Join-Path ([IO.Path]::GetTempPath()) ('theia-f20-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('theia-anti-dpi-' + [guid]::NewGuid().ToString('N'))
 $child = $null
 Push-Location $root
 try {

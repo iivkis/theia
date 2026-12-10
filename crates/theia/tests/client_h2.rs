@@ -1,4 +1,4 @@
-//! Real M2.2a H2 client against the production M2.1 listener.
+//! Real H2 client against the production H2 listener.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
 use sha2::{Digest, Sha256};
@@ -609,7 +609,7 @@ async fn imported_server_invitation_reaches_real_connect_and_socks5_without_env_
     timeout(Duration::from_secs(40), async {
         let (endpoint, _roots, pem, server) = listener_with_pem(true).await;
         let directory = TestDirectory(
-            std::env::temp_dir().join(format!("theia-f14-import-ci-{}", std::process::id())),
+            std::env::temp_dir().join(format!("theia-access-key-import-ci-{}", std::process::id())),
         );
         std::fs::create_dir(&directory.0).unwrap();
         let ca_path = directory.0.join("ca.pem");
@@ -727,7 +727,7 @@ async fn imported_server_invitation_reaches_real_connect_and_socks5_without_env_
         server.abort();
     })
     .await
-    .expect("native F-14 import-to-real-OPEN_OK E2E");
+    .expect("native access-key import-to-real-OPEN_OK E2E");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -959,7 +959,7 @@ async fn browser_socks_scenario(
     .expect("bounded executable + Chromium CI scenario");
 }
 
-/// Native H3 counterpart of F-14 imported H2 test: the full confidential
+/// Native H3 counterpart of the imported H2 access-key test: the full confidential
 /// invitation is decoded and securely persisted, then the actual single
 /// binary is independently started with that file-backed bearer. The test
 /// server intentionally uses independently bound H2/H3 ports, so this
@@ -977,7 +977,7 @@ async fn launch_imported_h3_client(
     use theia::config::{self, Config, Transport};
     use theia::{tui_editor::Editor, Role};
     let dir = TestDirectory(
-        std::env::temp_dir().join(format!("theia-f14-h3-import-ci-{}", std::process::id())),
+        std::env::temp_dir().join(format!("theia-access-key-h3-import-ci-{}", std::process::id())),
     );
     std::fs::create_dir(&dir.0).unwrap();
     let ca_path = dir.0.join("trust.pem");

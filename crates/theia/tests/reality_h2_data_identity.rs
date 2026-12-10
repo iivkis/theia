@@ -1,8 +1,8 @@
-//! CI-only F-18 H2 identity research on real HTTP/2 DATA, not a wire
+//! CI-only REALITY H2 identity research on real HTTP/2 DATA, not a wire
 //! protocol or production security mode. All sockets are loopback only.
 #![forbid(unsafe_code)]
 
-#[path = "support/f18_research_identity.rs"]
+#[path = "support/reality_research_identity.rs"]
 mod lab;
 
 use bytes::Bytes;

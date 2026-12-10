@@ -197,8 +197,8 @@ def run_deadline():
 
 def native_artifacts(records, attempt, mode, run_id):
     suffixes = {
-        "clippy": ("f14-windows-boringssl",),
-        "cross-host": ("f14-linux-server", "f14-windows-compiled"),
+        "clippy": ("access-key-windows-boringssl",),
+        "cross-host": ("access-key-linux-server", "access-key-windows-compiled"),
     }
     if type(attempt) is not int or attempt < 1 or mode not in suffixes:
         raise ValueError("invalid native artifact matrix")
@@ -224,9 +224,9 @@ def native_artifacts(records, attempt, mode, run_id):
 
 
 def failed_native_jobs(records, mode):
-    required = {"F-14 native build (windows-latest)"}
+    required = {"Access-key native build (windows-latest)"}
     if mode == "cross-host":
-        required.add("F-14 native build (ubuntu-24.04)")
+        required.add("Access-key native build (ubuntu-24.04)")
     seen = set()
     failed = []
     for job in records:

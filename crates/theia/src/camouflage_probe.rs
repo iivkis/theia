@@ -123,7 +123,7 @@ pub async fn probe_tls_h2(
     if !matches!(server_name, ServerName::DnsName(_)) {
         return Err(ProbeError::InvalidServerName);
     }
-    // F-18 requires a real TLS 1.3 X25519 witness. A successful
+    // REALITY requires a real TLS 1.3 X25519 witness. A successful
     // handshake using a different group is not that evidence.
     let tls = crate::net::tls::reference_h2(roots).map_err(|_| ProbeError::TlsRejected)?;
     let connector = TlsConnector::from(Arc::new(tls));

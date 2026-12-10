@@ -38,9 +38,11 @@ use windows_sys::{
     },
 };
 
-const MUTEX_NAME: &str = r"Global\Theia-F20-Machine-Owner-V1";
-pub(crate) const REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
-pub(crate) const VALUE: &str = "RecoveryV1";
+// Shared ownership identity, including recovery of prior installations.
+const MACHINE_OWNER_MUTEX: &str = r"Global\Theia-F20-Machine-Owner-V1";
+pub(crate) use crate::windows_paths::{
+    RECOVERY_RECORD_NAME as VALUE, RECOVERY_REGISTRY_KEY as REGISTRY_KEY,
+};
 const MAX_RECORD: usize = 32768;
 const MUTEX_ALL_ACCESS: u32 = 0x001f_0001;
 
@@ -92,7 +94,7 @@ impl Lock {
         }
         let sd = Security::new()?;
         let attrs = attributes(&sd);
-        let handle = unsafe { CreateMutexW(&attrs, 0, wide(MUTEX_NAME).as_ptr()) };
+        let handle = unsafe { CreateMutexW(&attrs, 0, wide(MACHINE_OWNER_MUTEX).as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }

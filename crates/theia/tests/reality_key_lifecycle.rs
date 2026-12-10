@@ -1,8 +1,8 @@
-//! F-18 key-lifecycle policy experiment. Local, pre-authorized trust
+//! REALITY key-lifecycle policy experiment. Local, pre-authorized trust
 //! snapshots only: no network negotiation, production key store or wire API.
 #![forbid(unsafe_code)]
 
-#[path = "support/f18_research_identity.rs"]
+#[path = "support/reality_research_identity.rs"]
 mod lab;
 
 use lab::{Branch, Failure, ReplayWindow, Transcript};
@@ -697,7 +697,7 @@ impl Scratch {
     fn new() -> Self {
         let mut nonce = [0; 8];
         SystemRandom::new().fill(&mut nonce).unwrap();
-        let name = format!("theia-f18-checkpoint-{:016x}", u64::from_be_bytes(nonce));
+        let name = format!("theia-reality-checkpoint-{:016x}", u64::from_be_bytes(nonce));
         let path = std::env::temp_dir().join(name);
         fs::create_dir(&path).unwrap();
         Self(path)

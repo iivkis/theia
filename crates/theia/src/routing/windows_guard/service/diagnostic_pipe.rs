@@ -23,7 +23,8 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const NAME: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v2";
+// Fixed OS endpoint; retain the registered identity until safe cutover.
+const MACHINE_DIAGNOSTIC_PIPE: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v2";
 const REQUEST_LIMIT: usize = 18 * 1024;
 const FRAME_LIMIT: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
@@ -356,7 +357,7 @@ pub(super) struct Server {
 impl Server {
     pub(super) fn bind(control: Arc<Control>, path: PathBuf) -> io::Result<Self> {
         Ok(Self {
-            current: pipe::create_named(NAME, true)?,
+            current: pipe::create_named(MACHINE_DIAGNOSTIC_PIPE, true)?,
             control,
             path,
             pending: None,
@@ -365,7 +366,7 @@ impl Server {
     pub(super) async fn serve(mut self) -> io::Result<()> {
         loop {
             self.current.connect().await?;
-            let fresh = pipe::create_named(NAME, false)?;
+            let fresh = pipe::create_named(MACHINE_DIAGNOSTIC_PIPE, false)?;
             let stream = std::mem::replace(&mut self.current, fresh);
             let _ = serve_job(stream, &self.control, &self.path, &mut self.pending).await;
         }
@@ -388,7 +389,7 @@ pub(crate) async fn diagnostic_binding(path: &Path, plan: &Plan) -> io::Result<B
 pub(crate) async fn preview_diagnostic(path: &Path, plan: &Plan) -> io::Result<DiagnosticTicket> {
     let binding = diagnostic_binding(path, plan).await?;
     let service = installation::ServiceHandle::open_for_status()?;
-    let mut client = pipe::verified_client(&service, NAME)?;
+    let mut client = pipe::verified_client(&service, MACHINE_DIAGNOSTIC_PIPE)?;
     let request = format!(
         "preview {} {} {} {} {}\n",
         hex(binding.instance),
@@ -501,7 +502,7 @@ pub(crate) async fn run_diagnostic(
         return Err(denied());
     }
     let service = installation::ServiceHandle::open_for_status()?;
-    let client = pipe::verified_client(&service, NAME)?;
+    let client = pipe::verified_client(&service, MACHINE_DIAGNOSTIC_PIPE)?;
     receive(client, &plan, ticket, cancel, progress).await
 }
 

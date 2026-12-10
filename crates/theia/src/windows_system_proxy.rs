@@ -1,4 +1,4 @@
-//! M4.3 / F-07: explicit per-user WinINet proxy ownership with a durable
+//! Explicit per-user WinINet proxy ownership with a durable
 //! fail-closed recovery journal. Never used by the headless server.
 //!
 //! A named user-SID mutex is held for the *entire* client proxy lifetime.

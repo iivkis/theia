@@ -4,7 +4,7 @@
 //! interchangeable with actual network captures or browser reference traces.
 use rustls::pki_types::ServerName;
 use std::{io::Write, sync::Arc};
-use theia_m0_1_feasibility::client_hello::{
+use theia_transport_feasibility::client_hello::{
     is_grease, parse_handshake, parse_tls_records, ClientHelloSummary,
 };
 

@@ -189,6 +189,22 @@ class TimingTests(unittest.TestCase):
         with self.assertRaises(timing.EvidenceError):
             timing.compare(timing.summarize(old_run, old_jobs), result)
 
+    def test_semantic_role_matrix_requires_all_renamed_native_lanes(self):
+        run, jobs = snapshot(merged=True)
+        template = deepcopy(jobs["jobs"][0])
+        jobs["jobs"] = [{**deepcopy(template), "name": name}
+                        for name in sorted(timing.SEMANTIC_ROLE_MVP_JOBS)]
+        jobs["total_count"] = len(jobs["jobs"])
+        result = timing.summarize(run, jobs)
+        self.assertEqual(len(result["jobs"]), 22)
+        self.assertEqual(set(result["jobs"]), timing.SEMANTIC_ROLE_MVP_JOBS)
+        lane = "Isolated Windows server (windows-latest)"
+        for field, value in (("conclusion", "failure"), ("name", "F-14 isolated Windows server (windows-latest)")):
+            broken = deepcopy(jobs)
+            next(job for job in broken["jobs"] if job["name"] == lane)[field] = value
+            with self.assertRaises(timing.EvidenceError):
+                timing.summarize(run, broken)
+
     def test_real_sanitized_api_snapshots_match_observed_durations(self):
         path = SOURCE.parents[1] / "tests" / "ci" / "fixtures" / "timing-snapshots.json"
         snapshots = json.loads(path.read_text(encoding="utf-8"))

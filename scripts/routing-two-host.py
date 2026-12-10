@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit, authorized two-machine F-15 TCP routing acceptance.
+"""Explicit, authorized two-machine TCP routing diagnostic.
 
 origin: run on a controlled destination reachable from the client and VPS.
 Use three exclusive ports, no other traffic, and firewall access to test

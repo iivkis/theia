@@ -1,4 +1,4 @@
-//! Consented F-18 reference application health and persistent approved inventory.
+//! Consented REALITY reference application health and persistent approved inventory.
 //! This performs ordinary public-PKI HTTPS HEAD only to exact approved pins.
 //! It is not a REALITY admission adapter and never switches a live inbound.
 #![forbid(unsafe_code)]

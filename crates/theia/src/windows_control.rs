@@ -1,4 +1,4 @@
-//! M4.2d: Windows Named Pipe management bound to the current process user
+//! Windows Named Pipe management bound to the current process user
 //! SID with an explicit protected DACL. No default pipe ACL, no admin TCP.
 #![cfg(target_os = "windows")]
 

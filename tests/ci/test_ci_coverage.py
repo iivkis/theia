@@ -29,12 +29,12 @@ def report(platform, files, sha=SHA):
 
 class CoverageTests(unittest.TestCase):
     def test_native_wait_requires_exact_attempt_unique_artifacts_and_producers(self):
-        names = ("f14-linux-server-a2", "f14-windows-compiled-a2", "f14-windows-boringssl-a2")
+        names = ("access-key-linux-server-a2", "access-key-windows-compiled-a2", "access-key-windows-boringssl-a2")
         records = [{"name": name, "id": n + 1, "expired": False,
                     "workflow_run": {"id": 42}, "size_in_bytes": 100,
                     "digest": "sha256:" + "a" * 64}
                    for n, name in enumerate(names)]
-        stale = {**records[0], "name": "f14-linux-server-a1"}
+        stale = {**records[0], "name": "access-key-linux-server-a1"}
         self.assertEqual(wait_cov.native_artifacts(records + [stale], 2, "cross-host", 42), set())
         self.assertEqual(wait_cov.native_artifacts(records[:1], 2, "cross-host", 42), {names[1]})
         self.assertEqual(wait_cov.native_artifacts(records[:2], 2, "clippy", 42), {names[2]})
@@ -46,7 +46,7 @@ class CoverageTests(unittest.TestCase):
                     [{**records[0], "digest": None}] + records[1:]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 wait_cov.native_artifacts(bad, 2, "cross-host", 42)
-        failed = {"name": "F-14 native build (windows-latest)",
+        failed = {"name": "Access-key native build (windows-latest)",
                   "status": "completed", "conclusion": "failure"}
         self.assertEqual(wait_cov.failed_native_jobs([failed], "clippy"), [failed["name"]])
         self.assertEqual(wait_cov.failed_native_jobs([{**failed, "status": "in_progress"}],
@@ -214,7 +214,7 @@ class CoverageTests(unittest.TestCase):
 
     def test_kernel_coverage_verifier_rejects_missing_or_zero_actual_counts(self):
         kernel_spec = importlib.util.spec_from_file_location(
-            "f15_kernel_tests", ROOT / "scripts/f15-kernel-tests.py")
+            "network_kernel_tests", ROOT / "scripts/network-kernel-tests.py")
         kernel = importlib.util.module_from_spec(kernel_spec)
         kernel_spec.loader.exec_module(kernel)
         anchors = [

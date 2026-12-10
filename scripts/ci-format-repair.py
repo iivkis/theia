@@ -16,8 +16,8 @@ import sys
 
 FORMATS = (
     ("cargo", "fmt", "--all"),
-    ("cargo", "fmt", "--manifest-path", "spikes/m0_1/Cargo.toml", "--all"),
-    ("cargo", "fmt", "--manifest-path", "spikes/m3_4/Cargo.toml", "--all"),
+    ("cargo", "fmt", "--manifest-path", "spikes/transport-feasibility/Cargo.toml", "--all"),
+    ("cargo", "fmt", "--manifest-path", "spikes/btls-h2-feasibility/Cargo.toml", "--all"),
 )
 
 

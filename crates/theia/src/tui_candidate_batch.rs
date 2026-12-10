@@ -330,7 +330,7 @@ impl CandidateBatchPanel {
 
     pub(crate) fn body(&self) -> String {
         let mut out =
-            String::from("F-18: выбранные вручную IP из offline-плана, H2 + H3 (без DNS)\n\n");
+            String::from("REALITY: выбранные вручную IP из offline-плана, H2 + H3 (без DNS)\n\n");
         if self.server_name.is_none() {
             out.push_str("Нет серверной конфигурации или SNI выбранного inbound.\nНикакие TLS-запросы не выполняются. Esc: назад");
             return out;

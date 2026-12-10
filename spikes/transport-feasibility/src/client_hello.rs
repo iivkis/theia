@@ -1,4 +1,4 @@
-//! Bounded, read-only TLS ClientHello inspector for the M0.1 feasibility spike.
+//! Bounded, read-only TLS ClientHello inspector for the transport feasibility spike.
 //! It is NOT a TLS stack, QUIC packet decrypter, JA3/JA4 implementation, or
 //! evidence of browser impersonation. Do not log SNI, random or session IDs.
 const MAX_HELLO: usize = 65_536;

@@ -1,9 +1,9 @@
-//! F-20 offline CLI and role separation. No network or OS changes.
+//! Anti-DPI offline CLI and role separation. No network or OS changes.
 use std::process::Command;
 
 #[test]
 fn standalone_validation_and_preflight_are_offline_and_role_specific() {
-    let path = std::env::temp_dir().join(format!("theia-f20-cli-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("theia-anti-dpi-cli-{}.toml", std::process::id()));
     let path_str = path.to_str().unwrap();
     let invoke = |role: &str, command: &str| {
         Command::new(env!("CARGO_BIN_EXE_theia-client"))
@@ -45,7 +45,7 @@ fn catalogue_cli_is_offline_and_reports_historical_sources() {
 
 #[test]
 fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
-    let path = std::env::temp_dir().join(format!("theia-f20-preview-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("theia-anti-dpi-preview-{}.toml", std::process::id()));
     let example = include_str!("../../../examples/anti-dpi.toml");
     std::fs::write(
         &path,
@@ -100,7 +100,7 @@ fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
 
 #[test]
 fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
-    let dir = std::env::temp_dir().join(format!("theia-f20-apply-cli-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("theia-anti-dpi-apply-cli-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("anti-dpi.toml");
     std::fs::write(&path, include_str!("../../../examples/anti-dpi.toml")).unwrap();
@@ -132,7 +132,7 @@ fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
 
 #[test]
 fn tun_mode_has_distinct_digest_and_offline_connect_review() {
-    let dir = std::env::temp_dir().join(format!("theia-f20-tun-preview-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("theia-anti-dpi-tun-preview-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("anti-dpi.toml");
     let source = include_str!("../../../examples/anti-dpi.toml");

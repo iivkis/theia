@@ -477,7 +477,7 @@ impl H2Client {
         )
     }
 
-    /// F-13 opt-in production H2 profile: real BoringSSL TLS1.3, GREASE,
+    /// Opt-in browser-shaped production H2 profile: real BoringSSL TLS1.3, GREASE,
     /// ALPS and strict CA/SNI/ALPN, plus a measured resource-bounded H2
     /// wire shape. Chromium159 parity is NOT asserted: pseudo-header order,
     /// connection window and full ClientHello cipher/extension vectors differ.

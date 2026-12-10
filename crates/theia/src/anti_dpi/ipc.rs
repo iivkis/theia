@@ -1,4 +1,4 @@
-//! F-20 role-specific management protocol, carried by the existing
+//! Standalone Anti-DPI management protocol, carried by the existing
 //! current-user SID DACL / local-only Windows pipe implementation.
 use super::{
     authority::Candidate,

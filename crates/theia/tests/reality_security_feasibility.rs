@@ -32,12 +32,12 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroize;
 
-#[path = "support/f18_research_identity.rs"]
-mod f18_identity_lab;
+#[path = "support/reality_research_identity.rs"]
+mod reality_identity_lab;
 
 #[test]
 fn h3_identity_proof_must_be_signed_for_its_own_branch_not_replayed_from_h2() {
-    use f18_identity_lab::{Branch, Failure, ReplayWindow, Transcript};
+    use reality_identity_lab::{Branch, Failure, ReplayWindow, Transcript};
     use ring::{
         rand::SystemRandom,
         signature::{Ed25519KeyPair, KeyPair},
@@ -447,7 +447,7 @@ async fn tls_exporter_is_unavailable_for_untrusted_certificates() {
 /// only. The signed transcript contains the actual post-verification exporter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_tls_h2_channel_supports_independent_pinned_ed25519_identity_proof() {
-    use f18_identity_lab::{Branch, ReplayWindow, Transcript};
+    use reality_identity_lab::{Branch, ReplayWindow, Transcript};
     use ring::{
         rand::{SecureRandom, SystemRandom},
         signature::{Ed25519KeyPair, KeyPair},
@@ -559,7 +559,7 @@ async fn real_tls_h2_channel_supports_independent_pinned_ed25519_identity_proof(
         );
         assert_eq!(
             seen.accept(&pinned, &transcript, &signature, 10_001),
-            Err(f18_identity_lab::Failure::Replay)
+            Err(reality_identity_lab::Failure::Replay)
         );
         exporter.zeroize();
         signature.zeroize();
@@ -617,7 +617,7 @@ async fn h3_identity_proof_is_bound_to_live_connection_after_cache_reset() {
             server_exporter.zeroize();
             client.close(0u32.into(), b"done");
         }
-        check_reconnect_proof_matrix(f18_identity_lab::Branch::H3, remote.port(), exporters);
+        check_reconnect_proof_matrix(reality_identity_lab::Branch::H3, remote.port(), exporters);
         exporters.zeroize();
         server.close(0u32.into(), b"done");
     })
@@ -687,7 +687,7 @@ async fn h2_identity_proof_is_bound_to_live_connection_after_cache_reset() {
             assert!(*exporter == server_exporter, "peer exporter mismatch");
             server_exporter.zeroize();
         }
-        check_reconnect_proof_matrix(f18_identity_lab::Branch::H2, remote.port(), exporters);
+        check_reconnect_proof_matrix(reality_identity_lab::Branch::H2, remote.port(), exporters);
         exporters.zeroize();
     })
     .await
@@ -695,11 +695,11 @@ async fn h2_identity_proof_is_bound_to_live_connection_after_cache_reset() {
 }
 
 fn check_reconnect_proof_matrix(
-    branch: f18_identity_lab::Branch,
+    branch: reality_identity_lab::Branch,
     port: u16,
     mut exporters: [[u8; 32]; 2],
 ) {
-    use f18_identity_lab::{Branch, Failure, ReplayWindow, Transcript, WINDOW_MS};
+    use reality_identity_lab::{Branch, Failure, ReplayWindow, Transcript, WINDOW_MS};
     use ring::{
         rand::{SecureRandom, SystemRandom},
         signature::{Ed25519KeyPair, KeyPair},

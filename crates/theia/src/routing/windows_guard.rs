@@ -1,4 +1,4 @@
-//! Native persistent WFP baseline for F-20, independent of any Wintun
+//! Native persistent WFP baseline for local Anti-DPI, independent of any Wintun
 //! handle or process lifetime. The owner must durably persist the plan
 //! before installing it and retain it until confirmed release.
 //! No product activation here: the machine owner must establish the
@@ -36,7 +36,9 @@ use windows_sys::{
     },
 };
 
-const NAME: &str = "Theia F-20 persistent machine guard v1";
+// The registered WFP name is checked on readback and recovery; it is
+// deliberately not the public product name.
+const PERSISTENT_GUARD_IDENTITY: &str = "Theia F-20 persistent machine guard v1";
 const BLOCK_WEIGHT: u64 = 0x1000_0000_0000_0000;
 const SUB_WEIGHT: u16 = 0x8a00;
 const COUNT: usize = 24;
@@ -451,7 +453,7 @@ fn exact_machine_acl(
 }
 
 fn name() -> Vec<u16> {
-    NAME.encode_utf16().chain([0]).collect()
+    PERSISTENT_GUARD_IDENTITY.encode_utf16().chain([0]).collect()
 }
 fn marker(plan: &GuardPlan) -> FWP_BYTE_BLOB {
     FWP_BYTE_BLOB {
@@ -469,7 +471,7 @@ fn exact_name(data: FWPM_DISPLAY_DATA0) -> bool {
     if data.name.is_null() || !data.description.is_null() {
         return false;
     }
-    for (i, expected) in NAME.encode_utf16().chain([0]).enumerate() {
+    for (i, expected) in PERSISTENT_GUARD_IDENTITY.encode_utf16().chain([0]).enumerate() {
         if unsafe { *data.name.add(i) } != expected {
             return false;
         }

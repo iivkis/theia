@@ -1,5 +1,5 @@
 [package]
-name = "theia-m0-1-feasibility"
+name = "theia-transport-feasibility"
 version = "0.0.0"
 edition = "2021"
 publish = false

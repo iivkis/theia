@@ -3,7 +3,7 @@
 //!
 //! No public CA is trusted for this mode, no external certificate is copied,
 //! no custom verifier bypasses TLS, and no native listener is activated here.
-//! This is the authenticated TLS part of F-18, NOT a ClientHello admission
+//! This is the authenticated TLS part of REALITY, NOT a ClientHello admission
 //! adapter or an implementation of REALITY network behavior.
 #![forbid(unsafe_code)]
 

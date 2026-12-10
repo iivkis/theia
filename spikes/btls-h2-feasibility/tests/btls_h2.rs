@@ -1,6 +1,6 @@
 //! CI-only feasibility: BoringSSL real TCP/TLS first flight and strict PKI.
 //! This crate is not part of the shipping Rust Theia binary.
-#[path = "../../m0_1/src/client_hello.rs"]
+#[path = "../../transport-feasibility/src/client_hello.rs"]
 mod client_hello;
 
 use btls::ssl::SslVersion;
@@ -10,7 +10,7 @@ use rcgen::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{sync::Arc, time::Duration};
-use theia_m3_4_btls_feasibility::h2_candidate;
+use theia_btls_h2_feasibility::h2_candidate;
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},

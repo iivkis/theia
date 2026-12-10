@@ -259,7 +259,7 @@ fn set_view(
         }
     }
 }
-fn name(nonce: [u8; 32]) -> String {
+fn broker_pipe_name(nonce: [u8; 32]) -> String {
     format!(r"\\.\pipe\theia-f20-ui-{}", hex(nonce))
 }
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
@@ -416,7 +416,7 @@ fn parent(
                 }
                 match ClientOptions::new()
                     .security_qos_flags(SECURITY_IDENTIFICATION)
-                    .open(name(nonce))
+                    .open(broker_pipe_name(nonce))
                 {
                     Ok(client) => {
                         let mut actual = 0;
@@ -665,7 +665,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         return EXIT_INSTALL;
     };
     runtime.block_on(async {
-        let Ok(mut server) = create_server(&name(nonce), sid) else { return EXIT_INSTALL; };
+        let Ok(mut server) = create_server(&broker_pipe_name(nonce), sid) else { return EXIT_INSTALL; };
         if !matches!(timeout(CONNECT_WAIT, server.connect()).await, Ok(Ok(()))) { return EXIT_CHANGED; }
         let mut actual = 0;
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }

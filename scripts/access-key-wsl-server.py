@@ -95,7 +95,7 @@ def serve(args: argparse.Namespace) -> None:
     shared.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
 
-    with tempfile.TemporaryDirectory(prefix="theia-f14-linux-") as raw:
+    with tempfile.TemporaryDirectory(prefix="theia-access-key-linux-") as raw:
         private = Path(raw)
         trusted, key = certificate(private, "server")
         untrusted, _ = certificate(private, "untrusted")

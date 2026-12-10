@@ -595,7 +595,7 @@ impl DomainPanel {
 
     pub(crate) fn body(&self) -> String {
         let mut out = format!(
-            "F-18: каталог из {} доменов; DNS и TLS только с двумя согласиями\n\n",
+            "REALITY: каталог из {} доменов; DNS и TLS только с двумя согласиями\n\n",
             POPULAR_HTTPS_DOMAINS.len(),
         );
         if self.is_manual_input() {

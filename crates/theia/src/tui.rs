@@ -1,4 +1,4 @@
-//! M4.1: keyboard-first terminal landing and bounded config editor.
+//! Keyboard-first terminal landing and bounded configuration editor.
 //!
 //! M4.1c edits safe fields; M4.4b adds one-time server issuance and reveal.
 //! Explicit runtime and Windows proxy actions are isolated in confirmed panels.
@@ -352,7 +352,7 @@ enum IssueFlow {
     ShareDone(String),
 }
 
-/// Client-only F-14 local file/pasted URI import. Only safe fields may render.
+/// Client-only access-key local file/pasted URI import. Only safe fields may render.
 /// A decoded invitation can hold a live bearer; no Debug and no cloning.
 enum ImportFlow {
     Input(Zeroizing<String>),
@@ -417,7 +417,7 @@ impl RecordFlow {
             return Some(Form {
                 fields: vec![
                     Field { id: 0, label: "Own-TLS · свой сертификат", value: if server { "У меня есть сертификат и закрытый ключ" } else { "Ввести адрес и параметры доверия вручную" }.into(), hint: "Выбирайте, если у вас есть собственная TLS-инфраструктура." },
-                    Field { id: 1, label: "SmartTheia REALITY", value: if server { "Мастер настройки без собственного сертификата" } else { "Импорт приглашения и проверка доверия" }.into(), hint: "Enter — открыть мастер. Запись и запуск потребуют отдельных действий." },
+                    Field { id: 1, label: "Theia REALITY", value: if server { "Мастер настройки без собственного сертификата" } else { "Импорт приглашения и проверка доверия" }.into(), hint: "Enter — открыть мастер. Запись и запуск потребуют отдельных действий." },
                 ],
                 selected: *selected,
                 lead: "Выберите способ защиты подключения. Стрелки или мышь — выбор; Enter — продолжить.".into(),
@@ -477,7 +477,7 @@ impl RecordFlow {
     }
     fn body(&self) -> String {
         match self {
-            Self::ChooseMode(role, _) => format!("ВЫБЕРИТЕ РЕЖИМ\n\n  1   Own-TLS\n      {}\n\n  2   SmartTheia REALITY\n      {}\n\nEsc: назад. Сохранение не запускает runtime.", if *role == Role::Server {"Свой сертификат и ключ"} else {"Ручные параметры TLS"}, if *role == Role::Server {"Мастер проверки референсов, без своего сертификата"} else {"Импорт с независимым подтверждением доверия"}),
+            Self::ChooseMode(role, _) => format!("ВЫБЕРИТЕ РЕЖИМ\n\n  1   Own-TLS\n      {}\n\n  2   Theia REALITY\n      {}\n\nEsc: назад. Сохранение не запускает runtime.", if *role == Role::Server {"Свой сертификат и ключ"} else {"Ручные параметры TLS"}, if *role == Role::Server {"Мастер проверки референсов, без своего сертификата"} else {"Импорт с независимым подтверждением доверия"}),
             Self::Confirm(review) => review.body().to_owned(),
             Self::GrantPicker { .. } => "Выберите пользователей, которым разрешено это подключение. Изменения сначала проверяются и подтверждаются.".into(),
             Self::Input {
@@ -8961,9 +8961,9 @@ fn draw_import(
     }
     let (title, body) = match flow {
         ImportFlow::Input(source) => (
-            "F-14: импорт подключения",
+            "access-key: импорт подключения",
             format!(
-                "Введите или вставьте theia://v1/... (новый SmartTheia XHTTP) либо абсолютный путь локального URI-файла / защищённого PNG или SVG QR.\nИсточник и bearer НИКОГДА не показываются в TUI.\nВведено {} байт (скрыто).\n\nEnter: проверить  Esc: отменить\n\n{}",
+                "Введите или вставьте theia://v1/... (новый Theia XHTTP) либо абсолютный путь локального URI-файла / защищённого PNG или SVG QR.\nИсточник и bearer НИКОГДА не показываются в TUI.\nВведено {} байт (скрыто).\n\nEnter: проверить  Esc: отменить\n\n{}",
                 source.len(),
                 editor.and_then(|e| e.error.as_deref()).unwrap_or("")
             ),
@@ -8983,14 +8983,14 @@ fn draw_import(
             ),
         ),
         ImportFlow::Trust { ca, .. } => (
-            "F-14: отдельный TLS trust",
+            "access-key: отдельный TLS trust",
             format!(
                 "Укажите ПРЕДВАРИТЕЛЬНО доверенный file:/абсолютный/ca.pem.\nПуть введён: {} символов.\nПустое значение оставляет профиль неготовым.\n\nEnter: проверить CA  Esc: назад\n\n{}",
                 ca.len(), editor.and_then(|e| e.error.as_deref()).unwrap_or("")
             ),
         ),
         ImportFlow::Credential { reference, .. } => (
-            "F-14: отдельная учётная запись для публичного приглашения",
+            "access-key: отдельная учётная запись для публичного приглашения",
             format!(
                 "Укажите заранее созданную env:NAME ссылку (НЕ значение bearer).\nВведено {} символов, скрыто.\n\nEnter: принять  Esc: назад\n\n{}",
                 reference.len(), editor.and_then(|e| e.error.as_deref()).unwrap_or("")
@@ -10032,7 +10032,7 @@ fn draw_editor(frame: &mut Frame<'_>, area: Rect, editor: &Editor, focused: bool
     };
     let reality = editor.selected_reality();
     let mode = if reality {
-        "SmartTheia REALITY"
+        "Theia REALITY"
     } else {
         "Own-TLS"
     };
@@ -10113,7 +10113,7 @@ fn draw_editor(frame: &mut Frame<'_>, area: Rect, editor: &Editor, focused: bool
         return;
     };
     let heading = if reality {
-        "SmartTheia REALITY · только просмотр"
+        "Theia REALITY · только просмотр"
     } else if server {
         "Подключение сервера"
     } else {
@@ -10901,7 +10901,7 @@ mod tests {
         click_form_field(&mut ui, &mut model, area, 1);
         ui.update(&mut model, press(KeyCode::F(7)));
         assert!(ui.value_preview);
-        assert!(rendered_interaction(160, 42, &model, &ui).contains("SmartTheia REALITY"));
+        assert!(rendered_interaction(160, 42, &model, &ui).contains("Theia REALITY"));
         ui.update(&mut model, press(KeyCode::Esc));
         assert!(ui.records.is_some());
         ui.update(&mut model, press(KeyCode::Esc));
@@ -13463,7 +13463,7 @@ mod tests {
         };
         use std::{fs, thread, time::Instant};
         let path =
-            std::env::temp_dir().join(format!("theia-f14-client-ui-{}.toml", std::process::id()));
+            std::env::temp_dir().join(format!("theia-access-key-client-ui-{}.toml", std::process::id()));
         let Config::Client(original) =
             config::parse(include_str!("../../../examples/client.toml")).unwrap()
         else {
@@ -13692,7 +13692,7 @@ mod tests {
     fn client_import_refuses_dirty_editor_and_cancellation_does_not_modify_disk() {
         use std::fs;
         let path =
-            std::env::temp_dir().join(format!("theia-f14-cancel-ui-{}.toml", std::process::id()));
+            std::env::temp_dir().join(format!("theia-access-key-cancel-ui-{}.toml", std::process::id()));
         let source = include_str!("../../../examples/client.toml");
         fs::write(&path, source).unwrap();
         let mut ui = Interaction::new(Some(Editor::load(Role::Client, &path).unwrap()));
@@ -14139,7 +14139,7 @@ mod tests {
         model.update(press(KeyCode::Char('1')));
         ui.update(&mut model, press(KeyCode::Char('W')));
         assert!(ui.config_dialog.is_some());
-        assert!(rendered_interaction(120, 40, &model, &ui).contains("SmartTheia REALITY"));
+        assert!(rendered_interaction(120, 40, &model, &ui).contains("Theia REALITY"));
         ui.update(&mut model, press(KeyCode::Esc));
         assert!(ui.config_dialog.is_none());
         assert_eq!(model.screen, Screen::Server);

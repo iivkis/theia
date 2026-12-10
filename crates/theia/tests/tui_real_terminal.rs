@@ -630,7 +630,7 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compiled_anti_dpi_conpty_setup_review_and_offline_ingress_switch() {
     let base = std::env::temp_dir().join(format!(
-        "theia-f20-conpty-{}-{}",
+        "theia-anti-dpi-conpty-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -651,7 +651,7 @@ async fn compiled_anti_dpi_conpty_setup_review_and_offline_ingress_switch() {
     drive_terminal(
         env!("CARGO_BIN_EXE_theia-client"),
         "THEIA_CONTROL_PIPE",
-        &format!("f20conpty{}", std::process::id()),
+        &format!("antidpiconpty{}", std::process::id()),
         &path,
         "anti-dpi-setup-review",
         1,

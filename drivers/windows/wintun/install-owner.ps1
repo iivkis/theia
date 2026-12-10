@@ -1,4 +1,6 @@
-# Explicit elevated installation of the standalone F-20 machine owner.
+# Explicit elevated installation of the Theia Anti-DPI TUN machine owner.
+# Registered SCM, registry, installation-root and marker names are protected
+# ownership identities. Keep their exact bytes in sync with native recovery.
 # Requires Windows PowerShell 5.1 x64. No capture, WFP, route or DNS changes.
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
@@ -285,7 +287,7 @@ if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journ
     $phase = 33
     throw 'Pending machine recovery. No installation changes made.'
 }
-if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
+if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start Theia Anti-DPI TUN service')) { return }
 $phase = 21
 try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $archiveBytes = if ($DownloadWintun) { Fetch-PinnedWintun } else { Read-Bounded (Resolve-Leaf $WintunArchive) 32MB }

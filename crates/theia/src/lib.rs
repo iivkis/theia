@@ -1,3 +1,4 @@
+//! Theia Client and Theia Server runtimes, sharing Theia Core and SmartTheia.
 //! Theia command-line contract. Parsing never triggers networking, file I/O,
 //! or OS proxy modifications; the executable dispatches runtime commands.
 
@@ -871,7 +872,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-const HELP: &str = "Theia 0.1.0 (H2 server inbound, H3 inbound, client and M4.1c typed TUI)\n\
+const HELP: &str = "Theia 0.1.0 (SmartTheia H2/H3, client and server management)\n\
 Usage:\n\
   theia --help | --version\n\
   theia tui [--role server|client] [--config <path>]\n\

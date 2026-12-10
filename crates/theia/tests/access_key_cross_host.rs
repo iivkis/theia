@@ -1,4 +1,4 @@
-//! F-14 M4.4d: real Linux (WSL2 VM) server -> native Windows client.
+//! Access-key cross-host E2E: real Linux (WSL2 VM) server -> native Windows client.
 //! The dedicated CI job supplies a separate Linux kernel/network namespace,
 //! real Linux server executable, trusted CA and a per-run 256-bit bearer.
 //! This test is intentionally ignored outside that mandatory CI job.
@@ -293,7 +293,7 @@ async fn client_scenario(
         invalid_ca
     );
     let dir = Directory(
-        std::env::temp_dir().join(format!("theia-f14-cross-os-{}-{label}", std::process::id())),
+        std::env::temp_dir().join(format!("theia-access-key-cross-os-{}-{label}", std::process::id())),
     );
     fs::create_dir(&dir.0).unwrap();
     let config_path = dir.0.join("client.toml");
@@ -324,7 +324,7 @@ async fn client_scenario(
             .import_invitation(
                 &decoded,
                 Some(&ca_ref),
-                Some("env:THEIA_F14_XHOST_WRONG_TOKEN"),
+                Some("env:THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN"),
             )
             .unwrap();
     } else {
@@ -344,7 +344,7 @@ async fn client_scenario(
     let imported = &client_doc.client.profiles[1];
     assert_eq!(imported.transport, transport);
     if invalid_token {
-        assert_eq!(imported.auth_token, "env:THEIA_F14_XHOST_WRONG_TOKEN");
+        assert_eq!(imported.auth_token, "env:THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN");
     } else {
         assert!(imported.auth_token.starts_with("file:"));
         assert_eq!(imported.tls_ca, invitation.trust_reference());
@@ -358,7 +358,7 @@ async fn client_scenario(
     client_doc.client.active_profile = invitation.id.clone();
     if invalid_ca {
         use sha2::{Digest, Sha256};
-        let wrong_ca = std::env::var("THEIA_F14_XHOST_WRONG_CA").unwrap();
+        let wrong_ca = std::env::var("THEIA_ACCESS_KEY_XHOST_WRONG_CA").unwrap();
         let pem = fs::read(wrong_ca).unwrap();
         let cert = rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice()))
             .next()
@@ -384,7 +384,7 @@ async fn client_scenario(
         };
         assert_eq!(
             expected.client.profiles[1].auth_token,
-            "env:THEIA_F14_XHOST_WRONG_TOKEN"
+            "env:THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN"
         );
         let new_ref = &updated.client.profiles[1].auth_token;
         let new_file = Path::new(new_ref.strip_prefix("file:").unwrap());
@@ -405,10 +405,10 @@ async fn explicit_xhttp_client_scenario(
     stream_up: bool,
 ) {
     let endpoint = fixture.endpoint.parse::<SocketAddr>().unwrap();
-    let wrong_ca = std::env::var("THEIA_F14_XHOST_WRONG_CA").unwrap();
+    let wrong_ca = std::env::var("THEIA_ACCESS_KEY_XHOST_WRONG_CA").unwrap();
 
     let dir = Directory(std::env::temp_dir().join(format!(
-        "theia-f18-cross-os-{}-{transport:?}-{stream_up}",
+        "theia-reality-cross-os-{}-{transport:?}-{stream_up}",
         std::process::id()
     )));
     fs::create_dir(&dir.0).unwrap();
@@ -444,7 +444,7 @@ async fn explicit_xhttp_client_scenario(
     let mut editor = Editor::load(Role::Client, &config_path).unwrap();
     let ca = format!("file:{}", fixture.ca.display());
     editor
-        .import_invitation(&invitation, Some(&ca), Some("env:THEIA_F18_XHOST_TOKEN"))
+        .import_invitation(&invitation, Some(&ca), Some("env:THEIA_REALITY_XHOST_TOKEN"))
         .unwrap();
     let Config::Client(mut imported) = config::read_file(&config_path).unwrap() else {
         panic!("imported client");
@@ -480,7 +480,7 @@ async fn run_client(
     drop(http_socket);
     drop(socks_socket);
 
-    let client_bin = std::env::var_os("THEIA_F14_CLIENT_BIN")
+    let client_bin = std::env::var_os("THEIA_ACCESS_KEY_CLIENT_BIN")
         .expect("CI must supply its compiled native Windows client");
     let mut process = Running(
         Command::new(client_bin)
@@ -488,11 +488,11 @@ async fn run_client(
             .arg(config_path)
             .env_remove("THEIA_AUTH_TOKEN")
             .env(
-                "THEIA_F18_XHOST_TOKEN",
-                std::env::var("THEIA_F14_XHOST_TOKEN").unwrap(),
+                "THEIA_REALITY_XHOST_TOKEN",
+                std::env::var("THEIA_ACCESS_KEY_XHOST_TOKEN").unwrap(),
             )
             .env(
-                "THEIA_F14_XHOST_WRONG_TOKEN",
+                "THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN",
                 URL_SAFE_NO_PAD.encode([0x99; 32]),
             )
             .stdin(Stdio::null())
@@ -566,19 +566,19 @@ async fn run_client(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "required by the dedicated native Windows + Linux VM cross-OS CI job"]
-async fn linux_server_windows_client_f14_h2_h3_open_ok() {
+async fn linux_server_windows_client_access_key_h2_h3_open_ok() {
     timeout(Duration::from_secs(240), async {
-        assert_eq!(std::env::var("THEIA_F14_XHOST_RUN").unwrap(), "yes");
-        let endpoint = std::env::var("THEIA_F14_XHOST_ENDPOINT").unwrap();
+        assert_eq!(std::env::var("THEIA_ACCESS_KEY_XHOST_RUN").unwrap(), "yes");
+        let endpoint = std::env::var("THEIA_ACCESS_KEY_XHOST_ENDPOINT").unwrap();
         let target = endpoint.parse::<SocketAddr>().unwrap();
         assert!(!target.ip().is_loopback() && !target.ip().is_unspecified());
-        let origin: u16 = std::env::var("THEIA_F14_XHOST_ORIGIN_PORT")
+        let origin: u16 = std::env::var("THEIA_ACCESS_KEY_XHOST_ORIGIN_PORT")
             .unwrap()
             .parse()
             .unwrap();
-        let server_config = std::env::var("THEIA_F14_XHOST_SERVER_CONFIG").unwrap();
-        let trusted_ca = PathBuf::from(std::env::var("THEIA_F14_XHOST_CA").unwrap());
-        let token_b64 = std::env::var("THEIA_F14_XHOST_TOKEN").unwrap();
+        let server_config = std::env::var("THEIA_ACCESS_KEY_XHOST_SERVER_CONFIG").unwrap();
+        let trusted_ca = PathBuf::from(std::env::var("THEIA_ACCESS_KEY_XHOST_CA").unwrap());
+        let token_b64 = std::env::var("THEIA_ACCESS_KEY_XHOST_TOKEN").unwrap();
         let token: [u8; 32] = URL_SAFE_NO_PAD
             .decode(token_b64)
             .unwrap()
@@ -624,5 +624,5 @@ async fn linux_server_windows_client_f14_h2_h3_open_ok() {
         );
     })
     .await
-    .expect("cross-OS Linux/Windows F-14 acceptance deadline");
+    .expect("cross-OS Linux/Windows Access-key acceptance deadline");
 }

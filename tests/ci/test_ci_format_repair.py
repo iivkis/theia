@@ -35,6 +35,34 @@ def repository():
 
 
 class FormatRepairTests(unittest.TestCase):
+    def test_format_commands_cover_existing_workspace_manifests(self):
+        root = SOURCE.parents[1]
+        self.assertEqual(repair.FORMATS, (
+            ("cargo", "fmt", "--all"),
+            ("cargo", "fmt", "--manifest-path", "spikes/transport-feasibility/Cargo.toml", "--all"),
+            ("cargo", "fmt", "--manifest-path", "spikes/btls-h2-feasibility/Cargo.toml", "--all"),
+        ))
+        self.assertTrue((root / "Cargo.toml").is_file())
+        for command in repair.FORMATS[1:]:
+            self.assertTrue((root / command[3]).is_file(), command[3])
+
+    def test_shared_client_hello_fixture_paths_resolve(self):
+        root = SOURCE.parents[1]
+        fixture = root / "spikes/transport-feasibility/src/client_hello.rs"
+        self.assertTrue(fixture.is_file())
+        harnesses = (
+            "crates/theia/tests/chromium_h2_reference.rs",
+            "crates/theia/tests/client_btls_h2.rs",
+            "crates/theia/tests/fingerprint_h2.rs",
+            "crates/theia/tests/h2_wire_fingerprint.rs",
+            "spikes/btls-h2-feasibility/tests/btls_h2.rs",
+        )
+        for harness in harnesses:
+            with self.subTest(harness=harness):
+                source = root / harness
+                relative = os.path.relpath(fixture, source.parent).replace(os.sep, "/")
+                self.assertIn(f'#[path = "{relative}"]', source.read_text(encoding="utf-8"))
+
     def test_real_git_diff_only_regular_modified_rust(self):
         with repository():
             self.assertEqual(repair.changes(), set())

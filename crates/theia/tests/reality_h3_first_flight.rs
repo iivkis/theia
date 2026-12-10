@@ -1,4 +1,4 @@
-//! F-18 M3.5a2, research-only *actual UDP datagram* QUIC v1 Initial
+//! REALITY-related research-only *actual UDP datagram* QUIC v1 Initial
 //! observations and an Ed25519 identity proof carried in a real HTTP/3 DATA
 //! stream. Strict TLS1.3 CA/SAN/ALPN and active BBR come from the existing
 //! production QUIC composition root; no new production security mode.
@@ -9,9 +9,9 @@
 //! fingerprint equivalence or a modified REALITY TLS handshake.
 #![forbid(unsafe_code)]
 
-#[path = "support/f13_evidence.rs"]
-mod f13_evidence;
-#[path = "support/f18_research_identity.rs"]
+#[path = "support/browser_profile_evidence.rs"]
+mod browser_profile_evidence;
+#[path = "support/reality_research_identity.rs"]
 mod identity;
 
 use bytes::{Buf, Bytes};
@@ -234,7 +234,7 @@ fn endpoints() -> (Endpoint, Endpoint, SocketAddr) {
 /// Real QUIC v1 Initial crossing actual localhost UDP sockets and a real
 /// HTTP/3 POST DATA challenge/response over verified QUIC/TLS1.3/ALPN=h3.
 /// This is still a *separate* research route, not a SmartTheia auth opcode,
-/// production F-18 security mode or REALITY wire handshake.
+/// production REALITY security mode or REALITY wire handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_quic_initial_h3_data_and_exporter_pinned_identity_are_distinct_evidence() {
     timeout(DEADLINE, async {
@@ -401,7 +401,7 @@ fn emit_initial(name: &str, initial: InitialShape) {
         initial.version, initial.destination_cid_len, initial.source_cid_len,
         initial.token_len, initial.packet_len, initial.datagram_len
     );
-    f13_evidence::emit(name, &json);
+    browser_profile_evidence::emit(name, &json);
 }
 
 // Server-side negotiated facts, not an estimate of encrypted packet contents.
@@ -418,7 +418,7 @@ fn emit_h3_session(name: &str, connection: &quinn::Connection, request: &http::R
         handshake.server_name.is_some(),
         request.headers().len()
     );
-    f13_evidence::emit(name, &json);
+    browser_profile_evidence::emit(name, &json);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

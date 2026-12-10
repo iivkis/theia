@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and verify the current F-14 Windows build's BoringSSL dependencies.
+"""Stage and verify the current access-key Windows build's BoringSSL dependencies.
 
 Never consume a third-party binary or a previous run's bundle. Cargo's own
 locked build chooses the package, features, native search paths and headers.

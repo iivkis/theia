@@ -1,4 +1,4 @@
-//! Read-only second-stage F-18 review. No network or configuration writes.
+//! Read-only second-stage REALITY review. No network or configuration writes.
 use crate::camouflage_dual_batch::{DualBatchReport, MAX_DUAL_BATCH};
 use std::{
     collections::HashSet,
@@ -65,7 +65,7 @@ impl ReviewCursor {
         dns_fresh: bool,
     ) -> String {
         let mut out =
-            String::from("F-18: шаг 2 — проверка выбранного кандидата (только просмотр)\n");
+            String::from("REALITY: шаг 2 — проверка выбранного кандидата (только просмотр)\n");
         let exact = matches_selection(report, selected);
         let fresh = evidence_fresh(started_at, Instant::now()) && dns_fresh;
         if let Some(entry) = report.results.get(self.index) {

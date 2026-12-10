@@ -1,4 +1,4 @@
-//! F-18 M3.5a3: a passive observer can recover the *real* Quinn Initial
+//! QUIC Initial visibility: a passive observer can recover the *real* Quinn Initial
 //! TLS ClientHello using Quinn's audited public packet/header crypto APIs.
 //! Test-only, loopback-only: NO production decryption, network scanner,
 //! custom HKDF/AEAD, raw packet logging, or private certificate material.

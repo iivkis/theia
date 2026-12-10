@@ -1,4 +1,4 @@
-//! F-20 standalone configuration, local routing and independent diagnostics.
+//! Standalone Anti-DPI configuration, local routing and independent diagnostics.
 //! Configuration/preflight are offline. Live diagnostics require a reviewed
 //! exact plan, explicit confirmation and a reserved local proxy owner.
 pub mod authority;
@@ -543,7 +543,7 @@ mod tests {
         other.anti_dpi.id = "different".into();
         assert!(document.accepts_replacement(&other).is_err());
 
-        let directory = std::env::temp_dir().join(format!("theia-f20-save-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("theia-anti-dpi-save-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("anti-dpi.toml");
         document.save(&path, None).unwrap();

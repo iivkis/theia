@@ -288,7 +288,7 @@ fn install_failure_text(code: u32) -> &'static str {
         23 => "Не удалось подготовить защищённые файлы. Проверьте свободное место и состояние установки.",
         24 => "Подпись Wintun не подтверждена. Проверьте доверие Windows; не отключайте проверку подписи.",
         25 => "Сбой запуска или проверки установленной конфигурации. Подробности в журнале; исходный профиль не изменяйте.",
-        26 => "Не удалось создать или идентифицировать службу TheiaF20Owner. Повторите восстановление с исходной конфигурацией.",
+        26 => "Не удалось создать или идентифицировать службу Theia Anti-DPI TUN. Повторите восстановление с исходной конфигурацией.",
         27 => "Не удалось настроить SID службы. Повторите восстановление установки.",
         28 => "Не удалось установить ACL службы. Повторите восстановление установки.",
         29 => "Не удалось подтвердить завершение установки. Проверьте состояние и повторите восстановление.",
@@ -434,7 +434,7 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
                 .map_err(|_| io::Error::other(InstallFailure(31)))?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
-            if bytes != b"theia-f20-setup-v1" {
+            if bytes != super::installation::SETUP_PENDING_MARKER {
                 return Err(io::Error::other(InstallFailure(31)));
             }
             // The installer independently compares every component and
@@ -688,7 +688,7 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     let stage = root
         .parent()
         .ok_or_else(denied)?
-        .join(format!("TheiaF20.setup-{stage}"));
+        .join(format!("{}.setup-{stage}", crate::windows_paths::MACHINE_DIR));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
     let ledger = root.join("ledger");
@@ -1015,7 +1015,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let mut file = installation::protected(&marker, false)?;
         let mut bytes = Vec::new();
         (&mut file).take(65).read_to_end(&mut bytes)?;
-        if bytes != b"theia-f20-setup-v1" {
+        if bytes != super::installation::SETUP_PENDING_MARKER {
             return Err(denied());
         }
     }
@@ -1313,7 +1313,7 @@ mod tests {
     }
     #[test]
     fn changed_confirmation_never_calls_elevation() {
-        let root = std::env::temp_dir().join(format!("theia-f20-setup-pin-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("theia-tun-setup-pin-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         struct Scratch(PathBuf);
         impl Drop for Scratch {

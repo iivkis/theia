@@ -56,8 +56,19 @@ pub(crate) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     path
 }
 
+// Installed Windows identities are compatibility/security contracts, not
+// product terminology. Preserve them until an explicit fail-closed cutover
+// can prove the old SCM/WFP/registry/lock ownership is absent or recovered.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const MACHINE_DIR: &str = "TheiaF20";
+#[cfg(target_arch = "x86_64")]
+pub(crate) const MACHINE_LOG_DIR: &str = "TheiaF20Logs";
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) const RECOVERY_REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) const RECOVERY_RECORD_NAME: &str = "RecoveryV1";
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) const INGRESS_LOCK_FILE: &str = "TheiaF20IngressV1.lock";
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn machine_root() -> io::Result<PathBuf> {
@@ -87,7 +98,7 @@ pub(crate) fn reject_machine_path(path: &std::path::Path) -> io::Result<()> {
 #[cfg(all(target_arch = "x86_64", any(not(feature = "client-runtime"), test)))]
 fn protected_parent(program_files: &std::path::Path, parent: &std::path::Path) -> bool {
     let root = program_files.join(MACHINE_DIR);
-    let logs = program_files.join("TheiaF20Logs");
+    let logs = program_files.join(MACHINE_LOG_DIR);
     parent.ancestors().any(|ancestor| {
         [root.as_path(), logs.as_path()].iter().any(|expected| {
             ancestor

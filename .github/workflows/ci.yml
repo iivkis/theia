@@ -53,11 +53,11 @@ jobs:
           test "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY"
           test "$MERGED_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$MERGED_SHA"
-      - name: Preflight syntax and F-14 guest network regression before Rust
+      - name: Preflight syntax and access-key guest network regression before Rust
         run: |
           python3 -m compileall -q scripts tests
-          python3 -m unittest discover -s tests/ci -p 'test_f14_*.py'
-          python3 -m unittest discover -s tests/ci -p 'test_f20_owner_peer.py'
+          python3 tests/ci/test_access_key_guest_ip.py
+          python3 -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
       - name: Test required CI DAG and native E2E contract
@@ -334,7 +334,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-  f14-build:
+  access-key-build:
     name: ${{ matrix.job_name }}
     needs: specification
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
@@ -346,13 +346,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             lane: native
-            job_name: F-14 native build (ubuntu-24.04)
+            job_name: Access-key native build (ubuntu-24.04)
           - os: windows-latest
             lane: native
-            job_name: F-14 native build (windows-latest)
+            job_name: Access-key native build (windows-latest)
           - os: windows-latest
             lane: server-profile
-            job_name: F-14 isolated Windows server (windows-latest)
+            job_name: Isolated Windows server (windows-latest)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
@@ -410,13 +410,13 @@ jobs:
               fi
             done
           done
-      - name: Build genuine Linux server for Windows cross-OS F-14 E2E
+      - name: Build genuine Linux server for Windows cross-OS access-key E2E
         if: runner.os == 'Linux'
         run: cargo build --workspace --locked --bin theia-server
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
-          name: f14-linux-server-a${{ github.run_attempt }}
+          name: access-key-linux-server-a${{ github.run_attempt }}
           path: target/debug/theia-server
           if-no-files-found: error
           retention-days: 1
@@ -427,15 +427,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # Cargo may use target/debug/build/<crate>/<hash>/out instead of
           # target/debug/deps. Compiler-artifact JSON is the authoritative path.
-          $eventFile = Join-Path $env:RUNNER_TEMP 'f14-cargo-events.jsonl'
-          $testEvents = @(cargo test --workspace --locked --test f14_cross_host --no-run --message-format=json |
+          $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
+          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --no-run --message-format=json |
             Tee-Object -FilePath $eventFile |
             ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native F-14 harness' }
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
           $tests = @($testEvents | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'f14_cross_host' -and $_.executable
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'access_key_cross_host' -and $_.executable
           })
-          if ($tests.Count -ne 1) { throw 'Expected exactly one compiled native F-14 test harness' }
+          if ($tests.Count -ne 1) { throw 'Expected exactly one compiled native access-key test harness' }
           # Integration-test compilation normally builds the executable too.
           # Reuse only a real non-harness bin from this exact Cargo invocation.
           $bins = @($testEvents | Where-Object {
@@ -452,16 +452,16 @@ jobs:
             })
           }
           if ($bins.Count -ne 1) { throw 'Expected exactly one compiled Windows client executable' }
-          if (!(Test-Path $tests[0].executable -PathType Leaf)) { throw 'Missing compiled F-14 test harness' }
+          if (!(Test-Path $tests[0].executable -PathType Leaf)) { throw 'Missing compiled access-key test harness' }
           if (!(Test-Path $bins[0].executable -PathType Leaf)) { throw 'Missing compiled Windows client' }
-          Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'f14_cross_host.exe')
+          Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'access_key_cross_host.exe')
           Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia-client.exe')
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows' && matrix.lane == 'native'
         with:
-          name: f14-windows-compiled-a${{ github.run_attempt }}
+          name: access-key-windows-compiled-a${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/f14_cross_host.exe
+            ${{ runner.temp }}/access_key_cross_host.exe
             ${{ runner.temp }}/theia-client.exe
           if-no-files-found: error
           retention-days: 1
@@ -469,19 +469,19 @@ jobs:
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
         run: |
-          python scripts/ci-boringssl.py stage --events "$env:RUNNER_TEMP/f14-cargo-events.jsonl" --bundle "$env:RUNNER_TEMP/theia-boringssl" --sha "${{ needs.specification.outputs.tested_sha }}"
+          python scripts/ci-boringssl.py stage --events "$env:RUNNER_TEMP/access-key-cargo-events.jsonl" --bundle "$env:RUNNER_TEMP/theia-boringssl" --sha "${{ needs.specification.outputs.tested_sha }}"
           if ($LASTEXITCODE -ne 0) { throw 'BoringSSL bundle staging failed' }
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows' && matrix.lane == 'native'
         with:
-          name: f14-windows-boringssl-a${{ github.run_attempt }}
+          name: access-key-windows-boringssl-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-boringssl
           if-no-files-found: error
           retention-days: 1
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe"
       # Type-check both roles on each native OS, checking the compiler's exact
       # source list. No test or coverage exclusions.
       - name: Compile-check isolated Linux profiles
@@ -519,7 +519,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostic-traces-f14-build-${{ matrix.os }}-${{ matrix.lane }}
+          name: diagnostic-traces-access-key-build-${{ matrix.os }}-${{ matrix.lane }}
           path: ${{ env.THEIA_TRACE_DIR }}/*.log*
           if-no-files-found: ignore
           retention-days: 3
@@ -710,7 +710,7 @@ jobs:
         run: python scripts/ci-wait-coverage.py --native clippy
       - uses: actions/download-artifact@v4
         with:
-          name: f14-windows-boringssl-a${{ github.run_attempt }}
+          name: access-key-windows-boringssl-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-boringssl
       - name: Verify same-run native BoringSSL bundle
         shell: pwsh
@@ -725,10 +725,10 @@ jobs:
 
 
 
-  f14-cross-host:
-    name: F-14 Linux VM server to native Windows client
+  access-key-cross-host:
+    name: Access-key Linux VM server to native Windows client
     # Prepare WSL2 in parallel; wait for both exact native artifacts only
-    # before executing the cross-host test. The final gate requires f14-build.
+    # before executing the cross-host test. The final gate requires access-key-build.
     needs: specification
     permissions:
       contents: read
@@ -774,22 +774,22 @@ jobs:
         run: python scripts/ci-wait-coverage.py --native cross-host
       - uses: actions/download-artifact@v4
         with:
-          name: f14-linux-server-a${{ github.run_attempt }}
+          name: access-key-linux-server-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-linux
       - uses: actions/download-artifact@v4
         with:
-          name: f14-windows-compiled-a${{ github.run_attempt }}
+          name: access-key-windows-compiled-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-windows
       - name: Run native Windows import and real Linux H2/H3 end-to-end
         shell: pwsh
         run: |
-          python scripts/f14-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/f14_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia-client.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'F-14 Linux/Windows cross-OS E2E failed' }
+          python scripts/access-key-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/access_key_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia-client.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'access-key Linux/Windows cross-OS E2E failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostic-traces-f14-cross-host-cross-host
+          name: diagnostic-traces-access-key-cross-host-cross-host
           path: ${{ env.THEIA_TRACE_DIR }}/*.log*
           if-no-files-found: ignore
           retention-days: 3
@@ -833,7 +833,7 @@ jobs:
 
   ci-gate:
     name: ci-gate
-    needs: [specification, rust-tests, windows-smoke, native-checks, f14-build, f14-cross-host, coverage-native, coverage-gate]
+    needs: [specification, rust-tests, windows-smoke, native-checks, access-key-build, access-key-cross-host, coverage-native, coverage-gate]
     if: ${{ always() && github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -857,7 +857,7 @@ jobs:
           from urllib.request import Request, urlopen
 
           results = json.loads(os.environ["JOB_RESULTS"])
-          expected = {"specification", "rust-tests", "windows-smoke", "native-checks", "f14-build", "f14-cross-host", "coverage-native", "coverage-gate"}
+          expected = {"specification", "rust-tests", "windows-smoke", "native-checks", "access-key-build", "access-key-cross-host", "coverage-native", "coverage-gate"}
           native = os.environ["NATIVE_REQUIRED"]
           if native != "true":
               raise SystemExit("Every merge requires full native CI; fail closed")
@@ -887,12 +887,12 @@ jobs:
           with urlopen(jobs_request, timeout=10) as response:
               job_data = json.load(response)
           required_jobs = {
-              "specification", "F-14 Linux VM server to native Windows client",
+              "specification", "Access-key Linux VM server to native Windows client",
               "Native prerequisite (windows-clippy)", "Production line coverage >= 50%",
-              "F-14 isolated Windows server (windows-latest)",
+              "Isolated Windows server (windows-latest)",
               *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
               *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
-              *(f"F-14 native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),
+              *(f"Access-key native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),
               *(f"Coverage instrumented ({os_name}, shard {n}/5)"
                 for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 6)),
           }
