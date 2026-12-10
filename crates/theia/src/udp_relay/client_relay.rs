@@ -404,6 +404,24 @@ impl RelayAuthority<'_> {
         }
     }
 
+    fn stun_valid(self, first: &[u8], packet: &[u8]) -> bool {
+        use crate::routing::dpi::UdpFirstFlight;
+        #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+        use crate::routing::dpi::{udp::BindingStrategy, UdpStrategy};
+        match self {
+            Self::Plain => crate::routing::dpi::udp::modified_binding(first).as_deref() == Some(packet),
+            Self::Verified(verified) => matches!(
+                verified.prepare_first(first),
+                Some(UdpFirstFlight::StunFingerprint(expected)) if expected.as_slice() == packet
+            ),
+            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+            Self::Diagnostic { strategy, .. } => {
+                strategy == UdpStrategy::StunBinding(BindingStrategy::Fingerprint)
+                    && crate::routing::dpi::udp::modified_binding(first).as_deref() == Some(packet)
+            }
+        }
+    }
+
     fn emitted(self) -> Result<(), LocalRelayError> {
         self.check()?;
         #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -584,7 +602,7 @@ async fn relay_stun(
     authority: RelayAuthority<'_>,
 ) -> Result<(), LocalRelayError> {
     let live = || authority.check();
-    use crate::routing::dpi::udp::{modified_binding, prepare_binding, BindingStrategy, BindingTransactions};
+    use crate::routing::dpi::udp::{prepare_binding, BindingStrategy, BindingTransactions};
     let traffic = authority
         .production()
         .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
@@ -599,7 +617,7 @@ async fn relay_stun(
     }
     // Validate the actual prepared bytes at the emission boundary, just
     // as QUIC checks its exact prepared batch. A no-op is never Modify.
-    if modified_binding(&first).as_deref() != Some(packet.as_slice()) {
+    if !authority.stun_valid(&first, &packet) {
         return Err(LocalRelayError::Application(ClientError::Protocol));
     }
     live()?;
@@ -1232,6 +1250,47 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(emitted.load(Ordering::SeqCst), 1);
         }
+    }
+
+
+    #[tokio::test]
+    async fn prepared_stun_rejects_wrong_authority_noop_and_altered_bytes_before_send() {
+        use crate::routing::dpi::{udp::BindingStrategy, UdpFirstFlight, UdpStrategy};
+        use crate::quic_core::wire::Version;
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = connect(target.local_addr().unwrap()).await.unwrap();
+        let mut first = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        first.extend([7; 12]);
+        let valid = crate::routing::dpi::udp::modified_binding(&first).unwrap();
+        let mut altered = valid.clone();
+        altered[19] ^= 1;
+        let mark = || -> Result<(), ClientError> { panic!("no first emission permitted") };
+        for (strategy, packet) in [
+            (UdpStrategy::Quic(Version::V1), valid.clone()),
+            (UdpStrategy::StunBinding(BindingStrategy::Plain), valid),
+            (UdpStrategy::StunBinding(BindingStrategy::Fingerprint), altered),
+            (UdpStrategy::StunBinding(BindingStrategy::Fingerprint), first.clone()),
+        ] {
+            let (_up, rx) = mpsc::channel(QUEUE);
+            let (down, _responses) = mpsc::channel(QUEUE);
+            let result = relay_prepared(
+                &socket, first.clone(), UdpFirstFlight::StunFingerprint(packet),
+                rx, down, None,
+                RelayAuthority::Diagnostic {
+                    name: "example.org",
+                    strategy,
+                    check: &|| Ok(()),
+                    emitted: &mark,
+                },
+            ).await;
+            assert!(matches!(result, Err(LocalRelayError::Application(ClientError::Protocol))));
+        }
+        let mut buf = [0; 512];
+        assert!(
+            timeout(Duration::from_millis(50), target.recv_from(&mut buf))
+                .await.is_err(),
+            "a rejected prepared flight must never reach the peer"
+        );
     }
 
     #[tokio::test]

@@ -80,6 +80,16 @@ pub enum Protocol {
 impl Protocol {
     pub(crate) const ALL: [Self; 4] = [Self::TcpHttps, Self::QuicV1, Self::QuicV2, Self::Stun];
 
+    pub(crate) fn udp_strategy(self) -> Option<UdpStrategy> {
+        use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
+        match self {
+            Self::TcpHttps => None,
+            Self::QuicV1 => Some(UdpStrategy::Quic(Version::V1)),
+            Self::QuicV2 => Some(UdpStrategy::Quic(Version::V2)),
+            Self::Stun => Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::TcpHttps => "TCP / HTTPS",
@@ -229,11 +239,7 @@ impl Column {
     }
 
     pub(crate) fn port(self) -> u16 {
-        if self.protocol() == Protocol::Stun {
-            3478
-        } else {
-            443
-        }
+        self.protocol().udp_strategy().and_then(UdpStrategy::modify_port).unwrap_or(443)
     }
 
     fn supported(self, endpoint: &EndpointMetadata) -> bool {
@@ -289,7 +295,6 @@ impl Column {
 /// Canonical diagnostic registry: four independent direct controls and
 /// six modifying strategies. Production and diagnostic evidence stay separate.
 pub(crate) fn columns() -> [Column; 10] {
-    use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
     let [header, middle, balanced] = Strategy::ALL.map(|strategy| Column::Tcp(Some(strategy)));
     [
         Column::Tcp(None),
@@ -297,14 +302,11 @@ pub(crate) fn columns() -> [Column; 10] {
         middle,
         balanced,
         Column::Udp(None, Protocol::QuicV1),
-        Column::Udp(Some(UdpStrategy::Quic(Version::V1)), Protocol::QuicV1),
+        Column::Udp(Protocol::QuicV1.udp_strategy(), Protocol::QuicV1),
         Column::Udp(None, Protocol::QuicV2),
-        Column::Udp(Some(UdpStrategy::Quic(Version::V2)), Protocol::QuicV2),
+        Column::Udp(Protocol::QuicV2.udp_strategy(), Protocol::QuicV2),
         Column::Udp(None, Protocol::Stun),
-        Column::Udp(
-            Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
-            Protocol::Stun,
-        ),
+        Column::Udp(Protocol::Stun.udp_strategy(), Protocol::Stun),
     ]
 }
 

@@ -450,16 +450,11 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
 }
 
 fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
-    use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
+    use crate::routing::dpi::udp::BindingStrategy;
     let Column::Udp(requested, protocol) = column else {
         return Err(denied());
     };
-    let expected = match protocol {
-        diagnostic::Protocol::QuicV1 => UdpStrategy::Quic(Version::V1),
-        diagnostic::Protocol::QuicV2 => UdpStrategy::Quic(Version::V2),
-        diagnostic::Protocol::Stun => UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
-        _ => return Err(denied()),
-    };
+    let expected = protocol.udp_strategy().ok_or_else(denied)?;
     if requested.is_some_and(|value| value != expected) {
         return Err(denied());
     }
@@ -536,7 +531,10 @@ pub(super) async fn relay_udp(
         output,
         registrar,
     };
-    if let Column::Udp(Some(strategy), _) = column {
+    if let Column::Udp(Some(strategy), protocol) = column {
+        if protocol.udp_strategy() != Some(strategy) {
+            return Err(denied());
+        }
         let Address::Dns(name) = &native.address else {
             return Err(denied());
         };

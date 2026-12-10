@@ -3,10 +3,9 @@
 //! This narrow STUN variant changes a real credential-free Binding packet,
 //! never a probe, and recomputes IPv4/IPv6 transport lengths and checksums.
 use super::{
-    dpi::udp::{prepare_binding, BindingStrategy},
+    dpi::udp::modified_binding,
     packet::{PacketMeta, Transport},
 };
-use std::borrow::Cow;
 
 fn words(bytes: &[u8]) -> u32 {
     let (chunks, tail) = bytes.as_chunks::<2>();
@@ -58,10 +57,7 @@ pub fn stun_fingerprint(packet: &[u8]) -> Option<Vec<u8>> {
     } else if udp_checksum(packet, offset) != 0 {
         return None;
     }
-    let Cow::Owned(data) = prepare_binding(&packet[offset + 8..], BindingStrategy::Fingerprint)?
-    else {
-        return None;
-    };
+    let data = modified_binding(&packet[offset + 8..])?;
     let mut out = packet[..offset + 8].to_vec();
     out.extend_from_slice(&data);
     let udp_len = u16::try_from(out.len() - offset).ok()?;

@@ -154,29 +154,33 @@ impl UdpStrategy {
         let Address::Dns(name) = address else {
             return None;
         };
-        let strategy = match candidate {
-            udp::Candidate::QuicH3(sni)
-                if port == 443 && super::domain_name(name).as_deref() == Ok(sni.as_str()) =>
-            {
-                Self::Quic(Version::V1)
-            }
-            udp::Candidate::QuicV2H3(sni)
-                if port == 443 && super::domain_name(name).as_deref() == Ok(sni.as_str()) =>
-            {
-                Self::Quic(Version::V2)
-            }
-            udp::Candidate::StunBinding if port == 3478 && stun_enabled => {
-                Self::StunBinding(udp::BindingStrategy::Fingerprint)
+        let (strategy, observed_name) = match candidate {
+            udp::Candidate::QuicH3(sni) => (Self::Quic(Version::V1), sni),
+            udp::Candidate::QuicV2H3(sni) => (Self::Quic(Version::V2), sni),
+            udp::Candidate::StunBinding if stun_enabled => {
+                (Self::StunBinding(udp::BindingStrategy::Fingerprint), name)
             }
             _ => return None,
         };
+        if strategy.modify_port() != Some(port) {
+            return None;
+        }
         // QUIC transform compares the canonical SNI, not the caller's spelling.
-        let name = match candidate {
-            udp::Candidate::QuicH3(sni) | udp::Candidate::QuicV2H3(sni) => sni,
-            _ => name,
-        };
-        strategy.prepare_first(name, first)?;
+        if matches!(strategy, Self::Quic(_))
+            && super::domain_name(name).as_deref() != Ok(observed_name.as_str())
+        {
+            return None;
+        }
+        strategy.prepare_first(observed_name, first)?;
         Some(strategy)
+    }
+
+    pub(crate) fn modify_port(self) -> Option<u16> {
+        match self {
+            Self::Quic(_) => Some(443),
+            Self::StunBinding(udp::BindingStrategy::Fingerprint) => Some(3478),
+            Self::StunBinding(udp::BindingStrategy::Plain) => None,
+        }
     }
 
     pub(crate) fn prepare_first(self, name: &str, first: &[u8]) -> Option<UdpFirstFlight> {
@@ -299,10 +303,10 @@ impl VerifiedUdp {
     }
 
     pub(crate) fn quic_batch(&self, first: &[u8]) -> Option<Vec<Vec<u8>>> {
-        let UdpStrategy::Quic(version) = self.strategy else {
+        let UdpFirstFlight::Quic(parts) = self.prepare_first(first)? else {
             return None;
         };
-        transform_quic_initial(first, &self.key.name, version)
+        Some(parts)
     }
 
     /// Once the real flow is selected, cache expiry is not a reason to
@@ -689,11 +693,10 @@ impl Engine {
     ) -> Result<Option<VerifiedUdp>, ClientError> {
         pin.check_owner(&self.policy)?;
         let policy = pin.digest();
-        let stun = match strategy {
-            UdpStrategy::Quic(_) if port == 443 => false,
-            UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint) if port == 3478 => true,
-            _ => return Ok(None),
-        };
+        if strategy.modify_port() != Some(port) {
+            return Ok(None);
+        }
+        let stun = matches!(strategy, UdpStrategy::StunBinding(_));
         if !self.enabled() || (stun && !self.stun_enabled()) || ips.is_empty() {
             return Ok(None);
         }
