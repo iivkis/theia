@@ -58,6 +58,41 @@ class SpecContractTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file(), path)
 
+    def test_machine_owner_namespace_matches_installer_and_native_fixtures(self):
+        # Independent expected DEV identity; no compatibility namespace.
+        identity = read("crates/theia/src/routing/windows_guard/identity.rs")
+        paths = read("crates/theia/src/windows_paths.rs")
+        service = "TheiaAntiDpiOwner"
+        root = "TheiaAntiDpi"
+        registry = r"SOFTWARE\TheiaAntiDpiMachineGuardV1"
+        executable = "theia-client.exe"
+        import hashlib
+        import struct
+        sid = "S-1-5-80-" + "-".join(map(str, struct.unpack(
+            "<5I", hashlib.sha1(service.upper().encode("utf-16le")).digest()
+        )))
+        for expected in (service, executable, sid, "theia-anti-dpi-setup-v1",
+                         r"\\.\pipe\theia-anti-dpi-machine-v1",
+                         r"\\.\pipe\theia-anti-dpi-machine-diagnostic-v1"):
+            self.assertIn(f'"{expected}"', identity)
+        for expected in (root, root + "Logs", registry, root + "IngressV1.lock"):
+            self.assertIn(f'"{expected}"', paths)
+
+        for file in ("drivers/windows/wintun/install-owner.ps1",
+                     "scripts/windows-tun-installer-ci.ps1",
+                     "drivers/windows/wintun/test-owner-vm.ps1",
+                     "scripts/tui-real-terminal-e2e.py"):
+            with self.subTest(file=file):
+                source = read(file)
+                for expected in (service, root, registry):
+                    self.assertIn(expected, source)
+                if file.endswith(".ps1"):
+                    self.assertIn(executable, source)
+                self.assertNotRegex(source, r"(?i)theia[-_ /]?f-?20")
+        installer_ci = read("scripts/windows-tun-installer-ci.ps1")
+        self.assertIn("showsid $service", installer_ci)
+        self.assertIn(sid, installer_ci)
+
     def test_toml_schema_versions(self):
         for kind in ("server", "client"):
             conf = toml(f"examples/{kind}.toml")
