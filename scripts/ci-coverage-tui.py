@@ -53,12 +53,24 @@ def invoke(env):
         return proc.wait(), ANSI.sub("", "".join(retained)) if size <= 1_000_000 else ""
 
 
+# These exact crates are rebuilt in the critical native Windows coverage
+# TUI lane because rustls is a checked-out path dependency. Other cached
+# dependency fingerprints and all production/release settings stay intact.
+WINDOWS_TUI_REBUILT_DEPS = (
+    "rustls", "tokio-rustls", "rustls-platform-verifier",
+    "quinn-proto", "quinn", "h3-quinn",
+)
+
+
 @contextmanager
-def lightweight_tui_debug_info(root):
+def lightweight_tui_debug_info(root, windows_tui=False):
     # Source-based LLVM coverage uses embedded region/counter maps, not
     # DWARF/PDB line tables. Only the uncached first-party crate in the
-    # critical TUI/integration shards is changed; dependency and release settings stay
-    # unchanged. Never overwrite an existing Cargo config.
+    # critical TUI/integration shards is changed. In the critical Windows
+    # TUI lane only, also disable line tables for the six dependencies
+    # observed to rebuild on cache hits. Keep all instrumentation, opt
+    # levels, checks and cached unrelated dependency settings unchanged.
+    # Never overwrite an existing Cargo config.
     directory = root / ".cargo"
     created = not directory.exists()
     directory.mkdir(exist_ok=True)
@@ -67,10 +79,10 @@ def lightweight_tui_debug_info(root):
         if (directory / "config").exists():
             raise ValueError("unexpected existing Cargo config")
         with path.open("x", encoding="utf-8") as config:
-            config.write("[profile.dev.package.theia]\n"
-                         "debug = 0\n"
-                         "[profile.test.package.theia]\n"
-                         "debug = 0\n")
+            packages = ("theia", *WINDOWS_TUI_REBUILT_DEPS) if windows_tui else ("theia",)
+            for profile in ("dev", "test"):
+                for package in packages:
+                    config.write(f"[profile.{profile}.package.{package}]\ndebug = 0\n")
         try:
             yield
         finally:
@@ -120,7 +132,8 @@ if __name__ == "__main__":
         elif sys.argv[1:]:
             raise ValueError("unknown mandatory test mode")
         elif os.environ.get("RUNNER_OS") in ("Windows", "Linux"):
-            with lightweight_tui_debug_info(Path.cwd()):
+            with lightweight_tui_debug_info(
+                    Path.cwd(), windows_tui=os.environ.get("RUNNER_OS") == "Windows"):
                 run(os.environ)
         else:
             run(os.environ)

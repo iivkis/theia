@@ -2,14 +2,24 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
+import threading
 import tomllib
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 source = Path(__file__).resolve().parents[2] / "scripts" / "ci-coverage-tui.py"
 spec = importlib.util.spec_from_file_location("ci_coverage_tui", source)
 tui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tui)
+
+# These lifecycle unit tests do not instantiate a terminal or emulate a
+# real product. The required native E2E uses the pinned real pyte/ConPTY.
+driver_source = source.with_name("tui-real-terminal-e2e.py")
+driver_spec = importlib.util.spec_from_file_location("real_terminal", driver_source)
+driver = importlib.util.module_from_spec(driver_spec)
+with patch.dict(sys.modules, {"pyte": Mock()}):
+    driver_spec.loader.exec_module(driver)
 OK = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured"
 MISS = "error: no matching package named fixture found\nAs a reminder, you're using offline mode"
 DOWNLOAD = "error: failed to download fixture v1.0.0\nCaused by:\n  attempting to make an HTTP request, but --offline was specified"
@@ -52,6 +62,20 @@ class CoverageTuiTests(unittest.TestCase):
                 self.assertEqual(config, {"profile": {
                     "dev": {"package": {"theia": {"debug": 0}}},
                     "test": {"package": {"theia": {"debug": 0}}},
+                }})
+            self.assertFalse((root / ".cargo").exists())
+
+    def test_windows_tui_rebuilt_dependencies_only_have_debug_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with tui.lightweight_tui_debug_info(root, windows_tui=True):
+                config = tomllib.loads((root / ".cargo/config.toml").read_text())
+                expected = {name: {"debug": 0} for name in (
+                    "theia", "rustls", "tokio-rustls", "rustls-platform-verifier",
+                    "quinn-proto", "quinn", "h3-quinn",
+                )}
+                self.assertEqual(config, {"profile": {
+                    "dev": {"package": expected}, "test": {"package": expected},
                 }})
             self.assertFalse((root / ".cargo").exists())
 
@@ -112,6 +136,107 @@ class CoverageTuiTests(unittest.TestCase):
         execute = Mock(return_value=(0, OK))
         tui.run({"RUNNER_OS": "Linux"}, execute)
         execute.assert_called_once_with({"RUNNER_OS": "Linux"})
+
+
+class TerminalLifecycleTests(unittest.TestCase):
+    def terminal(self, windows=True):
+        terminal = driver.Terminal.__new__(driver.Terminal)
+        terminal.closed = False
+        terminal.error = None
+        terminal.lock = threading.Lock()
+        terminal.raw = "\x1b[?1049ltui closed"
+        terminal.reader = Mock()
+        terminal.reader.is_alive.return_value = False
+        if windows:
+            terminal.win = Mock()
+            terminal.win.isalive.return_value = False
+            terminal.win.exitstatus = 0
+            terminal.posix_master = None
+        else:
+            terminal.win = None
+            terminal.posix_master = 42
+            terminal.child = Mock()
+            terminal.child.poll.return_value = 0
+            terminal.child.returncode = 0
+        return terminal
+
+    def test_process_exit_does_not_consume_terminal_restoration_evidence(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows), patch.object(driver, "os") as os_mock:
+                terminal = self.terminal(windows)
+                terminal.wait_exit()
+                terminal.reader.join.assert_not_called()
+                self.assertFalse(terminal.closed)
+                terminal.close()
+                terminal.reader.join.assert_called_once_with(timeout=7.0)
+                self.assertTrue(terminal.closed)
+                terminal.close(expect_success=False)
+                if windows:
+                    terminal.win.terminate.assert_not_called()
+                    os_mock.close.assert_not_called()
+                else:
+                    terminal.child.kill.assert_not_called()
+                    os_mock.close.assert_called_once_with(42)
+                with self.assertRaisesRegex(AssertionError, "already closed"):
+                    terminal.close()
+
+    def test_nonzero_process_exit_cannot_authorize_rollback(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows), patch.object(driver, "os"):
+                terminal = self.terminal(windows)
+                if windows:
+                    terminal.win.exitstatus = 1
+                else:
+                    terminal.child.returncode = 1
+                with self.assertRaisesRegex(AssertionError, "exit status not zero"):
+                    terminal.wait_exit()
+                terminal.reader.join.assert_not_called()
+                with self.assertRaisesRegex(AssertionError, "exit status not zero"):
+                    terminal.close()
+                self.assertTrue(terminal.closed)
+
+    def test_drain_failures_still_reject_a_successful_process_exit(self):
+        for failure, message in (
+            ("alive", "did not drain"),
+            ("error", "read failed"),
+            ("screen", "no alternate-screen restoration"),
+            ("result", "did not exit normally"),
+        ):
+            with self.subTest(failure=failure), patch.object(driver, "os") as os_mock:
+                terminal = self.terminal(False)
+                terminal.wait_exit()
+                if failure == "alive":
+                    terminal.reader.is_alive.return_value = True
+                elif failure == "error":
+                    terminal.error = "read error"
+                elif failure == "screen":
+                    terminal.raw = "tui closed"
+                else:
+                    terminal.raw = "\x1b[?1049l"
+                with self.assertRaisesRegex(AssertionError, message):
+                    terminal.close()
+                terminal.reader.join.assert_called_once_with(timeout=7.0)
+                os_mock.close.assert_called_once_with(42)
+                self.assertTrue(terminal.closed)
+
+    def test_live_child_timeout_is_fatal_and_force_cleanup_is_required(self):
+        terminal = self.terminal()
+        terminal.win.isalive.return_value = True
+        terminal.win.terminate.return_value = True
+        with patch.object(driver, "time") as clock:
+            clock.monotonic.side_effect = [0.0, 7.1]
+            with self.assertRaisesRegex(AssertionError, "did not exit after q"):
+                terminal.close()
+        terminal.win.terminate.assert_called_once_with(force=True)
+        terminal.reader.join.assert_not_called()
+        self.assertTrue(terminal.closed)
+
+    def test_failed_forced_cleanup_is_not_silently_accepted(self):
+        terminal = self.terminal()
+        terminal.win.isalive.return_value = True
+        terminal.win.terminate.return_value = False
+        with self.assertRaisesRegex(AssertionError, "termination failed"):
+            terminal.close(expect_success=False)
 
 
 if __name__ == "__main__":
