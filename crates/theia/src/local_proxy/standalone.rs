@@ -549,13 +549,12 @@ impl NativeTcpPermit {
         {
             return Err(denied());
         }
-        self.flow
-            .check_native(self.key, self.target.active.policy().digest(), self.action)?;
-        self.flow.check_live(self.action)?;
-        if payload {
-            self.flow.check_delivery()?;
-        }
-        Ok(())
+        self.flow.check_native_io(
+            self.key,
+            self.target.active.policy().digest(),
+            self.action,
+            payload,
+        )
     }
 
     fn deliver(
@@ -1209,7 +1208,6 @@ impl NativeDatagram {
             || incarnation == 0
             || self.ack.is_closed()
             || !self.target.live(&self.runtime)
-            || self.flow.check_delivery().is_err()
             || self
                 .delivery
                 .as_ref()
@@ -1217,7 +1215,7 @@ impl NativeDatagram {
         {
             return Err(denied());
         }
-        Ok(())
+        self.flow.check_native_delivery(key, self.target.active.policy().digest())
     }
 
     // Staging is not delivery. Keep the receipt and exact payload until
@@ -1245,7 +1243,6 @@ impl NativeDatagram {
         inject: impl FnOnce(&[u8]) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         carrier_socket::with_captured_registrar(&self.registrar, || {
-            self.check(key, incarnation)?;
             let meta = native_reply_meta(key, frame)?;
             if meta.flow.transport != Transport::Udp
                 || meta.payload_len != self.data.len()
@@ -1253,6 +1250,9 @@ impl NativeDatagram {
             {
                 return Err(denied());
             }
+            // Validate the frame first, then reauthorize immediately before
+            // the synchronous ring attempt. Full ring keeps the same receipt.
+            self.check(key, incarnation)?;
             inject(frame)
         })
         .unwrap_or_else(|_| Err(denied()))
