@@ -2,7 +2,7 @@
 use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
-    protocol::{self, Address, Decoder, Direction, Frame, Role, Session},
+    protocol::{self, Address, Decoder, Frame, Session},
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
 };
 use bytes::{Buf, Bytes};
@@ -745,10 +745,7 @@ impl H3Client {
         digest: [u8; 32],
     ) -> Result<(crate::network_scope::Scope, bool, PreparedH3), ClientError> {
         let scope = crate::network_scope::observe(self.remote).ok_or(ClientError::Io)?;
-        let stream_up = match &self.auto_mode {
-            Some(mode) => mode.select()?.stream_up,
-            None => self.stream_up,
-        };
+        let stream_up = session::slot_mode(self.auto_mode.as_ref(), self.stream_up)?;
         let mut stage = crate::split_http::HelloOutcome::Pending;
         let prepared = self
             .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true, digest)
@@ -859,46 +856,27 @@ impl H3Client {
             .lock()
             .map_err(|_| ClientError::Http3)?
             .clone();
-        let pair_id = lease.id();
-        let mut state = Session::new(Role::Client);
-        let hello = Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
+        let headers = session::AdmissionHeaders {
+            routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
+            uri: &self.uri,
+            authorization: &self.authorization,
+            pair_id: lease.id(),
+            digest,
+            padding: &self.padding,
+            binding,
         };
-        state
-            .apply(Direction::Send, &hello)
-            .map_err(|_| ClientError::Protocol)?;
+        let (mut state, hello) = session::begin_hello()?;
         // Only the destination-free HELLO may precede HTTP admission.
         // A denied HTTP status wins over a concurrent body write failure.
         let (response, mut tx, mut rx, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
             let mut download = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(split_http::request_for(
-                        self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                        &self.uri,
-                        Leg::Download,
-                        &self.authorization,
-                        pair_id,
-                        digest,
-                    )?)?,
-                )?)
+                .send_request(headers.request(Some(Leg::Download))?)
                 .await
                 .map_err(&mut admission_error)?;
             download.finish().await.map_err(&mut admission_error)?;
             let mut upload = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(split_http::request_for(
-                        self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                        &self.uri,
-                        Leg::Upload,
-                        &self.authorization,
-                        pair_id,
-                        digest,
-                    )?)?,
-                )?)
+                .send_request(headers.request(Some(Leg::Upload))?)
                 .await
                 .map_err(&mut admission_error)?;
             let hello_sent = send(&mut upload, &hello).await;
@@ -925,12 +903,8 @@ impl H3Client {
             let (_, rx) = download.split();
             (response, tx, rx, hello_sent)
         } else {
-            let request = crate::split_http::single_request(&self.uri, &self.authorization, digest)?;
             let mut stream = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(request)?,
-                )?)
+                .send_request(headers.request(None)?)
                 .await
                 .map_err(&mut admission_error)?;
             let hello_sent = send(&mut stream, &hello).await;
@@ -949,43 +923,17 @@ impl H3Client {
 
         let mut decoder = Incoming::default();
         hello_sent?;
-        let ack = if self.auto_mode.is_some() && !stream_up {
-            match timeout(crate::split_http::HELLO_ACK_TIMEOUT, decoder.next(&mut rx)).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    if !decoder.eof && decoder.decoder.pending_len() == 0 {
-                        *stage = crate::split_http::HelloOutcome::Silent;
-                    }
-                    return Err(ClientError::Timeout);
-                }
-            }
-        } else {
-            decoder.next(&mut rx).await?
-        }
-        .ok_or(ClientError::Protocol)?;
-        state
-            .apply(Direction::Receive, &ack)
-            .map_err(|_| ClientError::Protocol)?;
-        crate::diag!(
-            Trace,
-            "client.h3",
-            "hello_ack_received",
-            "op" = Value::Count(operation)
-        );
-        let Frame::HelloAck {
-            accepted_capabilities,
-            ..
-        } = ack
-        else {
-            return Err(ClientError::Protocol);
-        };
-        *stage = crate::split_http::HelloOutcome::Acked;
-        if let Some(padding) = self.padding.frame(accepted_capabilities)? {
-            state
-                .apply(Direction::Send, &padding)
-                .map_err(|_| ClientError::Protocol)?;
-            send(&mut tx, &padding).await?;
-        }
+        session::Handshake {
+            kind: CarrierKind::H3,
+            operation,
+            auto_stream_one: self.auto_mode.is_some() && !stream_up,
+        }.acknowledge(
+            &mut state,
+            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut tx,
+            &self.padding,
+            stage,
+        ).await?;
         Ok(PreparedH3 {
             tx,
             rx,
@@ -1019,50 +967,26 @@ impl H3Client {
             lease.retire();
             return Err(ClientError::Io);
         }
-        state
-            .apply(Direction::Send, open)
-            .map_err(|_| ClientError::Protocol)?;
-        send(&mut tx, open).await?;
-        let answer = loop {
-            let frame = decoder.next(&mut rx).await?.ok_or(ClientError::Protocol)?;
-            state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ClientError::Protocol)?;
-            if matches!(frame, Frame::Padding(_)) {
-                // Padding must not reset the enclosing OPEN deadline or
-                // monopolize the task when frames are already buffered.
-                tokio::task::yield_now().await;
-                continue;
-            }
-            break frame;
-        };
-        match answer {
-            Frame::OpenOk if state.tunnel_open() => {
-                lease.admitted();
-                Ok(H3Tunnel {
-                    #[cfg(test)]
-                    pre_admitted,
-                    operation,
-                    stream_up,
-                    tx,
-                    rx,
-                    decoder,
-                    state,
-                    _lease: lease,
-                })
-            }
-            Frame::OpenError(code) => {
-                crate::diag!(
-                    Warn,
-                    "client.h3",
-                    "remote_open_refused",
-                    "op" = Value::Count(operation),
-                    "code" = Value::Count(code as u64)
-                );
-                Err(ClientError::Open(code))
-            }
-            _ => Err(ClientError::Protocol),
-        }
+        session::finish_open(
+            CarrierKind::H3,
+            operation,
+            &mut state,
+            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut tx,
+            open,
+        ).await?;
+        lease.admitted();
+        Ok(H3Tunnel {
+            #[cfg(test)]
+            pre_admitted,
+            operation,
+            stream_up,
+            rx,
+            tx,
+            decoder,
+            state,
+            _lease: lease,
+        })
     }
 }
 
@@ -1265,6 +1189,10 @@ struct H3FrameReader<'a> {
 impl FrameReader for H3FrameReader<'_> {
     async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
         self.decoder.next(self.stream).await
+    }
+
+    fn hello_silent(&self) -> bool {
+        !self.decoder.eof && self.decoder.decoder.pending_len() == 0
     }
 }
 

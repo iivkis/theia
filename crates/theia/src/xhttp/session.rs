@@ -171,6 +171,124 @@ pub(crate) trait FrameWriter: Send {
 }
 pub(crate) trait FrameReader: Send {
     fn next(&mut self) -> impl Future<Output = Result<Option<Frame>, ClientError>> + Send;
+
+    /// Only a live, empty decoder can supply evidence of HELLO silence.
+    fn hello_silent(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn begin_hello() -> Result<(Session, Frame), ClientError> {
+    let mut state = Session::new(crate::protocol::Role::Client);
+    let hello = Frame::Hello {
+        version: protocol::VERSION,
+        capabilities: protocol::CAP_PADDING,
+    };
+    state.apply(Direction::Send, &hello).map_err(|_| ClientError::Protocol)?;
+    Ok((state, hello))
+}
+
+pub(crate) struct Handshake {
+    pub kind: CarrierKind,
+    pub operation: u64,
+    pub auto_stream_one: bool,
+}
+
+impl Handshake {
+    pub(crate) async fn acknowledge(
+        &self,
+        state: &mut Session,
+        reader: &mut impl FrameReader,
+        writer: &mut impl FrameWriter,
+        padding: &crate::descriptor::Padding,
+        stage: &mut HelloOutcome,
+    ) -> Result<(), ClientError> {
+        let ack = if self.auto_stream_one {
+            match timeout(crate::split_http::HELLO_ACK_TIMEOUT, reader.next()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    if reader.hello_silent() {
+                        *stage = HelloOutcome::Silent;
+                    }
+                    return Err(ClientError::Timeout);
+                }
+            }
+        } else {
+            reader.next().await?
+        }.ok_or(ClientError::Protocol)?;
+        state.apply(Direction::Receive, &ack).map_err(|_| ClientError::Protocol)?;
+        let Frame::HelloAck { accepted_capabilities, .. } = ack else {
+            return Err(ClientError::Protocol);
+        };
+        *stage = HelloOutcome::Acked;
+        self.kind.event(Level::Trace, "hello_ack_received", &[("op", Value::Count(self.operation))]);
+        if let Some(frame) = padding.frame(accepted_capabilities)? {
+            state.apply(Direction::Send, &frame).map_err(|_| ClientError::Protocol)?;
+            writer.send(&frame).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Exactly one OPEN after verified HTTP admission and HELLO_ACK.
+/// No transport retry is permitted after this operation begins.
+pub(crate) async fn finish_open(
+    kind: CarrierKind,
+    operation: u64,
+    state: &mut Session,
+    reader: &mut impl FrameReader,
+    writer: &mut impl FrameWriter,
+    open: &Frame,
+) -> Result<(), ClientError> {
+    state.apply(Direction::Send, open).map_err(|_| ClientError::Protocol)?;
+    writer.send(open).await?;
+    loop {
+        let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
+        state.apply(Direction::Receive, &frame).map_err(|_| ClientError::Protocol)?;
+        match frame {
+            Frame::Padding(_) => tokio::task::yield_now().await,
+            Frame::OpenOk if state.tunnel_open() => return Ok(()),
+            Frame::OpenError(code) => {
+                kind.event(Level::Warn, "remote_open_refused", &[
+                    ("op", Value::Count(operation)), ("code", Value::Count(code as u64)),
+                ]);
+                return Err(ClientError::Open(code));
+            }
+            _ => return Err(ClientError::Protocol),
+        }
+    }
+}
+
+/// Select the current automatic mode without changing the mode cache.
+/// Slot preparation is destination-free and may not establish retry evidence.
+pub(crate) fn slot_mode(mode: Option<&AutoMode>, explicit: bool) -> Result<bool, ClientError> {
+    match mode {
+        Some(mode) => Ok(mode.select()?.stream_up),
+        None => Ok(explicit),
+    }
+}
+
+/// Identical admission headers on both carriers. The digest is inserted
+/// before padding and optional connection proof, and cannot be substituted
+/// between upload and download.
+pub(crate) struct AdmissionHeaders<'a> {
+    pub routes: Option<&'a crate::split_http::IdentityRoutes>,
+    pub uri: &'a http::Uri,
+    pub authorization: &'a http::HeaderValue,
+    pub pair_id: u32,
+    pub digest: [u8; 32],
+    pub padding: &'a crate::descriptor::Padding,
+    pub binding: Option<&'a crate::channel_binding::Key>,
+}
+
+impl AdmissionHeaders<'_> {
+    pub(crate) fn request(&self, leg: Option<crate::split_http::Leg>) -> Result<http::Request<()>, ClientError> {
+        let request = match leg {
+            Some(leg) => crate::split_http::request_for(self.routes, self.uri, leg, self.authorization, self.pair_id, self.digest)?,
+            None => crate::split_http::single_request(self.uri, self.authorization, self.digest)?,
+        };
+        crate::channel_binding::attach(self.binding, self.padding.request(request)?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
