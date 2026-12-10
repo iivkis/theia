@@ -30,23 +30,27 @@ def compiler(output):
     return release, commit, fields["host"]
 
 
-def ready(toolchain, expected, components):
+def missing_components(toolchain, expected, components):
+    """None means compiler identity or mandatory base tools cannot be verified."""
     try:
         version = compiler(command("rustup", "run", toolchain, "rustc", "-vV"))
         if version[:2] != expected:
-            return False
+            return None
         installed = set(command("rustup", "component", "list", "--toolchain",
                                 toolchain, "--installed").splitlines())
         host = version[2]
+        missing = []
         for component in ("cargo", "rustc", *components):
             names = {component, component + "-" + host}
             if component == "llvm-tools-preview":
                 names |= {"llvm-tools", "llvm-tools-" + host}
             if not names & installed:
-                return False
-        return True
+                if component in ("cargo", "rustc"):
+                    return None
+                missing.append(component)
+        return missing
     except (OSError, ValueError, subprocess.CalledProcessError):
-        return False
+        return None
 
 
 def prepare(expected, components):
@@ -54,19 +58,28 @@ def prepare(expected, components):
     # Validate workflow output before passing it to rustup.
     compiler(f"release: {release}\ncommit-hash: {commit}\nhost: requested")
     chosen = "stable"
-    if not ready(chosen, expected, components):
-        # Install the exact trusted release with only required components.
-        # Updating the image's existing stable channel retains unrelated
-        # rustfmt, Clippy and cross-target components, and can race a release.
+    missing = missing_components(chosen, expected, components)
+    if missing is None:
+        # Never update a mismatched stable channel. Install the exact trusted
+        # release with only required components, preserving the hosted image.
         chosen = release
-        if not ready(chosen, expected, components):
-            args = ["rustup", "toolchain", "install", chosen, "--profile", "minimal",
-                    "--no-self-update"]
-            for component in components:
-                args += ["--component", component]
-            subprocess.run(args, check=True)
-            if not ready(chosen, expected, components):
-                raise ValueError("exact specification Rust compiler/components unavailable")
+        missing = missing_components(chosen, expected, components)
+    if missing is None:
+        args = ["rustup", "toolchain", "install", chosen, "--profile", "minimal",
+                "--no-self-update"]
+        for component in components:
+            args += ["--component", component]
+        subprocess.run(args, check=True)
+        if missing_components(chosen, expected, components) != []:
+            raise ValueError("exact specification Rust compiler/components unavailable")
+    elif missing:
+        # The installed compiler is already the exact one. Fetch only the
+        # missing optional components, then recheck identity and inventory.
+        # A failed or drifting repair must never start native tests.
+        subprocess.run(["rustup", "component", "add", "--toolchain", chosen, *missing],
+                       check=True)
+        if missing_components(chosen, expected, components) != []:
+            raise ValueError("exact specification Rust compiler/components unavailable")
     subprocess.run(["rustup", "default", chosen], check=True)
     if compiler(command("rustc", "-vV"))[:2] != expected:
         raise ValueError("active Rust compiler differs from specification")
