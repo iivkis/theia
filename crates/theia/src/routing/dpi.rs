@@ -1576,9 +1576,7 @@ impl Tunnel {
             engine: self.engine.clone(),
             digest: self.key.policy,
             epoch: self.key.epoch,
-            scope: self.consent
-                .or_else(|| self.engine.policy.consent(false))
-                .map(|_| (self.key.address, self.key.network)),
+            scope: self.consent.map(|_| (self.key.address, self.key.network)),
             consent: self.consent,
             tcp_evidence: Some(self.key.clone()),
         }
@@ -2406,6 +2404,10 @@ mod tests {
         assert_eq!(engine.cached_udp(&key, UdpProbe::Stun), None);
         assert_eq!(engine.cache.fixture_size(), 0);
         let fallback = verified.fallback_policy();
+        engine.set_enabled(false);
+        engine.set_enabled(true);
+        assert!(verified.check_live().is_err());
+        assert!(fallback.check().is_err());
         engine.retire();
         engine.authorize_policy(Some(super::super::client_state::LocalPolicy::fixture(
             policy,
@@ -2510,6 +2512,7 @@ mod tests {
                     .find_map(|_| network_scope::observe(tunnel.key.address))
                     .unwrap();
                 tunnel.engine.set_enabled(true);
+                tunnel.consent = tunnel.engine.policy.consent(false);
                 tunnel.lease = tunnel
                     .engine
                     .cache
@@ -2748,6 +2751,7 @@ mod tests {
                 .find_map(|_| network_scope::observe(address))
                 .unwrap();
             tunnel.engine.set_enabled(true);
+            tunnel.consent = tunnel.engine.policy.consent(false);
             tunnel.lease = tunnel
                 .engine
                 .cache
