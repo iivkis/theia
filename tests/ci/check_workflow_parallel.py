@@ -422,6 +422,14 @@ require(driver.index("replay_deadline = scenario_started + 121.0")
         < driver.index("assert time.monotonic() >= replay_deadline")
         < driver.index("        def enroll():"),
         "REALITY cannot enroll before the full real startup window")
+contains(driver, "def preview_enrollment():", 'phase("offline-preview")',
+         "def confirm_enrollment():", "assert set(base.glob(\".theia-enroll-*\")) == before",
+         'phase("replay-wait")', 'phase("confirmed-rollback")', "REAL_TUI_PHASE")
+require(driver.index('phase("offline-preview")')
+        < driver.index("assert time.monotonic() >= replay_deadline")
+        < driver.index("        def confirm_enrollment():")
+        < driver.index("        confirm_enrollment()", driver.index("        # First complete local enrollment")),
+        "only offline preview may precede the real replay barrier")
 contains(driver, "before_rollback = server.read_bytes()",
          "assert server.read_bytes() == before_rollback",
          "test_tunnels(http_port, socks_port, echo_port, parallel=True)",
