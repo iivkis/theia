@@ -320,14 +320,9 @@ impl FlowLease {
         Ok(entry.committed)
     }
 
-    /// Check again at the real SOCKS UDP socket, after a bounded relay queue.
-    pub(crate) fn check_delivery(&self) -> Result<(), ClientError> {
-        self.delivery_action().map(|_| ())
-    }
-
-    /// Return the authorized committed action with one identity lookup
-    /// and one policy check, for downstream strategy-specific guards.
-    pub(crate) fn delivery_action(&self) -> Result<PacketAction, ClientError> {
+    /// Reauthorize at the real output boundary, returning the committed
+    /// action with one identity lookup for strategy-specific checks.
+    pub(crate) fn check_delivery(&self) -> Result<PacketAction, ClientError> {
         let action = self.actual_action()?.ok_or_else(denied)?;
         self.check_live(action)?;
         Ok(action)
