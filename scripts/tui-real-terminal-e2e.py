@@ -34,6 +34,7 @@ class Terminal:
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self.error = None
+        self.closed = False
         self.posix_master = None
         self.win = None
         env = os.environ.copy()
@@ -143,36 +144,51 @@ class Terminal:
     def alive(self):
         return self.win.isalive() if self.win else self.child.poll() is None
 
+    def wait_exit(self):
+        # A normal process exit is an independent witness; the reader may
+        # still have buffered terminal restoration output. Never substitute
+        # the screen's "stopped" message for actual zero-status process exit.
+        deadline = time.monotonic() + 7.0
+        while self.alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.alive():
+            raise AssertionError("TUI did not exit after q")
+        if self.win:
+            assert self.win.exitstatus == 0, "Windows TUI exit status not zero"
+        else:
+            assert self.child.returncode == 0, "Linux TUI exit status not zero"
+
     def close(self, expect_success=True):
+        if self.closed:
+            if expect_success:
+                raise AssertionError("terminal already closed without new exit evidence")
+            return
         try:
             if expect_success:
-                deadline = time.monotonic() + 7.0
-                while self.alive() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if self.alive():
-                    raise AssertionError("TUI did not exit after q")
-                # The reader can still have buffered bytes after process exit.
+                self.wait_exit()
+                # Process exit is not output EOF. Retain the full independent
+                # reader deadline and the existing terminal restoration oracle.
                 self.reader.join(timeout=7.0)
                 assert not self.reader.is_alive(), "PTY output did not drain after exit"
                 assert not self.error, "PTY output read failed after exit"
-                # The guard must leave alt-screen, restore cursor and return.
                 with self.lock:
                     output = self.raw
                 assert "\x1b[?1049l" in output, "no alternate-screen restoration"
                 assert "tui closed" in output, "compiled CLI did not exit normally"
-                if self.win:
-                    assert self.win.exitstatus == 0, "Windows TUI exit status not zero"
-                else:
-                    assert self.child.returncode == 0, "Linux TUI exit status not zero"
         finally:
-            if self.alive():
-                if self.win:
-                    self.win.terminate(force=True)
-                else:
-                    self.child.kill()
-                    self.child.wait(timeout=3)
-            if self.posix_master is not None:
-                os.close(self.posix_master)
+            try:
+                if self.alive():
+                    if self.win:
+                        assert self.win.terminate(force=True), "ConPTY child termination failed"
+                    else:
+                        self.child.kill()
+                        self.child.wait(timeout=3)
+            finally:
+                if self.posix_master is not None:
+                    os.close(self.posix_master)
+                    self.posix_master = None
+            # A failed forced termination must not suppress a later cleanup.
+            self.closed = True
 
 
 def revision(binary, expected):
@@ -497,10 +513,13 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
                 return f"Активный профиль: №{index} · {profile['server']}"
         raise AssertionError("Expected saved profile is missing: " + profile_id)
 
-    def finish(tty):
+    def request_exit(tty):
         tty.send("\x1b")
         time.sleep(0.15)
         tty.send("q")
+
+    def finish(tty):
+        request_exit(tty)
         tty.close()
 
     def issue(tty, name):
@@ -594,6 +613,7 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
     tty = None
+    rollback_tty = None
     try:
         deadline = time.monotonic() + 6
         while not client_revision(1):
@@ -657,6 +677,15 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         assert client.read_bytes() == saved
         assert set(base.glob(".theia-enroll-*")) == before
         phase("offline-preview")
+
+        # Keep the independent third server TUI process, but start it while
+        # the replay guard is already waiting. No rollback review or mutation
+        # has been requested yet. The earlier refusal used its own process.
+        rollback_tty = Terminal(server_cmd)
+        rollback_tty.wait("Параметры · Enter")
+        assert server.read_bytes() == before_rollback
+        revision(binary, 2)
+        phase("rollback-terminal-ready")
 
         # Do not confirm enrollment or connect before the real replay window.
         replay_wait_started = time.monotonic()
@@ -723,42 +752,50 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         tty.wait("Остановить локальный прокси?")
         tty.send("y")
         tty.wait("Локальный прокси остановлен")
-        finish(tty)
-        phase("client-shutdown")
+        phase("client-runtime-stopped")
+        request_exit(tty)
+        # Read-only server review may overlap the client's normal exit. The
+        # confirmed rollback still requires actual client exit with status 0.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            client_exit = pool.submit(tty.wait_exit)
+            rollback_tty.send("v")
+            rollback_tty.wait("Версия прав доступа: 2")
+            rollback_tty.send("b")
+            rollback_tty.wait("Откат авторизации, revision=2")
+            phase("rollback-review")
+            client_exit.result()
+            phase("client-process-exit")
+            # The child has exited; its final ConPTY output is independently
+            # checked while the server performs the separate confirmed action.
+            # Both readers must drain and verify exit evidence before success.
+            client_drain = pool.submit(tty.close)
+            assert server.read_bytes() == before_rollback
+            revision(binary, 2)
+            rollback_tty.send("y")
+            rollback_tty.wait("Авторизация восстановлена, новая revision=3")
+            revision(binary, 3)
+            assert server.read_bytes() == before_rollback
+            phase("rollback-apply")
+            finish(rollback_tty)
+            client_drain.result()
+            phase("confirmed-rollback")
         tty = None
+        rollback_tty = None
     finally:
-        if tty is not None and tty.alive():
-            original = sys.exception()
-            try:
-                tty.close(expect_success=False)
-            except OSError as cleanup_error:
-                if original is None:
-                    raise
-                original.add_note(f"Terminal cleanup failed: {type(cleanup_error).__name__}")
-        if headless.poll() is None:
-            headless.kill()
-            headless.wait(timeout=3)
-
-    # Actual rollback remains a separate confirmed native server action,
-    # after successful REALITY application exchange and client shutdown.
-    assert server.read_bytes() == before_rollback
-    tty = Terminal(server_cmd)
-    try:
-        tty.wait("Параметры · Enter")
-        tty.send("v")
-        tty.wait("Версия прав доступа: 2")
-        tty.send("b")
-        tty.wait("Откат авторизации, revision=2")
-        tty.send("y")
-        tty.wait("Авторизация восстановлена, новая revision=3")
-        revision(binary, 3)
-        assert server.read_bytes() == before_rollback
-        finish(tty)
-    finally:
-        if tty.alive():
-            tty.close(expect_success=False)
-
-    phase("confirmed-rollback")
+        original = sys.exception()
+        try:
+            for terminal in (tty, rollback_tty):
+                if terminal is not None:
+                    try:
+                        terminal.close(expect_success=False)
+                    except (AssertionError, OSError) as cleanup_error:
+                        if original is None:
+                            raise
+                        original.add_note(f"Terminal cleanup failed: {type(cleanup_error).__name__}")
+        finally:
+            if headless.poll() is None:
+                headless.kill()
+                headless.wait(timeout=3)
 
     # Preserve the previous active driver budget; only real barrier waiting
     # is excluded. The Rust harness independently enforces the total budget.
