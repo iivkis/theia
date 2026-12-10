@@ -567,6 +567,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_udp_peer_first_commits_before_delivery_and_revokes_idle_relay() {
+        use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
+        let (table, engine) = setup();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        peer.connect(socket.local_addr().unwrap()).await.unwrap();
+        let flow = table.begin(
+            engine.clone(), Protocol::Udp, Address::V4([127, 0, 0, 1]),
+            peer.local_addr().unwrap().port(), [1; 32], PacketAction::Pass,
+        ).unwrap();
+        let (_upload, upload) = mpsc::channel(1);
+        let (download, mut received) = mpsc::channel(1);
+        let (result, ()) = timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                flow.guard(crate::udp_relay::Tunnel::Direct(socket).relay_guarded(
+                    upload, download, Some(&flow),
+                )),
+                async {
+                    assert!(flow.check_delivery().is_err());
+                    peer.send(b"server-first").await.unwrap();
+                    assert_eq!(received.recv().await.unwrap(), b"server-first");
+                    assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
+                    assert!(flow.check_delivery().is_ok());
+                    assert_eq!(flow.commit(PacketAction::Redirect), Err(denied()));
+                    engine.authorize_policy(None);
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(flow.check_delivery().is_err());
+        assert!(received.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn pending_local_modify_has_no_consent_fallback() {
         let (_, engine) = setup();
         let table = Arc::new(FlowTable::local_only(1));

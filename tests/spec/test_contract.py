@@ -455,6 +455,24 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("_ = revoked(&live) =>", standalone)
         self.assertRegex(smart, r"self\.flow\s*\.guard\(relay\)")
 
+    def test_payload_commit_and_relay_cancellation_are_shared_across_ingress(self):
+        prefix = "crates/theia/src/"
+        flow = read(prefix + "routing/flow.rs")
+        relay = read(prefix + "udp_relay/client_relay.rs")
+        standalone = read(prefix + "local_proxy/standalone.rs")
+        diagnostic = read(prefix + "local_proxy/standalone/tun_diagnostic.rs")
+        native = read(prefix + "local_proxy/native.rs")
+        self.assertIn("first_payload_writers_share_irreversible_action_for_tcp_and_udp", flow)
+        self.assertIn("direct_udp_peer_first_commits_before_delivery_and_revokes_idle_relay", flow)
+        self.assertIn("pending_local_modify_has_no_consent_fallback", flow)
+        self.assertEqual(relay.count("first_delivery.attempt()"), 2)
+        self.assertEqual(standalone.count("tokio::io::copy_bidirectional("), 1)
+        self.assertIn("Some((flow.as_ref(), action))", standalone)
+        self.assertIn("Some((&flow, action))", diagnostic)
+        self.assertEqual(native.count("flow.guard(supervise_native_udp("), 3)
+        self.assertIn("flow.guard(connected_udp_loop(", standalone)
+        self.assertIn("flow.guard(connected_udp_loop(", diagnostic)
+
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"
         policy = read(prefix + "routing.rs")
