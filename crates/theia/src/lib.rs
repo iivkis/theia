@@ -1,3 +1,4 @@
+//! Theia Client and Theia Server runtimes, sharing Theia Core and SmartTheia.
 //! Theia command-line contract. Parsing never triggers networking, file I/O,
 //! or OS proxy modifications; the executable dispatches runtime commands.
 

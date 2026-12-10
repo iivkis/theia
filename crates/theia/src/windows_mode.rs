@@ -29,6 +29,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub(crate) use crate::windows_paths::known_folder;
+use crate::windows_paths::{INGRESS_LOCK_FILE, RECOVERY_RECORD_NAME, RECOVERY_REGISTRY_KEY};
 
 pub(crate) fn recovery_pending() -> io::Result<bool> {
     // Read only the presence of the protected record, never the contents.
@@ -37,7 +38,7 @@ pub(crate) fn recovery_pending() -> io::Result<bool> {
     let result = unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
-            wide(r"SOFTWARE\TheiaF20MachineGuardV1").as_ptr(),
+            wide(RECOVERY_REGISTRY_KEY).as_ptr(),
             0,
             KEY_QUERY_VALUE | KEY_WOW64_64KEY,
             &mut key,
@@ -53,7 +54,7 @@ pub(crate) fn recovery_pending() -> io::Result<bool> {
     let result = unsafe {
         RegQueryValueExW(
             key,
-            wide("RecoveryV1").as_ptr(),
+            wide(RECOVERY_RECORD_NAME).as_ptr(),
             ptr::null(),
             ptr::null_mut(),
             ptr::null_mut(),
@@ -83,7 +84,7 @@ impl ModeLease {
     fn open(machine: bool) -> io::Result<Self> {
         // ProgramData is the OS-known machine folder, not a user-provided
         // configuration path. The file is never removed or written.
-        let path = known_folder(&FOLDERID_ProgramData)?.join("TheiaF20IngressV1.lock");
+        let path = known_folder(&FOLDERID_ProgramData)?.join(INGRESS_LOCK_FILE);
         let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut sd = ptr::null_mut();
         let sddl = wide("D:P(A;;GR;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)");

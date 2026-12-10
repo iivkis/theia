@@ -30,6 +30,8 @@ use windows_sys::Win32::{
 };
 
 pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
+// Durable setup marker; retain its bytes for recovery of an interrupted install.
+pub(super) const SETUP_PENDING_MARKER: &[u8] = b"theia-f20-setup-v1";
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -353,7 +355,7 @@ impl ServiceHandle {
         let marker = protected(&root.join("setup-pending"), false)?;
         let mut bytes = Vec::new();
         marker.take(65).read_to_end(&mut bytes)?;
-        if bytes != b"theia-f20-setup-v1" {
+        if bytes != SETUP_PENDING_MARKER {
             return Err(denied());
         }
         let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
@@ -566,7 +568,7 @@ mod setup_tests {
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
         std::fs::create_dir(root.join("ledger")).unwrap();
         assert!(layout_at(&root).is_ok());
-        std::fs::write(root.join("setup-pending"), b"theia-f20-setup-v1").unwrap();
+        std::fs::write(root.join("setup-pending"), SETUP_PENDING_MARKER).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::IncompleteInstallation));
         assert!(layout_for_setup(&root).is_ok());
         std::fs::remove_file(root.join("setup-pending")).unwrap();

@@ -39,8 +39,9 @@ use windows_sys::{
 };
 
 const MUTEX_NAME: &str = r"Global\Theia-F20-Machine-Owner-V1";
-pub(crate) const REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
-pub(crate) const VALUE: &str = "RecoveryV1";
+pub(crate) use crate::windows_paths::{
+    RECOVERY_RECORD_NAME as VALUE, RECOVERY_REGISTRY_KEY as REGISTRY_KEY,
+};
 const MAX_RECORD: usize = 32768;
 const MUTEX_ALL_ACCESS: u32 = 0x001f_0001;
 

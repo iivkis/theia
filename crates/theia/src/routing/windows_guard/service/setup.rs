@@ -434,7 +434,7 @@ fn setup_allowed(repair: bool) -> io::Result<()> {
                 .map_err(|_| io::Error::other(InstallFailure(31)))?;
             let mut bytes = Vec::new();
             (&mut marker).take(65).read_to_end(&mut bytes)?;
-            if bytes != b"theia-f20-setup-v1" {
+            if bytes != super::installation::SETUP_PENDING_MARKER {
                 return Err(io::Error::other(InstallFailure(31)));
             }
             // The installer independently compares every component and
@@ -688,7 +688,7 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     let stage = root
         .parent()
         .ok_or_else(denied)?
-        .join(format!("TheiaF20.setup-{stage}"));
+        .join(format!("{}.setup-{stage}", crate::windows_paths::MACHINE_DIR));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
     let ledger = root.join("ledger");
@@ -1015,7 +1015,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         let mut file = installation::protected(&marker, false)?;
         let mut bytes = Vec::new();
         (&mut file).take(65).read_to_end(&mut bytes)?;
-        if bytes != b"theia-f20-setup-v1" {
+        if bytes != super::installation::SETUP_PENDING_MARKER {
             return Err(denied());
         }
     }
