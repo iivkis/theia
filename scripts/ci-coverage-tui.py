@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run mandatory TUI/integration tests with a scoped first-party debug profile."""
+"""Run mandatory TUI/integration tests with a narrowly scoped debug profile."""
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -55,7 +55,7 @@ def invoke(env):
 
 # These exact crates are rebuilt in the critical native Windows coverage
 # TUI lane because rustls is a checked-out path dependency. Other cached
-# dependency fingerprints and all production/release settings stay intact.
+# dependency fingerprints, optimization and release settings stay intact.
 WINDOWS_TUI_REBUILT_DEPS = (
     "rustls", "tokio-rustls", "rustls-platform-verifier",
     "quinn-proto", "quinn", "h3-quinn",

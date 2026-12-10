@@ -237,6 +237,10 @@ class TerminalLifecycleTests(unittest.TestCase):
         terminal.win.terminate.return_value = False
         with self.assertRaisesRegex(AssertionError, "termination failed"):
             terminal.close(expect_success=False)
+        self.assertFalse(terminal.closed)
+        terminal.win.isalive.return_value = False
+        terminal.close(expect_success=False)
+        self.assertTrue(terminal.closed)
 
 
 if __name__ == "__main__":

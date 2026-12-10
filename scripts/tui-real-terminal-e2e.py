@@ -187,7 +187,8 @@ class Terminal:
                 if self.posix_master is not None:
                     os.close(self.posix_master)
                     self.posix_master = None
-                self.closed = True
+            # A failed forced termination must not suppress a later cleanup.
+            self.closed = True
 
 
 def revision(binary, expected):
