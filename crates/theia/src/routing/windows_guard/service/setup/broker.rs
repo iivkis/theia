@@ -1,6 +1,7 @@
 //! One UAC-authorized local UI session. The elevated helper never opens
 //! another TUI and never grants the user direct access to the machine pipe.
 //! Each side pins the kernel peer PID; the helper exposes only typed actions.
+use super::super::super::identity::UI_BROKER_PIPE_PREFIX;
 use super::super::{self as service, installation, pipe, SetupIssue, UiState};
 use super::{
     decode_path, denied, digest, dispatch_inner, encode_path, hash, hex, parse_policy, read_pinned,
@@ -260,7 +261,7 @@ fn set_view(
     }
 }
 fn broker_pipe_name(nonce: [u8; 32]) -> String {
-    format!(r"\\.\pipe\theia-f20-ui-{}", hex(nonce))
+    format!("{UI_BROKER_PIPE_PREFIX}{}", hex(nonce))
 }
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()

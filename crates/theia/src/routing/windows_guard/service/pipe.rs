@@ -1,5 +1,6 @@
 //! Local admin/SYSTEM-only machine control. The only mutating command
 //! releases the exact live scope after a separate digest confirmation.
+use super::super::identity::MACHINE_CONTROL_PIPE;
 use super::{denied, digest, hex, installation::ServiceHandle};
 use crate::anti_dpi::session::{Binding, Control, Phase};
 use sha2::{Digest, Sha256};
@@ -26,15 +27,12 @@ use windows_sys::Win32::{
     },
 };
 
-// Registered control endpoint and response marker are distinct compatibility
-// contracts. Renaming either requires a coordinated ownership cutover.
-const MACHINE_CONTROL_PIPE: &str = r"\\.\pipe\theia-f20-machine-v1";
 const LIMIT: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) fn confirm(binding: Binding) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"theia/f20/live-scope-release/v1\0");
+    h.update(b"theia/anti-dpi/live-scope-release/v1\0");
     h.update(binding.instance);
     h.update(binding.revision.to_be_bytes());
     h.update(binding.digest);
@@ -151,7 +149,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             write_line(
                 &mut stream,
                 &format!(
-                    "theia-f20-machine-v1 status {} {} {} {} {}",
+                    "theia-anti-dpi-machine-v1 status {} {} {} {} {}",
                     hex(state.binding.instance),
                     state.binding.revision,
                     hex(state.binding.digest),
@@ -179,7 +177,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             write_line(
                 &mut stream,
                 &format!(
-                    "theia-f20-machine-v1 release-accepted {}",
+                    "theia-anti-dpi-machine-v1 release-accepted {}",
                     hex(binding.instance)
                 ),
             )
@@ -224,7 +222,7 @@ pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<
 }
 pub(super) fn connected_binding(response: &str) -> Option<Binding> {
     let fields = response.split(' ').collect::<Vec<_>>();
-    let ["theia-f20-machine-v1", "status", instance, revision, policy, "connected", "1"] =
+    let ["theia-anti-dpi-machine-v1", "status", instance, revision, policy, "connected", "1"] =
         fields.as_slice()
     else {
         return None;
@@ -257,7 +255,7 @@ pub(super) async fn disconnect(
     .await?;
     if response
         != format!(
-            "theia-f20-machine-v1 release-accepted {}",
+            "theia-anti-dpi-machine-v1 release-accepted {}",
             hex(binding.instance)
         )
     {
@@ -373,7 +371,7 @@ mod tests {
         assert_eq!(
             reply.unwrap(),
             format!(
-                "theia-f20-machine-v1 release-accepted {}",
+                "theia-anti-dpi-machine-v1 release-accepted {}",
                 hex(binding.instance)
             )
         );

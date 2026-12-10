@@ -1,5 +1,6 @@
 //! Separate bounded diagnostic IPC. Same local admin/SYSTEM ACL and SCM
 //! PID verification as machine control. No apply, release or arbitrary path.
+use super::super::identity::MACHINE_DIAGNOSTIC_PIPE;
 use super::{denied, digest, hex, installation, pipe};
 use crate::anti_dpi::{
     catalog::MAX_JOB_DOMAINS,
@@ -23,8 +24,6 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-// Fixed OS endpoint; retain the registered identity until safe cutover.
-const MACHINE_DIAGNOSTIC_PIPE: &str = r"\\.\pipe\theia-f20-machine-diagnostic-v2";
 const REQUEST_LIMIT: usize = 18 * 1024;
 const FRAME_LIMIT: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
@@ -80,7 +79,7 @@ impl PendingConfirmation {
 fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"theia/f20/native-diagnostic/v1\0");
+    hash.update(b"theia/anti-dpi/native-diagnostic/v1\0");
     hash.update(binding.instance);
     hash.update(binding.revision.to_be_bytes());
     hash.update(binding.digest);

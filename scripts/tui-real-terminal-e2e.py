@@ -707,7 +707,7 @@ def drive_anti_dpi_setup_review(binary, config):
     import winreg
 
     config = Path(config)
-    root = Path(os.environ["ProgramFiles"]) / "TheiaF20"
+    root = Path(os.environ["ProgramFiles"]) / "TheiaAntiDpi"
 
     def snapshot():
         def read_values(key, names):
@@ -733,12 +733,12 @@ def drive_anti_dpi_setup_review(binary, config):
     def assert_no_setup():
         assert not root.exists(), "offline TUI review published a machine installation"
         service = subprocess.run(
-            ["sc.exe", "query", "TheiaF20Owner"], capture_output=True, timeout=5
+            ["sc.exe", "query", "TheiaAntiDpiOwner"], capture_output=True, timeout=5
         )
         assert service.returncode == 1060, "offline TUI review created an SCM owner"
         try:
             with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\TheiaF20MachineGuardV1"
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\TheiaAntiDpiMachineGuardV1"
             ) as handle:
                 try:
                     winreg.QueryValueEx(handle, "RecoveryV1")

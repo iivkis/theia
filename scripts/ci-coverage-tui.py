@@ -16,6 +16,10 @@ COMMAND = (
 WINDOWS_INTEGRATION = (
     "cargo", "nextest", "run", "--workspace", "--test", "*", "--locked", "--no-fail-fast",
 )
+WINDOWS_COVERAGE_INTEGRATION = (
+    "cargo", "llvm-cov", "nextest", "--workspace", "--test", "*", "--all-features",
+    "--locked", "--no-report", "--no-fail-fast",
+)
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SUCCESS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.M)
 CACHE_MISS = re.compile(
@@ -98,10 +102,21 @@ def native_windows_integration(env, root, execute=subprocess.run):
         execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)
 
 
+def coverage_windows_integration(env, root, execute=subprocess.run):
+    if env.get("RUNNER_OS") != "Windows":
+        raise ValueError("mandatory Windows coverage wrapper requires native Windows")
+    # LLVM source-based coverage uses embedded region maps, not PDB debug
+    # symbols. Keep every integration target, all features and every counter.
+    with lightweight_tui_debug_info(root):
+        execute(WINDOWS_COVERAGE_INTEGRATION, env=dict(env), cwd=root, check=True)
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--native-windows-integration"]:
             native_windows_integration(os.environ, Path.cwd())
+        elif sys.argv[1:] == ["--coverage-windows-integration"]:
+            coverage_windows_integration(os.environ, Path.cwd())
         elif sys.argv[1:]:
             raise ValueError("unknown mandatory test mode")
         elif os.environ.get("RUNNER_OS") in ("Windows", "Linux"):

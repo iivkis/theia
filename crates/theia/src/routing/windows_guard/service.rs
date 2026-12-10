@@ -5,7 +5,7 @@ mod diagnostic_pipe;
 mod installation;
 mod pipe;
 pub mod setup;
-use super::{denied, owner::MachineOwner};
+use super::{denied, identity::INSTALLED_CLIENT_EXE, owner::MachineOwner};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},
     config::IngressMode,
@@ -221,7 +221,7 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
     }
     let path = if installation::layout_at(&root).is_ok() {
         let _root = installation::protected(&root, true)?;
-        let _image = installation::protected(&root.join("theia.exe"), false)?;
+        let _image = installation::protected(&root.join(INSTALLED_CLIENT_EXE), false)?;
         root.join("logs")
     } else {
         parent.join(crate::windows_paths::MACHINE_LOG_DIR)
@@ -322,7 +322,7 @@ pub fn init_diagnostics() {
 /// with its interactive token. Use the same fixed machine location as SCM.
 pub fn init_installed_diagnostics() -> bool {
     let installed =
-        installation::root().and_then(|root| std::fs::canonicalize(root.join("theia.exe")));
+        installation::root().and_then(|root| std::fs::canonicalize(root.join(INSTALLED_CLIENT_EXE)));
     let actual = std::env::current_exe().and_then(std::fs::canonicalize);
     if matches!((actual, installed), (Ok(actual), Ok(installed)) if actual == installed) {
         init_diagnostics();
@@ -611,7 +611,7 @@ impl std::fmt::Display for SetupIssue {
             Self::IncompleteInstallation => {
                 "Protected TUN installation is incomplete; repair it before connecting"
             }
-            Self::WrongPolicy => "Open the installed Program Files\\TheiaF20\\anti-dpi.toml policy",
+            Self::WrongPolicy => "Open the installed Program Files\\TheiaAntiDpi\\anti-dpi.toml policy",
             Self::Administrator => "Open the TUN management panel as administrator",
             Self::MissingService => {
                 "Theia Anti-DPI TUN service is not installed; repair the protected installation"

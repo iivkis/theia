@@ -332,7 +332,8 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "if: runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 4)",
          "cache-targets: true",
          "if: matrix.shard == 1\n        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast",
-         "if: matrix.shard == 2\n        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast",
+         "if: runner.os == 'Linux' && matrix.shard == 2\n        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast",
+         "if: runner.os == 'Windows' && matrix.shard == 2\n        run: python scripts/ci-coverage-tui.py --coverage-windows-integration",
          "if: matrix.shard == 3",
          "python scripts/ci-coverage-tui.py",
          "CI_PREPARE_WINDOWS_TERMINAL: ${{ runner.os == 'Windows' && matrix.shard == 3 }}",
@@ -398,7 +399,10 @@ contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-featu
          '"--ignored", "--exact", "--nocapture"',
          'offline_resolution_miss(output)', 'and not ACTIVITY.search(output)',
          '"cargo", "nextest", "run", "--workspace", "--test", "*", "--locked", "--no-fail-fast"',
-         "execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)")
+         "execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)",
+         '"cargo", "llvm-cov", "nextest", "--workspace", "--test", "*", "--all-features"',
+         '"--locked", "--no-report", "--no-fail-fast"',
+         "execute(WINDOWS_COVERAGE_INTEGRATION, env=dict(env), cwd=root, check=True)")
 tui = (ROOT / "crates/theia/tests/tui_real_terminal.rs").read_text(encoding="utf-8")
 contains(tui, '#[ignore = "mandatory dedicated native coverage shard: real startup replay guard"]',
          "async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback()",

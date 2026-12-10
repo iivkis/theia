@@ -2,6 +2,7 @@
 //! session, configuration path or process ID. The lock is thread-affine:
 //! a future service owner must keep it on its dedicated native owner thread.
 //! No runtime activation or automatic release on Drop.
+use super::identity::MACHINE_OWNER_MUTEX;
 use super::{
     check, denied, exact_admin_acl, exact_machine_acl, fresh, guid, observe, GuardPlan, Key,
     Observation, Security,
@@ -38,8 +39,6 @@ use windows_sys::{
     },
 };
 
-// Shared ownership identity, including recovery of prior installations.
-const MACHINE_OWNER_MUTEX: &str = r"Global\Theia-F20-Machine-Owner-V1";
 pub(crate) use crate::windows_paths::{
     RECOVERY_RECORD_NAME as VALUE, RECOVERY_REGISTRY_KEY as REGISTRY_KEY,
 };

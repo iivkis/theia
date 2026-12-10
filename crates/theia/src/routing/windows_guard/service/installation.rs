@@ -1,6 +1,6 @@
 //! Verify actual protected SCM configuration and installation handles.
 //! No caller-supplied executable, DLL, policy path or ledger location.
-use super::super::{exact_admin_acl, Security};
+use super::super::{exact_admin_acl, identity::INSTALLED_CLIENT_EXE, Security};
 use super::{denied, digest, hex};
 use crate::anti_dpi::{authority::Candidate, Document};
 use serde::Deserialize;
@@ -29,11 +29,7 @@ use windows_sys::Win32::{
     System::{Services::*, Threading::GetCurrentProcessId},
 };
 
-// SCM name participates in the service SID and protected installation identity.
-// This registered identity is not the public display name.
-pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
-// Durable setup marker; retain its bytes for recovery of an interrupted install.
-pub(super) const SETUP_PENDING_MARKER: &[u8] = b"theia-f20-setup-v1";
+pub(super) use super::super::identity::{SERVICE_NAME, SETUP_PENDING_MARKER};
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -94,7 +90,7 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     } else {
         SetupIssue::InvalidInstallation
     };
-    for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+    for name in [INSTALLED_CLIENT_EXE, "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, missing)?;
     }
     entry(&root.join("ledger"), true, missing)
@@ -215,7 +211,7 @@ impl ServiceHandle {
             return Err(io::Error::last_os_error());
         }
         let service = Self(service);
-        service.verify(&root()?.join("theia.exe"))?;
+        service.verify(&root()?.join(INSTALLED_CLIENT_EXE))?;
         Ok(service)
     }
     pub(super) fn open_for_start() -> io::Result<Self> {
@@ -347,7 +343,7 @@ impl ServiceHandle {
         let root = root()?;
         layout_for_setup(&root).map_err(super::SetupIssue::error)?;
         let _directory = protected(&root, true)?;
-        let image = root.join("theia.exe");
+        let image = root.join(INSTALLED_CLIENT_EXE);
         let _image = protected(&image, false)?;
         if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)?
             || crate::windows_mode::recovery_pending()?
@@ -477,7 +473,7 @@ impl Installed {
         let root = root()?;
         layout_at(&root).map_err(super::SetupIssue::error)?;
         let directory = protected(&root, true)?;
-        let image = root.join("theia.exe");
+        let image = root.join(INSTALLED_CLIENT_EXE);
         let image_file = protected(&image, false)?;
         if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)? {
             return Err(denied());
@@ -561,11 +557,11 @@ mod setup_tests {
             std::process::id()
         )));
         std::fs::create_dir(&dir.0).unwrap();
-        let root = dir.0.join("TheiaF20");
+        let root = dir.0.join("TheiaAntiDpi");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
         std::fs::create_dir(&root).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
-        for file in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+        for file in [INSTALLED_CLIENT_EXE, "wintun.dll", "install.toml", "anti-dpi.toml"] {
             std::fs::write(root.join(file), b"fixture").unwrap();
         }
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));

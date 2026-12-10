@@ -1,4 +1,5 @@
 //! Dynamic WFP carrier registrar for the protected machine service.
+use super::identity::SERVICE_SID;
 use super::journal::{Phase, Record};
 use super::link_control::LinkControl;
 use super::permit::{
@@ -46,8 +47,6 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentProcessId,
 };
 
-// SHA1 of uppercase UTF-16LE SCM service name TheiaF20Owner.
-const SERVICE_SID: &str = "S-1-5-80-3826404637-726969392-1347778863-3209679403-1773151783";
 const MAX_PERMITS: usize = 256;
 
 impl Identity {

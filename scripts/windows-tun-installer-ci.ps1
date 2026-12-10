@@ -5,11 +5,11 @@ if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires disposable hosted CI runner.' }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Installer E2E requires real elevation.' }
-$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaF20'
-$bootstrap = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaF20Logs'
-$journal = 'HKLM:\SOFTWARE\TheiaF20MachineGuardV1'
+$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaAntiDpi'
+$bootstrap = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaAntiDpiLogs'
+$journal = 'HKLM:\SOFTWARE\TheiaAntiDpiMachineGuardV1'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
-$service = 'TheiaF20Owner'
+$service = 'TheiaAntiDpiOwner'
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $bootstrap) -or
     (Test-Path -LiteralPath $journal) -or (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
     throw 'Refusing to touch pre-existing installation, recovery state or service.'
@@ -55,9 +55,17 @@ function Assert-AdminDacl([Security.AccessControl.RawSecurityDescriptor]$Descrip
     }
 }
 function Assert-InstalledSecurity {
-    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TheiaF20Owner'
+    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\TheiaAntiDpiOwner'
     if ((Get-ItemPropertyValue -LiteralPath $serviceKey -Name ServiceSidType) -ne 1) {
         throw 'SCM service SID was not restored to unrestricted.'
+    }
+    # Independent Windows service SID derivation: check the value the
+    # WFP registrar pins, not just the SCM SID type flag.
+    $sidOutput = @(& $sc showsid $service)
+    if ($LASTEXITCODE -ne 0) { throw 'SCM service SID readback failed.' }
+    $sidMatches = @([regex]::Matches(($sidOutput -join "`n"), 'S-1-5-80-(?:[0-9]+-){4}[0-9]+\b') | ForEach-Object { $_.Value })
+    if ($sidMatches.Count -ne 1 -or $sidMatches[0] -cne 'S-1-5-80-1096888707-639464780-3898127199-824575990-260445926') {
+        throw 'SCM-derived SID differs from the exact WFP owner identity.'
     }
     $sdOutput = @(& $sc sdshow $service)
     if ($LASTEXITCODE -ne 0) { throw 'SCM security descriptor readback failed.' }
@@ -65,7 +73,7 @@ function Assert-InstalledSecurity {
     if ($sddl.Count -ne 1) { throw 'Expected one native SCM security descriptor.' }
     $serviceSd = [Security.AccessControl.RawSecurityDescriptor]::new($sddl[0])
     Assert-AdminDacl $serviceSd @(0x000f01ff) 'SCM service'
-    foreach ($name in @('', 'ledger', 'theia.exe', 'anti-dpi.toml', 'install.toml', 'wintun.dll', 'LICENSE-Wintun.txt')) {
+    foreach ($name in @('', 'ledger', 'theia-client.exe', 'anti-dpi.toml', 'install.toml', 'wintun.dll', 'LICENSE-Wintun.txt')) {
         $path = if ($name) { Join-Path $root $name } else { $root }
         $item = Get-Item -LiteralPath $path -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected reparse point: $name" }
@@ -124,15 +132,15 @@ function Assert-MachineStateInventory {
     }
 }
 function Assert-Complete([string]$Expected) {
-    if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia.exe'))) {
+    if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
     }
     # Preserve the protected service image filename for existing repair/recovery contracts.
-    if ((Hash (Join-Path $root 'theia.exe')) -ne (Hash $Expected)) { throw 'Installed EXE differs from approved image.' }
-    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+    if ((Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Expected)) { throw 'Installed EXE differs from approved image.' }
+    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0 -or
         $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') { throw 'Native SCM readback failed.' }
-    if ($svc.PathName -cne ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service')) {
+    if ($svc.PathName -cne ('"'+(Join-Path $root 'theia-client.exe')+'" anti-dpi tun-owner-service')) {
         throw 'SCM executable binding differs from the installed image.'
     }
     Assert-InstalledSecurity
@@ -154,7 +162,7 @@ function Assert-Complete([string]$Expected) {
 # publication and rejection paths, not a mock service or extracted functions.
 function Invoke-InstalledCli([string]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = Join-Path $root 'theia.exe'
+    $start.FileName = Join-Path $root 'theia-client.exe'
     $start.Arguments = $Arguments
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -175,7 +183,7 @@ function Invoke-InstalledCli([string]$Arguments) {
     } finally { $proc.Dispose() }
 }
 function Assert-NoCapture {
-    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+    $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
     if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
         throw 'Expected a stopped native owner.'
     }
@@ -214,7 +222,7 @@ function Assert-NoInstallation {
         throw 'Rejected setup mutated the machine.'
     }
 }
-function Write-PendingMarker([string]$Contents = 'theia-f20-setup-v1') {
+function Write-PendingMarker([string]$Contents = 'theia-anti-dpi-setup-v1') {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
@@ -265,9 +273,9 @@ try {
             } catch {
                 Write-Host "Pending native security readback failed: $($_.Exception.Message)"
             }
-            $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+            $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
             if ($null -ne $svc) {
-                Write-Host "Pending SCM readback: stopped=$($svc.State -eq 'Stopped'), own_process=$($svc.ServiceType -eq 'Own Process'), system=$($svc.StartName -eq 'LocalSystem'), demand=$($svc.StartMode -eq 'Manual'), image_matches=$($svc.PathName -ceq ('"'+(Join-Path $root 'theia.exe')+'" anti-dpi tun-owner-service'))"
+                Write-Host "Pending SCM readback: stopped=$($svc.State -eq 'Stopped'), own_process=$($svc.ServiceType -eq 'Own Process'), system=$($svc.StartName -eq 'LocalSystem'), demand=$($svc.StartMode -eq 'Manual'), image_matches=$($svc.PathName -ceq ('"'+(Join-Path $root 'theia-client.exe')+'" anti-dpi tun-owner-service'))"
             }
         }
         throw "Clean install failed: $code"
@@ -284,7 +292,7 @@ try {
     if ($result.Code -eq 0) { throw 'SCM finalizer accepted an invalid setup marker.' }
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 31 -or [IO.File]::ReadAllText($marker) -cne 'invalid-marker' -or
-        (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
+        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
         throw "Invalid marker was not preserved: $code"
     }
     [IO.File]::Delete($marker)
@@ -305,7 +313,7 @@ try {
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 31 -or !(Test-Path -LiteralPath $marker) -or
         [IO.File]::ReadAllText($foreign) -cne 'foreign' -or
-        (Hash (Join-Path $root 'theia.exe')) -ne (Hash $old)) {
+        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
         throw "Foreign inventory did not fail closed: $code"
     }
     Remove-Item -LiteralPath $foreign

@@ -85,6 +85,29 @@ class CoverageTuiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tui.native_windows_integration({"RUNNER_OS": "Linux"}, root, Mock())
 
+    def test_windows_coverage_integration_keeps_all_targets_features_and_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def execute(command, **kwargs):
+                self.assertEqual(command, ("cargo", "llvm-cov", "nextest", "--workspace",
+                                          "--test", "*", "--all-features", "--locked",
+                                          "--no-report", "--no-fail-fast"))
+                self.assertTrue(kwargs["check"])
+                self.assertEqual(kwargs["cwd"], root)
+                self.assertEqual(kwargs["env"], {"RUNNER_OS": "Windows"})
+                config = tomllib.loads((root / ".cargo/config.toml").read_text())
+                self.assertEqual(config["profile"]["test"]["package"]["theia"]["debug"], 0)
+                raise subprocess.CalledProcessError(1, command)
+            with self.assertRaises(subprocess.CalledProcessError):
+                tui.coverage_windows_integration({"RUNNER_OS": "Windows"}, root, execute)
+            self.assertFalse((root / ".cargo").exists())
+            mock = Mock()
+            tui.coverage_windows_integration({"RUNNER_OS": "Windows"}, root, mock)
+            mock.assert_called_once()
+            self.assertFalse((root / ".cargo").exists())
+            with self.assertRaises(ValueError):
+                tui.coverage_windows_integration({"RUNNER_OS": "Linux"}, root, Mock())
+
     def test_linux_runs_once(self):
         execute = Mock(return_value=(0, OK))
         tui.run({"RUNNER_OS": "Linux"}, execute)

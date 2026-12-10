@@ -563,7 +563,7 @@ pub fn trace_status() -> String {
         target_arch = "x86_64",
         any(feature = "client-runtime", test)
     ))]
-    let result = format!("{result}\nСлужба TUN: logs рядом с установленным EXE. До завершения установки: %ProgramFiles%\\TheiaF20Logs (администратор).");
+    let result = format!("{result}\nСлужба TUN: logs рядом с установленным EXE. До завершения установки: %ProgramFiles%\\TheiaAntiDpiLogs (администратор).");
     result
 }
 
