@@ -370,6 +370,9 @@ jobs:
           - os: windows-latest
             lane: server-profile
             job_name: Isolated Windows server (windows-latest)
+          - os: windows-latest
+            lane: client-profile
+            job_name: Isolated Windows client (windows-latest)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
@@ -515,7 +518,7 @@ jobs:
             python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
           done
       - name: Compile-check isolated Windows client profile
-        if: runner.os == 'Windows' && matrix.lane == 'native'
+        if: runner.os == 'Windows' && matrix.lane == 'client-profile'
         shell: pwsh
         run: |
           $events = "role-check-client.jsonl"
@@ -887,7 +890,7 @@ jobs:
           required_jobs = {
               "specification", "Access-key Linux VM server to native Windows client",
               "Native prerequisite (windows-clippy)", "Production line coverage >= 50%",
-              "Isolated Windows server (windows-latest)",
+              "Isolated Windows server (windows-latest)", "Isolated Windows client (windows-latest)",
               *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
               *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
               *(f"Access-key native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),
