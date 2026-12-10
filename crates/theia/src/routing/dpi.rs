@@ -217,9 +217,24 @@ impl UdpStrategy {
     }
 }
 
-/// The same no-op rejection is required by production and diagnostics.
-pub(crate) fn transform_tcp(first: &[u8], name: &str, strategy: Strategy) -> Option<Vec<u8>> {
-    tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)
+/// A real TLS first-flight modification and its original application length.
+/// Only this module can construct the bytes/length pair. It is not consent,
+/// peer identity, evidence or permission to write.
+pub(crate) struct TcpFirstFlight {
+    wire: Vec<u8>,
+    original_len: usize,
+}
+
+impl TcpFirstFlight {
+    pub(crate) fn prepare(first: &[u8], name: &str, strategy: Strategy) -> Option<Self> {
+        let wire = tls::transform(first, name, strategy)
+            .filter(|bytes| bytes.as_slice() != first)?;
+        Some(Self { wire, original_len: first.len() })
+    }
+
+    fn wire(&self) -> &[u8] {
+        &self.wire
+    }
 }
 
 /// Validate the exact QUIC version and Initial shape before transformation.
@@ -1322,6 +1337,17 @@ pub(crate) enum RelayOutcome<T = TcpStream> {
     Fallback { client: T, prefix: Vec<u8> },
 }
 
+impl<T> RelayOutcome<T> {
+    // Local-only callers cannot acquire the uncommitted prefix for another
+    // egress. Dropping this outcome closes the application stream.
+    pub(crate) fn require_local(self) -> Result<(), ClientError> {
+        match self {
+            Self::Finished => Ok(()),
+            Self::Fallback { .. } => Err(stale_policy()),
+        }
+    }
+}
+
 pub(crate) struct FallbackPolicy {
     engine: Arc<Engine>,
     digest: [u8; 32],
@@ -1415,8 +1441,7 @@ struct TcpProductionEvidence<'a> {
 async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
     mut client: T,
     mut origin: TcpStream,
-    prefix_len: usize,
-    wire: Vec<u8>,
+    prepared: TcpFirstFlight,
     flow: Option<&super::flow::FlowLease>,
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
@@ -1428,7 +1453,7 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
     }
     // From the first attempted payload write, any failure is terminal.
     let started = std::time::Instant::now();
-    let result = modified_first_flight(&mut origin, &wire, check, emitted).await;
+    let result = modified_first_flight(&mut origin, prepared.wire(), check, emitted).await;
     check()?;
     let response = match result {
         Ok(tcp::ServerFlight::Hello(response)) => response,
@@ -1472,7 +1497,7 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
     let (result, exchanged, peer_failure) = super::client_state::relay_direct_after_first(
         client,
         origin,
-        prefix_len,
+        prepared.original_len,
         response.len(),
         flow,
         check,
@@ -1497,8 +1522,7 @@ async fn relay_modified_stream<T: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
     client: T,
     origin: TcpStream,
-    prefix_len: usize,
-    wire: Vec<u8>,
+    prepared: TcpFirstFlight,
     flow: &super::flow::FlowLease,
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
@@ -1506,8 +1530,7 @@ pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
     relay_modified_stream(
         client,
         origin,
-        prefix_len,
-        wire,
+        prepared,
         Some(flow),
         check,
         emitted,
@@ -1544,8 +1567,18 @@ impl Tunnel {
         mut client: T,
         flow: Option<&super::flow::FlowLease>,
     ) -> Result<RelayOutcome<T>, ClientError> {
-        let (prefix, name) = read_tcp_hint(&mut client).await?;
-        Box::pin(self.relay_prefix(client, prefix, name.is_some(), flow)).await
+        let (prefix, _) = read_tcp_hint(&mut client).await?;
+        Box::pin(self.relay_prefix(client, prefix, flow)).await
+    }
+
+    /// The standalone API has no carrier or recoverable prefix result.
+    #[cfg(windows)]
+    pub(crate) async fn relay_local<T: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        client: T,
+        flow: &super::flow::FlowLease,
+    ) -> Result<(), ClientError> {
+        self.relay_guarded(client, Some(flow)).await?.require_local()
     }
 
     #[cfg(any(
@@ -1565,7 +1598,6 @@ impl Tunnel {
         self,
         client: T,
         prefix: Vec<u8>,
-        ready: bool,
         flow: Option<&super::flow::FlowLease>,
     ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
@@ -1576,12 +1608,7 @@ impl Tunnel {
         if self.engine.cache.denied_tcp(&self.key) {
             return Err(stale_policy());
         }
-        let transformed = if ready {
-            transform_tcp(&prefix, &self.key.name, self.strategy)
-        } else {
-            None
-        };
-        let Some(transformed) = transformed else {
+        let Some(prepared) = TcpFirstFlight::prepare(&prefix, &self.key.name, self.strategy) else {
             // Unsupported protocol, ECH, SNI mismatch, partial input or
             // timeout: no origin application bytes have left this process.
             return Ok(RelayOutcome::Fallback { client, prefix });
@@ -1626,8 +1653,7 @@ impl Tunnel {
         relay_modified_stream(
             client,
             self.target,
-            prefix.len(),
-            transformed,
+            prepared,
             flow,
             &check_scope,
             &|| Ok(()),
@@ -1861,6 +1887,67 @@ mod tests {
             authorization.check().is_err(),
             "same digest must not revive fallback"
         );
+    }
+
+
+    #[test]
+    fn prepared_tcp_first_flight_binds_name_strategy_and_original_length() {
+        let name = "example.org";
+        let first = tls::fixture(name);
+        let mut with_tail = first.clone();
+        with_tail.extend(b"unchanged tail");
+        for strategy in Strategy::ALL {
+            let prepared = TcpFirstFlight::prepare(&with_tail, name, strategy).unwrap();
+            assert_eq!(prepared.original_len, with_tail.len());
+            assert_ne!(prepared.wire(), with_tail.as_slice());
+            assert!(prepared.wire().ends_with(b"unchanged tail"));
+            // Independent TLS record boundary oracle: extract each plaintext
+            // record's payload and compare with the original handshake bytes.
+            let expected = &first[5..];
+            let mut records = &prepared.wire()[..prepared.wire().len() - b"unchanged tail".len()];
+            let mut transcript = Vec::new();
+            let mut sizes = Vec::new();
+            while !records.is_empty() {
+                assert_eq!(&records[..3], &first[..3]);
+                let len = usize::from(u16::from_be_bytes([records[3], records[4]]));
+                sizes.push(len);
+                transcript.extend_from_slice(&records[5..5 + len]);
+                records = &records[5 + len..];
+            }
+            assert_eq!(transcript, expected);
+            let len = expected.len();
+            assert_eq!(sizes, match strategy {
+                Strategy::Header => vec![4, len - 4],
+                Strategy::Middle => vec![len / 2, len - len / 2],
+                Strategy::Balanced => vec![len / 4, len / 2 - len / 4, len * 3 / 4 - len / 2, len - len * 3 / 4],
+            });
+            assert!(TcpFirstFlight::prepare(&first, "wrong.example", strategy).is_none());
+            assert!(TcpFirstFlight::prepare(&first[..8], name, strategy).is_none());
+            assert!(TcpFirstFlight::prepare(prepared.wire(), name, strategy).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_tcp_rejection_drops_uncommitted_prefix_without_peer_write() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (target, origin) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()), listener.accept()
+        );
+        let mut origin = origin.unwrap().0;
+        let tunnel = Tunnel::fixture(target.unwrap(), "example.org");
+        let (client, mut app) = tokio::io::duplex(64);
+        app.write_all(b"not TLS").await.unwrap();
+        let result = tunnel.relay_guarded(client, None).await.unwrap();
+        let RelayOutcome::Fallback { client, prefix } = result else {
+            panic!("expected uncommitted fallback");
+        };
+        assert_eq!(prefix, b"not T");
+        let result = RelayOutcome::Fallback { client, prefix }.require_local();
+        assert!(matches!(result, Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))));
+        let mut buf = [0; 8];
+        assert_eq!(timeout(Duration::from_secs(2), origin.read(&mut buf)).await.unwrap().unwrap(), 0);
+        assert_eq!(timeout(Duration::from_secs(2), app.read(&mut buf)).await.unwrap().unwrap(), 0);
     }
 
     #[test]

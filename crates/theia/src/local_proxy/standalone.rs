@@ -441,10 +441,7 @@ async fn modify_tcp(
     tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),
-        result = tunnel.relay_guarded(socket, Some(&flow)) => match result? {
-            dpi::RelayOutcome::Finished => Ok(()),
-            dpi::RelayOutcome::Fallback { .. } => Err(denied()),
-        },
+        result = tunnel.relay_local(socket, &flow) => result,
     }
 }
 
@@ -704,10 +701,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let result = tokio::select! {
                 biased;
                 _ = revoked(&live) => Err(denied()),
-                result = tunnel.relay_guarded(stream, Some(&flow)) => match result? {
-                    dpi::RelayOutcome::Finished => Ok(()),
-                    dpi::RelayOutcome::Fallback { .. } => Err(denied()),
-                },
+                result = tunnel.relay_local(stream, &flow) => result,
             };
             life.drained = result.is_ok();
             result

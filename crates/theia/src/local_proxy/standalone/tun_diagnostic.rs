@@ -432,11 +432,11 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
             let (prefix, name) = dpi::read_tcp_hint(&mut stream).await?;
             if name.as_deref() != Some(reservation.name.as_str()) { return Err(denied()); }
             if let Some(strategy) = strategy {
-                let wire = dpi::transform_tcp(&prefix, &reservation.name, strategy)
+                let prepared = dpi::TcpFirstFlight::prepare(&prefix, &reservation.name, strategy)
                     .ok_or_else(denied)?;
                 let check = || if live() { Ok(()) } else { Err(denied()) };
                 let emitted = || reservation.emitted(native.incarnation, &target, true);
-                return dpi::relay_diagnostic_modify(stream, origin, prefix.len(), wire, &flow, &check, &emitted).await;
+                return dpi::relay_diagnostic_modify(stream, origin, prepared, &flow, &check, &emitted).await;
             }
             let mut origin = GuardedIo::new(origin, &live).with_flow(&flow, action);
             origin.write_all(&prefix).await.map_err(|_| ClientError::Io)?;

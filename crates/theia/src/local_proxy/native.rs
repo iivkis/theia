@@ -2262,13 +2262,10 @@ impl NativeIngress {
                         self.check_native_modify(key, digest)?;
                         // Once local execution begins, even a pre-write scope
                         // failure is a denial in this lab; no ambiguous fallback.
-                        return match tunnel
-                            .relay_prefix(stream, prefix, true, Some(flow))
+                        return tunnel
+                            .relay_prefix(stream, prefix, Some(flow))
                             .await?
-                        {
-                            dpi::RelayOutcome::Finished => Ok(()),
-                            dpi::RelayOutcome::Fallback { .. } => Err(denied()),
-                        };
+                            .require_local();
                     }
                     Err(ClientError::Rejected(502 | 504)) => (),
                     Err(error) => return Err(error),
