@@ -546,7 +546,7 @@ impl H3Client {
     }
 
     async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<H3Tunnel, ClientError> {
-        session::open(self, open, digest).await
+        Box::pin(session::open(self, open, digest)).await
     }
 
     /// A full authenticated transport handshake, shared by tunnel opens and
@@ -737,7 +737,7 @@ impl H3Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|digest| session::prepare_slot(self, digest)).await
+        self.slots.maintain(|digest| Box::pin(session::prepare_slot(self, digest))).await
     }
 
     async fn prepare_inner(
@@ -994,7 +994,7 @@ impl session::PreparedAdapter for H3Client {
         warm_only: bool,
         digest: [u8; 32],
     ) -> Result<Self::Prepared, ClientError> {
-        self.prepare_inner(operation, stream_up, stage, warm_only, digest).await
+        Box::pin(self.prepare_inner(operation, stream_up, stage, warm_only, digest)).await
     }
 
     async fn finish<'a>(
