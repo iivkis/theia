@@ -825,35 +825,36 @@ impl Carrier {
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<crate::udp_relay::Tunnel, ClientError> {
         match self {
             Self::H2(c) => c
-                .open_udp(address, port)
+                .open_udp(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(crate::udp_relay::Tunnel::H2),
             Self::H3(c) => c
-                .open_udp(address, port)
+                .open_udp(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(crate::udp_relay::Tunnel::H3),
-            Self::Auto(c) => c.open_udp(address, port).await,
+            Self::Auto(c) => c.open_udp(address, port, digest).await,
         }
     }
 
-    async fn open(&self, address: Address, port: u16) -> Result<ProxyTunnel, ClientError> {
+    async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<ProxyTunnel, ClientError> {
         match self {
             Self::H2(client) => client
-                .open(address, port)
+                .open(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(ProxyTunnel::H2),
             Self::H3(client) => client
-                .open(address, port)
+                .open(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(ProxyTunnel::H3),
-            Self::Auto(client) => client.open(address, port).await,
+            Self::Auto(client) => client.open(address, port, digest).await,
         }
     }
 
@@ -1121,7 +1122,7 @@ impl ProxyTunnel {
                         if let Some(flow) = flow {
                             flow.check_pending()?;
                         }
-                        let tunnel = carrier.open(address, port).await?;
+                        let tunnel = carrier.open(address, port, authorization.digest()).await?;
                         authorization.check()?;
                         if let Some(flow) = flow {
                             flow.check_pending()?;

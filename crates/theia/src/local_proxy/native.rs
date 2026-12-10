@@ -1016,7 +1016,7 @@ impl NativeIngress {
                         return crate::udp_relay::relay_native_modify_lab(&verified,
                             first_payload.ok_or(ClientError::Protocol)?,up,down,&flow).await;
                     }
-                    let tunnel=carrier_socket::scope(Some(registrar),carrier.open_udp(address,key.destination.port())).await?;
+                    let tunnel=carrier_socket::scope(Some(registrar),carrier.open_udp(address,key.destination.port(),flow.digest())).await?;
                     tunnel.relay_guarded(up,down,Some(&flow)).await
                 };
                 let feed=async {
@@ -1256,7 +1256,7 @@ impl NativeIngress {
         let (carrier, flow, address) = self.redirect(key).await?;
         let tunnel = carrier_socket::scope(
             self.registrar()?,
-            carrier.open_udp(address, key.destination.port()),
+            carrier.open_udp(address, key.destination.port(), flow.digest()),
         )
         .await?;
         let (tx, up) = tokio::sync::mpsc::channel(crate::udp_relay::QUEUE);
@@ -2110,7 +2110,7 @@ impl NativeIngress {
                         return crate::routing::carrier_socket::scope(Some(registrar),
                             self.relay_unified_tcp(key, stream, carrier, address, &snapshot, &flow)).await;
                     }
-                    let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open(address, key.destination.port())).await?;
+                    let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open(address, key.destination.port(), flow.digest())).await?;
                     tunnel.relay_guarded(stream, Some(&flow)).await
                 }).await
             } => result,
@@ -2275,7 +2275,7 @@ impl NativeIngress {
             }
         }
         self.check_native_modify(key, digest)?;
-        let tunnel = carrier.open(address, key.destination.port()).await?;
+        let tunnel = carrier.open(address, key.destination.port(), flow.digest()).await?;
         self.check_native_modify(key, digest)?;
         let stream = crate::net::guarded_io::Prefixed::new(stream, prefix.into());
         match tunnel {
@@ -2522,7 +2522,7 @@ impl NativeIngress {
                             first_payload.ok_or(ClientError::Protocol)?, up, down, &flow).await;
                     }
                     let tunnel = crate::routing::carrier_socket::scope(Some(registrar.clone()),
-                        carrier.open_udp(address, key.destination.port())).await?;
+                        carrier.open_udp(address, key.destination.port(), flow.digest())).await?;
                     tunnel.relay_guarded(up, down, Some(&flow)).await
                 };
                 let feed = async move {
@@ -3056,7 +3056,7 @@ impl NativeIngress {
             () = self.stopped() => Err(ClientError::Open(ErrorCode::PolicyDenied)),
             result = async {
                 let (carrier, flow, address) = self.redirect(key).await?;
-                let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open_udp(address, key.destination.port())).await?;
+                let tunnel = crate::routing::carrier_socket::scope(self.registrar()?, carrier.open_udp(address, key.destination.port(), flow.digest())).await?;
                 tunnel.relay_guarded(upload, download, Some(&flow)).await
             } => result,
         }

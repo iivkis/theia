@@ -275,6 +275,10 @@ pub(crate) struct FlowLease {
 }
 
 impl FlowLease {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.policy.digest()
+    }
+
     /// Every ingress, including explicit proxy requests, pins the same
     /// policy generation. A reaccepted digest cannot revive revoked flows.
     pub(crate) fn check_pending(&self) -> Result<(), ClientError> {

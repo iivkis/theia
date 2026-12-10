@@ -1359,6 +1359,10 @@ pub(crate) struct FallbackPolicy {
     tcp_evidence: Option<Key>,
 }
 impl FallbackPolicy {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub(crate) fn check(&self) -> Result<(), ClientError> {
         if self.engine.policy_epoch(self.digest)? != self.epoch {
             return Err(stale_policy());

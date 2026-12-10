@@ -4,7 +4,7 @@ use crate::diagnostics::{self, Value};
 use crate::protocol::{self, Address, Decoder, Direction, Frame, Role, Session};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
-use http::{header, HeaderValue, Request, StatusCode};
+use http::{header, HeaderValue, Request};
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{

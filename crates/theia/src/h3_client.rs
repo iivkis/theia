@@ -7,7 +7,7 @@ use crate::{
 };
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
-use http::{header, HeaderValue, Request, StatusCode, Uri};
+use http::{header, HeaderValue, Request, Uri};
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{

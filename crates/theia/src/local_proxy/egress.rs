@@ -122,10 +122,11 @@ impl EgressRequest<'_> {
         carrier: &Carrier,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<RoutedEgress, ClientError> {
         match self {
-            Self::Tcp { .. } => Ok(RoutedEgress::Tcp(carrier.open(address, port).await?)),
-            Self::Udp { .. } => Ok(RoutedEgress::Udp(carrier.open_udp(address, port).await?)),
+            Self::Tcp { .. } => Ok(RoutedEgress::Tcp(carrier.open(address, port, digest).await?)),
+            Self::Udp { .. } => Ok(RoutedEgress::Udp(carrier.open_udp(address, port, digest).await?)),
         }
     }
     fn record_fallback(self) {
@@ -190,7 +191,7 @@ async fn route_egress(
         .guard(async {
             Ok(match action.packet_action() {
                 PacketAction::Pass => request.direct(address, port, pinned).await?,
-                PacketAction::Redirect => request.redirect(carrier, address, port).await?,
+                PacketAction::Redirect => request.redirect(carrier, address, port, authorization.digest()).await?,
                 PacketAction::Modify => {
                     match open_local_modify(
                         carrier,
@@ -207,7 +208,7 @@ async fn route_egress(
                         Some(local) => local,
                         None => {
                             authorization.check()?;
-                            let redirected = request.redirect(carrier, address, port).await?;
+                            let redirected = request.redirect(carrier, address, port, authorization.digest()).await?;
                             authorization.check()?;
                             request.record_fallback();
                             redirected
@@ -333,7 +334,7 @@ async fn open_local_modify(
             let authorization = (*authorization).clone();
             let fallback = Box::pin(async move {
                 authorization.check()?;
-                let tunnel = carrier.open_udp(target, port).await?;
+                let tunnel = carrier.open_udp(target, port, authorization.digest()).await?;
                 authorization.check()?;
                 tunnel.record_transport(&observed);
                 crate::traffic::udp_dpi_fallback();
