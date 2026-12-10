@@ -4,8 +4,8 @@
 //! No TLS secrets, authorization values, HPACK block or raw frames are logged.
 #[path = "../../../spikes/m0_1/src/client_hello.rs"]
 mod client_hello;
-#[path = "support/f13_evidence.rs"]
-mod f13_evidence;
+#[path = "support/browser_profile_evidence.rs"]
+mod browser_profile_evidence;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
 
@@ -25,7 +25,7 @@ fn emit_tls(name: &str, capture: &Arc<Mutex<Capture>>) {
         summary.sni_present, summary.supported_versions.contains(&0x0304),
         summary.alpn.iter().any(|alpn| alpn.as_slice() == b"h2")
     );
-    f13_evidence::emit(name, &json);
+    browser_profile_evidence::emit(name, &json);
 }
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -315,7 +315,7 @@ async fn named_browser_h2_profile_has_measured_distinct_bounded_first_flight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_default_h2_settings_and_pseudo_headers_are_measured() {
     let observed = measure(Backend::Rustls).await;
-    f13_evidence::emit("native-h2-http.json", &observed.sanitized_json());
+    browser_profile_evidence::emit("native-h2-http.json", &observed.sanitized_json());
     // New fail-closed baseline: reject unsolicited H2 server PUSH_PROMISE
     // without relaxing Theia's 8 KiB response-header decoding budget.
     // This is NOT a Chrome-like H2/TLS browser profile.

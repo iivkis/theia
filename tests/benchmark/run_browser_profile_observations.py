@@ -8,13 +8,13 @@ from pathlib import Path
 import platform
 import subprocess
 
-from check_f13_observations import CHROMIUM, FILES, PLAYWRIGHT, compare, read_json, require
+from check_browser_profile_observations import CHROMIUM, FILES, PLAYWRIGHT, compare, read_json, require
 
 CASES = [
     ("h2_wire_fingerprint", "real_default_h2_settings_and_pseudo_headers_are_measured", False),
-    ("f18_h3_first_flight", "actual_native_h3_client_initial_reference", False),
+    ("reality_h3_first_flight", "actual_native_h3_client_initial_reference", False),
     ("chromium_h2_reference", "actual_chromium_h2_settings_and_pseudo_order_reference", True),
-    ("f18_h3_first_flight", "actual_chromium_h3_initial_reference", True),
+    ("reality_h3_first_flight", "actual_chromium_h3_initial_reference", True),
 ]
 
 
@@ -33,7 +33,7 @@ def run(directory, revision, samples):
     for index in range(samples):
         base = directory / ("sample-%02d" % index)
         base.mkdir()
-        env = dict(os.environ, THEIA_F13_EVIDENCE_DIR=str(base))
+        env = dict(os.environ, THEIA_BROWSER_PROFILE_EVIDENCE_DIR=str(base))
         for target, case, ignored in CASES:
             command = ["cargo", "test", "--workspace", "--locked", "--test", target,
                        case, "--", "--exact", "--nocapture"]

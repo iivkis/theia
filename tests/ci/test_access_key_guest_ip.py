@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cheap dependency-free F-14 guest-network preflight.
+"""Cheap dependency-free Access-key guest-network preflight.
 
 In particular ipaddress.ip_address(...).is_loopback is a boolean *property*,
 not a callable. This regression previously cost over 6 minutes of Rust build.
@@ -16,14 +16,14 @@ from unittest import TestCase, main
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "f14-cross-os-ci.py"
-spec = importlib.util.spec_from_file_location("theia_f14_cross_os_ci", SCRIPT)
+SCRIPT = ROOT / "scripts" / "access-key-cross-os-ci.py"
+spec = importlib.util.spec_from_file_location("theia_access_key_cross_os_ci", SCRIPT)
 assert spec is not None and spec.loader is not None
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 
-guest_server_path = ROOT / "scripts" / "f14-wsl-server.py"
-guest_spec = importlib.util.spec_from_file_location("theia_f14_wsl_server", guest_server_path)
+guest_server_path = ROOT / "scripts" / "access-key-wsl-server.py"
+guest_spec = importlib.util.spec_from_file_location("theia_access_key_wsl_server", guest_server_path)
 assert guest_spec is not None and guest_spec.loader is not None
 guest_server = importlib.util.module_from_spec(guest_spec)
 guest_spec.loader.exec_module(guest_server)

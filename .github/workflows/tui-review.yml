@@ -152,7 +152,7 @@ jobs:
           failed=0
           test_started=$SECONDS
           for test in \
-            f20_panel_gallery_capture \
+            anti_dpi_panel_gallery_capture \
             visual_review_gallery
           do
             echo "::group::$test"

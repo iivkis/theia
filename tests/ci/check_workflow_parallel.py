@@ -43,22 +43,22 @@ def expected_set(payload):
     return set(re.findall(r'"([^"]+)"', match.group(1)))
 
 
-mandatory = {"specification", "rust-tests", "windows-smoke", "native-checks", "f14-build",
-             "f14-cross-host", "coverage-native", "coverage-gate"}
+mandatory = {"specification", "rust-tests", "windows-smoke", "native-checks", "access-key-build",
+             "access-key-cross-host", "coverage-native", "coverage-gate"}
 deferred = {"m0-1-api-spike", "m0-1-windows-spike", "native-performance",
-            "f19-performance", "m3-4-btls-spike", "m3-4e-btls-production-feature",
-            "browser-e2e", "f15-driver-build", "f15-kernel", "release-profile"}
+            "classifier-performance", "m3-4-btls-spike", "m3-4e-btls-production-feature",
+            "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
 require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},
         "extended inventory changed")
 require(needs("ci-gate") == expected_set(job("ci-gate")) == mandatory, "MVP gate must require all jobs")
 require(needs("extended-gate", extended) == expected_set(job("extended-gate", extended))
         == deferred | {"specification"}, "extended gate must require all jobs")
-for name in ("rust-tests", "windows-smoke", "coverage-native", "f14-build"):
+for name in ("rust-tests", "windows-smoke", "coverage-native", "access-key-build"):
     require(needs(name) == {"specification"}, f"{name} must run in parallel")
 require(needs("native-checks") == {"specification"},
         "Windows Clippy preparation must overlap the native producer")
-require(needs("f14-cross-host") == {"specification"}, "WSL preparation must overlap native builds")
+require(needs("access-key-cross-host") == {"specification"}, "WSL preparation must overlap native builds")
 require(needs("coverage-gate") == {"specification"}, "coverage preparation must overlap native jobs")
 for name in deferred:
     require(needs(name, extended) == {"specification"}, "extended jobs must run independently")
@@ -201,12 +201,12 @@ for name in mandatory - {"specification"}:
         contains(payload, "if: " + dev_merge, "cache-workspace-crates: false", "cache-bin: false")
         if name != "native-checks":
             contains(payload, "save-if: ${{ matrix.shard == 1 }}")
-    if name in {"rust-tests", "windows-smoke", "native-checks", "f14-build", "coverage-native"}:
+    if name in {"rust-tests", "windows-smoke", "native-checks", "access-key-build", "coverage-native"}:
         contains(payload, "CI_RUST_RELEASE: "+ "${{ needs.specification.outputs.rust_release }}",
                  "CI_RUST_COMMIT: "+ "${{ needs.specification.outputs.rust_commit }}",
                  "python scripts/ci-rust-toolchain.py prepare")
         require("dtolnay/rust-toolchain" not in payload, "native toolchain must verify exact compiler")
-    if name in {"rust-tests", "windows-smoke", "native-checks", "f14-build"}:
+    if name in {"rust-tests", "windows-smoke", "native-checks", "access-key-build"}:
         contains(payload, "shared-key: native-default-deps-v4",
                  'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
                  'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
@@ -227,7 +227,7 @@ checks = job("native-checks")
 contains(checks, "check: windows-clippy", "if: matrix.check == 'windows-clippy'",
          "cargo clippy --workspace --all-targets --features experimental-btls-h2 --locked -- -D warnings",
          "id: clippy-cache", "shared-key: native-clippy-deps-v2",
-         "name: f14-windows-boringssl", "scripts/ci-boringssl.py verify",
+         "name: access-key-windows-boringssl", "scripts/ci-boringssl.py verify",
          'BORING_BSSL_PATH: ${{ runner.temp }}/theia-boringssl',
          "if: steps.clippy-cache.outputs.cache-hit != 'true'",
          "shared-key: native-default-deps-v4", "save-if: false")
@@ -245,14 +245,14 @@ require("check: linux-clippy" not in checks and "check: windows-cross-sid" not i
 contains(job("rust-tests"), "Linux all-feature Clippy", "if: matrix.shard == 1\n        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings")
 contains(job("windows-smoke"), "Cross-logon Windows pipe kernel-denial E2E (mandatory)\n        if: matrix.shard == 1",
          "windows-cross-sid-ci.ps1")
-f14, cross = job("f14-build"), job("f14-cross-host")
-contains(f14, "name: ${{ matrix.job_name }}", "fail-fast: false",
+access_build, cross = job("access-key-build"), job("access-key-cross-host")
+contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "cargo tree --locked -p theia -e normal,build",
-         "Build genuine Linux server for Windows cross-OS F-14 E2E",
+         "Build genuine Linux server for Windows cross-OS access-key E2E",
          "Stage Windows E2E binaries from Cargo JSON artifact paths",
-         "name: f14-linux-server", "name: f14-windows-compiled",
-         "name: f14-windows-boringssl", "Tee-Object -FilePath $eventFile",
-         "scripts/ci-boringssl.py stage", "f14-cargo-events.jsonl",
+         "name: access-key-linux-server", "name: access-key-windows-compiled",
+         "name: access-key-windows-boringssl", "Tee-Object -FilePath $eventFile",
+         "scripts/ci-boringssl.py stage", "access-key-cargo-events.jsonl",
          "$bins = @($testEvents | Where-Object", "if ($bins.Count -eq 0)",
          "$_.profile.test -eq $false", "$_.target.kind -contains 'bin'",
          "save-if: false", "actions/upload-artifact@v4",
@@ -260,17 +260,17 @@ contains(f14, "name: ${{ matrix.job_name }}", "fail-fast: false",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
 # Exact lane inventory: no optional or extra artifact-producing jobs.
 matrix_rows = re.findall(
-    r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", f14)
+    r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", access_build)
 require(matrix_rows == [
-    ("ubuntu-24.04", "native", "F-14 native build (ubuntu-24.04)"),
-    ("windows-latest", "native", "F-14 native build (windows-latest)"),
-    ("windows-latest", "server-profile", "F-14 isolated Windows server (windows-latest)"),
-], "native F-14 matrix must include independent isolated Windows server")
-contains(job("ci-gate"), '"F-14 isolated Windows server (windows-latest)",')
-require(f14.count("save-if: false") == 1 and "cache-mode: write" not in f14,
-        "all F-14 lanes restore dependency cache read-only")
-for artifact in ("f14-windows-compiled", "f14-windows-boringssl"):
-    contains(f14, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
+    ("ubuntu-24.04", "native", "Access-key native build (ubuntu-24.04)"),
+    ("windows-latest", "native", "Access-key native build (windows-latest)"),
+    ("windows-latest", "server-profile", "Isolated Windows server (windows-latest)"),
+], "native access-key matrix must include independent isolated Windows server")
+contains(job("ci-gate"), '"Isolated Windows server (windows-latest)",')
+require(access_build.count("save-if: false") == 1 and "cache-mode: write" not in access_build,
+        "all access-key lanes restore dependency cache read-only")
+for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
+    contains(access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
                   "        with:\n          name: " + artifact)
 def required_step(payload, name):
     match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
@@ -281,14 +281,14 @@ def required_step(payload, name):
 
 
 linux_name = "Compile-check isolated Linux profiles"
-linux_step = required_step(f14, linux_name)
+linux_step = required_step(access_build, linux_name)
 contains(linux_step, "if: runner.os == 'Linux'", "for role in server client; do",
          'cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json',
          'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"',
          "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
 for role, payload, condition in (
-    ("client", f14, "if: runner.os == 'Windows' && matrix.lane == 'native'"),
-    ("server", f14, "if: runner.os == 'Windows' && matrix.lane == 'server-profile'"),
+    ("client", access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'"),
+    ("server", access_build, "if: runner.os == 'Windows' && matrix.lane == 'server-profile'"),
 ):
     name = f"Compile-check isolated Windows {role} profile"
     step = required_step(payload, name)
@@ -299,19 +299,19 @@ for role, payload, condition in (
              f"if ($LASTEXITCODE -ne 0) {{ throw '{role} source isolation failed' }}")
     require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
     require(workflow.count("- name: " + name + "\n") == 1, "one required native lane per role")
-require(f14.index("Real elevated TUN installer and repair lifecycle (mandatory)") <
-        f14.index("Compile-check isolated Windows client profile"),
+require(access_build.index("Real elevated TUN installer and repair lifecycle (mandatory)") <
+        access_build.index("Compile-check isolated Windows client profile"),
         "preserve mandatory installer and early artifact publication")
 for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
              "Stage exact native BoringSSL libraries and patched headers for Clippy"):
-    contains(required_step(f14, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
+    contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
 for name in ("Verify native product graph has no Quinn packages",
              "Verify isolated dependency profiles on Linux and Windows"):
-    contains(required_step(f14, name), "if: matrix.lane == 'native'")
+    contains(required_step(access_build, name), "if: matrix.lane == 'native'")
 require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
         "do not serialize isolated server compilation after integration tests")
 contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
-         "name: f14-linux-server", "name: f14-windows-compiled", "scripts/f14-cross-os-ci.py",
+         "name: access-key-linux-server", "name: access-key-windows-compiled", "scripts/access-key-cross-os-ci.py",
          "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",
          "command -v python3 >/dev/null && command -v openssl >/dev/null",
          "apt-get update", "apt-get install --yes --no-install-recommends python3 openssl",
@@ -354,7 +354,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "--shard ${{ matrix.shard }} --shards 5", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
 require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
-        and workflow.index("  coverage-native:\n") < workflow.index("  f14-build:\n"),
+        and workflow.index("  coverage-native:\n") < workflow.index("  access-key-build:\n"),
         "submit the longest coverage lanes first without adding a gate")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
             "native_clients_require_pki_and_exact_alpn": 5,
@@ -430,24 +430,24 @@ require({entry["filter"]: entry["priority"] for entry in profile["overrides"]} =
     "test(=production_h2_h3_asymmetric_traffic_half_close_and_idle)": 100,
     "test(=compiled_tui_real_terminal_needs_y_and_obeys_content_bound_cas)": 90,
 }, "start both long integration cases early without changing their deadlines")
-for term in ("run_f13_observations.py f13-observations", "run_native_quic_comparison.py",
+for term in ("run_browser_profile_observations.py browser-profile-observations", "run_native_quic_comparison.py",
              "native_binary_performance_comparison", "comparison_records_all_controller_scenarios_ci_only",
-             "drivers/windows/windivert/test-package.ps1", "scripts/f15-kernel-tests.py",
+             "drivers/windows/windivert/test-package.ps1", "scripts/network-kernel-tests.py",
              "cargo build --locked -p theia --release --no-default-features --features server-runtime --bin theia-server",
              "cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client"):
     require(term not in workflow, "deferred work returned to critical path: " + term)
     contains(extended, term)
-contains(job("f15-kernel", extended), "sudo -n unshare -n true", "f15-coverage-build.json --coverage",
-         "cargo llvm-cov show-env --sh", "scripts/f15-kernel-tests.py --verify-coverage coverage.json")
-contains(job("f15-driver-build", extended), "make -C drivers/linux",
+contains(job("network-kernel", extended), "sudo -n unshare -n true", "network-kernel-coverage-build.json --coverage",
+         "cargo llvm-cov show-env --sh", "scripts/network-kernel-tests.py --verify-coverage coverage.json")
+contains(job("native-backend-build", extended), "make -C drivers/linux",
          "drivers/windows/windivert/test-package.ps1", "OfficialPackageVerified=$false", "if-no-files-found: error")
 for name in ("m0-1-api-spike", "m0-1-windows-spike"):
     contains(job(name, extended), "comparison_records_all_controller_scenarios_ci_only",
              "check_bbr_comparison.py", "--test independent_h2_loopback -- --ignored")
 contains(job("native-performance", extended), "abbb89834a406b4c53be0f1ac0b3ab1a65e66f8d",
          "check_native_performance.py", "--require-comparison", "--require-smoke")
-contains(job("f19-performance", extended), "917417b09f209334939c38551112081c480eb958",
-         "THEIA_F19_BASELINE_BIN", "f19-comparison.json", "--require-comparison")
-contains(job("browser-e2e", extended), "run_f13_observations.py", "--samples 3",
-         "check_f13_observations.py", "run_native_quic_comparison.py")
+contains(job("classifier-performance", extended), "917417b09f209334939c38551112081c480eb958",
+         "THEIA_CLASSIFIER_BASELINE_BIN", "classifier-comparison.json", "--require-comparison")
+contains(job("browser-e2e", extended), "run_browser_profile_observations.py", "--samples 3",
+         "check_browser_profile_observations.py", "run_native_quic_comparison.py")
 print("CI_MVP_SHARDS_EXTENDED_SCOPE_AND_SECURITY_CONTRACT_OK")

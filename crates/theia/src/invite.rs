@@ -1,4 +1,4 @@
-//! Strict replacement Theia v1 invitation for SmartTheia XHTTP. Never log bearer URIs.
+//! Strict replacement Theia v1 invitation for Theia XHTTP. Never log bearer URIs.
 use crate::config::{
     ClientDocument, ClientSettings, Config, IngressMode, LocalProxy, Management, Profile,
     Transport, Ui, XhttpMode,
@@ -802,7 +802,7 @@ fn validate_profile(profile: Profile) -> Result<Profile, InviteError> {
 #[cfg(test)]
 pub(crate) fn fixture_server_source(token: &[u8; 32]) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/f14-public-anchor.pem");
+        .join("tests/fixtures/access-key-public-anchor.pem");
     let reference = format!("file:{}", path.display())
         .replace('\\', "\\\\")
         .replace('"', "\\\"");

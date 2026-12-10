@@ -988,7 +988,7 @@ impl Worker {
         let flag = cancel.clone();
         let (send, updates) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("theia-f20-diagnostic".into())
+            .name("theia-anti-dpi-diagnostic".into())
             .spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1039,7 +1039,7 @@ impl Worker {
         let flag = cancel.clone();
         let (send, updates) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("theia-f20-tun-diagnostic".into())
+            .name("theia-tun-diagnostic".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let result = tun_call(tun_service::run_diagnostic(
@@ -1118,7 +1118,7 @@ impl OwnedSession {
         let (control, commands) = Control::channel().map_err(|error| error.to_string())?;
         let owner = control.clone();
         let thread = thread::Builder::new()
-            .name("theia-f20-owner".into())
+            .name("theia-tun-owner".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -1168,7 +1168,7 @@ fn tun_worker<T: Send + 'static>(
 ) -> Option<mpsc::Receiver<T>> {
     let (send, receive) = mpsc::channel();
     thread::Builder::new()
-        .name("theia-f20-management".into())
+        .name("theia-tun-management".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let _ = send.send(task());
@@ -1192,7 +1192,7 @@ fn setup_text(issue: SetupIssue) -> &'static str {
         SetupIssue::WrongPolicy => "Требуется проверка установленного профиля.",
         SetupIssue::Administrator => "Для управления TUN нужны права Windows.",
         SetupIssue::MissingService => {
-            "Служба TheiaF20Owner отсутствует. Установка повреждена; подробности в журналах."
+            "Служба владельца TUN отсутствует. Установка повреждена; подробности в журналах."
         }
         SetupIssue::InvalidInstallation => {
             "Защищённая установка TUN не подтверждена. Проверьте конфигурацию службы."
@@ -4995,7 +4995,7 @@ mod tests {
     /// Exercise the actual third-panel renderer. Gallery publication is
     /// optional; the ordinary test does not require the review environment.
     #[test]
-    fn f20_panel_gallery_capture() {
+    fn anti_dpi_panel_gallery_capture() {
         use crate::anti_dpi::diagnostic::Protocol;
         use std::io::Write;
         let root = std::env::temp_dir().join(format!("theia-f20-review-{}", std::process::id()));

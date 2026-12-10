@@ -223,7 +223,7 @@ def drive(binary, client_binary, config, scenario, expected):
                                       ("2", "Мастер REALITY")]:
                     since = tty.snapshot()
                     tty.send("N")
-                    tty.wait("SmartTheia REALITY", since=since)
+                    tty.wait("Theia REALITY", since=since)
                     since = tty.snapshot()
                     tty.send(choice)
                     tty.wait(label, since=since)

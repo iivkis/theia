@@ -7,7 +7,7 @@ use rcgen::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{future::poll_fn, sync::Arc, time::Duration};
-use theia_m3_4_btls_feasibility::h2_transport::{connect_verified_h2, H2CandidateError};
+use theia_btls_h2_feasibility::h2_transport::{connect_verified_h2, H2CandidateError};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use tokio_rustls::TlsAcceptor;
 

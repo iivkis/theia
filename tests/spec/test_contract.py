@@ -185,9 +185,9 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("actions/setup-go", workflow)
         extended = read(".github/workflows/extended-validation.yml")
         self.assertIn("--test independent_h2_loopback -- --ignored", extended)
-        self.assertIn("run_f13_observations.py f13-observations", extended)
-        self.assertNotIn("run_f13_observations.py f13-observations", workflow)
-        runner = read("tests/benchmark/run_f13_observations.py")
+        self.assertIn("run_browser_profile_observations.py browser-profile-observations", extended)
+        self.assertNotIn("run_browser_profile_observations.py browser-profile-observations", workflow)
+        runner = read("tests/benchmark/run_browser_profile_observations.py")
         self.assertIn("actual_chromium_h2_settings_and_pseudo_order_reference", runner)
         self.assertIn("actual_chromium_h3_initial_reference", runner)
         self.assertIn("subprocess.run(command", runner)
@@ -331,7 +331,7 @@ class SpecContractTests(unittest.TestCase):
         workflow = read(".github/workflows/ci.yml")
         gate = workflow.split("\n  ci-gate:\n", 1)[1]
         for job in ("specification", "rust-tests", "windows-smoke",
-                    "native-checks", "f14-build", "f14-cross-host", "coverage-native", "coverage-gate"):
+                    "native-checks", "access-key-build", "access-key-cross-host", "coverage-native", "coverage-gate"):
             self.assertIn(job, gate.split("if:", 1)[0])
         self.assertIn("always()", gate)
         self.assertIn('get("result") != "success"', gate)

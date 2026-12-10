@@ -2,7 +2,7 @@
 resolver = "2"
 
 [package]
-name = "theia-m3-4-btls-feasibility"
+name = "theia-btls-h2-feasibility"
 version = "0.0.0"
 edition = "2021"
 publish = false

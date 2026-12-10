@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark"))
-import check_f19_bundle as bundle
+import check_classifier_bundle as bundle
 from test_classifier_evidence import example
 from test_native_performance import fixture
 

@@ -5373,7 +5373,7 @@ mod hardening_tests {
             let cert = rcgen::generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
             fs::write(directory.0.join("cert.pem"), cert.cert.pem()).unwrap();
             fs::write(directory.0.join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
-            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/e2e/f18_independent_reference.py");
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/e2e/reality_independent_reference.py");
             let mut child = Process(Command::new("python")
                 .arg(script).arg(&directory.0).arg(address.to_string()).spawn().unwrap());
             let ready = directory.0.join("reference-port");

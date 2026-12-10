@@ -18,7 +18,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use theia_m0_1_feasibility::{configure_client_bbr, configure_server_bbr};
+use theia_transport_feasibility::{configure_client_bbr, configure_server_bbr};
 
 const ALPN: &[u8] = b"theia-bbr-loss-spike";
 const PAYLOAD_LEN: usize = 768 * 1024;

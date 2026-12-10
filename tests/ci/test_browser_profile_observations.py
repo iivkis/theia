@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
-    "f13_observations", Path(__file__).resolve().parents[1] / "benchmark" / "check_f13_observations.py")
+    "browser_profile_observations", Path(__file__).resolve().parents[1] / "benchmark" / "check_browser_profile_observations.py")
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
 

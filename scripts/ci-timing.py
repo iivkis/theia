@@ -76,6 +76,16 @@ PARALLEL_ROLE_MVP_JOBS = CURRENT_MVP_JOBS | frozenset({
 })
 
 
+# Current descriptive names; older run inventories remain read-only diagnostics.
+SEMANTIC_ROLE_MVP_JOBS = frozenset(
+    name.replace("F-14 native build", "Access-key native build")
+        .replace("F-14 isolated Windows server", "Isolated Windows server")
+        .replace("F-14 Linux VM server to native Windows client",
+                 "Access-key Linux VM server to native Windows client")
+    for name in PARALLEL_ROLE_MVP_JOBS
+)
+
+
 class EvidenceError(ValueError):
     """Incomplete or incomparable timing evidence."""
 
@@ -125,7 +135,9 @@ def summarize(run: dict, response: dict) -> dict:
     if merged and isinstance(jobs, list):
         names = {job.get("name") for job in jobs if isinstance(job, dict)
                  and isinstance(job.get("name"), str)}
-        if names == PARALLEL_ROLE_MVP_JOBS:
+        if names == SEMANTIC_ROLE_MVP_JOBS:
+            expected_jobs = SEMANTIC_ROLE_MVP_JOBS
+        elif names == PARALLEL_ROLE_MVP_JOBS:
             expected_jobs = PARALLEL_ROLE_MVP_JOBS
         elif names == CURRENT_MVP_JOBS:
             expected_jobs = CURRENT_MVP_JOBS

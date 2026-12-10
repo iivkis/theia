@@ -10,7 +10,7 @@ use rcgen::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{sync::Arc, time::Duration};
-use theia_m3_4_btls_feasibility::h2_candidate;
+use theia_btls_h2_feasibility::h2_candidate;
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},

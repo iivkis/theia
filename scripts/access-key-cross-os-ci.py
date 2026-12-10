@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mandatory native Windows client -> real Linux WSL2 VM F-14 acceptance.
+"""Mandatory native Windows client -> real Linux WSL2 VM Access-key acceptance.
 
 WSL2 is a separate Linux kernel and virtual NIC on a Windows-hosted runner,
 NOT two independent physical/Internet machines. Files cross the OS boundary
@@ -127,7 +127,7 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
     if not windows_test.is_file() or not windows_client.is_file():
         raise RuntimeError("Precompiled native Windows test/client artifacts are missing")
     ip = guest_ip()
-    print("F-14: native Windows client and separate WSL2 Linux VM virtual NIC verified")
+    print("Access-key: native Windows client and separate WSL2 Linux VM virtual NIC verified")
     token = secrets.token_bytes(32)
     digest = hashlib.sha256(token).hexdigest()
     token_b64 = base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
@@ -137,7 +137,7 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
         origin += 1
 
     # /tmp path is generated locally, cannot escape this fixed safe prefix.
-    guest_dir = "/tmp/theia-f14-xhost-" + secrets.token_hex(12)
+    guest_dir = "/tmp/theia-access-key-xhost-" + secrets.token_hex(12)
     subprocess.run(
         wsl_command("mkdir", "-m", "700", guest_dir),
         stdin=subprocess.DEVNULL,
@@ -147,14 +147,14 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
         timeout=15,
     )
     try:
-        server_script = Path(__file__).resolve().with_name("f14-wsl-server.py")
-        guest_script = guest_dir + "/f14-wsl-server.py"
+        server_script = Path(__file__).resolve().with_name("access-key-wsl-server.py")
+        guest_script = guest_dir + "/access-key-wsl-server.py"
         guest_binary = guest_dir + "/theia"
         copy_into_guest(server_script, guest_script)
         copy_into_guest(binary, guest_binary)
-        print("F-14: SHA-256 verified both Linux inputs over WSL stdin without DrvFs mounts")
+        print("Access-key: SHA-256 verified both Linux inputs over WSL stdin without DrvFs mounts")
 
-        with tempfile.TemporaryDirectory(prefix="theia-f14-host-") as dirname:
+        with tempfile.TemporaryDirectory(prefix="theia-access-key-host-") as dirname:
             host_files = Path(dirname)
             command = wsl_command(
                 "python3", guest_script,
@@ -183,30 +183,30 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
                 else:
                     raise RuntimeError("Native Windows cannot reach real WSL2 Linux TCP listener")
 
-                print("F-14: Windows connected to the Linux VM on its non-loopback IPv4")
+                print("Access-key: Windows connected to the Linux VM on its non-loopback IPv4")
                 for filename in ("server.toml", "trusted-ca.pem", "wrong-ca.pem"):
                     copy_public_from_guest(guest_dir + "/" + filename, host_files / filename)
                 env = os.environ.copy()
                 env.update(
-                    THEIA_F14_XHOST_RUN="yes",
-                    THEIA_F14_XHOST_ENDPOINT=f"{ip}:{port}",
-                    THEIA_F14_XHOST_ORIGIN_PORT=str(origin),
-                    THEIA_F14_XHOST_SERVER_CONFIG=str(host_files / "server.toml"),
-                    THEIA_F14_XHOST_CA=str(host_files / "trusted-ca.pem"),
-                    THEIA_F14_XHOST_WRONG_CA=str(host_files / "wrong-ca.pem"),
-                    THEIA_F14_XHOST_TOKEN=token_b64,
-                    THEIA_F14_CLIENT_BIN=str(windows_client.resolve()),
+                    THEIA_ACCESS_KEY_XHOST_RUN="yes",
+                    THEIA_ACCESS_KEY_XHOST_ENDPOINT=f"{ip}:{port}",
+                    THEIA_ACCESS_KEY_XHOST_ORIGIN_PORT=str(origin),
+                    THEIA_ACCESS_KEY_XHOST_SERVER_CONFIG=str(host_files / "server.toml"),
+                    THEIA_ACCESS_KEY_XHOST_CA=str(host_files / "trusted-ca.pem"),
+                    THEIA_ACCESS_KEY_XHOST_WRONG_CA=str(host_files / "wrong-ca.pem"),
+                    THEIA_ACCESS_KEY_XHOST_TOKEN=token_b64,
+                    THEIA_ACCESS_KEY_CLIENT_BIN=str(windows_client.resolve()),
                 )
                 subprocess.run(
                     [
                         str(windows_test.resolve()), "--ignored", "--exact",
-                        "linux_server_windows_client_f14_h2_h3_open_ok", "--nocapture",
+                        "linux_server_windows_client_access_key_h2_h3_open_ok", "--nocapture",
                     ],
                     env=env,
                     check=True,
                     timeout=300,
                 )
-                print("F-14: real H2/H3 OPEN_OK, explicit XHTTP modes and PKI/auth/route negatives passed (external REALITY not tested)")
+                print("Access-key: real H2/H3 OPEN_OK, explicit XHTTP modes and PKI/auth/route negatives passed (external REALITY not tested)")
             finally:
                 subprocess.run(
                     wsl_command("touch", guest_dir + "/stop"),
@@ -235,5 +235,5 @@ if __name__ == "__main__":
     try:
         main(args.linux_binary, args.windows_test, args.windows_client)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as error:
-        print(f"F-14 cross-OS acceptance failed: {error}", file=sys.stderr)
+        print(f"Access-key cross-OS acceptance failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

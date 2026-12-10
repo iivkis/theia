@@ -601,7 +601,7 @@ impl ClientDocument {
         ensure(
             self.client.ingress_mode == IngressMode::SystemProxy,
             "client.ingress_mode",
-            "TUN is not supported by SmartTheia",
+            "TUN is not supported for server-connected client mode",
         )?;
         ensure(
             !self.client.profiles.is_empty(),

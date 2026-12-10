@@ -7,7 +7,7 @@ use quinn::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use theia_m0_1_feasibility::{configure_client_bbr, configure_server_bbr};
+use theia_transport_feasibility::{configure_client_bbr, configure_server_bbr};
 
 const ALPN: &[u8] = b"h3";
 
@@ -38,7 +38,7 @@ fn endpoints_with_slow_reader_limits(slow_reader: bool) -> (Endpoint, Endpoint, 
         QuicServerConfig::try_from(server_tls).expect("QUIC TLS server config"),
     ));
     if slow_reader {
-        let mut transport = theia_m0_1_feasibility::bbr_transport();
+        let mut transport = theia_transport_feasibility::bbr_transport();
         // Maximum aggregate bytes accepted by application writers on the
         // server connection, not a measured peak-RSS limit.
         transport.send_window(48 * 1024);
@@ -64,7 +64,7 @@ fn endpoints_with_slow_reader_limits(slow_reader: bool) -> (Endpoint, Endpoint, 
         QuicClientConfig::try_from(client_tls).expect("QUIC TLS client config"),
     ));
     if slow_reader {
-        let mut transport = theia_m0_1_feasibility::bbr_transport();
+        let mut transport = theia_transport_feasibility::bbr_transport();
         transport.stream_receive_window(quinn::VarInt::from_u32(32 * 1024));
         // Reserve credit for H3 control/QPACK streams and other traffic.
         transport.receive_window(quinn::VarInt::from_u32(256 * 1024));

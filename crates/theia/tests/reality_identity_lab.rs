@@ -1,9 +1,9 @@
-//! F-18 / M3.5a1 research-only tests: a candidate *additional* server
+//! REALITY-related research-only tests: a candidate *additional* server
 //! identity proof bound to a verified TLS exporter. NOT a wire protocol,
 //! REALITY handshake, anti-probing protection or production security mode.
 #![forbid(unsafe_code)]
 
-#[path = "support/f18_research_identity.rs"]
+#[path = "support/reality_research_identity.rs"]
 mod lab;
 
 use lab::{Branch, Failure, ReplayWindow, Transcript, WINDOW_MS};

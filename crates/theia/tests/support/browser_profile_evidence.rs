@@ -2,7 +2,7 @@
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
 pub fn emit(name: &str, json: &str) {
-    if let Some(directory) = std::env::var_os("THEIA_F13_EVIDENCE_DIR") {
+    if let Some(directory) = std::env::var_os("THEIA_BROWSER_PROFILE_EVIDENCE_DIR") {
         let path = PathBuf::from(directory).join(name);
         let mut file = OpenOptions::new()
             .write(true)

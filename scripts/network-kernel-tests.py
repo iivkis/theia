@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the exact compiled F-15 library harness as root on a disposable Linux CI runner.
+"""Run the exact compiled Network kernel library harness as root on a disposable Linux CI runner.
 
 The Rust tests create their own isolated network namespaces and refuse the
 host namespace. No skip on absent kernel capabilities, no test-name guessing.
@@ -35,11 +35,11 @@ def test_executable(path: Path) -> Path:
         ):
             candidates.add(Path(msg["executable"]).resolve(strict=True))
     if len(candidates) != 1:
-        raise SystemExit("F-15: expected exactly one native Theia library test executable")
+        raise SystemExit("Network kernel: expected exactly one native Theia library test executable")
     executable = candidates.pop()
     root = Path.cwd().resolve()
     if not executable.is_relative_to(root / "target") or not executable.is_file():
-        raise SystemExit("F-15: unexpected test binary outside workspace target")
+        raise SystemExit("Network kernel: unexpected test binary outside workspace target")
     return executable
 
 
@@ -47,7 +47,7 @@ def verify_coverage(path: Path) -> None:
     """Check execution evidence, not merely successful privileged exit codes."""
     report = json.loads(path.read_text(encoding="utf-8"))
     if report.get("platform") != "Linux":
-        raise SystemExit("F-15: expected Linux native coverage")
+        raise SystemExit("Network kernel: expected Linux native coverage")
     sentinels = (
         ("crates/theia/src/routing/linux_rules.rs", "self.admissions = next_admissions;"),
         ("crates/theia/src/routing/linux_carrier.rs", "set_mark(&lease.fd, mark)?;"),
@@ -62,18 +62,18 @@ def verify_coverage(path: Path) -> None:
         hits = [str(index) for index, line in enumerate(lines, 1)
                 if line.strip() == anchor]
         if len(hits) != 1 or report["files"].get(source, {}).get(hits[0]) != 1:
-            raise SystemExit(f"F-15: missing actual kernel coverage: {source}: {anchor}")
-    print("F-15: actual kernel execution present in normalized LLVM evidence", flush=True)
+            raise SystemExit(f"Network kernel: missing actual kernel coverage: {source}: {anchor}")
+    print("Network kernel: actual kernel execution present in normalized LLVM evidence", flush=True)
 
 
 def main() -> None:
     if sys.platform != "linux":
-        raise SystemExit("F-15: Linux CI required")
+        raise SystemExit("Network kernel: Linux CI required")
     if len(sys.argv) == 3 and sys.argv[1] == "--verify-coverage":
         verify_coverage(Path(sys.argv[2]))
         return
     if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--coverage"):
-        raise SystemExit("F-15: exact cargo JSON path required")
+        raise SystemExit("Network kernel: exact cargo JSON path required")
     executable = test_executable(Path(sys.argv[1]))
     sudo = ["sudo", "-n"]
     target = None
@@ -83,16 +83,16 @@ def main() -> None:
         target = (Path.cwd().resolve() / "target" / "llvm-cov-target").resolve(strict=True)
         profile = os.environ.get("LLVM_PROFILE_FILE")
         if not profile or Path(profile).parent.resolve() != target or not executable.is_relative_to(target):
-            raise SystemExit("F-15: binary/profile target does not match coverage report target")
+            raise SystemExit("Network kernel: binary/profile target does not match coverage report target")
         sudo.append("--preserve-env=LLVM_PROFILE_FILE")
     for index, test in enumerate(TESTS):
         env = None
         pattern = None
         if target is not None:
-            prefix = f"theia-f15-{index}-"
+            prefix = f"theia-kernel-{index}-"
             pattern = f"{prefix}*.profraw"
             if any(target.glob(pattern)):
-                raise SystemExit(f"F-15: stale profile evidence for {test}")
+                raise SystemExit(f"Network kernel: stale profile evidence for {test}")
             env = dict(os.environ, LLVM_PROFILE_FILE=str(target / f"{prefix}%p-%m.profraw"))
         run = subprocess.run(
             [*sudo, str(executable), "--ignored", "--exact", test, "--nocapture", "--test-threads=1"],
@@ -107,11 +107,11 @@ def main() -> None:
         if run.returncode != 0 or not re.search(
             r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;", run.stdout
         ):
-            raise SystemExit(f"F-15 kernel acceptance failed or did not execute: {test}")
+            raise SystemExit(f"Network kernel kernel acceptance failed or did not execute: {test}")
         if target is not None and not any(p.is_file() and p.stat().st_size > 0
                                          for p in target.glob(pattern)):
-            raise SystemExit(f"F-15: no fresh LLVM profile for {test}")
-    print("F-15: all isolated kernel scenarios executed successfully", flush=True)
+            raise SystemExit(f"Network kernel: no fresh LLVM profile for {test}")
+    print("Network kernel: all isolated kernel scenarios executed successfully", flush=True)
 
 
 if __name__ == "__main__":

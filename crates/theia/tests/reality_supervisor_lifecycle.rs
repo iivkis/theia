@@ -1,4 +1,4 @@
-//! F-18 registered REALITY supervisor: protected native IPC, exact material
+//! REALITY registered REALITY supervisor: protected native IPC, exact material
 //! Apply, independent root retirement across real process restarts, no network
 //! beyond loopback. Replay admission is not bypassed in the compiled binary.
 #![cfg(any(target_os = "linux", target_os = "windows"))]
@@ -56,7 +56,7 @@ impl Endpoint {
         {
             let _ = directory;
             Self {
-                id: format!("f18-life-{}-{sequence}", std::process::id()),
+                id: format!("reality-life-{}-{sequence}", std::process::id()),
             }
         }
     }
@@ -167,7 +167,7 @@ async fn independent_replacement_apply_is_irreversible_across_native_supervisor_
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQ.fetch_add(3, Ordering::Relaxed);
     let directory =
-        Scratch(std::env::temp_dir().join(format!("theia-f18-{}-{sequence}", std::process::id())));
+        Scratch(std::env::temp_dir().join(format!("theia-reality-{}-{sequence}", std::process::id())));
     fs::create_dir(&directory.0).unwrap();
     timeout(Duration::from_secs(55), async {
         let (address, reserved_tcp, reserved_udp) = reserve_address();
@@ -390,5 +390,5 @@ async fn independent_replacement_apply_is_irreversible_across_native_supervisor_
         assert!(old_bundle.exists());
     })
     .await
-    .expect("bounded native F-18 management/restart lifecycle");
+    .expect("bounded native REALITY management/restart lifecycle");
 }
