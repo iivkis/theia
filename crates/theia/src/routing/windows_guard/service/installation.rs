@@ -29,11 +29,7 @@ use windows_sys::Win32::{
     System::{Services::*, Threading::GetCurrentProcessId},
 };
 
-// SCM name participates in the service SID and protected installation identity.
-// This registered identity is not the public display name.
-pub(super) const SERVICE_NAME: &str = "TheiaF20Owner";
-// Durable setup marker; retain its bytes for recovery of an interrupted install.
-pub(super) const SETUP_PENDING_MARKER: &[u8] = b"theia-f20-setup-v1";
+pub(super) use super::super::identity::{SERVICE_NAME, SETUP_PENDING_MARKER};
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
