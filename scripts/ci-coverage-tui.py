@@ -39,6 +39,15 @@ def offline_resolution_miss(output):
                 and not ACTIVITY.search(output))
 
 
+def emit_child_line(line, stream=None):
+    # Redirected Windows stdout may use a legacy code page. Escape only
+    # unrepresentable characters; retain original text for evidence parsing.
+    stream = sys.stdout if stream is None else stream
+    encoding = stream.encoding or "utf-8"
+    safe = line.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(safe, end="", flush=True, file=stream)
+
+
 def invoke(env, command=COMMAND, root=None):
     # Preserve the real test's diagnostics and exit code. Bound retained
     # diagnostic text; overflow never qualifies for a retry.
@@ -50,7 +59,7 @@ def invoke(env, command=COMMAND, root=None):
         retained = []
         size = 0
         for line in proc.stdout:
-            print(line, end="", flush=True)
+            emit_child_line(line)
             if first_running is None and re.search(r"^\s*Running (?:unittests|tests/|tests\\\\|`)", ANSI.sub("", line)):
                 first_running = time.monotonic()
                 print(f"TUI coverage compile/setup elapsed: {first_running - started:.1f}s", flush=True)
