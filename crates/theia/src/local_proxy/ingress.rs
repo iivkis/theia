@@ -695,7 +695,7 @@ async fn udp_association(
                                 &packet,
                                 Some(source),
                                 || {
-                                    if flow.delivery_action()? == crate::routing::PacketAction::Modify {
+                                    if flow.check_delivery()? == crate::routing::PacketAction::Modify {
                                         local_guard.as_ref().ok_or(ClientError::Open(ErrorCode::PolicyDenied))?.check()?;
                                     }
                                     Ok(())
