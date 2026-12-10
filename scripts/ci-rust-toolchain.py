@@ -87,6 +87,33 @@ def prepare(expected, components):
     print(f"Verified Rust {release} ({commit}) with {', '.join(components) or 'base tools'}")
 
 
+def install_linux_linker():
+    """Use the hosted APT index first; repair missing metadata exactly once."""
+    args = ["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends",
+            "libbpf-dev"]
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        result = subprocess.run(args, check=True, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    except subprocess.CalledProcessError as error:
+        print(error.stdout or "", end="", flush=True)
+        # A missing package index is a pre-install failure. Do not retry
+        # dpkg, signature, permissions or arbitrary installation failures.
+        missing = re.search(
+            r"(?m)^E: (?:Unable to locate package libbpf-dev|"
+            r"Package 'libbpf-dev' has no installation candidate)\s*$",
+            error.stdout or "",
+        )
+        if error.returncode != 100 or not missing:
+            raise
+        print("Hosted APT metadata missing libbpf-dev; refreshing once.", flush=True)
+        subprocess.run(["sudo", "-n", "apt-get", "update", "-o",
+                        "APT::Update::Error-Mode=any"], check=True, env=env)
+        subprocess.run(args, check=True, env=env)
+    else:
+        print(result.stdout, end="", flush=True)
+
+
 def prepare_native(expected, components, terminal=False, linux_tui=False):
     if terminal and linux_tui:
         raise ValueError("conflicting terminal provisioning modes")
@@ -102,12 +129,7 @@ def prepare_native(expected, components, terminal=False, linux_tui=False):
                  "--no-input", "pyte==0.8.2"],
                 check=True,
             )
-            linker = pool.submit(
-                subprocess.run,
-                ["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends",
-                 "libbpf-dev"],
-                check=True,
-            )
+            linker = pool.submit(install_linux_linker)
             prepare(expected, components)
             packages.result()
             linker.result()
@@ -132,11 +154,15 @@ def prepare_native(expected, components, terminal=False, linux_tui=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["record", "prepare"])
+    parser.add_argument("action", choices=["record", "prepare", "linker"])
     parser.add_argument("--component", action="append", default=[],
                         choices=["clippy", "llvm-tools-preview"])
     args = parser.parse_args()
-    if args.action == "record":
+    if args.action == "linker":
+        if args.component:
+            parser.error("linker action takes no Rust components")
+        install_linux_linker()
+    elif args.action == "record":
         release, commit, _ = compiler(command("rustc", "-vV"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"release={release}\ncommit={commit}\n")

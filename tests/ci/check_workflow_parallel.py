@@ -392,6 +392,11 @@ require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"'
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',
          "Production sources missing executable evidence", "max(combined[name].get(number, 0), hits)")
+linker_prepare = (ROOT / "scripts/ci-rust-toolchain.py").read_text(encoding="utf-8")
+contains(linker_prepare, "def install_linux_linker():", "Unable to locate package libbpf-dev",
+         "APT::Update::Error-Mode=any", "linker = pool.submit(install_linux_linker)")
+require(ci.count("run: python scripts/ci-rust-toolchain.py linker") == 2,
+        "both direct native Linux provisioning paths must repair missing APT metadata")
 coverage_tui = (ROOT / "scripts/ci-coverage-tui.py").read_text(encoding="utf-8")
 contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked"',
          '"--no-report", "--test", "tui_real_terminal", "--"',

@@ -135,13 +135,12 @@ class ToolchainTests(unittest.TestCase):
 
         def provision(args, check):
             self.assertTrue(check)
-            if args[0] == "sudo":
-                self.assertEqual(args, ["sudo", "-n", "apt-get", "install", "-y",
-                                        "--no-install-recommends", "libbpf-dev"])
-                linker_started.set()
-            else:
-                self.assertEqual(args[-1], "pyte==0.8.2")
-                packages_started.set()
+            self.assertEqual(args[-1], "pyte==0.8.2")
+            packages_started.set()
+            self.assertTrue(compiler_ready.wait(timeout=2))
+
+        def linker():
+            linker_started.set()
             self.assertTrue(compiler_ready.wait(timeout=2))
 
         def prepare(expected, components):
@@ -152,12 +151,14 @@ class ToolchainTests(unittest.TestCase):
             compiler_ready.set()
 
         with patch.object(rust.subprocess, "run", side_effect=provision), \
-                patch.object(rust, "prepare", side_effect=prepare):
+                patch.object(rust, "prepare", side_effect=prepare), \
+                patch.object(rust, "install_linux_linker", side_effect=linker):
             rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], linux_tui=True)
 
     def test_linux_tui_dependency_failure_and_conflicting_modes_are_fatal(self):
         with patch.object(rust, "prepare"), \
-                patch.object(rust.subprocess, "run",
+                patch.object(rust.subprocess, "run"), \
+                patch.object(rust, "install_linux_linker",
                              side_effect=subprocess.CalledProcessError(1, ["apt-get"])):
             with self.assertRaises(subprocess.CalledProcessError):
                 rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], linux_tui=True)
@@ -165,6 +166,50 @@ class ToolchainTests(unittest.TestCase):
                                                 (False, True, [])):
             with self.assertRaises(ValueError):
                 rust.prepare_native((RELEASE, COMMIT), components, terminal, linux_tui)
+
+    def test_linux_linker_reuses_present_index(self):
+        with patch.object(rust.subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["apt-get"], 0, stdout="already installed\n")) as run:
+            rust.install_linux_linker()
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0], ["sudo", "-n", "apt-get", "install", "-y",
+                                                "--no-install-recommends", "libbpf-dev"])
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_linux_linker_missing_index_refreshes_once(self):
+        for message in ("E: Unable to locate package libbpf-dev\n",
+                        "E: Package 'libbpf-dev' has no installation candidate\n"):
+            failure = subprocess.CalledProcessError(100, ["apt-get"], output=message)
+            with self.subTest(message=message), patch.object(
+                    rust.subprocess, "run", side_effect=[failure, None, None]) as run:
+                rust.install_linux_linker()
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_args_list[1].args[0],
+                             ["sudo", "-n", "apt-get", "update", "-o",
+                              "APT::Update::Error-Mode=any"])
+            self.assertEqual(run.call_args_list[0].args[0], run.call_args_list[2].args[0])
+            self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+
+    def test_linux_linker_unrelated_failure_is_never_retried(self):
+        for code, message in ((100, "E: dpkg returned an error code (1)"),
+                              (100, "E: Unable to locate package other"),
+                              (1, "E: Unable to locate package libbpf-dev")):
+            with self.subTest(code=code, message=message), patch.object(
+                    rust.subprocess, "run", side_effect=subprocess.CalledProcessError(
+                        code, ["apt-get"], output=message)) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    rust.install_linux_linker()
+                self.assertEqual(run.call_count, 1)
+
+    def test_linux_linker_refresh_or_second_install_failure_is_fatal(self):
+        missing = subprocess.CalledProcessError(
+            100, ["apt-get"], output="E: Unable to locate package libbpf-dev\n")
+        for outcomes in ([missing, missing], [missing, None, missing]):
+            with self.subTest(outcomes=len(outcomes)), patch.object(
+                    rust.subprocess, "run", side_effect=outcomes) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    rust.install_linux_linker()
+                self.assertEqual(run.call_count, len(outcomes))
 
     def test_terminal_provisioning_failure_is_fatal(self):
         with patch.object(rust, "prepare"), \
