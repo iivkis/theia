@@ -307,22 +307,19 @@ impl FlowLease {
         self.check_live(self.actual_action()?.ok_or_else(denied)?)
     }
 
+    fn check_guard(&self) -> Result<(), ClientError> {
+        self.check_pending()?;
+        match self.actual_action()? {
+            Some(action) => self.check_live(action),
+            None if !self.table.allow_redirect => self.check_live(self.identity.configured),
+            None => Ok(()),
+        }
+    }
+
     /// Idle flows must close on expiry, digest/consent revocation or runtime
     /// retirement even when neither side is sending application bytes.
     pub(crate) async fn wait_revoked(&self) -> ClientError {
-        self.policy
-            .wait_revoked(|| {
-                self.check_pending()?;
-                match self.actual_action()? {
-                    Some(action) => self.check_live(action)?,
-                    None if !self.table.allow_redirect => {
-                        self.check_live(self.identity.configured)?;
-                    }
-                    None => {}
-                }
-                Ok(())
-            })
-            .await
+        self.policy.wait_revoked(|| self.check_guard()).await
     }
 
     /// Cancel owned egress work or an idle relay on revocation. A pending
@@ -335,7 +332,13 @@ impl FlowLease {
         tokio::select! {
             biased;
             error = self.wait_revoked() => Err(error),
-            result = operation => result,
+            result = operation => {
+                let value = result?;
+                // The operation may finish in the same poll that revokes
+                // its authorization. Never return stale successful evidence.
+                self.check_guard()?;
+                Ok(value)
+            },
         }
     }
 
@@ -952,6 +955,32 @@ mod tests {
             pass.guard(async { panic!("retired operation polled") })
                 .await,
             Err::<(), _>(denied())
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_guard_rechecks_authorization_after_successful_operation() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Modify).unwrap();
+        flow.commit(PacketAction::Modify).unwrap();
+        assert_eq!(
+            flow.guard(async {
+                engine.set_enabled(false);
+                Ok(7)
+            })
+            .await,
+            Err(denied())
+        );
+        drop(flow);
+        let pass = begin(&table, &engine, PacketAction::Pass).unwrap();
+        pass.commit(PacketAction::Pass).unwrap();
+        assert_eq!(
+            pass.guard(async {
+                engine.retire();
+                Ok(8)
+            })
+            .await,
+            Err(denied())
         );
     }
 
