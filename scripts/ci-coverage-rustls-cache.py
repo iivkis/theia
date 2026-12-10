@@ -159,6 +159,10 @@ def main():
     if sys.argv[1:] == ["plan"]:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             plan(root, output)
+    elif sys.argv[1:] == ["discard"]:
+        # Even an unexpected partial restore must not leave candidate
+        # artifacts in the target directory.
+        purge_family(root)
     elif sys.argv[1:] == ["activate"]:
         activate(root, os.environ["CI_RUSTLS_SOURCE_DIGEST"],
                  os.environ.get("CI_RUSTLS_CACHE_HIT") == "true")
