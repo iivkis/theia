@@ -29,7 +29,8 @@ CACHE_MISS = re.compile(
 )
 OFFLINE = re.compile(r"(?i)(offline mode|--offline|offline flag)")
 ACTIVITY = re.compile(
-    r"(?m)^\s*(?:Compiling |Checking |Finished |Running |running \d+ tests?\b|test .*? \.\.\.)"
+    r"(?m)^\s*(?:Compiling |Checking |Finished |Running |Starting \d+ tests?\b|"
+    r"running \d+ tests?\b|test .*? \.\.\.|PASS\s+\[|FAIL\s+\[|Summary\s+\[)"
 )
 
 
@@ -38,12 +39,12 @@ def offline_resolution_miss(output):
                 and not ACTIVITY.search(output))
 
 
-def invoke(env):
+def invoke(env, command=COMMAND, root=None):
     # Preserve the real test's diagnostics and exit code. Bound retained
     # diagnostic text; overflow never qualifies for a retry.
     started = time.monotonic()
     first_running = None
-    with subprocess.Popen(COMMAND, env=env, stdout=subprocess.PIPE,
+    with subprocess.Popen(command, env=env, cwd=root, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace", bufsize=1) as proc:
         retained = []
@@ -146,13 +147,18 @@ def windows_coverage_profile(root):
             yield
 
 
+def run_windows_cached(env, execute):
+    status, output = execute(dict(env, CARGO_NET_OFFLINE="true"))
+    if status != 0 and offline_resolution_miss(output):
+        print("Locked target dependency missing from cache; resolving online once before any test.", flush=True)
+        status, output = execute(dict(env, CARGO_NET_OFFLINE="false"))
+    return status, output
+
+
 def run(env, execute=invoke):
     env = dict(env)
     if env.get("RUNNER_OS") == "Windows":
-        status, output = execute(dict(env, CARGO_NET_OFFLINE="true"))
-        if status != 0 and offline_resolution_miss(output):
-            print("Locked target dependency missing from cache; resolving online once before any test.", flush=True)
-            status, output = execute(dict(env, CARGO_NET_OFFLINE="false"))
+        status, output = run_windows_cached(env, execute)
     else:
         status, output = execute(env)
     if status != 0 or len(SUCCESS.findall(output)) != 1:
@@ -168,13 +174,17 @@ def native_windows_integration(env, root, execute=subprocess.run):
         execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)
 
 
-def coverage_windows_integration(env, root, execute=subprocess.run):
+def coverage_windows_integration(env, root, execute=invoke):
     if env.get("RUNNER_OS") != "Windows":
         raise ValueError("mandatory Windows coverage wrapper requires native Windows")
     # LLVM source-based coverage uses embedded region maps, not PDB debug
     # symbols. Keep every integration target, all features and every counter.
     with windows_coverage_profile(root):
-        execute(WINDOWS_COVERAGE_INTEGRATION, env=dict(env), cwd=root, check=True)
+        status, _ = run_windows_cached(
+            env, lambda selected: execute(selected, WINDOWS_COVERAGE_INTEGRATION, root)
+        )
+        if status:
+            raise subprocess.CalledProcessError(status, WINDOWS_COVERAGE_INTEGRATION)
 
 
 if __name__ == "__main__":

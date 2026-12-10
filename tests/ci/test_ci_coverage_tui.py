@@ -112,26 +112,41 @@ class CoverageTuiTests(unittest.TestCase):
     def test_windows_coverage_integration_keeps_all_targets_features_and_counters(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            def execute(command, **kwargs):
+            def execute(env, command, cwd):
                 self.assertEqual(command, ("cargo", "llvm-cov", "nextest", "--workspace",
                                           "--test", "*", "--all-features", "--locked",
                                           "--no-report", "--no-fail-fast"))
-                self.assertTrue(kwargs["check"])
-                self.assertEqual(kwargs["cwd"], root)
-                self.assertEqual(kwargs["env"], {"RUNNER_OS": "Windows"})
+                self.assertEqual(cwd, root)
+                self.assertEqual(env, {"RUNNER_OS": "Windows", "CARGO_NET_OFFLINE": "true"})
                 config = tomllib.loads((root / ".cargo/config.toml").read_text())
                 self.assertEqual(config["profile"]["test"]["package"]["theia"]["debug"], 0)
-                raise subprocess.CalledProcessError(1, command)
+                return 1, "test result: FAILED"
             with self.assertRaises(subprocess.CalledProcessError):
                 tui.coverage_windows_integration({"RUNNER_OS": "Windows"}, root, execute)
             self.assertFalse((root / ".cargo").exists())
-            mock = Mock()
+            mock = Mock(return_value=(0, ""))
             tui.coverage_windows_integration({"RUNNER_OS": "Windows"}, root, mock)
             mock.assert_called_once()
             self.assertFalse((root / ".cargo").exists())
             with self.assertRaises(ValueError):
                 tui.coverage_windows_integration({"RUNNER_OS": "Linux"}, root, Mock())
 
+
+    def test_windows_coverage_integration_retries_only_prebuild_cache_miss(self):
+        env = {"RUNNER_OS": "Windows"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            execute = Mock(side_effect=[(101, MISS), (0, "")])
+            tui.coverage_windows_integration(env, root, execute)
+            self.assertEqual(execute.call_count, 2)
+            self.assertEqual(execute.call_args_list[0].args[0]["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(execute.call_args_list[1].args[0]["CARGO_NET_OFFLINE"], "false")
+            for activity in ("Compiling fixture v1.0.0", "Starting 285 tests",
+                             "PASS [   0.1s]", "Summary [ 1s]"):
+                execute = Mock(return_value=(101, MISS + "\n" + activity))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    tui.coverage_windows_integration(env, root, execute)
+                execute.assert_called_once()
 
     def test_windows_coverage_profile_prepared_before_cache_is_reused_and_cleaned(self):
         env = {"RUNNER_OS": "Windows"}
@@ -150,9 +165,11 @@ class CoverageTuiTests(unittest.TestCase):
             self.assertEqual(parsed["profile"]["dev"], parsed["profile"]["test"])
             with tui.windows_coverage_profile(root):
                 self.assertEqual(path.read_bytes(), before)
-            def execute(command, **kwargs):
+            def execute(selected, command, cwd):
                 self.assertEqual(path.read_bytes(), before)
-                self.assertTrue(kwargs["check"])
+                self.assertEqual(cwd, root)
+                self.assertEqual(selected["CARGO_NET_OFFLINE"], "true")
+                return 0, ""
             tui.coverage_windows_integration(env, root, execute)
             self.assertEqual(path.read_bytes(), before)
             tui.cleanup_windows_coverage_profile(env, root)
