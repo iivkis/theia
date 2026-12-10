@@ -487,7 +487,7 @@ fn finish(prepared: Prepared) -> u32 {
             if os.environ.get("THEIA_COVERAGE_SYNTAX_TESTS") == "required":
                 raise
             self.skipTest("syntax parser installed in coverage-gate")
-        source = b'''//! installed namespace
+        source = rb'''//! installed namespace
 pub(super) const NAME: &str = "TheiaAntiDpiOwner";
 pub(super) const PIPE: &str = r"\\.\pipe\theia-anti-dpi-machine-v1";
 pub(super) const MARKER: &[u8] = b"setup-v1";
