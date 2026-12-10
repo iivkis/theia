@@ -450,16 +450,11 @@ pub(super) async fn relay_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
 }
 
 fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
-    use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
+    use crate::routing::dpi::udp::BindingStrategy;
     let Column::Udp(requested, protocol) = column else {
         return Err(denied());
     };
-    let expected = match protocol {
-        diagnostic::Protocol::QuicV1 => UdpStrategy::Quic(Version::V1),
-        diagnostic::Protocol::QuicV2 => UdpStrategy::Quic(Version::V2),
-        diagnostic::Protocol::Stun => UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
-        _ => return Err(denied()),
-    };
+    let expected = protocol.udp_strategy().ok_or_else(denied)?;
     if requested.is_some_and(|value| value != expected) {
         return Err(denied());
     }
@@ -468,28 +463,23 @@ fn udp_first(column: Column, address: &Address, first: &[u8]) -> Result<Vec<Vec<
     };
     // Direct validates the actual protocol and name without demanding
     // transformability. Modify alone is subject to no-op rejection.
-    let parts = match expected {
-        UdpStrategy::Quic(version) => {
-            if requested.is_some() {
-                dpi::transform_quic_initial(first, name, version).ok_or_else(denied)?
-            } else {
-                if !dpi::matches_quic_initial(first, name, version) {
-                    return Err(denied());
-                }
+    let parts = if let Some(strategy) = requested {
+        match strategy.prepare_first(name, first).ok_or_else(denied)? {
+            dpi::UdpFirstFlight::Quic(parts) => parts,
+            dpi::UdpFirstFlight::StunFingerprint(packet) => vec![packet],
+        }
+    } else {
+        match expected {
+            UdpStrategy::Quic(version) if dpi::matches_quic_initial(first, name, version) => {
                 vec![first.to_vec()]
             }
+            UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
+                vec![dpi::udp::prepare_binding(first, BindingStrategy::Plain)
+                    .ok_or_else(denied)?
+                    .into_owned()]
+            }
+            _ => return Err(denied()),
         }
-        UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
-            let strategy = if requested.is_some() {
-                BindingStrategy::Fingerprint
-            } else {
-                BindingStrategy::Plain
-            };
-            vec![dpi::udp::prepare_binding(first, strategy)
-                .ok_or_else(denied)?
-                .into_owned()]
-        }
-        _ => return Err(denied()),
     };
     if parts.is_empty()
         || parts.len() > 3
@@ -541,7 +531,10 @@ pub(super) async fn relay_udp(
         output,
         registrar,
     };
-    if let Column::Udp(Some(strategy), _) = column {
+    if let Column::Udp(Some(strategy), protocol) = column {
+        if protocol.udp_strategy() != Some(strategy) {
+            return Err(denied());
+        }
         let Address::Dns(name) = &native.address else {
             return Err(denied());
         };

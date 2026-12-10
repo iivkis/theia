@@ -122,10 +122,6 @@ impl Tunnel {
     ) -> Result<(), ClientError> {
         match self {
             Self::VerifiedLocal(verified, fallback) => {
-                use crate::routing::dpi::{
-                    udp::{prepare_binding, BindingStrategy},
-                    UdpStrategy,
-                };
                 let mut upload = upload;
                 let Some(first) = upload.recv().await else {
                     return Ok(());
@@ -137,16 +133,12 @@ impl Tunnel {
                     verified.check_live()?;
                 }
                 let admissible = verified.admissible()?;
-                let batch = match verified.strategy {
-                    UdpStrategy::Quic(_) => verified.quic_batch(&first),
-                    _ => None,
+                let prepared = if admissible {
+                    verified.prepare_first(&first)
+                } else {
+                    None
                 };
-                let stun = matches!(
-                    verified.strategy,
-                    UdpStrategy::StunBinding(BindingStrategy::Fingerprint)
-                ) && prepare_binding(&first, BindingStrategy::Fingerprint)
-                    .is_some_and(|bytes| bytes.as_ref() != first.as_slice());
-                if !admissible || (!stun && batch.is_none()) {
+                let Some(prepared) = prepared else {
                     // Exactly one original first datagram, never its changed
                     // form. Drop the local socket before opening the VPS.
                     let authorization = verified.fallback_policy();
@@ -166,10 +158,10 @@ impl Tunnel {
                     return tunnel
                         .relay_selected(Some(first), upload, download, flow)
                         .await;
-                }
+                };
                 // Destroy fallback before any attempted user send.
                 drop(fallback);
-                relay_verified_selected(verified, first, upload, download, flow, batch, stun).await
+                relay_verified_selected(verified, first, upload, download, flow, prepared).await
             }
             other => other.relay_selected(None, upload, download, flow).await,
         }
@@ -238,39 +230,24 @@ pub(crate) async fn relay_native_modify_lab(
     download: mpsc::Sender<Vec<u8>>,
     flow: &crate::routing::flow::FlowLease,
 ) -> Result<(), ClientError> {
-    use crate::routing::dpi::{
-        udp::{prepare_binding, BindingStrategy},
-        UdpStrategy,
-    };
+    use crate::routing::dpi::UdpStrategy;
     if !verified.admissible()? {
         return Err(ClientError::Open(ErrorCode::PolicyDenied));
     }
-    match verified.strategy {
-        UdpStrategy::Quic(_) => relay_quic_lab(verified, first, upload, download, flow).await,
-        UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
-            if !prepare_binding(&first, BindingStrategy::Fingerprint)
-                .is_some_and(|bytes| bytes.as_ref() != first.as_slice())
-            {
-                return Err(ClientError::Open(ErrorCode::PolicyDenied));
-            }
-            let result = relay_stun(
-                &verified.socket,
-                BindingStrategy::Fingerprint,
-                first,
-                upload,
-                download,
-                Some(flow),
-                RelayAuthority::Verified(verified),
-            )
-            .await;
-            if matches!(&result, Err(LocalRelayError::Peer(_))) {
-                verified.failed();
-                crate::traffic::udp_peer_failure();
-            }
-            result.map_err(LocalRelayError::into_client)
-        }
-        _ => Err(ClientError::Open(ErrorCode::PolicyDenied)),
+    if matches!(verified.strategy, UdpStrategy::Quic(_)) {
+        return relay_quic_lab(verified, first, upload, download, flow).await;
     }
+    let prepared = verified.prepare_first(&first)
+        .ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
+    let result = relay_prepared(
+        &verified.socket, first, prepared, upload, download, Some(flow),
+        RelayAuthority::Verified(verified),
+    ).await;
+    if matches!(&result, Err(LocalRelayError::Peer(_))) {
+        verified.failed();
+        crate::traffic::udp_peer_failure();
+    }
+    result.map_err(LocalRelayError::into_client)
 }
 
 /// Native lab entrypoint. The shared relay also requires the actual
@@ -319,25 +296,14 @@ pub(crate) async fn relay_standalone_verified(
     download: mpsc::Sender<Vec<u8>>,
     flow: &crate::routing::flow::FlowLease,
 ) -> Result<(), ClientError> {
-    use crate::routing::dpi::{
-        udp::{prepare_binding, BindingStrategy},
-        UdpStrategy,
-    };
     flow.check_pending()?;
     verified.check_live()?;
     if !verified.admissible()? {
         return Err(ClientError::Open(ErrorCode::PolicyDenied));
     }
-    let batch = verified.quic_batch(&first);
-    let stun = matches!(
-        verified.strategy,
-        UdpStrategy::StunBinding(BindingStrategy::Fingerprint)
-    ) && prepare_binding(&first, BindingStrategy::Fingerprint)
-        .is_some_and(|bytes| bytes.as_ref() != first.as_slice());
-    if !stun && batch.is_none() {
-        return Err(ClientError::Open(ErrorCode::PolicyDenied));
-    }
-    relay_verified_selected(verified, first, upload, download, Some(flow), batch, stun).await
+    let prepared = verified.prepare_first(&first)
+        .ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
+    relay_verified_selected(verified, first, upload, download, Some(flow), prepared).await
 }
 
 async fn relay_verified_selected(
@@ -346,37 +312,13 @@ async fn relay_verified_selected(
     upload: mpsc::Receiver<Vec<u8>>,
     download: mpsc::Sender<Vec<u8>>,
     flow: Option<&crate::routing::flow::FlowLease>,
-    batch: Option<Vec<Vec<u8>>>,
-    stun: bool,
+    prepared: crate::routing::dpi::UdpFirstFlight,
 ) -> Result<(), ClientError> {
-    use crate::routing::dpi::udp::BindingStrategy;
     verified.check_live()?;
-    let relay = async {
-        if stun {
-            relay_stun(
-                &verified.socket,
-                BindingStrategy::Fingerprint,
-                first,
-                upload,
-                download,
-                flow,
-                RelayAuthority::Verified(&verified),
-            )
-            .await
-        } else {
-            relay_local_batch(
-                &verified.socket,
-                Some(FIRST_RESPONSE),
-                Some(first),
-                batch,
-                upload,
-                download,
-                flow,
-                RelayAuthority::Verified(&verified),
-            )
-            .await
-        }
-    };
+    let relay = relay_prepared(
+        &verified.socket, first, prepared, upload, download, flow,
+        RelayAuthority::Verified(&verified),
+    );
     let result = tokio::select! {
         biased;
         result = verified.wait_revoked() => result.map_err(LocalRelayError::Application),
@@ -387,6 +329,29 @@ async fn relay_verified_selected(
         crate::traffic::udp_peer_failure();
     }
     result.map_err(LocalRelayError::into_client)
+}
+
+/// Dispatch only a prepared Modify flight. Role-specific authorization,
+/// fallback and diagnostic emission witnesses stay with the caller.
+async fn relay_prepared(
+    socket: &UdpSocket,
+    first: Vec<u8>,
+    prepared: crate::routing::dpi::UdpFirstFlight,
+    upload: mpsc::Receiver<Vec<u8>>,
+    download: mpsc::Sender<Vec<u8>>,
+    flow: Option<&crate::routing::flow::FlowLease>,
+    authority: RelayAuthority<'_>,
+) -> Result<(), LocalRelayError> {
+    use crate::routing::dpi::UdpFirstFlight;
+    match prepared {
+        UdpFirstFlight::Quic(parts) => relay_local_batch(
+            socket, Some(FIRST_RESPONSE), Some(first), Some(parts), upload,
+            download, flow, authority,
+        ).await,
+        UdpFirstFlight::StunFingerprint(packet) => relay_stun(
+            socket, first, packet, upload, download, flow, authority,
+        ).await,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -439,6 +404,24 @@ impl RelayAuthority<'_> {
         }
     }
 
+    fn stun_valid(self, first: &[u8], packet: &[u8]) -> bool {
+        use crate::routing::dpi::UdpFirstFlight;
+        #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+        use crate::routing::dpi::{udp::BindingStrategy, UdpStrategy};
+        match self {
+            Self::Plain => crate::routing::dpi::udp::modified_binding(first).as_deref() == Some(packet),
+            Self::Verified(verified) => matches!(
+                verified.prepare_first(first),
+                Some(UdpFirstFlight::StunFingerprint(expected)) if expected.as_slice() == packet
+            ),
+            #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+            Self::Diagnostic { strategy, .. } => {
+                strategy == UdpStrategy::StunBinding(BindingStrategy::Fingerprint)
+                    && crate::routing::dpi::udp::modified_binding(first).as_deref() == Some(packet)
+            }
+        }
+    }
+
     fn emitted(self) -> Result<(), LocalRelayError> {
         self.check()?;
         #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -464,10 +447,6 @@ pub(crate) async fn relay_diagnostic_modify(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    use crate::routing::dpi::{
-        udp::{prepare_binding, BindingStrategy},
-        UdpStrategy,
-    };
     let authority = RelayAuthority::Diagnostic {
         name,
         strategy,
@@ -476,41 +455,11 @@ pub(crate) async fn relay_diagnostic_modify(
     };
     flow.check_pending()?;
     authority.check().map_err(LocalRelayError::into_client)?;
-    let result = match strategy {
-        UdpStrategy::Quic(version) => {
-            let parts = crate::routing::dpi::transform_quic_initial(&first, name, version)
-                .ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
-            relay_local_batch(
-                socket,
-                Some(FIRST_RESPONSE),
-                Some(first),
-                Some(parts),
-                upload,
-                download,
-                Some(flow),
-                authority,
-            )
-            .await
-        }
-        UdpStrategy::StunBinding(BindingStrategy::Fingerprint) => {
-            if !prepare_binding(&first, BindingStrategy::Fingerprint)
-                .is_some_and(|bytes| bytes.as_ref() != first.as_slice())
-            {
-                return Err(ClientError::Open(ErrorCode::PolicyDenied));
-            }
-            relay_stun(
-                socket,
-                BindingStrategy::Fingerprint,
-                first,
-                upload,
-                download,
-                Some(flow),
-                authority,
-            )
-            .await
-        }
-        _ => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
-    };
+    let prepared = strategy.prepare_first(name, &first)
+        .ok_or(ClientError::Open(ErrorCode::PolicyDenied))?;
+    let result = relay_prepared(
+        socket, first, prepared, upload, download, Some(flow), authority,
+    ).await;
     result.map_err(LocalRelayError::into_client)
 }
 
@@ -645,15 +594,15 @@ async fn relay_local_batch(
 /// No credentials or unrelated UDP may leak by reusing the same target tuple.
 async fn relay_stun(
     socket: &UdpSocket,
-    strategy: crate::routing::dpi::udp::BindingStrategy,
     first: Vec<u8>,
+    packet: Vec<u8>,
     mut upload: mpsc::Receiver<Vec<u8>>,
     download: mpsc::Sender<Vec<u8>>,
     flow: Option<&crate::routing::flow::FlowLease>,
     authority: RelayAuthority<'_>,
 ) -> Result<(), LocalRelayError> {
     let live = || authority.check();
-    use crate::routing::dpi::udp::{prepare_binding, BindingTransactions};
+    use crate::routing::dpi::udp::{prepare_binding, BindingStrategy, BindingTransactions};
     let traffic = authority
         .production()
         .then(|| crate::traffic::enter_udp(crate::Role::Client, false, true));
@@ -666,8 +615,11 @@ async fn relay_stun(
     {
         return Err(LocalRelayError::Application(ClientError::Protocol));
     }
-    let packet = prepare_binding(&first, strategy)
-        .ok_or(LocalRelayError::Application(ClientError::Protocol))?;
+    // Validate the actual prepared bytes at the emission boundary, just
+    // as QUIC checks its exact prepared batch. A no-op is never Modify.
+    if !authority.stun_valid(&first, &packet) {
+        return Err(LocalRelayError::Application(ClientError::Protocol));
+    }
     live()?;
     if let Some(flow) = flow {
         flow.commit(crate::routing::PacketAction::Modify)
@@ -698,7 +650,7 @@ async fn relay_stun(
                 // No switch or replay once the local flow was used.
                 return Err(LocalRelayError::Application(ClientError::Protocol));
             }
-            let packet = prepare_binding(&data, strategy)
+            let packet = prepare_binding(&data, BindingStrategy::Fingerprint)
                 .ok_or(LocalRelayError::Application(ClientError::Protocol))?;
             live()?;
             if let Some(flow) = flow {
@@ -1300,6 +1252,47 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn prepared_stun_rejects_wrong_authority_noop_and_altered_bytes_before_send() {
+        use crate::routing::dpi::{udp::BindingStrategy, UdpFirstFlight, UdpStrategy};
+        use crate::quic_core::wire::Version;
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = connect(target.local_addr().unwrap()).await.unwrap();
+        let mut first = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        first.extend([7; 12]);
+        let valid = crate::routing::dpi::udp::modified_binding(&first).unwrap();
+        let mut altered = valid.clone();
+        altered[19] ^= 1;
+        let mark = || -> Result<(), ClientError> { panic!("no first emission permitted") };
+        for (strategy, packet) in [
+            (UdpStrategy::Quic(Version::V1), valid.clone()),
+            (UdpStrategy::StunBinding(BindingStrategy::Plain), valid),
+            (UdpStrategy::StunBinding(BindingStrategy::Fingerprint), altered),
+            (UdpStrategy::StunBinding(BindingStrategy::Fingerprint), first.clone()),
+        ] {
+            let (_up, rx) = mpsc::channel(QUEUE);
+            let (down, _responses) = mpsc::channel(QUEUE);
+            let result = relay_prepared(
+                &socket, first.clone(), UdpFirstFlight::StunFingerprint(packet),
+                rx, down, None,
+                RelayAuthority::Diagnostic {
+                    name: "example.org",
+                    strategy,
+                    check: &|| Ok(()),
+                    emitted: &mark,
+                },
+            ).await;
+            assert!(matches!(result, Err(LocalRelayError::Application(ClientError::Protocol))));
+        }
+        let mut buf = [0; 512];
+        assert!(
+            timeout(Duration::from_millis(50), target.recv_from(&mut buf))
+                .await.is_err(),
+            "a rejected prepared flight must never reach the peer"
+        );
+    }
+
     #[tokio::test]
     async fn diagnostic_stun_uses_shared_relay_and_single_emission_hook() {
         use crate::routing::dpi::{udp::BindingStrategy, UdpStrategy};
@@ -1315,10 +1308,11 @@ mod tests {
             emitted.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
+        let packet = crate::routing::dpi::udp::modified_binding(&first).unwrap();
         let relay = relay_stun(
             &socket,
-            BindingStrategy::Fingerprint,
             first,
+            packet,
             rx,
             down,
             None,
@@ -1362,11 +1356,12 @@ mod tests {
         let expected = prepare_binding(&first, BindingStrategy::Fingerprint)
             .unwrap()
             .into_owned();
+        let packet = expected.clone();
         let task = tokio::spawn(async move {
             relay_stun(
                 &socket,
-                BindingStrategy::Fingerprint,
                 first,
+                packet,
                 rx,
                 down,
                 None,

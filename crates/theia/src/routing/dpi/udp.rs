@@ -156,6 +156,16 @@ pub(crate) fn prepare_binding(
     Some(std::borrow::Cow::Owned(result))
 }
 
+/// First-flight Modify requires a real change. An already fingerprinted
+/// Binding remains valid for Direct or subsequent Binding transactions, but
+/// cannot establish a modifying flow.
+pub(crate) fn modified_binding(data: &[u8]) -> Option<Vec<u8>> {
+    match prepare_binding(data, BindingStrategy::Fingerprint)? {
+        std::borrow::Cow::Owned(changed) => Some(changed),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
 /// One independent CSPRNG Binding request to the connected peer. This is
 /// reachability evidence only; no STUN MESSAGE-INTEGRITY key is available.
 #[cfg(test)]
