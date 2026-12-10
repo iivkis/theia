@@ -180,12 +180,15 @@ jobs:
         # Matrix ordering is a scheduling hint, not a reservation.
         shard: [3, 5, 1, 2, 4]
         os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep logical job names stable for exact artifact/gate contracts;
+    # pin the Linux execution image to the supported LTS used by native build.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     # Only the existing trusted Windows dependency-cache producer can
     # complete a cold recovery. All reports and the 300s gate remain required.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
     env:
       CARGO_INCREMENTAL: "0"
+      PYTHONIOENCODING: "utf-8"
       # Preserve the measured warm dependency-cache profile. A global
       # debug=0 switch forced every Windows lane to rebuild dependencies.
       # The scoped Windows package overrides below remain unchanged.
