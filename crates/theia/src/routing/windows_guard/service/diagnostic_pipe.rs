@@ -4,7 +4,9 @@ use super::super::identity::MACHINE_DIAGNOSTIC_PIPE;
 use super::{denied, digest, hex, installation, pipe};
 use crate::anti_dpi::{
     catalog::MAX_JOB_DOMAINS,
-    diagnostic::{column_by_id, CellResult, CellStatus, DiagnosticPath, Plan, Protocol, Reason, Report, Stage},
+    diagnostic::{
+        column_by_id, CellResult, CellStatus, DiagnosticPath, Plan, Protocol, Reason, Report, Stage,
+    },
     session::{Binding, Control, DiagnosticUpdate},
 };
 use serde::{Deserialize, Serialize};

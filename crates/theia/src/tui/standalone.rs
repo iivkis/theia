@@ -5197,7 +5197,10 @@ mod tests {
                 stale: false,
             };
             panel.results.insert((host.clone(), "direct"), direct);
-            for column in diagnostic_columns().into_iter().filter(|column| column.id() != "direct") {
+            for column in diagnostic_columns()
+                .into_iter()
+                .filter(|column| column.id() != "direct")
+            {
                 let strategy_id = column.id();
                 let protocol = column.protocol();
                 panel.results.insert(

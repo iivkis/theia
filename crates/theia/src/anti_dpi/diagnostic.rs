@@ -1498,7 +1498,14 @@ mod tests {
             assert_eq!(column.protocol(), protocol);
             assert_eq!(column.modifies(), modifies);
             assert_eq!(column.short_label(), label);
-            assert_eq!(column.port(), if protocol == Protocol::Stun { 3478 } else { 443 });
+            assert_eq!(
+                column.port(),
+                if protocol == Protocol::Stun {
+                    3478
+                } else {
+                    443
+                }
+            );
             assert!(column_by_id(id) == Some(column));
         }
         assert!(column_by_id("stun_plain").is_none());

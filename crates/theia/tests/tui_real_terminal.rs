@@ -627,7 +627,10 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
     assert!(stdout.contains("REAL_TUI_PTY_E2E_OK: dual-product"));
     // The test driver publishes fixed phase names and elapsed times only.
     // Never print its raw PTY buffers or invitation data.
-    for line in stdout.lines().filter(|line| line.starts_with("REAL_TUI_PHASE ")) {
+    for line in stdout
+        .lines()
+        .filter(|line| line.starts_with("REAL_TUI_PHASE "))
+    {
         println!("{line}");
     }
 }
