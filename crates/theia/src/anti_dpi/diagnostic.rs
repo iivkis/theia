@@ -239,7 +239,10 @@ impl Column {
     }
 
     pub(crate) fn port(self) -> u16 {
-        self.protocol().udp_strategy().and_then(UdpStrategy::modify_port).unwrap_or(443)
+        self.protocol()
+            .udp_strategy()
+            .and_then(UdpStrategy::modify_port)
+            .unwrap_or(443)
     }
 
     fn supported(self, endpoint: &EndpointMetadata) -> bool {

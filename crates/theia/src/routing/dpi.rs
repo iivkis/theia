@@ -1863,7 +1863,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn udp_first_flight_binds_classification_version_domain_and_real_change() {
         use crate::{protocol::Address, quic_core::wire::Version, reality_quic_wire as wire};
@@ -1871,12 +1870,22 @@ mod tests {
         let address = Address::Dns(name.into());
         let hello = packet_test_quic_hello(name);
         for (version, candidate, wrong) in [
-            (Version::V1, udp::Candidate::QuicH3(name.into()), Version::V2),
-            (Version::V2, udp::Candidate::QuicV2H3(name.into()), Version::V1),
+            (
+                Version::V1,
+                udp::Candidate::QuicH3(name.into()),
+                Version::V2,
+            ),
+            (
+                Version::V2,
+                udp::Candidate::QuicV2H3(name.into()),
+                Version::V1,
+            ),
         ] {
             let first = wire::test_initial(version.wire(), &hello);
             let strategy = UdpStrategy::Quic(version);
-            assert!(UdpStrategy::select(&address, 443, &candidate, &first, false) == Some(strategy));
+            assert!(
+                UdpStrategy::select(&address, 443, &candidate, &first, false) == Some(strategy)
+            );
             let Some(UdpFirstFlight::Quic(parts)) = strategy.prepare_first(name, &first) else {
                 panic!("expected actual QUIC modification");
             };
@@ -1885,10 +1894,26 @@ mod tests {
             assert_eq!(parts[0].len(), first.len());
             assert_eq!(wire::long(&parts[0]).unwrap().version, version.wire());
             assert!(strategy.prepare_first(name, &parts[0]).is_none());
-            assert!(UdpStrategy::Quic(wrong).prepare_first(name, &first).is_none());
+            assert!(UdpStrategy::Quic(wrong)
+                .prepare_first(name, &first)
+                .is_none());
             assert!(UdpStrategy::select(&address, 8443, &candidate, &first, true).is_none());
-            assert!(UdpStrategy::select(&Address::Dns("wrong.example".into()), 443, &candidate, &first, true).is_none());
-            assert!(UdpStrategy::select(&Address::V4([192, 0, 2, 1]), 443, &candidate, &first, true).is_none());
+            assert!(UdpStrategy::select(
+                &Address::Dns("wrong.example".into()),
+                443,
+                &candidate,
+                &first,
+                true
+            )
+            .is_none());
+            assert!(UdpStrategy::select(
+                &Address::V4([192, 0, 2, 1]),
+                443,
+                &candidate,
+                &first,
+                true
+            )
+            .is_none());
             let wrong_candidate = match wrong {
                 Version::V1 => udp::Candidate::QuicH3(name.into()),
                 Version::V2 => udp::Candidate::QuicV2H3(name.into()),
@@ -1913,15 +1938,21 @@ mod tests {
         assert!(UdpStrategy::select(&address, 3478, &candidate, &first, false).is_none());
         assert!(UdpStrategy::select(&address, 443, &candidate, &first, true).is_none());
         assert!(UdpStrategy::select(&address, 3478, &udp::Candidate::Stun, &first, true).is_none());
-        assert!(UdpStrategy::select(&Address::V4([192, 0, 2, 1]), 3478, &candidate, &first, true).is_none());
-        let Some(UdpFirstFlight::StunFingerprint(changed)) = strategy.prepare_first(name, &first) else {
+        assert!(
+            UdpStrategy::select(&Address::V4([192, 0, 2, 1]), 3478, &candidate, &first, true)
+                .is_none()
+        );
+        let Some(UdpFirstFlight::StunFingerprint(changed)) = strategy.prepare_first(name, &first)
+        else {
             panic!("expected actual Binding modification");
         };
         assert_eq!(changed.len(), 28);
         assert_eq!(&changed[4..20], &first[4..20]);
         assert_eq!(&changed[20..24], &[0x80, 0x28, 0, 4]);
         assert!(strategy.prepare_first(name, &changed).is_none());
-        assert!(UdpStrategy::StunBinding(udp::BindingStrategy::Plain).prepare_first(name, &first).is_none());
+        assert!(UdpStrategy::StunBinding(udp::BindingStrategy::Plain)
+            .prepare_first(name, &first)
+            .is_none());
         let mut credential = first;
         credential[3] = 8;
         credential.extend([0, 6, 0, 1, b'x', 0, 0, 0]);
