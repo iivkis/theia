@@ -430,6 +430,31 @@ class SpecContractTests(unittest.TestCase):
                       read("crates/theia/tests/h3_server.rs"))
         self.assertIn("browser bypassed the Theia SOCKS5 path", read("tests/e2e/chromium_socks.py"))
 
+    def test_shared_flow_revocation_wakes_waiters_and_keeps_external_checks(self):
+        prefix = "crates/theia/src/"
+        policy = read(prefix + "routing/policy_lease.rs")
+        flow = read(prefix + "routing/flow.rs")
+        dpi = read(prefix + "routing/dpi.rs")
+        egress = read(prefix + "local_proxy/egress.rs")
+        standalone = read(prefix + "local_proxy/standalone.rs")
+        smart = read(prefix + "local_proxy.rs")
+        self.assertIn("changed: tokio::sync::Notify", policy)
+        self.assertIn("self.changed.notify_waiters()", policy)
+        self.assertLess(policy.index("changed.as_mut().enable()"), policy.index("if let Err(error) = check()"))
+        self.assertIn("tokio::time::sleep(std::time::Duration::from_secs(1))", policy)
+        self.assertIn("error = self.wait_revoked() => Err(error)", flow)
+        self.assertIn("policy_revocation_wakes_all_waiters_before_periodic_check", flow)
+        self.assertIn("flow_guard_prioritizes_revoked_policy_and_committed_modify_consent", flow)
+        self.assertRegex(dpi, r"\.policy\s*\.wait_revoked\(\|\| self.check_live\(\)\)")
+        self.assertRegex(egress, r"flow\s*\.guard\(async")
+        self.assertRegex(egress, r"authorization\s*\.guard\(carrier.resolve_routing")
+        self.assertIn("policy_guard_cancels_pending_resolution_and_rejects_republication", policy)
+        self.assertIn("external_validity_is_checked_without_in_process_notification", policy)
+        self.assertRegex(standalone, r"flow\s*\.guard\(async")
+        self.assertIn("flow.guard(tunnel.relay_local(socket, &flow))", standalone)
+        self.assertIn("_ = revoked(&live) =>", standalone)
+        self.assertRegex(smart, r"self\.flow\s*\.guard\(relay\)")
+
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"
         policy = read(prefix + "routing.rs")

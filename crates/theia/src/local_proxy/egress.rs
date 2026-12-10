@@ -59,7 +59,9 @@ async fn route_decision(
                 // Resolve only over the verified control channel when an IP
                 // rule can precede the domain decision. Never locally resolve
                 // a potentially proxied hostname.
-                let ips = carrier.resolve_routing(name, snapshot.digest()).await?;
+                let ips = authorization
+                    .guard(carrier.resolve_routing(name, snapshot.digest()))
+                    .await?;
                 let action = policy
                     .classify_resolved(name, &ips, Action::Allowed)
                     .map_err(|_| denied())?
@@ -184,7 +186,8 @@ async fn route_egress(
         action.packet_action(),
     )?;
     authorization.check()?;
-    let egress = match action.packet_action() {
+    let egress = flow.guard(async {
+        Ok(match action.packet_action() {
         PacketAction::Pass => request.direct(address, port, pinned).await?,
         PacketAction::Redirect => request.redirect(carrier, address, port).await?,
         PacketAction::Modify => {
@@ -211,7 +214,8 @@ async fn route_egress(
             }
         }
         PacketAction::Drop => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
-    };
+        })
+    }).await?;
     authorization.check()?;
     flow.check_pending()?;
     Ok((egress, flow))

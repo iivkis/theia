@@ -400,14 +400,14 @@ async fn open_modify_tcp(
         PacketAction::Modify,
         native,
     )?;
-    let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
-        .await
-        .map_err(|_| ClientError::Timeout)?
-        .map_err(|_| denied())?;
-    let tunnel = engine
-        .open_checked_pinned(name, port, &[target.peer.ip()], &pin)
-        .await?
-        .ok_or_else(denied)?;
+    let tunnel = flow.guard(async {
+        let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
+            .await
+            .map_err(|_| ClientError::Timeout)?
+            .map_err(|_| denied())?;
+        engine.open_checked_pinned(name, port, &[target.peer.ip()], &pin)
+            .await?.ok_or_else(denied)
+    }).await?;
     flow.check_pending()?;
     Ok((tunnel, flow))
 }
@@ -441,7 +441,7 @@ async fn modify_tcp(
     tokio::select! {
         biased;
         _ = revoked(&live) => Err(denied()),
-        result = tunnel.relay_local(socket, &flow) => result,
+        result = flow.guard(tunnel.relay_local(socket, &flow)) => result,
     }
 }
 
@@ -701,7 +701,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let result = tokio::select! {
                 biased;
                 _ = revoked(&live) => Err(denied()),
-                result = tunnel.relay_local(stream, &flow) => result,
+                result = flow.guard(tunnel.relay_local(stream, &flow)) => result,
             };
             life.drained = result.is_ok();
             result
