@@ -47,6 +47,13 @@ fn proof<T>(key: &Key, request: &Request<T>) -> Option<HeaderValue> {
         context.update(&4u32.to_be_bytes());
         context.update(&id.to_be_bytes());
     }
+    // Bind the exact canonical routing publication when the request
+    // carries one, independently of the optional pair identifier.
+    if request.headers().contains_key(crate::routing::exchange::DIGEST_HEADER) {
+        let digest = crate::routing::exchange::parse_request_digest(request.headers()).ok()?;
+        context.update(b"routing-digest\0");
+        context.update(&digest);
+    }
     let tag = context.sign();
     let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(tag.as_ref()));
     let mut value = HeaderValue::from_str(&encoded).ok()?;
@@ -158,6 +165,22 @@ mod tests {
         assert!(!server.admit(&[&duplicate]));
         assert!(server.admit(&[&signed]));
         assert!(!server.admit(&[&signed]));
+    }
+
+    #[test]
+    fn proof_cannot_be_reused_with_another_routing_digest() {
+        let key = Zeroizing::new([4; 32]);
+        let mut original = request("POST", "/session", "Bearer fixture");
+        crate::routing::exchange::request_digest(&mut original, [1; 32]).unwrap();
+        let signed = attach(Some(&key), original).unwrap();
+        let mut changed = request("POST", "/session", "Bearer fixture");
+        crate::routing::exchange::request_digest(&mut changed, [2; 32]).unwrap();
+        changed.headers_mut().insert(HEADER, signed.headers()[HEADER].clone());
+        let server = Admission::new(key);
+        assert!(!server.admit(&[&changed]));
+        changed.headers_mut().remove(crate::routing::exchange::DIGEST_HEADER);
+        assert!(!server.admit(&[&changed]));
+        assert!(server.admit(&[&signed]));
     }
 
     #[test]

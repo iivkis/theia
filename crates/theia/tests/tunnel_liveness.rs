@@ -125,13 +125,13 @@ impl Fixture {
                     self.roots.clone(),
                 )
                 .unwrap();
-                let tunnel = client.open(address, port).await.unwrap();
+                let tunnel = client.open(address, port, fixture_digest()).await.unwrap();
                 tokio::spawn(tunnel.relay(local))
             }
             Transport::H3 => {
                 let client =
                     H3Client::new(self.h3, "localhost", &token, self.roots.clone()).unwrap();
-                let tunnel = client.open(address, port).await.unwrap();
+                let tunnel = client.open(address, port, fixture_digest()).await.unwrap();
                 tokio::spawn(tunnel.relay(local))
             }
         };
@@ -270,4 +270,8 @@ async fn production_h2_h3_asymmetric_traffic_half_close_and_idle() {
         Duration::from_secs(55),
     )
     .await;
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }

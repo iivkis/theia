@@ -55,6 +55,31 @@ fn digest_text(digest: [u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Exactly one canonical lower-case SHA-256 header. Absence, duplicates,
+/// uppercase, whitespace and malformed encodings are protocol errors.
+pub(crate) fn parse_request_digest(headers: &http::HeaderMap) -> Result<[u8; 32], http::StatusCode> {
+    let bad = http::StatusCode::BAD_REQUEST;
+    if headers.get_all(DIGEST_HEADER).iter().count() != 1 {
+        return Err(bad);
+    }
+    let raw = headers.get(DIGEST_HEADER).ok_or(bad)?.as_bytes();
+    if raw.len() != 64 {
+        return Err(bad);
+    }
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+    let mut digest = [0; 32];
+    for (out, pair) in digest.iter_mut().zip(raw.chunks_exact(2)) {
+        *out = (nibble(pair[0]).ok_or(bad)? << 4) | nibble(pair[1]).ok_or(bad)?;
+    }
+    Ok(digest)
+}
+
 pub(crate) fn request_digest(
     request: &mut http::Request<()>,
     digest: [u8; 32],
@@ -189,9 +214,7 @@ pub(crate) async fn response_data(
             return Err(StatusCode::BAD_REQUEST);
         }
         let digest = publication.snapshot.digest();
-        if headers.get(DIGEST_HEADER).and_then(|v| v.to_str().ok())
-            != Some(digest_text(digest).as_str())
-        {
+        if parse_request_digest(headers)? != digest {
             return Err(StatusCode::CONFLICT);
         }
         let mut bytes = DIAGNOSTIC_MAGIC.to_vec();
@@ -213,17 +236,8 @@ pub(crate) async fn response_data(
         if digest_count == 0 {
             return Ok(publication.wire.clone());
         }
-        let digest = headers
-            .get(DIGEST_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| {
-                digest_count == 1
-                    && v.len() == 64
-                    && v.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or(StatusCode::BAD_REQUEST)?;
-        if digest == digest_text(publication.snapshot.digest()) {
+        let digest = parse_request_digest(headers)?;
+        if digest == publication.snapshot.digest() {
             return Ok(Arc::from(
                 unchanged_receipt(publication.snapshot.digest()).as_slice(),
             ));
@@ -238,8 +252,7 @@ pub(crate) async fn response_data(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| super::domain_name(v).ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let expected = digest_text(publication.snapshot.digest());
-    if headers.get(DIGEST_HEADER).and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+    if parse_request_digest(headers)? != publication.snapshot.digest() {
         return Err(StatusCode::CONFLICT);
     }
     // An explicitly selected direct_dpi route may request authenticated

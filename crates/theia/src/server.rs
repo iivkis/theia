@@ -4,7 +4,7 @@ use crate::{
     config::{self, Config, Inbound, ServerDocument, ServerPolicy, User},
     diagnostics::{self, Value},
     live_auth::{AuthCell, LiveAuthorization},
-    protocol::{self, Address, Decoder, Direction, ErrorCode, Frame, Role, Session},
+    protocol::{self, Address, Decoder, ErrorCode, Frame},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
@@ -20,9 +20,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 #[cfg(test)]
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
-    io::AsyncWriteExt,
     net::{lookup_host, TcpListener, TcpStream},
     sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
@@ -572,45 +571,83 @@ impl ServerContext {
         })
     }
 
-    pub(crate) async fn dial_target(
-        &self,
-        address: &Address,
-        port: u16,
-        permit: &SessionPermit,
-        phase: &watch::Receiver<GenerationPhase>,
-    ) -> Result<TcpStream, ErrorCode> {
-        let routing = self
-            .routing_publication()
-            .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target(
-            address,
-            port,
-            &self.policy,
-            routing.snapshot.policy(),
-            || !generation_draining(phase) && self.permit_current(permit),
-        )
-        .await
+    /// An established tunnel pins the exact routing publication, not the
+    /// auth-only snapshot. Credential/grant-only Apply and generation drain
+    /// retain admitted relays; a replaced routing publication is terminal.
+    fn payload_current(&self, permit: &SessionPermit) -> bool {
+        self.authorization.load().is_ok_and(|current| {
+            current.routing.get(&self.inbound_id).is_some_and(|routing| {
+                Arc::ptr_eq(routing, &permit.routing)
+                    && routing.snapshot.digest() == permit.routing.snapshot.digest()
+            })
+        })
     }
 
-    pub(crate) async fn dial_udp_target(
+    pub(crate) fn check_payload(&self, permit: &SessionPermit) -> Result<(), ServerError> {
+        if self.payload_current(permit) {
+            Ok(())
+        } else {
+            Err(ServerError::PolicyDenied)
+        }
+    }
+
+    pub(crate) async fn guard_payload<T>(
+        &self,
+        permit: &SessionPermit,
+        operation: impl std::future::Future<Output = Result<T, ServerError>>,
+    ) -> Result<T, ServerError> {
+        tokio::select! {
+            biased;
+            _ = self.authorization.wait_invalid(|| self.payload_current(permit)) =>
+                Err(ServerError::PolicyDenied),
+            result = operation => {
+                self.check_payload(permit)?;
+                result
+            },
+        }
+    }
+
+    /// Common OPEN/dial authorization for H2 and H3. The exact publication
+    /// admitted at HTTP is used for DNS and ACL; no late policy substitution.
+    pub(crate) fn open_current(
+        &self,
+        permit: &SessionPermit,
+        phase: &watch::Receiver<GenerationPhase>,
+    ) -> bool {
+        !generation_draining(phase) && self.permit_current(permit)
+    }
+
+    pub(crate) async fn dial_open(
         &self,
         address: &Address,
         port: u16,
+        udp: bool,
         permit: &SessionPermit,
         phase: &watch::Receiver<GenerationPhase>,
-    ) -> Result<tokio::net::UdpSocket, ErrorCode> {
-        let routing = self
-            .routing_publication()
-            .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target_with(
-            address,
-            port,
-            &self.policy,
-            routing.snapshot.policy(),
-            crate::udp_relay::connect,
-            || !generation_draining(phase) && self.permit_current(permit),
-        )
-        .await
+    ) -> Result<crate::udp_relay::Target, ErrorCode> {
+        let authorized = || self.open_current(permit, phase);
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        let mut drain = phase.clone();
+        let target = tokio::select! {
+            biased;
+            _ = await_generation_drain(&mut drain) => return Err(ErrorCode::PolicyDenied),
+            _ = self.authorization.wait_invalid(authorized) => return Err(ErrorCode::PolicyDenied),
+            result = async {
+                if udp {
+                    connect_target_with(address, port, &self.policy, permit.routing.snapshot.policy(),
+                        crate::udp_relay::connect, authorized).await.map(crate::udp_relay::Target::Udp)
+                } else {
+                    connect_target(address, port, &self.policy, permit.routing.snapshot.policy(),
+                        authorized).await.map(crate::udp_relay::Target::Tcp)
+                }
+            } => result?,
+        };
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        Ok(target)
     }
 
     /// Identical admission, route, content type, credential and user quota
@@ -619,6 +656,7 @@ impl ServerContext {
         &self,
         request: &Request<T>,
         peer: IpAddr,
+        binding: Option<&crate::channel_binding::Admission>,
     ) -> Result<SessionPermit, StatusCode> {
         if !self.peer_budget.admit(peer, Instant::now()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -668,7 +706,28 @@ impl ServerContext {
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok());
-        self.authorize(auth).map_err(AuthFailure::status)
+        let permit = self.authorize(auth).map_err(AuthFailure::status)?;
+        self.authorize_tunnel_digest(permit, &[request], binding)
+    }
+
+    fn authorize_tunnel_digest<T>(
+        &self,
+        permit: SessionPermit,
+        requests: &[&Request<T>],
+        binding: Option<&crate::channel_binding::Admission>,
+    ) -> Result<SessionPermit, StatusCode> {
+        let expected = permit.routing.snapshot.digest();
+        let mut matches = true;
+        for request in requests {
+            matches &= crate::routing::exchange::parse_request_digest(request.headers())? == expected;
+        }
+        if !crate::channel_binding::admit(binding, requests) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !matches || !self.permit_current(&permit) {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(permit)
     }
 
     pub(crate) fn allows_native_lab(&self) -> bool {
@@ -691,11 +750,12 @@ impl ServerContext {
         }
     }
 
-    pub(crate) fn authorize_split_pair<U, D>(
+    pub(crate) fn authorize_split_pair<T>(
         &self,
-        upload: &Request<U>,
-        download: &Request<D>,
+        upload: &Request<T>,
+        download: &Request<T>,
         peer: IpAddr,
+        binding: Option<&crate::channel_binding::Admission>,
     ) -> Result<SessionPermit, StatusCode> {
         use crate::split_http::{self, Leg};
         if !self.peer_budget.admit(peer, Instant::now()) {
@@ -726,8 +786,8 @@ impl ServerContext {
             return Err(StatusCode::UNAUTHORIZED);
         }
         // Exactly one authorization snapshot and quota permit for both legs.
-        self.authorize(up.to_str().ok())
-            .map_err(AuthFailure::status)
+        let permit = self.authorize(up.to_str().ok()).map_err(AuthFailure::status)?;
+        self.authorize_tunnel_digest(permit, &[upload, download], binding)
     }
 
     /// Raw token digest is the SHA-256 of exactly 32 decoded bytes, not the
@@ -1428,7 +1488,7 @@ async fn handle_request(
         "request_received",
         "session" = Value::Count(session_id)
     );
-    let permit = match context.authorize_request(&request, peer) {
+    let permit = match context.authorize_request(&request, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             crate::diag!(
@@ -1441,9 +1501,6 @@ async fn handle_request(
             return reject(&mut respond, status).await;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&request]) {
-        return reject(&mut respond, StatusCode::UNAUTHORIZED).await;
-    }
     crate::diag!(
         Debug,
         "server.h2",
@@ -1487,17 +1544,13 @@ async fn handle_split_request(
     else {
         return Ok(());
     };
-    let permit = match context.authorize_split_pair(&upload, &download, peer) {
+    let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
         Ok(permit) => permit,
         Err(status) => {
             let _ = reject(&mut up, status).await;
             return reject(&mut down, status).await;
         }
     };
-    if !crate::channel_binding::admit(binding, &[&upload, &download]) {
-        let _ = reject(&mut up, StatusCode::UNAUTHORIZED).await;
-        return reject(&mut down, StatusCode::UNAUTHORIZED).await;
-    }
     // GET has no request body or trailers; never dial until its EOF is proven.
     let empty = timeout(HANDSHAKE_TIMEOUT, async {
         download.body_mut().data().await.is_none()
@@ -1551,15 +1604,14 @@ async fn relay_request(
 ) -> Result<(), ServerError> {
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
-    let result = handle_frames(
-        &mut inbound,
-        &mut outgoing,
+    let result = crate::xhttp::server_session::handle_frames(
+        &mut H2Reader { decoder: IncomingFrames::default(), stream: &mut inbound },
+        &mut H2Writer(&mut outgoing),
         context,
         session_id,
         permit,
         phase,
-    )
-    .await;
+    ).await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1577,20 +1629,18 @@ async fn relay_request(
     }
     // A timeout or transport failure can interrupt an already partially
     // written frame. Reset rather than appending an ABORT to corrupt bytes.
-    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2)) {
+    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2 | ServerError::PolicyDenied)) {
         outgoing.send_reset(h2::Reason::CANCEL);
         return Ok(());
     }
-    if result.is_err() {
-        let sent = timeout(
-            CLOSE_TIMEOUT,
-            send_frame(&mut outgoing, &Frame::Abort(ErrorCode::ProtocolError)),
-        )
-        .await;
-        if !matches!(sent, Ok(Ok(()))) {
-            outgoing.send_reset(h2::Reason::CANCEL);
-            return Ok(());
-        }
+    // A pre-OPEN protocol error has no pending payload write. Retain the
+    // explicit protocol ABORT required by the negative wire fixtures.
+    if result.is_err() && !matches!(
+        timeout(CLOSE_TIMEOUT, send_frame(&mut outgoing, &Frame::Abort(ErrorCode::ProtocolError))).await,
+        Ok(Ok(()))
+    ) {
+        outgoing.send_reset(h2::Reason::CANCEL);
+        return Ok(());
     }
     let _ = outgoing.send_data(Bytes::new(), true);
     Ok(())
@@ -1661,294 +1711,28 @@ impl IncomingFrames {
     }
 }
 
-async fn handle_frames(
-    incoming: &mut h2::RecvStream,
-    outgoing: &mut h2::SendStream<Bytes>,
-    context: &ServerContext,
-    session_id: u64,
-    permit: &SessionPermit,
-    phase: &watch::Receiver<GenerationPhase>,
-) -> Result<(), ServerError> {
-    let mut decoder = IncomingFrames::default();
-    let mut state = Session::new(Role::Server);
-    let opened = timeout(HANDSHAKE_TIMEOUT, async {
-        let hello = decoder.next(incoming).await?.ok_or(ServerError::Protocol)?;
-        state
-            .apply(Direction::Receive, &hello)
-            .map_err(|_| ServerError::Protocol)?;
-        let Frame::Hello { capabilities, .. } = hello else {
-            return Err(ServerError::Protocol);
-        };
-        let ack = Frame::HelloAck {
-            version: protocol::VERSION,
-            accepted_capabilities: capabilities & protocol::CAP_PADDING,
-        };
-        state
-            .apply(Direction::Send, &ack)
-            .map_err(|_| ServerError::Protocol)?;
-        send_frame(outgoing, &ack).await?;
-        if let Some(padding) = context.padding_frame(capabilities & protocol::CAP_PADDING)? {
-            state
-                .apply(Direction::Send, &padding)
-                .map_err(|_| ServerError::Protocol)?;
-            send_frame(outgoing, &padding).await?;
-        }
-        let open = loop {
-            let frame = decoder.next(incoming).await?.ok_or(ServerError::Protocol)?;
-            state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            if matches!(frame, Frame::Padding(_)) {
-                tokio::task::yield_now().await;
-                continue;
-            }
-            break frame;
-        };
-        match open {
-            Frame::OpenTcp { address, port } | Frame::OpenUdp { address, port } => {
-                Ok::<_, ServerError>((address, port))
-            }
-            _ => Err(ServerError::Protocol),
-        }
-    })
-    .await
-    .map_err(|_| ServerError::TimedOut)??;
-    let (address, port) = opened;
-    crate::diag!(
-        Trace,
-        "server.h2",
-        "hello_and_open_validated",
-        "session" = Value::Count(session_id)
-    );
-    let udp = state.udp();
-    let mut drain = phase.clone();
-    let dial = if generation_draining(phase) || !context.permit_current(permit) {
-        Err(ErrorCode::PolicyDenied)
-    } else {
-        tokio::select! {
-            biased;
-            _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
-            next = async {
-                loop {
-                    match decoder.next(incoming).await? {
-                        Some(frame @ Frame::Padding(_)) => {
-                            state.apply(Direction::Receive, &frame).map_err(|_| ServerError::Protocol)?;
-                            tokio::task::yield_now().await;
-                        }
-                        _ => return Err::<(), ServerError>(ServerError::Protocol),
-                    }
-                }
-            } => {
-                next?;
-                return Err(ServerError::Protocol);
-            }
-            result = async {
-                if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
-                else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
-            } => result,
-            _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
-                return Err(ServerError::Http2);
-            }
-        }
-    };
-    let dial = dial.and_then(|target| {
-        if !generation_draining(phase) && context.permit_current(permit) {
-            Ok(target)
-        } else {
-            Err(ErrorCode::PolicyDenied)
-        }
-    });
-    let tcp = match dial {
-        Ok(tcp) => tcp,
-        Err(code) => {
-            crate::diag!(
-                Warn,
-                "server.h2",
-                "target_dial_rejected",
-                "session" = Value::Count(session_id),
-                "code" = Value::Count(code as u64)
-            );
-            let failure = Frame::OpenError(code);
-            state
-                .apply(Direction::Send, &failure)
-                .map_err(|_| ServerError::Protocol)?;
-            timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &failure))
-                .await
-                .map_err(|_| ServerError::TimedOut)??;
-            return Ok(());
-        }
-    };
-    state
-        .apply(Direction::Send, &Frame::OpenOk)
-        .map_err(|_| ServerError::Protocol)?;
-    timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &Frame::OpenOk))
-        .await
-        .map_err(|_| ServerError::TimedOut)??;
-    crate::diag!(
-        Debug,
-        "server.h2",
-        "open_ok_sent",
-        "session" = Value::Count(session_id)
-    );
-    match tcp {
-        crate::udp_relay::Target::Tcp(tcp) => {
-            relay_tcp(tcp, incoming, outgoing, decoder, state, session_id).await
-        }
-        crate::udp_relay::Target::Udp(udp) => {
-            relay_udp(udp, incoming, outgoing, decoder, state).await
-        }
+struct H2Reader<'a> {
+    decoder: IncomingFrames,
+    stream: &'a mut h2::RecvStream,
+}
+impl crate::xhttp::server_session::Reader for H2Reader<'_> {
+    async fn next(&mut self) -> Result<Option<Frame>, ServerError> {
+        self.decoder.next(self.stream).await
+    }
+}
+struct H2Writer<'a>(&'a mut h2::SendStream<Bytes>);
+impl crate::xhttp::server_session::Writer for H2Writer<'_> {
+    const H3: bool = false;
+    async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
+        timeout(FRAME_IDLE_TIMEOUT, send_frame(self.0, frame))
+            .await.map_err(|_| ServerError::TimedOut)?
+    }
+    async fn reset(&mut self) -> ServerError {
+        let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
+        ServerError::Http2
     }
 }
 
-/// Drive the two TCP directions independently. In particular, lack of H2
-/// response credit must never block writes to the target TCP connection.
-/// Each directional FSM starts at OPEN_OK; only its own DATA/FIN transitions
-/// are applied. Both tasks must finish successfully for graceful completion.
-async fn relay_tcp(
-    tcp: TcpStream,
-    incoming: &mut h2::RecvStream,
-    outgoing: &mut h2::SendStream<Bytes>,
-    mut decoder: IncomingFrames,
-    mut state: Session,
-    session_id: u64,
-) -> Result<(), ServerError> {
-    let traffic = crate::traffic::enter(crate::Role::Server, false);
-    let (mut read, mut write) = tcp.into_split();
-    let mut rx_state = state.clone();
-    let mut tx_state = state.clone();
-    let activity = crate::relay_liveness::Activity::new();
-    let (download_done, download_finished) = tokio::sync::oneshot::channel();
-    let upload = async {
-        loop {
-            let frame = decoder.next(incoming).await?.ok_or(ServerError::Protocol)?;
-            rx_state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            match frame {
-                Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Data(data) => {
-                    crate::diag!(
-                        Trace,
-                        "server.h2",
-                        "upload_frame",
-                        "session" = Value::Count(session_id),
-                        "bytes" = Value::Count(data.len() as u64)
-                    );
-                    timeout(FRAME_IDLE_TIMEOUT, write.write_all(&data))
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
-                    traffic.upload(data.len());
-                    activity.data(data.len());
-                }
-                Frame::Fin => {
-                    crate::diag!(
-                        Debug,
-                        "server.h2",
-                        "upload_fin",
-                        "session" = Value::Count(session_id)
-                    );
-                    timeout(FRAME_IDLE_TIMEOUT, write.shutdown())
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
-                    activity.half_closed();
-                    break;
-                }
-                Frame::Abort(_) => return Err(ServerError::Http2),
-                _ => return Err(ServerError::Protocol),
-            }
-        }
-        // FIN half-closes TCP upload, not the HTTP request itself. Keep
-        // watching for reset, trailing frames or request EOF while downloading.
-        let tail = crate::relay_liveness::receive_tail(
-            async {
-                loop {
-                    let frame = decoder.next(incoming).await?;
-                    if let Some(padding @ Frame::Padding(_)) = &frame {
-                        if activity.both_finished() {
-                            return Err(ServerError::Protocol);
-                        }
-                        rx_state
-                            .apply(Direction::Receive, padding)
-                            .map_err(|_| ServerError::Protocol)?;
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    return Ok(frame);
-                }
-            },
-            download_finished,
-            ServerError::TimedOut,
-        )
-        .await?;
-        if tail.is_some() {
-            return Err(ServerError::Protocol);
-        }
-        Ok::<(), ServerError>(())
-    };
-    let download = async {
-        let mut buffer = [0u8; crate::relay_batch::MAX_BATCH];
-        let mut batch = crate::relay_batch::ReadyBatch::default();
-        loop {
-            let size = tokio::select! {
-                result = batch.read(&mut read, &mut buffer) => {
-                    result.map_err(|_| ServerError::Io)?
-                }
-                _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
-                    return Err(ServerError::Http2);
-                }
-            };
-            let frame = if size == 0 {
-                Frame::Fin
-            } else {
-                Frame::Data(buffer[..size].to_vec())
-            };
-            crate::diag!(
-                Trace,
-                "server.h2",
-                "download_frame",
-                "session" = Value::Count(session_id),
-                "bytes" = Value::Count(size as u64),
-                "fin" = Value::Flag(size == 0)
-            );
-            tx_state
-                .apply(Direction::Send, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &frame))
-                .await
-                .map_err(|_| ServerError::TimedOut)??;
-            if size == 0 {
-                activity.half_closed();
-                let _ = download_done.send(());
-                return Ok::<(), ServerError>(());
-            }
-            traffic.download(size);
-            activity.data(size);
-        }
-    };
-
-    // An error can cancel send_frame halfway through an H2 window. Reset
-    // the stream instead of appending an ABORT to a partially written frame.
-    activity
-        .run(upload, download, ServerError::TimedOut)
-        .await
-        .map_err(|error| {
-            // Preserve timeout diagnostics; other errors can interrupt an H2 frame.
-            if matches!(error, ServerError::TimedOut) {
-                error
-            } else {
-                ServerError::Http2
-            }
-        })?;
-    state
-        .apply(Direction::Receive, &Frame::Fin)
-        .map_err(|_| ServerError::Protocol)?;
-    state
-        .apply(Direction::Send, &Frame::Fin)
-        .map_err(|_| ServerError::Protocol)?;
-    state.finish().map_err(|_| ServerError::Protocol)
-}
 
 pub(crate) use crate::net::tls::pem_data;
 
@@ -4104,75 +3888,6 @@ async fn run_document_with_config(
     }
 }
 
-async fn relay_udp(
-    socket: tokio::net::UdpSocket,
-    incoming: &mut h2::RecvStream,
-    outgoing: &mut h2::SendStream<Bytes>,
-    mut decoder: IncomingFrames,
-    state: Session,
-) -> Result<(), ServerError> {
-    let traffic = crate::traffic::enter_udp(crate::Role::Server, false, false);
-    let mut rx_state = state.clone();
-    let mut tx_state = state;
-    let activity = crate::udp_relay::Activity::new();
-    let writing = std::sync::atomic::AtomicBool::new(false);
-    let upload = async {
-        loop {
-            let frame = decoder.next(incoming).await?.ok_or(ServerError::Protocol)?;
-            rx_state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            match frame {
-                Frame::Datagram(data) => {
-                    crate::udp_relay::send_datagram(&socket, &data)
-                        .await
-                        .map_err(|_| ServerError::Io)?;
-                    traffic.upload(data.len());
-                    activity.touch();
-                }
-                Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Fin => return Ok::<(), ServerError>(()),
-                _ => return Err(ServerError::Protocol),
-            }
-        }
-    };
-    let download = async {
-        let mut buf = vec![0; crate::protocol::MAX_DATAGRAM + 1];
-        loop {
-            let n = socket.recv(&mut buf).await.map_err(|_| ServerError::Io)?;
-            if n > crate::protocol::MAX_DATAGRAM {
-                continue;
-            }
-            let frame = Frame::Datagram(buf[..n].to_vec());
-            tx_state
-                .apply(Direction::Send, &frame)
-                .map_err(|_| ServerError::Protocol)?;
-            writing.store(true, std::sync::atomic::Ordering::Relaxed);
-            timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &frame))
-                .await
-                .map_err(|_| ServerError::TimedOut)??;
-            writing.store(false, std::sync::atomic::Ordering::Relaxed);
-            traffic.download(n);
-            activity.touch();
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), ServerError>(())
-    };
-    // UDP FIN terminates the association (no TCP-style half close).
-    let result = tokio::select! { result=upload=>result, result=download=>result, ()=activity.expire()=>Ok(()) };
-    if writing.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(ServerError::TimedOut);
-    }
-    result?;
-    let frame = Frame::Fin;
-    tx_state
-        .apply(Direction::Send, &frame)
-        .map_err(|_| ServerError::Protocol)?;
-    timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &frame))
-        .await
-        .map_err(|_| ServerError::TimedOut)??;
-    Ok(())
-}
 
 #[cfg(all(test, feature = "server-runtime"))]
 mod hardening_tests {
@@ -4731,6 +4446,7 @@ mod hardening_tests {
             &document.server.policy,
         );
         context.apply_own_tls_policy();
+        let digest = context.routing_publication().unwrap().snapshot.digest();
         let context = Arc::new(context);
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = signed.cert.der().clone();
@@ -4799,7 +4515,7 @@ mod hardening_tests {
                     .with_stream_up(split)
                     .unwrap()
                     .with_connection_pool();
-                let tunnel = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
+                let tunnel = Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap();
                 let (mut upstream, _) = target.accept().await.unwrap();
                 let echo = tokio::spawn(async move {
                     let (mut read, mut write) = upstream.split();
@@ -4839,10 +4555,10 @@ mod hardening_tests {
                             let opened = if enabled {
                                 tokio::select! {
                                     result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
-                                    opened = Box::pin(client.open(address.clone(), target_port)) => opened.unwrap(),
+                                    opened = Box::pin(client.open(address.clone(), target_port, digest)) => opened.unwrap(),
                                 }
                             } else {
-                                Box::pin(client.open(address.clone(), target_port)).await.unwrap()
+                                Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap()
                             };
                             let hit = opened.used_pre_admission();
                             assert!(enabled || !hit, "disabled arm consumed a slot");
@@ -4885,7 +4601,7 @@ mod hardening_tests {
                 }
                 // A prepared stream has no target and must not dial upstream.
                 assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
-                let second = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
+                let second = Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap();
                 assert!(second.used_pre_admission(), "the real OPEN must use the prepared stream");
                 assert!(!client.slot_ready(), "cached admission was consumed exactly once");
                 let (second_upstream, _) = target.accept().await.unwrap();
@@ -4900,7 +4616,7 @@ mod hardening_tests {
                 // Allow the native GOAWAY control exchange to be driven;
                 // new admission must fail while the old tunnel still works.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(Box::pin(client.open(address.clone(), target_port)).await.is_err());
+                assert!(Box::pin(client.open(address.clone(), target_port, digest)).await.is_err());
                 assert!(timeout(Duration::from_millis(50), target.accept())
                     .await
                     .is_err());
@@ -5106,6 +4822,172 @@ mod hardening_tests {
 
     fn live_bearer(byte: u8) -> String {
         format!("Bearer {}", URL_SAFE_NO_PAD.encode([byte; 32]))
+    }
+
+    #[test]
+    fn tunnel_admission_requires_same_current_digest_on_every_leg() {
+        use crate::split_http::{self, IdentityRoutes, Leg};
+        let document = live_auth_fixture();
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (a, _) = live_auth_contexts(&control, &document);
+        let digest = a.routing_publication().unwrap().snapshot.digest();
+        let peer = "127.0.0.1".parse().unwrap();
+        let uri = "https://localhost/v1/theia-example/session".parse().unwrap();
+        let auth = http::HeaderValue::from_str(&live_bearer(7)).unwrap();
+        let routes = IdentityRoutes::new(split_http::EXAMPLE_PREFIX).unwrap();
+        let single = || split_http::single_request(&uri, &auth, digest).unwrap();
+        let pair = |leg, value| split_http::request_for(Some(&routes), &uri, leg, &auth, 1, value).unwrap();
+        assert!(a.authorize_request(&single(), peer, None).is_ok());
+        let up = pair(Leg::Upload, digest);
+        let down = pair(Leg::Download, digest);
+        assert!(a.authorize_split_pair(&up, &down, peer, None).is_ok());
+        let mut stale = digest;
+        stale[0] ^= 1;
+        assert_eq!(a.authorize_split_pair(&up, &pair(Leg::Download, stale), peer, None).err(), Some(StatusCode::CONFLICT));
+        assert_eq!(a.authorize_request(&split_http::single_request(&uri, &auth, stale).unwrap(), peer, None).err(), Some(StatusCode::CONFLICT));
+        let header = crate::routing::exchange::DIGEST_HEADER;
+        let mut missing = single();
+        missing.headers_mut().remove(header);
+        assert_eq!(a.authorize_request(&missing, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        let mut duplicate = down;
+        duplicate.headers_mut().append(header, up.headers()[header].clone());
+        assert_eq!(a.authorize_split_pair(&up, &duplicate, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        let mut malformed = single();
+        malformed.headers_mut().insert(header, http::HeaderValue::from_static("not-a-digest"));
+        assert_eq!(a.authorize_request(&malformed, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+    }
+
+    struct OpenReader(VecDeque<Frame>);
+
+    impl crate::xhttp::server_session::Reader for OpenReader {
+        async fn next(&mut self) -> Result<Option<Frame>, ServerError> {
+            match self.0.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    struct BlockedOpenWriter<const H3: bool>(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl<const H3: bool> crate::xhttp::server_session::Writer for BlockedOpenWriter<H3> {
+        const H3: bool = H3;
+
+        async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
+            match frame {
+                Frame::HelloAck { .. } | Frame::Padding(_) => Ok(()),
+                Frame::OpenOk => {
+                    self.0.take().unwrap().send(()).unwrap();
+                    std::future::pending().await
+                }
+                other => panic!("unexpected server frame: {other:?}"),
+            }
+        }
+
+        async fn reset(&mut self) -> ServerError {
+            std::future::pending().await
+        }
+    }
+
+    async fn blocked_open_revocation<const H3: bool>() {
+        let mut document = live_auth_fixture();
+        document.server.policy.allow_private_ips = true;
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (context, _) = live_auth_contexts(&control, &document);
+        let permit = context.authorize(Some(&live_bearer(7))).unwrap();
+        let (_owner, phase) = watch::channel(GenerationPhase::Active);
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = OpenReader(VecDeque::from([
+            Frame::Hello { version: protocol::VERSION, capabilities: 0 },
+            Frame::OpenTcp {
+                address: Address::V4([127, 0, 0, 1]),
+                port: target.local_addr().unwrap().port(),
+            },
+        ]));
+        let (sending, started) = tokio::sync::oneshot::channel();
+        let mut writer = BlockedOpenWriter::<H3>(Some(sending));
+
+        let mut candidate = document.clone();
+        candidate.server.policy.routing = Some(crate::routing::Settings {
+            revision: 2,
+            geodata_directory: None,
+            rules: Vec::new(),
+            diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
+            datasets: None,
+        });
+        let staged = control.stage(&candidate, 1).unwrap();
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                crate::xhttp::server_session::handle_frames(
+                    &mut reader, &mut writer, &context, 1, &permit, &phase,
+                ),
+                async {
+                    started.await.unwrap();
+                    let (mut socket, _) = target.accept().await.unwrap();
+                    assert_eq!(control.publish(staged), Ok(2));
+                    let mut byte = [0; 1];
+                    assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(ServerError::PolicyDenied));
+    }
+
+    #[tokio::test]
+    async fn routing_revoke_cancels_blocked_open_ok() {
+        blocked_open_revocation::<false>().await;
+        blocked_open_revocation::<true>().await;
+    }
+
+    #[tokio::test]
+    async fn routing_publication_revokes_idle_payload_without_revoking_auth_only_apply() {
+        let document = live_auth_fixture();
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (a, _) = live_auth_contexts(&control, &document);
+        let permit = a.authorize(Some(&live_bearer(7))).unwrap();
+        let (phase_owner, phase) = watch::channel(GenerationPhase::Active);
+        assert!(a.open_current(&permit, &phase));
+        assert_eq!(a.check_payload(&permit), Ok(()));
+
+        let mut candidate = document.clone();
+        candidate.server.users[0].disabled = true;
+        control.publish(control.stage(&candidate, 1).unwrap()).unwrap();
+        assert!(!a.open_current(&permit, &phase));
+        assert_eq!(a.check_payload(&permit), Ok(()));
+        assert_eq!(a.guard_payload(&permit, async { Ok(7) }).await, Ok(7));
+
+        candidate.server.policy.routing = Some(crate::routing::Settings {
+            revision: 2,
+            geodata_directory: None,
+            rules: Vec::new(),
+            diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
+            datasets: None,
+        });
+        let staged = control.stage(&candidate, 2).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (live, closed) = tokio::sync::oneshot::channel::<()>();
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                a.guard_payload(&permit, async {
+                    let _live = live;
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), ServerError>>().await
+                }),
+                async {
+                    ready.await.unwrap();
+                    assert_eq!(control.publish(staged), Ok(3));
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(ServerError::PolicyDenied));
+        assert!(closed.await.is_err());
+        assert_eq!(a.check_payload(&permit), Err(ServerError::PolicyDenied));
+        assert_eq!(
+            a.guard_payload(&permit, async { panic!("revoked payload polled") }).await,
+            Err::<(), _>(ServerError::PolicyDenied)
+        );
+        phase_owner.send_replace(GenerationPhase::Drain);
+        assert!(!a.open_current(&permit, &phase));
     }
 
     #[test]

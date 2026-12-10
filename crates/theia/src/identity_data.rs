@@ -315,10 +315,19 @@ impl FixtureClient {
         self.value
             .check_time(now()?)
             .map_err(|_| ClientError::Tls)?;
+        // The loopback fixture uses the same authenticated publication as
+        // the application path, not a guessed empty-policy digest.
+        let wire = match &self.carrier {
+            Carrier::H2(client) => client.fetch_routing(None).await?,
+            Carrier::H3(client) => client.fetch_routing(None).await?,
+        };
+        let digest = crate::routing::snapshot::Snapshot::decode(&wire, &self.value.descriptor().scope.inbound)
+            .map_err(|_| ClientError::Protocol)?.digest();
+        self.value.check_time(now()?).map_err(|_| ClientError::Tls)?;
         match &self.carrier {
-            Carrier::H2(client) => client.open(target, port).await.map(FixtureTunnel::H2),
+            Carrier::H2(client) => client.open(target, port, digest).await.map(FixtureTunnel::H2),
             Carrier::H3(client) => client
-                .open(target, port)
+                .open(target, port, digest)
                 .await
                 .map(|tunnel| FixtureTunnel::H3(Box::new(tunnel))),
         }

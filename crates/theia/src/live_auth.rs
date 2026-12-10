@@ -122,6 +122,7 @@ impl AuthSnapshot {
 /// during token hashing, network I/O, quota acquisition, PEM or TOML reads.
 pub(crate) struct AuthCell {
     current: RwLock<Arc<AuthSnapshot>>,
+    changed: tokio::sync::Notify,
 }
 
 impl AuthCell {
@@ -135,6 +136,7 @@ impl AuthCell {
             current: RwLock::new(Arc::new(AuthSnapshot::for_inbound(
                 inbound, users, policy, scope,
             ))),
+            changed: tokio::sync::Notify::new(),
         })
     }
 
@@ -143,6 +145,23 @@ impl AuthCell {
             .read()
             .map(|guard| Arc::clone(&guard))
             .map_err(|_| LiveAuthError::Unavailable)
+    }
+
+    /// Register before checking the exact publication to avoid lost wakeups.
+    /// The periodic check also observes independent identity gate changes.
+    pub(crate) async fn wait_invalid(&self, current: impl Fn() -> bool) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !current() {
+                return;
+            }
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+        }
     }
 }
 
@@ -186,6 +205,7 @@ impl LiveAuthorization {
             baseline,
             shared: Arc::new(AuthCell {
                 current: RwLock::new(Arc::new(initial)),
+                changed: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -257,6 +277,8 @@ impl LiveAuthorization {
             routing: previous.routing.clone(),
             routing_settings: previous.routing_settings.clone(),
         });
+        drop(guard);
+        self.shared.changed.notify_waiters();
         Ok(())
     }
 
@@ -350,6 +372,8 @@ impl LiveAuthorization {
         let revision = staged.snapshot.revision;
         persist()?;
         *guard = staged.snapshot;
+        drop(guard);
+        self.shared.changed.notify_waiters();
         Ok(revision)
     }
 }

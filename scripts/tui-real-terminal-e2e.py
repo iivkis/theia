@@ -179,7 +179,16 @@ class Terminal:
             try:
                 if self.alive():
                     if self.win:
-                        assert self.win.terminate(force=True), "ConPTY child termination failed"
+                        try:
+                            terminated = self.win.terminate(force=True)
+                        except PermissionError:
+                            # Windows may report access denied after the child
+                            # has exited between isalive and terminate. Only
+                            # accept independently observed process exit.
+                            if self.alive():
+                                raise
+                        else:
+                            assert terminated or not self.alive(), "ConPTY child termination failed"
                     else:
                         self.child.kill()
                         self.child.wait(timeout=3)

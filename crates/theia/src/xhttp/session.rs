@@ -52,6 +52,7 @@ pub(crate) trait OpenAdapter: Sync {
     fn open_attempt<'a>(
         &'a self,
         open: &'a Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &'a mut HelloOutcome,
@@ -61,6 +62,7 @@ pub(crate) trait OpenAdapter: Sync {
 pub(crate) async fn open<A: OpenAdapter>(
     adapter: &A,
     frame: Frame,
+    digest: [u8; 32],
 ) -> Result<A::Tunnel, ClientError> {
     let operation = diagnostics::next_id();
     A::KIND.event(
@@ -69,7 +71,7 @@ pub(crate) async fn open<A: OpenAdapter>(
         &[("op", Value::Count(operation))],
     );
     protocol::encode(&frame).map_err(|_| ClientError::Configuration)?;
-    let result = timeout(OPEN_TIMEOUT, open_selected(adapter, &frame, operation))
+    let result = timeout(OPEN_TIMEOUT, open_selected(adapter, &frame, digest, operation))
         .await
         .map_err(|_| ClientError::Timeout)
         .and_then(|result| result);
@@ -105,6 +107,7 @@ fn retry_result<T>(kind: CarrierKind, result: Result<T, ClientError>) -> Result<
 async fn open_selected<A: OpenAdapter>(
     adapter: &A,
     open: &Frame,
+    digest: [u8; 32],
     operation: u64,
 ) -> Result<A::Tunnel, ClientError> {
     let mut stage = HelloOutcome::Pending;
@@ -112,6 +115,7 @@ async fn open_selected<A: OpenAdapter>(
         return open_mode(
             adapter,
             open,
+            digest,
             operation,
             adapter.explicit_stream_up(),
             &mut stage,
@@ -120,14 +124,14 @@ async fn open_selected<A: OpenAdapter>(
     };
     let ticket = mode.select()?;
     let stream_up = ticket.stream_up;
-    let result = open_mode(adapter, open, operation, stream_up, &mut stage).await;
+    let result = open_mode(adapter, open, digest, operation, stream_up, &mut stage).await;
     if !mode.after_attempt(ticket, stream_up, stage)? {
         return result;
     }
     // The failed admitted session has been dropped, before any OPEN.
     A::KIND.event(Level::Debug, "xhttp_pre_open_stream_up_retry", &[]);
     let mut stage = HelloOutcome::Pending;
-    let result = open_mode(adapter, open, operation, true, &mut stage).await;
+    let result = open_mode(adapter, open, digest, operation, true, &mut stage).await;
     mode.after_attempt(ticket, true, stage)?;
     retry_result(A::KIND, result)
 }
@@ -136,19 +140,20 @@ async fn open_selected<A: OpenAdapter>(
 async fn open_mode<A: OpenAdapter>(
     adapter: &A,
     open: &Frame,
+    digest: [u8; 32],
     operation: u64,
     stream_up: bool,
     stage: &mut HelloOutcome,
 ) -> Result<A::Tunnel, ClientError> {
     let result = adapter
-        .open_attempt(open, operation, stream_up, stage)
+        .open_attempt(open, digest, operation, stream_up, stage)
         .await;
     if *stage != HelloOutcome::Draining {
         return result;
     }
     *stage = HelloOutcome::Pending;
     let result = adapter
-        .open_attempt(open, operation, stream_up, stage)
+        .open_attempt(open, digest, operation, stream_up, stage)
         .await;
     retry_result(A::KIND, result)
 }
@@ -166,6 +171,195 @@ pub(crate) trait FrameWriter: Send {
 }
 pub(crate) trait FrameReader: Send {
     fn next(&mut self) -> impl Future<Output = Result<Option<Frame>, ClientError>> + Send;
+
+    /// Only a live, empty decoder can supply evidence of HELLO silence.
+    fn hello_silent(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn begin_hello() -> Result<(Session, Frame), ClientError> {
+    let mut state = Session::new(crate::protocol::Role::Client);
+    let hello = Frame::Hello {
+        version: protocol::VERSION,
+        capabilities: protocol::CAP_PADDING,
+    };
+    state.apply(Direction::Send, &hello).map_err(|_| ClientError::Protocol)?;
+    Ok((state, hello))
+}
+
+pub(crate) struct Handshake {
+    pub kind: CarrierKind,
+    pub operation: u64,
+    pub auto_stream_one: bool,
+}
+
+impl Handshake {
+    pub(crate) async fn acknowledge(
+        &self,
+        state: &mut Session,
+        reader: &mut impl FrameReader,
+        writer: &mut impl FrameWriter,
+        padding: &crate::descriptor::Padding,
+        stage: &mut HelloOutcome,
+    ) -> Result<(), ClientError> {
+        let ack = if self.auto_stream_one {
+            match timeout(crate::split_http::HELLO_ACK_TIMEOUT, reader.next()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    if reader.hello_silent() {
+                        *stage = HelloOutcome::Silent;
+                    }
+                    return Err(ClientError::Timeout);
+                }
+            }
+        } else {
+            reader.next().await?
+        }.ok_or(ClientError::Protocol)?;
+        state.apply(Direction::Receive, &ack).map_err(|_| ClientError::Protocol)?;
+        let Frame::HelloAck { accepted_capabilities, .. } = ack else {
+            return Err(ClientError::Protocol);
+        };
+        *stage = HelloOutcome::Acked;
+        self.kind.event(Level::Trace, "hello_ack_received", &[("op", Value::Count(self.operation))]);
+        if let Some(frame) = padding.frame(accepted_capabilities)? {
+            state.apply(Direction::Send, &frame).map_err(|_| ClientError::Protocol)?;
+            writer.send(&frame).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Exactly one OPEN after verified HTTP admission and HELLO_ACK.
+/// No transport retry is permitted after this operation begins.
+pub(crate) async fn finish_open(
+    kind: CarrierKind,
+    operation: u64,
+    state: &mut Session,
+    reader: &mut impl FrameReader,
+    writer: &mut impl FrameWriter,
+    open: &Frame,
+) -> Result<(), ClientError> {
+    state.apply(Direction::Send, open).map_err(|_| ClientError::Protocol)?;
+    writer.send(open).await?;
+    loop {
+        let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
+        state.apply(Direction::Receive, &frame).map_err(|_| ClientError::Protocol)?;
+        match frame {
+            Frame::Padding(_) => tokio::task::yield_now().await,
+            Frame::OpenOk if state.tunnel_open() => return Ok(()),
+            Frame::OpenError(code) => {
+                kind.event(Level::Warn, "remote_open_refused", &[
+                    ("op", Value::Count(operation)), ("code", Value::Count(code as u64)),
+                ]);
+                return Err(ClientError::Open(code));
+            }
+            _ => return Err(ClientError::Protocol),
+        }
+    }
+}
+
+/// Select the current automatic mode without changing the mode cache.
+/// Slot preparation is destination-free and may not establish retry evidence.
+fn slot_mode(mode: Option<&AutoMode>, explicit: bool) -> Result<bool, ClientError> {
+    match mode {
+        Some(mode) => Ok(mode.select()?.stream_up),
+        None => Ok(explicit),
+    }
+}
+
+/// The adapter owns the transport handles. The shared lifecycle owns
+/// pre-admission, exact digest lookup, OPEN commitment and replenishment.
+pub(crate) trait PreparedAdapter: OpenAdapter {
+    type Prepared: Send;
+
+    fn route(&self) -> Option<crate::network_scope::Scope>;
+    fn cache(&self) -> Option<&super::slots::Cache<Self::Prepared>>;
+    fn usable(prepared: &Self::Prepared) -> bool;
+    fn begin_open(prepared: &mut Self::Prepared);
+    fn prepare<'a>(
+        &'a self,
+        operation: u64,
+        stream_up: bool,
+        stage: &'a mut HelloOutcome,
+        warm_only: bool,
+        digest: [u8; 32],
+    ) -> impl Future<Output = Result<Self::Prepared, ClientError>> + Send + 'a;
+    fn finish<'a>(
+        &'a self,
+        prepared: Self::Prepared,
+        open: &'a Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> impl Future<Output = Result<Self::Tunnel, ClientError>> + Send + 'a;
+}
+
+pub(crate) async fn prepare_slot<A: PreparedAdapter>(
+    adapter: &A,
+    digest: [u8; 32],
+) -> Result<(crate::network_scope::Scope, bool, A::Prepared), ClientError> {
+    let scope = adapter.route().ok_or(ClientError::Io)?;
+    let stream_up = slot_mode(adapter.automatic_mode(), adapter.explicit_stream_up())?;
+    let mut stage = HelloOutcome::Pending;
+    let prepared = adapter.prepare(diagnostics::next_id(), stream_up, &mut stage, true, digest).await?;
+    if adapter.route() != Some(scope) || !A::usable(&prepared) {
+        return Err(ClientError::Io);
+    }
+    Ok((scope, stream_up, prepared))
+}
+
+pub(crate) async fn open_prepared<A: PreparedAdapter>(
+    adapter: &A,
+    open: &Frame,
+    digest: [u8; 32],
+    operation: u64,
+    stream_up: bool,
+    stage: &mut HelloOutcome,
+) -> Result<A::Tunnel, ClientError> {
+    let ready = adapter.cache().and_then(|cache| cache.take(adapter.route(), stream_up, digest, A::usable));
+    let mut prepared = match ready {
+        Some(slot) => {
+            *stage = HelloOutcome::Acked;
+            A::KIND.event(Level::Debug, "pre_admitted_slot_used", &[("op", Value::Count(operation))]);
+            slot
+        }
+        None => adapter.prepare(operation, stream_up, stage, false, digest).await?,
+    };
+    if !A::usable(&prepared) {
+        return Err(ClientError::Io);
+    }
+    // OPEN is irreversible. Only successful OPEN can request another slot.
+    A::begin_open(&mut prepared);
+    let result = adapter.finish(prepared, open, operation, stream_up).await;
+    if result.is_ok() {
+        if let Some(cache) = adapter.cache() {
+            cache.request(digest);
+        }
+    }
+    result
+}
+
+/// Identical admission headers on both carriers. The digest is inserted
+/// before padding and optional connection proof, and cannot be substituted
+/// between upload and download.
+pub(crate) struct AdmissionHeaders<'a> {
+    pub routes: Option<&'a crate::split_http::IdentityRoutes>,
+    pub uri: &'a http::Uri,
+    pub authorization: &'a http::HeaderValue,
+    pub pair_id: u32,
+    pub digest: [u8; 32],
+    pub padding: &'a crate::descriptor::Padding,
+    pub binding: Option<&'a crate::channel_binding::Key>,
+}
+
+impl AdmissionHeaders<'_> {
+    pub(crate) fn request(&self, leg: Option<crate::split_http::Leg>) -> Result<http::Request<()>, ClientError> {
+        let request = match leg {
+            Some(leg) => crate::split_http::request_for(self.routes, self.uri, leg, self.authorization, self.pair_id, self.digest)?,
+            None => crate::split_http::single_request(self.uri, self.authorization, self.digest)?,
+        };
+        crate::channel_binding::attach(self.binding, self.padding.request(request)?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,6 +600,80 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
 
+    struct HandshakeReader {
+        frames: VecDeque<Frame>,
+        silent: bool,
+    }
+
+    impl FrameReader for HandshakeReader {
+        async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
+            match self.frames.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn hello_silent(&self) -> bool {
+            self.silent
+        }
+    }
+
+    #[derive(Default)]
+    struct HandshakeWriter(Vec<Frame>);
+
+    impl FrameWriter for HandshakeWriter {
+        async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
+            self.0.push(frame.clone());
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> Result<(), ClientError> {
+            panic!("unexpected FIN during handshake")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_client_handshake_never_opens_before_ack_or_retries_denial() {
+        let open = Frame::OpenTcp {
+            address: crate::protocol::Address::V4([127, 0, 0, 1]),
+            port: 80,
+        };
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for silent in [false, true] {
+                let (mut state, _) = begin_hello().unwrap();
+                let mut reader = HandshakeReader { frames: VecDeque::new(), silent };
+                let mut writer = HandshakeWriter::default();
+                let mut stage = HelloOutcome::Pending;
+                assert_eq!(
+                    Handshake { kind, operation: 1, auto_stream_one: true }
+                        .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await,
+                    Err(ClientError::Timeout)
+                );
+                assert_eq!(stage, if silent { HelloOutcome::Silent } else { HelloOutcome::Pending });
+                assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await, Err(ClientError::Protocol));
+                assert!(writer.0.is_empty());
+            }
+
+            let (mut state, _) = begin_hello().unwrap();
+            let mut reader = HandshakeReader {
+                frames: VecDeque::from([
+                    Frame::HelloAck { version: protocol::VERSION, accepted_capabilities: 0 },
+                    Frame::OpenError(crate::protocol::ErrorCode::PolicyDenied),
+                ]),
+                silent: false,
+            };
+            let mut writer = HandshakeWriter::default();
+            let mut stage = HelloOutcome::Pending;
+            Handshake { kind, operation: 1, auto_stream_one: true }
+                .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await.unwrap();
+            assert_eq!(stage, HelloOutcome::Acked);
+            assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied)));
+            assert_eq!(writer.0, vec![open.clone()]);
+            assert!(!state.tunnel_open());
+        }
+    }
+
     struct Mock<const H3: bool>(Mutex<VecDeque<(HelloOutcome, Result<(), ClientError>)>>);
     impl<const H3: bool> OpenAdapter for Mock<H3> {
         type Tunnel = ();
@@ -419,6 +687,7 @@ mod tests {
         async fn open_attempt<'a>(
             &'a self,
             _open: &'a Frame,
+            _digest: [u8; 32],
             _operation: u64,
             _up: bool,
             stage: &'a mut HelloOutcome,
@@ -436,7 +705,7 @@ mod tests {
             (HelloOutcome::Pending, Err(ClientError::QuicUnreachable)),
         ])));
         assert_eq!(
-            open_selected(&mock, &Frame::Fin, 1).await,
+            open_selected(&mock, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Timeout)
         );
         assert!(mock.0.lock().unwrap().is_empty());
@@ -449,7 +718,7 @@ mod tests {
             (HelloOutcome::Acked, Ok(())),
         ])));
         assert_eq!(
-            open_selected(&mock, &Frame::Fin, 1).await,
+            open_selected(&mock, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Http2)
         );
         assert_eq!(mock.0.lock().unwrap().len(), 1);
@@ -458,7 +727,7 @@ mod tests {
             (HelloOutcome::Acked, Ok(())),
         ])));
         assert_eq!(
-            open_selected(&denied, &Frame::Fin, 1).await,
+            open_selected(&denied, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Tls)
         );
         assert_eq!(denied.0.lock().unwrap().len(), 1);

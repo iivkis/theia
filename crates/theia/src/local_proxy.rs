@@ -600,8 +600,8 @@ impl RealityClient {
             };
             tokio::select! {
                 _ = self.changed.notified() => {},
-                _ = refresh => {},
-                result = generation.carrier.maintain() => return result,
+                _ = Box::pin(refresh) => {},
+                result = Box::pin(generation.carrier.maintain()) => return result,
             }
         }
     }
@@ -825,35 +825,36 @@ impl Carrier {
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<crate::udp_relay::Tunnel, ClientError> {
         match self {
             Self::H2(c) => c
-                .open_udp(address, port)
+                .open_udp(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(crate::udp_relay::Tunnel::H2),
             Self::H3(c) => c
-                .open_udp(address, port)
+                .open_udp(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(crate::udp_relay::Tunnel::H3),
-            Self::Auto(c) => c.open_udp(address, port).await,
+            Self::Auto(c) => c.open_udp(address, port, digest).await,
         }
     }
 
-    async fn open(&self, address: Address, port: u16) -> Result<ProxyTunnel, ClientError> {
+    async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<ProxyTunnel, ClientError> {
         match self {
             Self::H2(client) => client
-                .open(address, port)
+                .open(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(ProxyTunnel::H2),
             Self::H3(client) => client
-                .open(address, port)
+                .open(address, port, digest)
                 .await
                 .map(Box::new)
                 .map(ProxyTunnel::H3),
-            Self::Auto(client) => client.open(address, port).await,
+            Self::Auto(client) => client.open(address, port, digest).await,
         }
     }
 
@@ -1038,8 +1039,8 @@ impl ProxyClient {
     async fn maintain(&self) -> Result<(), ClientError> {
         let carrier = async {
             match self {
-                Self::Direct(client) => client.carrier.maintain().await,
-                Self::Reality(client) => client.maintain().await,
+                Self::Direct(client) => Box::pin(client.carrier.maintain()).await,
+                Self::Reality(client) => Box::pin(client.maintain()).await,
             }
         };
         let routing = async {
@@ -1069,7 +1070,7 @@ impl ProxyClient {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         };
-        tokio::select! { result = carrier => result, result = routing => result }
+        tokio::select! { result = Box::pin(carrier) => result, result = Box::pin(routing) => result }
     }
 }
 
@@ -1121,7 +1122,7 @@ impl ProxyTunnel {
                         if let Some(flow) = flow {
                             flow.check_pending()?;
                         }
-                        let tunnel = carrier.open(address, port).await?;
+                        let tunnel = carrier.open(address, port, authorization.digest()).await?;
                         authorization.check()?;
                         if let Some(flow) = flow {
                             flow.check_pending()?;
@@ -1355,7 +1356,7 @@ impl PreparedLocalProxy {
         {
             return Err(ClientError::Configuration);
         }
-        let (http, socks, client) = prepare_proxy(&document, path).await?;
+        let (http, socks, client) = Box::pin(prepare_proxy(&document, path)).await?;
         // Detect edits during DNS/bind preflight before accepting traffic.
         saved_client_bytes(path, expected)?;
         Ok(Self {
@@ -1371,7 +1372,7 @@ impl PreparedLocalProxy {
         report: Arc<Mutex<String>>,
     ) -> Result<(), ClientError> {
         let client = self.client.clone();
-        let monitor = async move {
+        let monitor = Box::pin(async move {
             loop {
                 let status = client.runtime_report().await;
                 if let Ok(mut slot) = report.lock() {
@@ -1379,9 +1380,9 @@ impl PreparedLocalProxy {
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-        };
+        });
         tokio::select! {
-            result=serve_proxy(self.http,self.socks,self.client)=>result,
+            result=Box::pin(serve_proxy(self.http,self.socks,self.client))=>result,
             _=monitor=>Ok(()),
             _=&mut stop=>Ok(()),
         }
@@ -1408,7 +1409,8 @@ pub async fn serve(
     socks: TcpListener,
     client: Arc<H2Client>,
 ) -> Result<(), ClientError> {
-    serve_proxy(http, socks, ProxyClient::direct(Carrier::H2(client))).await
+    // Keep the large maintenance/transport futures out of the caller's stack.
+    Box::pin(serve_proxy(http, socks, ProxyClient::direct(Carrier::H2(client)))).await
 }
 
 async fn serve_proxy(
@@ -1416,7 +1418,7 @@ async fn serve_proxy(
     socks: TcpListener,
     client: ProxyClient,
 ) -> Result<(), ClientError> {
-    let maintenance = async { client.maintain().await };
+    let maintenance = Box::pin(client.maintain());
     serve_proxy_loop(http, socks, || Some(client.clone()), maintenance).await
 }
 
@@ -1434,7 +1436,7 @@ async fn serve_managed_proxy(
                 .admitting()
                 .then(|| runtime.slot.borrow().client.clone())
         },
-        runtime.maintain(),
+        Box::pin(runtime.maintain()),
     )
     .await
 }
@@ -1503,7 +1505,7 @@ async fn serve_proxy_loop(
         let Some(client) = current() else { continue };
         tasks.spawn(async move {
             let _slot = slot;
-            let result = handle(socket, is_http, &client, session_id).await;
+            let result = Box::pin(handle(socket, is_http, &client, session_id)).await;
             match result {
                 Ok(()) => crate::diag!(
                     Info,

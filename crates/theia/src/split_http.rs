@@ -243,17 +243,43 @@ fn request_at(
         .map_err(|_| ClientError::Configuration)
 }
 
+/// Both carrier adapters construct one exact v1 tunnel request here.
 pub(crate) fn request_for(
     routes: Option<&IdentityRoutes>,
     uri: &Uri,
     leg: Leg,
     authorization: &HeaderValue,
     id: u32,
+    digest: [u8; 32],
 ) -> Result<Request<()>, ClientError> {
-    match routes {
-        Some(routes) => routes.request(uri, leg, authorization, id),
-        None => Err(ClientError::Configuration),
+    let mut request = routes.ok_or(ClientError::Configuration)?
+        .request(uri, leg, authorization, id)?;
+    crate::routing::exchange::request_digest(&mut request, digest)?;
+    Ok(request)
+}
+
+pub(crate) fn single_request(
+    uri: &Uri,
+    authorization: &HeaderValue,
+    digest: [u8; 32],
+) -> Result<Request<()>, ClientError> {
+    let mut request = Request::post(uri.clone())
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::AUTHORIZATION, authorization.clone())
+        .body(())
+        .map_err(|_| ClientError::Configuration)?;
+    crate::routing::exchange::request_digest(&mut request, digest)?;
+    Ok(request)
+}
+
+pub(crate) fn check_tunnel_status(status: StatusCode) -> Result<(), ClientError> {
+    if status == StatusCode::CONFLICT {
+        return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
     }
+    if status == StatusCode::BAD_REQUEST {
+        return Err(ClientError::Protocol);
+    }
+    check_status(status)
 }
 
 pub(crate) fn check_status(status: StatusCode) -> Result<(), ClientError> {
@@ -382,6 +408,22 @@ mod tests {
             "/v2/edge",
         ] {
             assert!(IdentityRoutes::new(prefix).is_err());
+        }
+    }
+
+    #[test]
+    fn both_legs_and_single_request_carry_the_same_canonical_digest() {
+        let routes = IdentityRoutes::new(EXAMPLE_PREFIX).unwrap();
+        let uri: Uri = "https://localhost/v1/theia-example/session".parse().unwrap();
+        let authorization = HeaderValue::from_static("Bearer fixture");
+        let digest = [0xab; 32];
+        let single = single_request(&uri, &authorization, digest).unwrap();
+        let up = request_for(Some(&routes), &uri, Leg::Upload, &authorization, 1, digest).unwrap();
+        let down = request_for(Some(&routes), &uri, Leg::Download, &authorization, 1, digest).unwrap();
+        for request in [&single, &up, &down] {
+            let headers = request.headers();
+            assert_eq!(headers.get(crate::routing::exchange::DIGEST_HEADER).unwrap().to_str().unwrap(), "ab".repeat(32));
+            assert_eq!(crate::routing::exchange::parse_request_digest(headers), Ok(digest));
         }
     }
 

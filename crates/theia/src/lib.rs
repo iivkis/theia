@@ -149,7 +149,7 @@ pub(crate) mod windows_mode;
 mod windows_paths;
 #[cfg(all(windows, any(feature = "client-runtime", test)))]
 pub mod windows_system_proxy;
-#[cfg(any(feature = "client-runtime", test))]
+#[cfg(any(feature = "client-runtime", feature = "server-runtime", test))]
 mod xhttp;
 
 use std::fmt;

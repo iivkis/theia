@@ -88,6 +88,7 @@ fn context(private: bool) -> Arc<ServerContext> {
 
 fn request(auth: Option<&str>) -> Request<()> {
     let mut request = Request::post("https://localhost/v1/theia-example/session")
+        .header("theia-routing-digest", fixture_digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
         .header("content-type", "application/octet-stream");
     if let Some(token) = auth {
         request = request.header("authorization", format!("Bearer {token}"));
@@ -321,7 +322,7 @@ async fn production_h3_client_and_server_relay_exact_bytes() {
         });
         let client = H3Client::new(remote, "localhost", &token(), roots).unwrap();
         let tunnel = client
-            .open(Address::Dns("localhost".into()), port)
+            .open(Address::Dns("localhost".into()), port, fixture_digest())
             .await
             .unwrap();
         let (mut app, local) = tokio::io::duplex(4096);
@@ -353,7 +354,7 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
         let address = Address::V4([127, 0, 0, 1]);
         let wrong_name = H3Client::new(remote, "wrong.example", &token(), roots.clone()).unwrap();
         assert!(matches!(
-            wrong_name.open(address.clone(), port).await,
+            wrong_name.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -361,7 +362,7 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
         unrelated.add(cert.cert.der().clone()).unwrap();
         let wrong_ca = H3Client::new(remote, "localhost", &token(), unrelated).unwrap();
         assert!(matches!(
-            wrong_ca.open(address.clone(), port).await,
+            wrong_ca.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         let wrong_bearer = H3Client::new(
@@ -372,7 +373,7 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
         )
         .unwrap();
         assert!(matches!(
-            wrong_bearer.open(address.clone(), port).await,
+            wrong_bearer.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Unauthorized)
         ));
         let ungranted = H3Client::new(
@@ -383,12 +384,12 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
         )
         .unwrap();
         assert!(matches!(
-            ungranted.open(address.clone(), port).await,
+            ungranted.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Unauthorized)
         ));
         let valid = H3Client::new(remote, "localhost", &token(), roots).unwrap();
         assert!(matches!(
-            valid.open(address, port).await,
+            valid.open(address, port, fixture_digest()).await,
             Err(ClientError::Open(ErrorCode::PolicyDenied))
         ));
         assert!(timeout(Duration::from_millis(250), target.accept())
@@ -434,7 +435,7 @@ async fn production_h3_client_refuses_incompatible_alpn_before_application_data(
                 }
             });
             let client = H3Client::new(remote, "localhost", &token(), roots.clone()).unwrap();
-            let result = client.open(Address::V4([127, 0, 0, 1]), 443).await;
+            let result = client.open(Address::V4([127, 0, 0, 1]), 443, fixture_digest()).await;
             assert!(matches!(result, Err(ClientError::Tls)));
             server.await.unwrap();
         }
@@ -652,7 +653,7 @@ async fn exact_relay_sample(client: &H3Client, payload: &[u8]) -> (Duration, Dur
     });
     let started = std::time::Instant::now();
     let tunnel = client
-        .open(Address::V4([127, 0, 0, 1]), port)
+        .open(Address::V4([127, 0, 0, 1]), port, fixture_digest())
         .await
         .unwrap();
     let open = started.elapsed();
@@ -695,7 +696,8 @@ async fn native_xhttp_loopback_preserves_grants_and_both_stream_modes() {
             client
                 .open(
                     Address::V4([127, 0, 0, 1]),
-                    target.local_addr().unwrap().port()
+                    target.local_addr().unwrap().port(),
+                    fixture_digest(),
                 )
                 .await,
             Err(ClientError::Unauthorized)
@@ -751,7 +753,8 @@ async fn exercise_pinned_native_endpoint(ip: std::net::IpAddr, external: bool) {
         client
             .open(
                 Address::V4([127, 0, 0, 1]),
-                target.local_addr().unwrap().port()
+                target.local_addr().unwrap().port(),
+                fixture_digest(),
             )
             .await,
         Err(ClientError::Unauthorized)
@@ -883,4 +886,8 @@ async fn native_xhttp_version_comparison_samples() {
     })
     .await
     .unwrap();
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }

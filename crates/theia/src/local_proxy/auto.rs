@@ -306,11 +306,12 @@ impl AutoClient {
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<crate::udp_relay::Tunnel, ClientError> {
         let (generation, cached) = self.prepare().await?;
         if !cached {
             if let Some(tunnel) = self
-                .attempt_h3(generation, || self.h3.open_udp(address.clone(), port))
+                .attempt_h3(generation, || self.h3.open_udp(address.clone(), port, digest))
                 .await?
             {
                 return Ok(crate::udp_relay::Tunnel::H3(Box::new(tunnel)));
@@ -320,7 +321,7 @@ impl AutoClient {
             return Err(ClientError::QuicUnreachable);
         }
         self.h2
-            .open_udp(address, port)
+            .open_udp(address, port, digest)
             .await
             .map(Box::new)
             .map(crate::udp_relay::Tunnel::H2)
@@ -330,6 +331,7 @@ impl AutoClient {
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<ProxyTunnel, ClientError> {
         let (generation, cached) = self.prepare().await?;
         crate::diag!(
@@ -343,7 +345,7 @@ impl AutoClient {
         // restriction crosses the transport boundary.
         if !cached {
             if let Some(tunnel) = self
-                .attempt_h3(generation, || self.h3.open(address.clone(), port))
+                .attempt_h3(generation, || self.h3.open(address.clone(), port, digest))
                 .await?
             {
                 crate::diag!(
@@ -375,7 +377,7 @@ impl AutoClient {
             return Err(ClientError::QuicUnreachable);
         }
         self.h2
-            .open(address, port)
+            .open(address, port, digest)
             .await
             .map(Box::new)
             .map(ProxyTunnel::H2)

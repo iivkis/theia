@@ -2,12 +2,12 @@
 use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
-    protocol::{self, Address, Decoder, Direction, Frame, Role, Session},
+    protocol::{self, Address, Decoder, Frame, Session},
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
 };
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
-use http::{header, HeaderValue, Request, StatusCode, Uri};
+use http::{header, HeaderValue, Request, Uri};
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -532,20 +532,21 @@ impl H3Client {
         Ok(self)
     }
 
-    pub async fn open(&self, address: Address, port: u16) -> Result<H3Tunnel, ClientError> {
-        self.open_frame(Frame::OpenTcp { address, port }).await
+    pub async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<H3Tunnel, ClientError> {
+        self.open_frame(Frame::OpenTcp { address, port }, digest).await
     }
 
     pub(crate) async fn open_udp(
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<H3Tunnel, ClientError> {
-        self.open_frame(Frame::OpenUdp { address, port }).await
+        self.open_frame(Frame::OpenUdp { address, port }, digest).await
     }
 
-    async fn open_frame(&self, open: Frame) -> Result<H3Tunnel, ClientError> {
-        session::open(self, open).await
+    async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<H3Tunnel, ClientError> {
+        Box::pin(session::open(self, open, digest)).await
     }
 
     /// A full authenticated transport handshake, shared by tunnel opens and
@@ -736,69 +737,7 @@ impl H3Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|| self.prepare_slot()).await
-    }
-
-    async fn prepare_slot(
-        &self,
-    ) -> Result<(crate::network_scope::Scope, bool, PreparedH3), ClientError> {
-        let scope = crate::network_scope::observe(self.remote).ok_or(ClientError::Io)?;
-        let stream_up = match &self.auto_mode {
-            Some(mode) => mode.select()?.stream_up,
-            None => self.stream_up,
-        };
-        let mut stage = crate::split_http::HelloOutcome::Pending;
-        let prepared = self
-            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true)
-            .await?;
-        if crate::network_scope::observe(self.remote) != Some(scope)
-            || !prepared.lease.accepting_new_streams()
-        {
-            return Err(ClientError::Io);
-        }
-        Ok((scope, stream_up, prepared))
-    }
-
-    async fn open_inner(
-        &self,
-        open: &Frame,
-        operation: u64,
-        stream_up: bool,
-        stage: &mut crate::split_http::HelloOutcome,
-    ) -> Result<H3Tunnel, ClientError> {
-        let route = crate::network_scope::observe(self.remote);
-        let ready = if self.slots_enabled() {
-            self.slots.take(route, stream_up, |slot| {
-                slot.lease.accepting_new_streams()
-                    && !slot.lease.connection().driver.0.is_finished()
-            })
-        } else {
-            None
-        };
-        let mut prepared = match ready {
-            Some(slot) => {
-                *stage = crate::split_http::HelloOutcome::Acked;
-                crate::diag!(
-                    Debug,
-                    "client.h3",
-                    "pre_admitted_slot_used",
-                    "op" = Value::Count(operation)
-                );
-                slot
-            }
-            None => {
-                self.prepare_inner(operation, stream_up, stage, false)
-                    .await?
-            }
-        };
-        // OPEN remains the irreversible boundary. Never retry a used slot
-        // after an uncertain send or response; it is consumed by value.
-        prepared.lease.begin_open();
-        let result = self.finish_open(prepared, open, operation, stream_up).await;
-        if result.is_ok() && self.slots_enabled() {
-            self.slots.request();
-        }
-        result
+        self.slots.maintain(|digest| Box::pin(session::prepare_slot(self, digest))).await
     }
 
     async fn prepare_inner(
@@ -807,6 +746,7 @@ impl H3Client {
         stream_up: bool,
         stage: &mut crate::split_http::HelloOutcome,
         warm_only: bool,
+        digest: [u8; 32],
     ) -> Result<PreparedH3, ClientError> {
         let route = crate::network_scope::observe(self.remote);
         let reusable = self.reuse_connections && self.certificate_pin.is_none();
@@ -855,49 +795,32 @@ impl H3Client {
             .lock()
             .map_err(|_| ClientError::Http3)?
             .clone();
-        let pair_id = lease.id();
-        let mut state = Session::new(Role::Client);
-        let hello = Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
+        let headers = session::AdmissionHeaders {
+            routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
+            uri: &self.uri,
+            authorization: &self.authorization,
+            pair_id: lease.id(),
+            digest,
+            padding: &self.padding,
+            binding,
         };
-        state
-            .apply(Direction::Send, &hello)
-            .map_err(|_| ClientError::Protocol)?;
+        let (mut state, hello) = session::begin_hello()?;
         // Only the destination-free HELLO may precede HTTP admission.
         // A denied HTTP status wins over a concurrent body write failure.
         let (response, mut tx, mut rx, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
             let mut download = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(split_http::request_for(
-                        self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                        &self.uri,
-                        Leg::Download,
-                        &self.authorization,
-                        pair_id,
-                    )?)?,
-                )?)
+                .send_request(headers.request(Some(Leg::Download))?)
                 .await
                 .map_err(&mut admission_error)?;
             download.finish().await.map_err(&mut admission_error)?;
             let mut upload = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(split_http::request_for(
-                        self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                        &self.uri,
-                        Leg::Upload,
-                        &self.authorization,
-                        pair_id,
-                    )?)?,
-                )?)
+                .send_request(headers.request(Some(Leg::Upload))?)
                 .await
                 .map_err(&mut admission_error)?;
             let hello_sent = send(&mut upload, &hello).await;
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
-            split_http::check_status(upload_response.status())?;
+            split_http::check_tunnel_status(upload_response.status())?;
             if upload
                 .recv_data()
                 .await
@@ -919,16 +842,8 @@ impl H3Client {
             let (_, rx) = download.split();
             (response, tx, rx, hello_sent)
         } else {
-            let request = Request::post(self.uri.clone())
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::AUTHORIZATION, self.authorization.clone())
-                .body(())
-                .map_err(|_| ClientError::Configuration)?;
             let mut stream = sender
-                .send_request(crate::channel_binding::attach(
-                    binding,
-                    self.padding.request(request)?,
-                )?)
+                .send_request(headers.request(None)?)
                 .await
                 .map_err(&mut admission_error)?;
             let hello_sent = send(&mut stream, &hello).await;
@@ -943,53 +858,21 @@ impl H3Client {
             "op" = Value::Count(operation),
             "status" = Value::Count(u64::from(response.status().as_u16()))
         );
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(ClientError::Unauthorized);
-            }
-            other => return Err(ClientError::Rejected(other.as_u16())),
-        }
+        crate::split_http::check_tunnel_status(response.status())?;
 
         let mut decoder = Incoming::default();
         hello_sent?;
-        let ack = if self.auto_mode.is_some() && !stream_up {
-            match timeout(crate::split_http::HELLO_ACK_TIMEOUT, decoder.next(&mut rx)).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    if !decoder.eof && decoder.decoder.pending_len() == 0 {
-                        *stage = crate::split_http::HelloOutcome::Silent;
-                    }
-                    return Err(ClientError::Timeout);
-                }
-            }
-        } else {
-            decoder.next(&mut rx).await?
-        }
-        .ok_or(ClientError::Protocol)?;
-        state
-            .apply(Direction::Receive, &ack)
-            .map_err(|_| ClientError::Protocol)?;
-        crate::diag!(
-            Trace,
-            "client.h3",
-            "hello_ack_received",
-            "op" = Value::Count(operation)
-        );
-        let Frame::HelloAck {
-            accepted_capabilities,
-            ..
-        } = ack
-        else {
-            return Err(ClientError::Protocol);
-        };
-        *stage = crate::split_http::HelloOutcome::Acked;
-        if let Some(padding) = self.padding.frame(accepted_capabilities)? {
-            state
-                .apply(Direction::Send, &padding)
-                .map_err(|_| ClientError::Protocol)?;
-            send(&mut tx, &padding).await?;
-        }
+        session::Handshake {
+            kind: CarrierKind::H3,
+            operation,
+            auto_stream_one: self.auto_mode.is_some() && !stream_up,
+        }.acknowledge(
+            &mut state,
+            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut tx,
+            &self.padding,
+            stage,
+        ).await?;
         Ok(PreparedH3 {
             tx,
             rx,
@@ -1023,50 +906,26 @@ impl H3Client {
             lease.retire();
             return Err(ClientError::Io);
         }
-        state
-            .apply(Direction::Send, open)
-            .map_err(|_| ClientError::Protocol)?;
-        send(&mut tx, open).await?;
-        let answer = loop {
-            let frame = decoder.next(&mut rx).await?.ok_or(ClientError::Protocol)?;
-            state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ClientError::Protocol)?;
-            if matches!(frame, Frame::Padding(_)) {
-                // Padding must not reset the enclosing OPEN deadline or
-                // monopolize the task when frames are already buffered.
-                tokio::task::yield_now().await;
-                continue;
-            }
-            break frame;
-        };
-        match answer {
-            Frame::OpenOk if state.tunnel_open() => {
-                lease.admitted();
-                Ok(H3Tunnel {
-                    #[cfg(test)]
-                    pre_admitted,
-                    operation,
-                    stream_up,
-                    tx,
-                    rx,
-                    decoder,
-                    state,
-                    _lease: lease,
-                })
-            }
-            Frame::OpenError(code) => {
-                crate::diag!(
-                    Warn,
-                    "client.h3",
-                    "remote_open_refused",
-                    "op" = Value::Count(operation),
-                    "code" = Value::Count(code as u64)
-                );
-                Err(ClientError::Open(code))
-            }
-            _ => Err(ClientError::Protocol),
-        }
+        session::finish_open(
+            CarrierKind::H3,
+            operation,
+            &mut state,
+            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut tx,
+            open,
+        ).await?;
+        lease.admitted();
+        Ok(H3Tunnel {
+            #[cfg(test)]
+            pre_admitted,
+            operation,
+            stream_up,
+            rx,
+            tx,
+            decoder,
+            state,
+            _lease: lease,
+        })
     }
 }
 
@@ -1098,11 +957,54 @@ impl OpenAdapter for H3Client {
     async fn open_attempt<'a>(
         &'a self,
         open: &'a Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &'a mut crate::split_http::HelloOutcome,
     ) -> Result<H3Tunnel, ClientError> {
-        self.open_inner(open, operation, stream_up, stage).await
+        session::open_prepared(self, open, digest, operation, stream_up, stage).await
+    }
+}
+
+impl session::PreparedAdapter for H3Client {
+    type Prepared = PreparedH3;
+
+    fn route(&self) -> Option<crate::network_scope::Scope> {
+        crate::network_scope::observe(self.remote)
+    }
+
+    fn cache(&self) -> Option<&crate::xhttp::slots::Cache<Self::Prepared>> {
+        self.slots_enabled().then_some(&self.slots)
+    }
+
+    fn usable(prepared: &Self::Prepared) -> bool {
+        prepared.lease.accepting_new_streams()
+            && !prepared.lease.connection().driver.0.is_finished()
+    }
+
+    fn begin_open(prepared: &mut Self::Prepared) {
+        prepared.lease.begin_open();
+    }
+
+    async fn prepare<'a>(
+        &'a self,
+        operation: u64,
+        stream_up: bool,
+        stage: &'a mut crate::split_http::HelloOutcome,
+        warm_only: bool,
+        digest: [u8; 32],
+    ) -> Result<Self::Prepared, ClientError> {
+        Box::pin(self.prepare_inner(operation, stream_up, stage, warm_only, digest)).await
+    }
+
+    async fn finish<'a>(
+        &'a self,
+        prepared: Self::Prepared,
+        open: &'a Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> Result<H3Tunnel, ClientError> {
+        self.finish_open(prepared, open, operation, stream_up).await
     }
 }
 
@@ -1139,7 +1041,7 @@ impl Drop for Driver {
 /// A tunnel retains a lease on its verified QUIC connection.
 /// Its constructor is private and reachable only after valid OPEN_OK.
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
-struct PreparedH3 {
+pub(crate) struct PreparedH3 {
     #[cfg(test)]
     pre_admitted: bool,
     tx: Tx,
@@ -1268,6 +1170,10 @@ struct H3FrameReader<'a> {
 impl FrameReader for H3FrameReader<'_> {
     async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
         self.decoder.next(self.stream).await
+    }
+
+    fn hello_silent(&self) -> bool {
+        !self.decoder.eof && self.decoder.decoder.pending_len() == 0
     }
 }
 

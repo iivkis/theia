@@ -86,7 +86,7 @@ async fn native_clients_require_pki_and_exact_alpn() {
         ] {
             let client = H2Client::new(&endpoint(index).to_string(), name, &token, roots).unwrap();
             assert!(matches!(
-                client.open(target.clone(), 443).await,
+                client.open(target.clone(), 443, [0x42; 32]).await,
                 Err(ClientError::Tls)
             ));
         }
@@ -97,7 +97,7 @@ async fn native_clients_require_pki_and_exact_alpn() {
         ] {
             let client = H3Client::new(endpoint(index), name, &token, roots).unwrap();
             assert!(matches!(
-                client.open(target.clone(), 443).await,
+                client.open(target.clone(), 443, [0x42; 32]).await,
                 Err(ClientError::Tls)
             ));
         }
@@ -111,12 +111,12 @@ async fn native_clients_require_pki_and_exact_alpn() {
         )
         .unwrap();
         assert!(matches!(
-            h2.open(target.clone(), 443).await,
+            h2.open(target.clone(), 443, [0x42; 32]).await,
             Err(ClientError::Unauthorized)
         ));
         let h3 = H3Client::new(endpoint(2), "localhost", &token, trusted).unwrap();
         assert!(matches!(
-            h3.open(target, 443).await,
+            h3.open(target, 443, [0x42; 32]).await,
             Err(ClientError::Unauthorized)
         ));
         fs::write(scratch.0.join("done"), b"done").unwrap();

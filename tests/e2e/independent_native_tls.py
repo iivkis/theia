@@ -36,6 +36,9 @@ def verify_headers(headers):
     assert values.get(b":path") == b"/v1/theia-example/session"
     assert values.get(b"authorization") == EXPECTED
     assert values.get(b"content-type") == b"application/octet-stream"
+    # Synthetic digest pinned by the independent Rust caller, not derived
+    # from or accepted on the strength of the peer's own header.
+    assert values.get(b"theia-routing-digest") == b"42" * 32
 
 
 async def h2_peer(reader, writer, seen, errors):

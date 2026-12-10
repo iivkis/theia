@@ -344,9 +344,10 @@ class SpecContractTests(unittest.TestCase):
         for term in ("pub async fn serve(", "pub async fn run_file(",
                      "pub use crate::net::address::allowed_destination;", "URL_SAFE_NO_PAD", "Sha256::digest",
                      "ct_eq(", "lookup_host(", "carrier_socket::connect_plain_tcp",
-                     "Frame::OpenOk", "TlsAcceptor", "Carrier::H2.h2_server()",
+                     "server_session::handle_frames", "TlsAcceptor", "Carrier::H2.h2_server()",
                      "Carrier::H2.accepts_tls("):
             self.assertIn(term, implementation)
+        self.assertIn("Frame::OpenOk", read("crates/theia/src/xhttp/server_session.rs"))
         address_policy = read("crates/theia/src/net/address.rs")
         self.assertIn("pub fn allowed_destination(", address_policy)
         self.assertIn("allowed_destination(candidate.ip(), allow_private)", implementation)
@@ -414,8 +415,9 @@ class SpecContractTests(unittest.TestCase):
         tests = read("crates/theia/tests/client_h2.rs")
         self.assertIn("local_proxy::run_file(", read("crates/theia/src/executable.rs"))
         self.assertIn("Transport::H3 | Transport::Auto", implementation)
-        self.assertIn("client.open(address, port).await", implementation)
-        self.assertIn("Frame::OpenOk if state.tunnel_open()", client)
+        self.assertIn("client.open(address, port, digest).await", implementation)
+        self.assertIn("session::finish_open(", client)
+        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia/src/xhttp/session.rs"))
         self.assertIn("local_connect_and_socks5_relay_real_tcp_with_half_close", tests)
         self.assertIn("local_proxies_never_acknowledge_policy_denial_or_invalid_protocol", tests)
         self.assertIn("client_binary_curl_connect_and_socks5h", tests)
@@ -587,10 +589,24 @@ class SpecContractTests(unittest.TestCase):
         h3 = read("crates/theia/src/h3_server.rs")
         self.assertIn("context.authorize_request", h2)
         self.assertIn("context.authorize_request", h3)
-        self.assertIn("context.dial_target", h2)
-        self.assertIn("context.dial_target", h3)
-        self.assertIn("Frame::OpenOk", h3)
-        self.assertIn(".run(upload, download, ServerError::TimedOut)", h3)
+        shared = read("crates/theia/src/xhttp/server_session.rs")
+        for carrier in (h2, h3):
+            self.assertIn("server_session::handle_frames", carrier)
+            self.assertNotIn("context.dial_open(", carrier)
+            self.assertNotIn("context.check_payload(permit)?", carrier)
+        self.assertIn("context.dial_open", shared)
+        self.assertIn("context.open_current(permit, phase)", shared)
+        self.assertIn("context.guard_payload(permit", shared)
+        self.assertLess(shared.index("context.guard_payload(permit"), shared.index("outgoing.send(&Frame::OpenOk)"))
+        self.assertGreaterEqual(shared.count("context.check_payload(permit)?"), 4)
+        self.assertIn("routing_revoke_cancels_blocked_open_ok", h2)
+        self.assertIn("permit.routing.snapshot.policy()", h2)
+        self.assertIn("routing_publication_revokes_idle_payload_without_revoking_auth_only_apply", h2)
+        auth = read("crates/theia/src/live_auth.rs")
+        self.assertIn("changed.as_mut().enable()", auth)
+        self.assertGreaterEqual(auth.count("self.shared.changed.notify_waiters()"), 2)
+        self.assertIn("Frame::OpenOk", shared)
+        self.assertIn(".run(upload, download, ServerError::TimedOut)", shared)
         self.assertIn("tokio::try_join!(upload, download)", read("crates/theia/src/relay_liveness.rs"))
         tests = read("crates/theia/tests/h3_server.rs")
         self.assertIn("authenticated_h3_server_relays_tcp_before_request_fin_and_after_half_close", tests)
@@ -608,7 +624,8 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("fallback_requires_observed_send_or_exact_send_error_and_no_response", dialer)
         self.assertNotIn("quinn::", client.split("#[cfg(test)]\nmod probe_tests", 1)[0])
         self.assertIn("bearer_header(token)?", client)
-        self.assertIn("Frame::OpenOk if state.tunnel_open()", client)
+        self.assertIn("session::finish_open(", client)
+        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia/src/xhttp/session.rs"))
         self.assertIn("session::relay_tcp(", client)
         self.assertIn(".run(upload, download, ClientError::Timeout)",
                       read("crates/theia/src/xhttp/session.rs"))
@@ -646,7 +663,7 @@ class SpecContractTests(unittest.TestCase):
         proxy = read("crates/theia/src/local_proxy.rs")
         self.assertIn("enum Carrier", proxy)
         self.assertIn("(None, Some(h3)) => Ok(Self::H3(h3))", proxy)
-        self.assertRegex(proxy, r"Self::H3\(client\)\s*=>\s*client\s*\.open\(address,\s*port\)")
+        self.assertRegex(proxy, r"Self::H3\(client\)\s*=>\s*client\s*\.open\(address,\s*port,\s*digest\)")
         self.assertIn("Err(ClientError::QuicUnreachable)",
                       read("crates/theia/src/local_proxy/auto.rs"))
         server = read("crates/theia/src/server.rs")

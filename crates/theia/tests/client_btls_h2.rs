@@ -125,7 +125,7 @@ async fn experimental_btls_opens_production_smarttheia_and_relays_both_fins() {
                 .unwrap();
         // This returns only AFTER HTTP auth, HELLO_ACK and actual OPEN_OK.
         let tunnel = client
-            .open(Address::Dns("localhost".into()), port)
+            .open(Address::Dns("localhost".into()), port, fixture_digest())
             .await
             .expect("strict TLS + authenticated SmartTheia OPEN_OK");
         let (mut app, local) = tokio::io::duplex(4096);
@@ -156,7 +156,7 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
             H2Client::new_experimental_btls(&endpoint, "wrong.example", &token(), pem.as_bytes())
                 .unwrap();
         assert!(matches!(
-            wrong_name.open(address.clone(), port).await,
+            wrong_name.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         let (_, unrelated) = tls_fixture(b"h2");
@@ -164,7 +164,7 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
             H2Client::new_experimental_btls(&endpoint, "localhost", &token(), unrelated.as_bytes())
                 .unwrap();
         assert!(matches!(
-            wrong_ca.open(address.clone(), port).await,
+            wrong_ca.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
 
@@ -176,7 +176,7 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
         )
         .unwrap();
         assert!(matches!(
-            wrong_token.open(address.clone(), port).await,
+            wrong_token.open(address.clone(), port, fixture_digest()).await,
             Err(ClientError::Unauthorized)
         ));
 
@@ -184,7 +184,7 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
             H2Client::new_experimental_btls(&endpoint, "localhost", &token(), pem.as_bytes())
                 .unwrap();
         assert!(matches!(
-            correct.open(address, port).await,
+            correct.open(address, port, fixture_digest()).await,
             Err(ClientError::Open(ErrorCode::PolicyDenied))
         ));
         assert!(
@@ -207,7 +207,7 @@ async fn experimental_btls_rejects_non_h2_alpn_and_invalid_trust_at_construction
             H2Client::new_experimental_btls(&endpoint, "localhost", &token(), pem.as_bytes())
                 .unwrap();
         assert!(matches!(
-            client.open(Address::Dns("localhost".into()), 443).await,
+            client.open(Address::Dns("localhost".into()), 443, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         server.abort();
@@ -235,7 +235,7 @@ async fn experimental_production_btls_clienthello_has_real_grease_alps_and_fails
                 .unwrap();
         let opening = tokio::spawn(async move {
             client
-                .open(Address::Dns("example.org".into()), 443)
+                .open(Address::Dns("example.org".into()), 443, fixture_digest())
                 .await
                 .is_err()
         });
@@ -278,4 +278,8 @@ async fn experimental_production_btls_clienthello_has_real_grease_alps_and_fails
     })
     .await
     .expect("bounded production-path first-flight observation");
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }

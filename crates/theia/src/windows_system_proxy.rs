@@ -1367,6 +1367,19 @@ auto_url = "https://pac.invalid/proxy.pac"
     #[test]
     #[ignore = "disposable Windows CI only: temporarily mutates WinINet per-user proxy"]
     fn native_wininet_cas_recovery_and_foreign_override() {
+        // The coverage-instrumented synchronous registry/TOML scenario
+        // needs a bounded dedicated stack. All original native CAS, crash,
+        // consent and recovery assertions execute unchanged on this thread.
+        std::thread::Builder::new()
+            .name("theia-wininet-native-proof".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(native_wininet_cas_recovery_and_foreign_override_inner)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn native_wininet_cas_recovery_and_foreign_override_inner() {
         if std::env::var("THEIA_WINDOWS_PROXY_E2E_ALLOWED").as_deref() != Ok("yes") {
             panic!("explicit disposable Windows runner consent required");
         }

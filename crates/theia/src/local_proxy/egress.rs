@@ -122,10 +122,11 @@ impl EgressRequest<'_> {
         carrier: &Carrier,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<RoutedEgress, ClientError> {
         match self {
-            Self::Tcp { .. } => Ok(RoutedEgress::Tcp(carrier.open(address, port).await?)),
-            Self::Udp { .. } => Ok(RoutedEgress::Udp(carrier.open_udp(address, port).await?)),
+            Self::Tcp { .. } => Ok(RoutedEgress::Tcp(carrier.open(address, port, digest).await?)),
+            Self::Udp { .. } => Ok(RoutedEgress::Udp(carrier.open_udp(address, port, digest).await?)),
         }
     }
     fn record_fallback(self) {
@@ -165,7 +166,7 @@ async fn route_egress(
         action,
         pinned,
         authorization,
-    } = route_decision(carrier, cache, &address).await?;
+    } = Box::pin(route_decision(carrier, cache, &address)).await?;
     if diagnostic_digest.is_some_and(|digest| {
         digest != snapshot.digest()
             || action == Action::Blocked
@@ -190,9 +191,9 @@ async fn route_egress(
         .guard(async {
             Ok(match action.packet_action() {
                 PacketAction::Pass => request.direct(address, port, pinned).await?,
-                PacketAction::Redirect => request.redirect(carrier, address, port).await?,
+                PacketAction::Redirect => request.redirect(carrier, address, port, authorization.digest()).await?,
                 PacketAction::Modify => {
-                    match open_local_modify(
+                    match Box::pin(open_local_modify(
                         carrier,
                         cache,
                         &address,
@@ -201,13 +202,13 @@ async fn route_egress(
                         &snapshot,
                         pinned,
                         &authorization,
-                    )
+                    ))
                     .await?
                     {
                         Some(local) => local,
                         None => {
                             authorization.check()?;
-                            let redirected = request.redirect(carrier, address, port).await?;
+                            let redirected = request.redirect(carrier, address, port, authorization.digest()).await?;
                             authorization.check()?;
                             request.record_fallback();
                             redirected
@@ -333,7 +334,7 @@ async fn open_local_modify(
             let authorization = (*authorization).clone();
             let fallback = Box::pin(async move {
                 authorization.check()?;
-                let tunnel = carrier.open_udp(target, port).await?;
+                let tunnel = carrier.open_udp(target, port, authorization.digest()).await?;
                 authorization.check()?;
                 tunnel.record_transport(&observed);
                 crate::traffic::udp_dpi_fallback();
@@ -360,14 +361,14 @@ pub(super) async fn routed_open(
     port: u16,
     allow_dpi: bool,
 ) -> Result<RoutedTcp, ClientError> {
-    let (egress, flow) = route_egress(
+    let (egress, flow) = Box::pin(route_egress(
         carrier,
         cache,
         address,
         port,
         EgressRequest::Tcp { allow_dpi },
         None,
-    )
+    ))
     .await?;
     match egress {
         RoutedEgress::Tcp(tunnel) => Ok(RoutedTcp { tunnel, flow }),
@@ -383,7 +384,7 @@ pub(super) async fn routed_udp(
     first: &[u8],
     observed: &Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<RoutedUdp, ClientError> {
-    let (egress, flow) = route_egress(
+    let (egress, flow) = Box::pin(route_egress(
         carrier,
         cache,
         address,
@@ -394,7 +395,7 @@ pub(super) async fn routed_udp(
             observed,
         },
         None,
-    )
+    ))
     .await?;
     match egress {
         RoutedEgress::Udp(tunnel) => Ok(RoutedUdp { tunnel, flow }),
@@ -439,14 +440,14 @@ pub(super) async fn diagnostic_open(
     digest: [u8; 32],
     allow_dpi: bool,
 ) -> Result<RoutedTcp, ClientError> {
-    let (egress, flow) = route_egress(
+    let (egress, flow) = Box::pin(route_egress(
         carrier,
         cache,
         Address::Dns(target.0.to_owned()),
         target.1,
         EgressRequest::Tcp { allow_dpi },
         Some(digest),
-    )
+    ))
     .await?;
     match egress {
         RoutedEgress::Tcp(tunnel) => Ok(RoutedTcp { tunnel, flow }),
@@ -465,7 +466,7 @@ pub(super) async fn diagnostic_udp(
     candidate: &crate::routing::dpi::udp::Candidate,
     first: &[u8],
 ) -> Result<RoutedUdp, ClientError> {
-    let (egress, flow) = route_egress(
+    let (egress, flow) = Box::pin(route_egress(
         carrier,
         cache,
         Address::Dns(target.0.to_owned()),
@@ -476,7 +477,7 @@ pub(super) async fn diagnostic_udp(
             observed,
         },
         Some(digest),
-    )
+    ))
     .await?;
     match egress {
         RoutedEgress::Udp(tunnel) => Ok(RoutedUdp { tunnel, flow }),

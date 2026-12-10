@@ -1359,6 +1359,10 @@ pub(crate) struct FallbackPolicy {
     tcp_evidence: Option<Key>,
 }
 impl FallbackPolicy {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub(crate) fn check(&self) -> Result<(), ClientError> {
         if self.engine.policy_epoch(self.digest)? != self.epoch {
             return Err(stale_policy());
@@ -1659,10 +1663,10 @@ impl Tunnel {
     }
 
     #[cfg(test)]
-    pub(crate) fn fixture(target: TcpStream, name: &str) -> Self {
+    pub(crate) fn fixture_with_digest(target: TcpStream, name: &str, digest: [u8; 32]) -> Self {
         let address = target.peer_addr().unwrap();
         let engine = Arc::new(Engine::default());
-        engine.authorize_policy(Some(super::client_state::LocalPolicy::fixture([1; 32])));
+        engine.authorize_policy(Some(super::client_state::LocalPolicy::fixture(digest)));
         Self {
             target,
             _admission: Default::default(),
@@ -1672,7 +1676,7 @@ impl Tunnel {
             key: Key {
                 name: name.into(),
                 address,
-                policy: [1; 32],
+                policy: digest,
                 epoch: 1,
                 network: network_scope::Scope::fixture(address, 0),
             },
@@ -1942,7 +1946,7 @@ mod tests {
             listener.accept()
         );
         let mut origin = origin.unwrap().0;
-        let tunnel = Tunnel::fixture(target.unwrap(), "example.org");
+        let tunnel = Tunnel::fixture_with_digest(target.unwrap(), "example.org", [1; 32]);
         let (client, mut app) = tokio::io::duplex(64);
         app.write_all(b"not TLS").await.unwrap();
         let result = tunnel.relay_guarded(client, None).await.unwrap();
@@ -2427,7 +2431,7 @@ mod tests {
             timeout(Duration::from_secs(8), async {
                 let (app, client) = pair().await;
                 let (target, mut origin) = pair().await;
-                let mut tunnel = Tunnel::fixture(target, "example.org");
+                let mut tunnel = Tunnel::fixture_with_digest(target, "example.org", [1; 32]);
                 tunnel.key.network = (0..16)
                     .find_map(|_| network_scope::observe(tunnel.key.address))
                     .unwrap();
@@ -2664,7 +2668,7 @@ mod tests {
             let app = app.unwrap();
             let local = accepted.unwrap().0;
             let target = TcpStream::connect(address).await.unwrap();
-            let mut tunnel = Tunnel::fixture(target, "localhost");
+            let mut tunnel = Tunnel::fixture_with_digest(target, "localhost", [1; 32]);
             tunnel.strategy = strategy;
             tunnel.key.network = (0..16)
                 .find_map(|_| network_scope::observe(address))

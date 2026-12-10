@@ -1,10 +1,10 @@
 //! Authenticated H2 client transport used by the local proxy listeners.
 //! Trust anchors are supplied by the caller; this API never disables PKI.
 use crate::diagnostics::{self, Value};
-use crate::protocol::{self, Address, Decoder, Direction, Frame, Role, Session};
+use crate::protocol::{self, Address, Decoder, Frame, Session};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
-use http::{header, HeaderValue, Request, StatusCode};
+use http::{header, HeaderValue, Request};
 use rustls::{pki_types::ServerName, RootCertStore};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
@@ -644,20 +644,21 @@ impl H2Client {
     /// Resolve only the configured server endpoint. DNS target names are
     /// encoded verbatim as OPEN_TCP and are never resolved by this client.
     /// A successful return is possible only after a valid OPEN_OK.
-    pub async fn open(&self, address: Address, port: u16) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenTcp { address, port }).await
+    pub async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
+        self.open_frame(Frame::OpenTcp { address, port }, digest).await
     }
 
     pub(crate) async fn open_udp(
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenUdp { address, port }).await
+        self.open_frame(Frame::OpenUdp { address, port }, digest).await
     }
 
-    async fn open_frame(&self, open: Frame) -> Result<Tunnel, ClientError> {
-        session::open(self, open).await
+    async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
+        Box::pin(session::open(self, open, digest)).await
     }
 
     pub(crate) async fn warm_carrier(&self) -> Result<(), ClientError> {
@@ -785,83 +786,7 @@ impl H2Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|| self.prepare_slot()).await
-    }
-
-    async fn prepare_slot(
-        &self,
-    ) -> Result<(crate::network_scope::Scope, bool, PreparedH2), ClientError> {
-        let scope = self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe)
-            .ok_or(ClientError::Io)?;
-        let stream_up = match &self.auto_mode {
-            Some(mode) => mode.select()?.stream_up,
-            None => self.stream_up,
-        };
-        let mut stage = crate::split_http::HelloOutcome::Pending;
-        let prepared = self
-            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true)
-            .await?;
-        if self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe)
-            != Some(scope)
-            || !prepared.lease.accepting_new_streams()
-        {
-            return Err(ClientError::Io);
-        }
-        Ok((scope, stream_up, prepared))
-    }
-
-    async fn open_inner(
-        &self,
-        open: &Frame,
-        operation: u64,
-        stream_up: bool,
-        stage: &mut crate::split_http::HelloOutcome,
-    ) -> Result<Tunnel, ClientError> {
-        let route = self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe);
-        let ready = if self.slots_enabled() {
-            self.slots.take(route, stream_up, |slot| {
-                slot.lease.accepting_new_streams()
-                    && !slot.lease.connection().driver.0.is_finished()
-            })
-        } else {
-            None
-        };
-        let mut prepared = match ready {
-            Some(slot) => {
-                *stage = crate::split_http::HelloOutcome::Acked;
-                crate::diag!(
-                    Debug,
-                    "client.h2",
-                    "pre_admitted_slot_used",
-                    "op" = Value::Count(operation)
-                );
-                slot
-            }
-            None => {
-                self.prepare_inner(operation, stream_up, stage, false)
-                    .await?
-            }
-        };
-        // OPEN remains the irreversible boundary. Never retry a used slot
-        // after an uncertain send or response; it is consumed by value.
-        prepared.lease.begin_open();
-        let result = self.finish_open(prepared, open, operation, stream_up).await;
-        if result.is_ok() && self.slots_enabled() {
-            self.slots.request();
-        }
-        result
+        self.slots.maintain(|digest| Box::pin(session::prepare_slot(self, digest))).await
     }
 
     async fn prepare_inner(
@@ -870,6 +795,7 @@ impl H2Client {
         stream_up: bool,
         stage: &mut crate::split_http::HelloOutcome,
         warm_only: bool,
+        digest: [u8; 32],
     ) -> Result<PreparedH2, ClientError> {
         let route = self
             .endpoint
@@ -932,15 +858,16 @@ impl H2Client {
             .map_err(|_| ClientError::Http2)?
             .clone();
         let mut sender = sender.ready().await.map_err(&mut admission_error)?;
-        let pair_id = lease.id();
-        let mut state = Session::new(Role::Client);
-        let hello = Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
+        let headers = session::AdmissionHeaders {
+            routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
+            uri: &self.uri,
+            authorization: &self.authorization,
+            pair_id: lease.id(),
+            digest,
+            padding: &self.padding,
+            binding,
         };
-        state
-            .apply(Direction::Send, &hello)
-            .map_err(|_| ClientError::Protocol)?;
+        let (mut state, hello) = session::begin_hello()?;
         // HELLO contains no target or payload. Send it on the verified
         // carrier before HTTP admission completes; OPEN still waits for
         // both HTTP success and a valid HELLO_ACK.
@@ -948,38 +875,20 @@ impl H2Client {
             use crate::split_http::{self, Leg};
             let (download, _) = sender
                 .send_request(
-                    crate::channel_binding::attach(
-                        binding,
-                        self.padding.request(split_http::request_for(
-                            self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                            &self.uri,
-                            Leg::Download,
-                            &self.authorization,
-                            pair_id,
-                        )?)?,
-                    )?,
+                    headers.request(Some(Leg::Download))?,
                     true,
                 )
                 .map_err(&mut admission_error)?;
             let mut sender = sender.ready().await.map_err(&mut admission_error)?;
             let (upload, mut tx) = sender
                 .send_request(
-                    crate::channel_binding::attach(
-                        binding,
-                        self.padding.request(split_http::request_for(
-                            self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-                            &self.uri,
-                            Leg::Upload,
-                            &self.authorization,
-                            pair_id,
-                        )?)?,
-                    )?,
+                    headers.request(Some(Leg::Upload))?,
                     false,
                 )
                 .map_err(&mut admission_error)?;
             let hello_sent = send_frame(&mut tx, &hello, false).await;
             let upload = upload.await.map_err(&mut admission_error)?;
-            split_http::check_status(upload.status())?;
+            split_http::check_tunnel_status(upload.status())?;
             let mut empty = upload.into_body();
             if empty.data().await.is_some()
                 || empty
@@ -996,14 +905,9 @@ impl H2Client {
                 hello_sent,
             )
         } else {
-            let request = Request::post(self.uri.clone())
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::AUTHORIZATION, self.authorization.clone())
-                .body(())
-                .map_err(|_| ClientError::Configuration)?;
             let (response, mut tx) = sender
                 .send_request(
-                    crate::channel_binding::attach(binding, self.padding.request(request)?)?,
+                    headers.request(None)?,
                     false,
                 )
                 .map_err(&mut admission_error)?;
@@ -1021,58 +925,21 @@ impl H2Client {
             "op" = Value::Count(operation),
             "status" = Value::Count(u64::from(response.status().as_u16()))
         );
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(ClientError::Unauthorized);
-            }
-            other => return Err(ClientError::Rejected(other.as_u16())),
-        }
+        crate::split_http::check_tunnel_status(response.status())?;
         let mut incoming = response.into_body();
         let mut decoder = IncomingFrames::default();
         hello_sent?;
-        let ack = if self.auto_mode.is_some() && !stream_up {
-            match timeout(
-                crate::split_http::HELLO_ACK_TIMEOUT,
-                decoder.next(&mut incoming),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    if !decoder.eof && decoder.decoder.pending_len() == 0 {
-                        *stage = crate::split_http::HelloOutcome::Silent;
-                    }
-                    return Err(ClientError::Timeout);
-                }
-            }
-        } else {
-            decoder.next(&mut incoming).await?
-        }
-        .ok_or(ClientError::Protocol)?;
-        state
-            .apply(Direction::Receive, &ack)
-            .map_err(|_| ClientError::Protocol)?;
-        crate::diag!(
-            Trace,
-            "client.h2",
-            "hello_ack_received",
-            "op" = Value::Count(operation)
-        );
-        let Frame::HelloAck {
-            accepted_capabilities,
-            ..
-        } = ack
-        else {
-            return Err(ClientError::Protocol);
-        };
-        *stage = crate::split_http::HelloOutcome::Acked;
-        if let Some(padding) = self.padding.frame(accepted_capabilities)? {
-            state
-                .apply(Direction::Send, &padding)
-                .map_err(|_| ClientError::Protocol)?;
-            send_frame(&mut outgoing, &padding, false).await?;
-        }
+        session::Handshake {
+            kind: CarrierKind::H2,
+            operation,
+            auto_stream_one: self.auto_mode.is_some() && !stream_up,
+        }.acknowledge(
+            &mut state,
+            &mut H2FrameReader { decoder: &mut decoder, stream: &mut incoming },
+            &mut outgoing,
+            &self.padding,
+            stage,
+        ).await?;
         Ok(PreparedH2 {
             incoming,
             outgoing,
@@ -1113,53 +980,26 @@ impl H2Client {
             lease.retire();
             return Err(ClientError::Io);
         }
-        state
-            .apply(Direction::Send, open)
-            .map_err(|_| ClientError::Protocol)?;
-        send_frame(&mut outgoing, open, false).await?;
-        let result = loop {
-            let frame = decoder
-                .next(&mut incoming)
-                .await?
-                .ok_or(ClientError::Protocol)?;
-            state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ClientError::Protocol)?;
-            if matches!(frame, Frame::Padding(_)) {
-                // Padding must not reset the enclosing OPEN deadline or
-                // monopolize the task when frames are already buffered.
-                tokio::task::yield_now().await;
-                continue;
-            }
-            break frame;
-        };
-        match result {
-            Frame::OpenOk if state.tunnel_open() => {
-                lease.admitted();
-                Ok(Tunnel {
-                    #[cfg(test)]
-                    pre_admitted,
-                    operation,
-                    stream_up,
-                    incoming,
-                    outgoing,
-                    decoder,
-                    state,
-                    _lease: lease,
-                })
-            }
-            Frame::OpenError(code) => {
-                crate::diag!(
-                    Warn,
-                    "client.h2",
-                    "remote_open_refused",
-                    "op" = Value::Count(operation),
-                    "code" = Value::Count(code as u64)
-                );
-                Err(ClientError::Open(code))
-            }
-            _ => Err(ClientError::Protocol),
-        }
+        session::finish_open(
+            CarrierKind::H2,
+            operation,
+            &mut state,
+            &mut H2FrameReader { decoder: &mut decoder, stream: &mut incoming },
+            &mut outgoing,
+            open,
+        ).await?;
+        lease.admitted();
+        Ok(Tunnel {
+            #[cfg(test)]
+            pre_admitted,
+            operation,
+            stream_up,
+            incoming,
+            outgoing,
+            decoder,
+            state,
+            _lease: lease,
+        })
     }
 }
 
@@ -1206,11 +1046,54 @@ impl OpenAdapter for H2Client {
     async fn open_attempt<'a>(
         &'a self,
         open: &'a Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &'a mut crate::split_http::HelloOutcome,
     ) -> Result<Tunnel, ClientError> {
-        self.open_inner(open, operation, stream_up, stage).await
+        session::open_prepared(self, open, digest, operation, stream_up, stage).await
+    }
+}
+
+impl session::PreparedAdapter for H2Client {
+    type Prepared = PreparedH2;
+
+    fn route(&self) -> Option<crate::network_scope::Scope> {
+        self.endpoint.parse().ok().and_then(crate::network_scope::observe)
+    }
+
+    fn cache(&self) -> Option<&crate::xhttp::slots::Cache<Self::Prepared>> {
+        self.slots_enabled().then_some(&self.slots)
+    }
+
+    fn usable(prepared: &Self::Prepared) -> bool {
+        prepared.lease.accepting_new_streams()
+            && !prepared.lease.connection().driver.0.is_finished()
+    }
+
+    fn begin_open(prepared: &mut Self::Prepared) {
+        prepared.lease.begin_open();
+    }
+
+    async fn prepare<'a>(
+        &'a self,
+        operation: u64,
+        stream_up: bool,
+        stage: &'a mut crate::split_http::HelloOutcome,
+        warm_only: bool,
+        digest: [u8; 32],
+    ) -> Result<Self::Prepared, ClientError> {
+        Box::pin(self.prepare_inner(operation, stream_up, stage, warm_only, digest)).await
+    }
+
+    async fn finish<'a>(
+        &'a self,
+        prepared: Self::Prepared,
+        open: &'a Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> Result<Tunnel, ClientError> {
+        self.finish_open(prepared, open, operation, stream_up).await
     }
 }
 
@@ -1229,7 +1112,7 @@ impl Drop for Driver {
 }
 
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
-struct PreparedH2 {
+pub(crate) struct PreparedH2 {
     #[cfg(test)]
     pre_admitted: bool,
     incoming: h2::RecvStream,
@@ -1379,6 +1262,10 @@ struct H2FrameReader<'a> {
 impl FrameReader for H2FrameReader<'_> {
     async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
         self.decoder.next(self.stream).await
+    }
+
+    fn hello_silent(&self) -> bool {
+        !self.decoder.eof && self.decoder.decoder.pending_len() == 0
     }
 }
 
