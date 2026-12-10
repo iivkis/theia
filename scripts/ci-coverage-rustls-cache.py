@@ -18,6 +18,7 @@ WORKSPACE = {"theia"}
 # rustls-* must not match rustls-webpki or rustls-pki-types.
 BUNDLE = Path("target/ci-rustls-family-cache")
 DIRECTORIES = (".fingerprint", "build", "deps")
+UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 SOURCE_EPOCH = 946684800  # 2000-01-01, only on exact content-key cache hits.
 
 
@@ -59,7 +60,7 @@ def purge_family(root):
         if linked(parent):
             raise ValueError("unexpected linked Cargo target directory")
         for entry in parent.iterdir():
-            if not family_entry(directory, entry.name):
+            if not family_entry(directory, entry.name) and not (directory == "build" and entry.name in FAMILY):
                 continue
             if linked(entry):
                 raise ValueError("unexpected linked dependency cache entry")
@@ -90,15 +91,35 @@ def inventory(base, strict=False):
         if linked(parent) or not parent.is_dir():
             raise ValueError("unexpected linked dependency directory")
         for entry in parent.iterdir():
-            if not family_entry(parent.name, entry.name):
+            modern = parent.name == "build" and entry.name in FAMILY
+            if not modern and not family_entry(parent.name, entry.name):
                 if strict:
                     raise ValueError("unexpected dependency bundle entry")
                 continue
             if linked(entry) or (parent.name == "deps") != entry.is_file():
                 raise ValueError("unexpected dependency artifact type")
+            if modern:
+                # Cargo >=1.100: build/<package>/<unit-hash>/{out,fingerprint,...}.
+                # Retain exact dependency units, never another package or test
+                # result. Each package needs an actual compiled library.
+                units = list(entry.iterdir())
+                if not units or any(not UNIT_HASH.fullmatch(unit.name)
+                                    or not unit.is_dir() or linked(unit)
+                                    for unit in units):
+                    raise ValueError("unexpected Cargo build unit inventory")
+                crate = entry.name.replace("-", "_")
+                for unit in units:
+                    out = unit / "out"
+                    if out.is_dir() and any(
+                        file.is_file() and re.fullmatch(
+                            r"lib" + re.escape(crate) + r"(?:-[0-9a-f]{16})?\.rlib",
+                            file.name)
+                        for file in out.iterdir()
+                    ):
+                        libraries.add(entry.name)
             if entry.is_dir():
                 for nested in entry.rglob("*"):
-                    if linked(nested) or nested.suffix in {".profraw", ".profdata"}:
+                    if linked(nested) or nested.suffix.lower() in {".profraw", ".profdata"}:
                         raise ValueError("unexpected dependency artifact contents")
             entries.append(entry.relative_to(base))
             if parent.name == "deps" and entry.suffix == ".rlib":
