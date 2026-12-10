@@ -1,5 +1,7 @@
+from contextlib import redirect_stdout
 import importlib.util
 import io
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -37,6 +39,17 @@ class CoverageTuiTests(unittest.TestCase):
         stream2 = io.TextIOWrapper(utf8, encoding="utf-8", errors="strict")
         tui.emit_child_line("──── PASS\n", stream2)
         self.assertEqual(utf8.getvalue().decode("utf-8"), "──── PASS\n")
+
+    def test_native_test_path_reports_both_phases(self):
+        for line in (r"     Running tests\tui_real_terminal.rs (fixture.exe)",
+                     "     Running tests/tui_real_terminal.rs (fixture)"):
+            with self.subTest(line=line), redirect_stdout(io.StringIO()) as output:
+                status, evidence = tui.invoke(dict(os.environ),
+                                              (sys.executable, "-c", f"print({line!r})"))
+                self.assertEqual(status, 0)
+                self.assertIn(line, evidence)
+                self.assertIn("TUI coverage compile/setup elapsed:", output.getvalue())
+                self.assertIn("TUI coverage execution elapsed:", output.getvalue())
 
     def test_exact_target_uses_offline_cache(self):
         execute = Mock(return_value=(0, OK))
