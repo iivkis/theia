@@ -150,7 +150,15 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
                 relay_udp(udp, incoming, outgoing, state, context, permit).await
             }
         }
-    }).await
+    }).await.map_err(|error| {
+        // Once OPEN_OK may have reached the wire, an interrupted frame can
+        // never be followed by ABORT. H2 resets instead; H3 always resets.
+        if W::H3 || matches!(error, ServerError::TimedOut | ServerError::PolicyDenied) {
+            error
+        } else {
+            ServerError::Http2
+        }
+    })
 }
 
 async fn relay_tcp<R: Reader, W: Writer>(
@@ -202,7 +210,6 @@ async fn relay_tcp<R: Reader, W: Writer>(
                     activity.half_closed();
                     break;
                 }
-                Frame::Abort(_) => return Err(ServerError::Protocol),
                 _ => return Err(ServerError::Protocol),
             }
         }

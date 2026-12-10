@@ -1626,7 +1626,16 @@ async fn relay_request(
     }
     // A timeout or transport failure can interrupt an already partially
     // written frame. Reset rather than appending an ABORT to corrupt bytes.
-    if result.is_err() {
+    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2 | ServerError::PolicyDenied)) {
+        outgoing.send_reset(h2::Reason::CANCEL);
+        return Ok(());
+    }
+    // A pre-OPEN protocol error has no pending payload write. Retain the
+    // explicit protocol ABORT required by the negative wire fixtures.
+    if result.is_err() && !matches!(
+        timeout(CLOSE_TIMEOUT, send_frame(&mut outgoing, &Frame::Abort(ErrorCode::ProtocolError))).await,
+        Ok(Ok(()))
+    ) {
         outgoing.send_reset(h2::Reason::CANCEL);
         return Ok(());
     }

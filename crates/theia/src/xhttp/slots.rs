@@ -113,11 +113,26 @@ impl<T> Cache<T> {
                 tokio::select! {
                     _ = sleep_until(expires) => {
                         self.clear();
+                        let mut demand = self.demand.lock().map_err(|_| ClientError::Configuration)?;
+                        if *demand == Some(digest) {
+                            demand.take();
+                        }
+                        requested = demand.is_some();
                         break;
                     }
                     _ = self.wake.notified() => {
-                        let next = *self.demand.lock().map_err(|_| ClientError::Configuration)?;
-                        if !self.occupied()? || next.is_some_and(|next| next != digest) {
+                        let next = {
+                            let mut demand = self.demand.lock().map_err(|_| ClientError::Configuration)?;
+                            if *demand == Some(digest) && self.occupied()? {
+                                // The existing one-shot slot satisfies this
+                                // demand; expiry must not trigger a replay.
+                                demand.take();
+                                None
+                            } else {
+                                *demand
+                            }
+                        };
+                        if next.is_some() && (!self.occupied()? || next != Some(digest)) {
                             self.clear();
                             requested = true;
                             break;
