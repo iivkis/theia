@@ -690,13 +690,18 @@ async fn udp_association(
                                 // this is not queue congestion.
                                 continue;
                             }
-                            flow.check_delivery()?;
-                            if flow.actual_action()? == Some(crate::routing::PacketAction::Modify) {
-                                if let Some(guard) = &local_guard { guard.check()?; }
-                            }
-                            let n=timeout(REPLY_TIMEOUT,socket.send_to(&packet,source)).await
-                                .map_err(|_|ClientError::Timeout)?.map_err(|_|ClientError::Io)?;
-                            if n!=packet.len(){return Err(ClientError::Io);}
+                            timeout(REPLY_TIMEOUT, udp_relay::send_checked(
+                                &socket,
+                                &packet,
+                                Some(source),
+                                || {
+                                    if flow.delivery_action()? == crate::routing::PacketAction::Modify {
+                                        local_guard.as_ref().ok_or(ClientError::Open(ErrorCode::PolicyDenied))?.check()?;
+                                    }
+                                    Ok(())
+                                },
+                                |_| ClientError::Io,
+                            )).await.map_err(|_| ClientError::Timeout)??;
                         }
                         Ok::<(),ClientError>(())
                     };
