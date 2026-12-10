@@ -1663,10 +1663,10 @@ impl Tunnel {
     }
 
     #[cfg(test)]
-    pub(crate) fn fixture(target: TcpStream, name: &str) -> Self {
+    pub(crate) fn fixture_with_digest(target: TcpStream, name: &str, digest: [u8; 32]) -> Self {
         let address = target.peer_addr().unwrap();
         let engine = Arc::new(Engine::default());
-        engine.authorize_policy(Some(super::client_state::LocalPolicy::fixture([1; 32])));
+        engine.authorize_policy(Some(super::client_state::LocalPolicy::fixture(digest)));
         Self {
             target,
             _admission: Default::default(),
@@ -1676,7 +1676,7 @@ impl Tunnel {
             key: Key {
                 name: name.into(),
                 address,
-                policy: [1; 32],
+                policy: digest,
                 epoch: 1,
                 network: network_scope::Scope::fixture(address, 0),
             },

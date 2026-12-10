@@ -15,6 +15,7 @@ async fn udp_revoked_fallback_fixture(client: &ProxyClient) {
     let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = target.local_addr().unwrap().port();
     let authorization = verified.fallback_policy();
+    let digest = client.routing_policy().await.unwrap().digest();
     let ProxyClient::Direct(client) = client else {
         panic!("own TLS fixture");
     };
@@ -22,7 +23,7 @@ async fn udp_revoked_fallback_fixture(client: &ProxyClient) {
     let fallback = Box::pin(async move {
         // A successful OPEN is insufficient if the local routing lease
         // was revoked before the application datagram could be sent.
-        let tunnel = carrier.open_udp(Address::V4([127, 0, 0, 1]), port).await?;
+        let tunnel = carrier.open_udp(Address::V4([127, 0, 0, 1]), port, digest).await?;
         authorization.revoke_fixture();
         Ok(tunnel)
     });
@@ -64,12 +65,13 @@ async fn udp_prewrite_fallback_fixture(client: &ProxyClient) {
     );
     let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = target.local_addr().unwrap().port();
+    let digest = client.routing_policy().await.unwrap().digest();
     let ProxyClient::Direct(client) = client else {
         panic!("own TLS fixture");
     };
     let carrier = client.carrier.clone();
     let fallback =
-        Box::pin(async move { carrier.open_udp(Address::V4([127, 0, 0, 1]), port).await });
+        Box::pin(async move { carrier.open_udp(Address::V4([127, 0, 0, 1]), port, digest).await });
     let (up, rx) = mpsc::channel(QUEUE);
     let (down, mut responses) = mpsc::channel(QUEUE);
     up.send(b"first".to_vec()).await.unwrap();
@@ -627,7 +629,7 @@ async fn registered_reality_scenario(drain_only: bool) {
                 // tunnel. Rebind the same Quinn endpoint, not a new
                 // connection or a new admission handshake.
                 let tunnel = h3
-                    .open(crate::protocol::Address::V4([127, 0, 0, 1]), target.port())
+                    .open(crate::protocol::Address::V4([127, 0, 0, 1]), target.port(), client.routing_policy().await.unwrap().digest())
                     .await
                     .unwrap();
                 let (mut local, remote) = tokio::io::duplex(4096);
@@ -1818,7 +1820,7 @@ async fn real_local_proxy_modes_fixture() {
                     panic!("expected own TLS")
                 };
                 let route = ProxyTunnel::Dpi(Box::new(DpiRoute {
-                    tunnel: crate::routing::dpi::Tunnel::fixture(origin, "example.org"),
+                    tunnel: crate::routing::dpi::Tunnel::fixture_with_digest(origin, "example.org", proxy_client.routing_policy().await.unwrap().digest()),
                     observed: Some(client.last_open.clone()),
                     carrier: client.carrier.clone(),
                     address: Address::V4([127, 0, 0, 1]),
@@ -1858,7 +1860,7 @@ async fn real_local_proxy_modes_fixture() {
                     assert!(matches!(
                         client
                             .carrier
-                            .open(Address::Dns("localhost".into()), direct_port)
+                            .open(Address::Dns("localhost".into()), direct_port, proxy_client.routing_policy().await.unwrap().digest())
                             .await,
                         Err(ClientError::Open(ErrorCode::PolicyDenied))
                     ));

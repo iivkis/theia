@@ -4784,6 +4784,7 @@ mod hardening_tests {
             &document.server.policy,
         );
         context.apply_own_tls_policy();
+        let digest = context.routing_publication().unwrap().snapshot.digest();
         let context = Arc::new(context);
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = signed.cert.der().clone();
@@ -4852,7 +4853,7 @@ mod hardening_tests {
                     .with_stream_up(split)
                     .unwrap()
                     .with_connection_pool();
-                let tunnel = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
+                let tunnel = Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap();
                 let (mut upstream, _) = target.accept().await.unwrap();
                 let echo = tokio::spawn(async move {
                     let (mut read, mut write) = upstream.split();
@@ -4892,10 +4893,10 @@ mod hardening_tests {
                             let opened = if enabled {
                                 tokio::select! {
                                     result = &mut slots => panic!("slot maintenance stopped: {result:?}"),
-                                    opened = Box::pin(client.open(address.clone(), target_port)) => opened.unwrap(),
+                                    opened = Box::pin(client.open(address.clone(), target_port, digest)) => opened.unwrap(),
                                 }
                             } else {
-                                Box::pin(client.open(address.clone(), target_port)).await.unwrap()
+                                Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap()
                             };
                             let hit = opened.used_pre_admission();
                             assert!(enabled || !hit, "disabled arm consumed a slot");
@@ -4938,7 +4939,7 @@ mod hardening_tests {
                 }
                 // A prepared stream has no target and must not dial upstream.
                 assert!(timeout(Duration::from_millis(20), target.accept()).await.is_err());
-                let second = Box::pin(client.open(address.clone(), target_port)).await.unwrap();
+                let second = Box::pin(client.open(address.clone(), target_port, digest)).await.unwrap();
                 assert!(second.used_pre_admission(), "the real OPEN must use the prepared stream");
                 assert!(!client.slot_ready(), "cached admission was consumed exactly once");
                 let (second_upstream, _) = target.accept().await.unwrap();
@@ -4953,7 +4954,7 @@ mod hardening_tests {
                 // Allow the native GOAWAY control exchange to be driven;
                 // new admission must fail while the old tunnel still works.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(Box::pin(client.open(address.clone(), target_port)).await.is_err());
+                assert!(Box::pin(client.open(address.clone(), target_port, digest)).await.is_err());
                 assert!(timeout(Duration::from_millis(50), target.accept())
                     .await
                     .is_err());
@@ -5159,6 +5160,39 @@ mod hardening_tests {
 
     fn live_bearer(byte: u8) -> String {
         format!("Bearer {}", URL_SAFE_NO_PAD.encode([byte; 32]))
+    }
+
+    #[test]
+    fn tunnel_admission_requires_same_current_digest_on_every_leg() {
+        use crate::split_http::{self, IdentityRoutes, Leg};
+        let document = live_auth_fixture();
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (a, _) = live_auth_contexts(&control, &document);
+        let digest = a.routing_publication().unwrap().snapshot.digest();
+        let peer = "127.0.0.1".parse().unwrap();
+        let uri = "https://localhost/v1/theia-example/session".parse().unwrap();
+        let auth = http::HeaderValue::from_str(&live_bearer(7)).unwrap();
+        let routes = IdentityRoutes::new(split_http::EXAMPLE_PREFIX).unwrap();
+        let single = || split_http::single_request(&uri, &auth, digest).unwrap();
+        let pair = |leg, value| split_http::request_for(Some(&routes), &uri, leg, &auth, 1, value).unwrap();
+        assert!(a.authorize_request(&single(), peer, None).is_ok());
+        let up = pair(Leg::Upload, digest);
+        let down = pair(Leg::Download, digest);
+        assert!(a.authorize_split_pair(&up, &down, peer, None).is_ok());
+        let mut stale = digest;
+        stale[0] ^= 1;
+        assert_eq!(a.authorize_split_pair(&up, &pair(Leg::Download, stale), peer, None).err(), Some(StatusCode::CONFLICT));
+        assert_eq!(a.authorize_request(&split_http::single_request(&uri, &auth, stale).unwrap(), peer, None).err(), Some(StatusCode::CONFLICT));
+        let header = crate::routing::exchange::DIGEST_HEADER;
+        let mut missing = single();
+        missing.headers_mut().remove(header);
+        assert_eq!(a.authorize_request(&missing, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        let mut duplicate = down;
+        duplicate.headers_mut().append(header, up.headers()[header].clone());
+        assert_eq!(a.authorize_split_pair(&up, &duplicate, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        let mut malformed = single();
+        malformed.headers_mut().insert(header, http::HeaderValue::from_static("not-a-digest"));
+        assert_eq!(a.authorize_request(&malformed, peer, None).err(), Some(StatusCode::BAD_REQUEST));
     }
 
     #[tokio::test]
