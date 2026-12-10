@@ -423,7 +423,11 @@ contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-featu
          "execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)",
          '"cargo", "llvm-cov", "nextest", "--workspace", "--test", "*", "--all-features"',
          '"--locked", "--no-report", "--no-fail-fast"',
-         "execute(WINDOWS_COVERAGE_INTEGRATION, env=dict(env), cwd=root, check=True)")
+         "def run_windows_cached(env, execute):",
+         'status, output = execute(dict(env, CARGO_NET_OFFLINE="true"))',
+         'status, output = execute(dict(env, CARGO_NET_OFFLINE="false"))',
+         "env, lambda selected: execute(selected, WINDOWS_COVERAGE_INTEGRATION, root)",
+         "raise subprocess.CalledProcessError(status, WINDOWS_COVERAGE_INTEGRATION)")
 tui = (ROOT / "crates/theia/tests/tui_real_terminal.rs").read_text(encoding="utf-8")
 contains(tui, '#[ignore = "mandatory dedicated native coverage shard: real startup replay guard"]',
          "async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback()",
