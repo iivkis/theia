@@ -281,6 +281,9 @@ pub(crate) struct VerifiedUdp {
     engine: Arc<Engine>,
     key: Key,
     lease: Lease,
+    // Captured at probe admission, not when a result is consumed.
+    modify_consent: Option<u64>,
+    stun_consent: Option<u64>,
     _admission: super::carrier_socket::Lease,
 }
 impl VerifiedUdp {
@@ -293,20 +296,16 @@ impl VerifiedUdp {
             engine: self.engine.clone(),
             digest: self.key.policy,
             epoch: self.key.epoch,
-            scope: self
-                .engine
-                .enabled()
-                .then_some((self.key.address, self.key.network)),
-            require_stun: matches!(self.strategy, UdpStrategy::StunBinding(_)),
+            scope: self.modify_consent.map(|_| (self.key.address, self.key.network)),
+            modify_consent: self.modify_consent,
+            stun_consent: self.stun_consent,
             tcp_evidence: None,
         }
     }
 
     pub(crate) fn admissible(&self) -> Result<bool, ClientError> {
         self.check_policy()?;
-        Ok(self.engine.enabled()
-            && (!matches!(self.strategy, UdpStrategy::StunBinding(_))
-                || self.engine.stun_enabled())
+        Ok(self.consent_current()
             && network_scope::observe(self.key.address) == Some(self.key.network)
             && self
                 .socket
@@ -316,6 +315,14 @@ impl VerifiedUdp {
                 .engine
                 .udp_current(&self.key, self.strategy.probe(), &self.lease))
     }
+    fn consent_current(&self) -> bool {
+        self.modify_consent.is_some()
+            && self.modify_consent == self.engine.policy.modify_consent()
+            && (!matches!(self.strategy, UdpStrategy::StunBinding(_))
+                || (self.stun_consent.is_some()
+                    && self.stun_consent == self.engine.policy.stun_consent()))
+    }
+
     pub(crate) fn prepare_first(&self, first: &[u8]) -> Option<UdpFirstFlight> {
         self.strategy.prepare_first(&self.key.name, first)
     }
@@ -331,8 +338,8 @@ impl VerifiedUdp {
     /// change egress. The exact policy, consent and route remain mandatory.
     pub(crate) fn check_live(&self) -> Result<(), ClientError> {
         self.check_policy()?;
-        if !self.engine.key_live(&self.key)
-            || (matches!(self.strategy, UdpStrategy::StunBinding(_)) && !self.engine.stun_enabled())
+        if !self.consent_current()
+            || !self.engine.key_live(&self.key)
             || self.socket.peer_addr().ok() != Some(self.key.address)
             || !self
                 .socket
@@ -392,6 +399,12 @@ impl VerifiedUdp {
             Self {
                 socket,
                 strategy,
+                modify_consent: engine.policy.modify_consent(),
+                stun_consent: if matches!(strategy, UdpStrategy::StunBinding(_)) {
+                    engine.policy.stun_consent()
+                } else {
+                    None
+                },
                 engine,
                 key,
                 lease,
@@ -409,6 +422,8 @@ impl VerifiedUdp {
         Self {
             socket,
             strategy: UdpStrategy::Quic(crate::quic_core::wire::Version::V1),
+            modify_consent: None,
+            stun_consent: None,
             lease: Lease::new(),
             _admission: Default::default(),
             engine,
@@ -712,9 +727,15 @@ impl Engine {
             return Ok(None);
         }
         let stun = matches!(strategy, UdpStrategy::StunBinding(_));
-        if !self.enabled() || (stun && !self.stun_enabled()) || ips.is_empty() {
+        let modify_consent = self.policy.modify_consent();
+        let stun_consent = if stun { self.policy.stun_consent() } else { None };
+        if modify_consent.is_none() || (stun && stun_consent.is_none()) || ips.is_empty() {
             return Ok(None);
         }
+        let consent_current = || {
+            self.policy.modify_consent() == modify_consent
+                && (!stun || self.policy.stun_consent() == stun_consent)
+        };
         if ips.len() > 64
             || !ips
                 .iter()
@@ -730,7 +751,7 @@ impl Engine {
             let name = &name;
             async move {
                 let address = key.address;
-                let live = || self.key_live(&key) && (!stun || self.stun_enabled());
+                let live = || self.key_live(&key) && consent_current();
                 // Contention before a probe is a safe budget fallback, not
                 // a negative strategy result or an ambiguous handshake.
                 let Some(_guard) = self
@@ -858,6 +879,8 @@ impl Engine {
                         _admission: admission,
                         engine: self.clone(),
                         key,
+                        modify_consent,
+                        stun_consent,
                     }));
                 }
                 Ok(None)
@@ -883,7 +906,7 @@ impl Engine {
         })
         .await;
         pin.check()?;
-        if !self.enabled() || (stun && !self.stun_enabled()) {
+        if !consent_current() {
             return Err(stale_policy());
         }
         // An unknown outcome of an in-progress probe is not a fallback.
@@ -1355,7 +1378,8 @@ pub(crate) struct FallbackPolicy {
     digest: [u8; 32],
     epoch: u64,
     scope: Option<(SocketAddr, network_scope::Scope)>,
-    require_stun: bool,
+    modify_consent: Option<u64>,
+    stun_consent: Option<u64>,
     tcp_evidence: Option<Key>,
 }
 impl FallbackPolicy {
@@ -1367,7 +1391,11 @@ impl FallbackPolicy {
         if self.engine.policy_epoch(self.digest)? != self.epoch {
             return Err(stale_policy());
         }
-        if self.require_stun && !self.engine.stun_enabled() {
+        if self.modify_consent.is_some_and(|generation| {
+            self.engine.policy.modify_consent() != Some(generation)
+        }) || self.stun_consent.is_some_and(|generation| {
+            self.engine.policy.stun_consent() != Some(generation)
+        }) {
             return Err(stale_policy());
         }
         if self
@@ -1554,7 +1582,8 @@ impl Tunnel {
                 .engine
                 .enabled()
                 .then_some((self.key.address, self.key.network)),
-            require_stun: false,
+            modify_consent: None,
+            stun_consent: None,
             tcp_evidence: Some(self.key.clone()),
         }
     }
@@ -1873,7 +1902,8 @@ mod tests {
             digest,
             epoch: engine.policy_epoch(digest).unwrap(),
             scope: None,
-            require_stun: false,
+            modify_consent: None,
+            stun_consent: None,
             tcp_evidence: None,
         };
         assert!(authorization.check().is_ok());
@@ -2296,6 +2326,8 @@ mod tests {
             lease: Lease::new(),
             _admission: admission,
             strategy: UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
+            modify_consent: engine.policy.modify_consent(),
+            stun_consent: engine.policy.stun_consent(),
             engine: engine.clone(),
             key: key.clone(),
         };
@@ -2307,10 +2339,22 @@ mod tests {
         engine.set_stun_enabled(false);
         assert!(!verified.admissible().unwrap());
         engine.set_stun_enabled(true);
+        assert!(!verified.admissible().unwrap());
+        assert!(verified.check_live().is_err());
+        assert!(verified.fallback_policy().check().is_err());
         let old = verified.lease.clone();
-        verified.lease = engine
-            .remember_udp(key.clone(), UdpProbe::Stun, true)
-            .unwrap();
+        drop(verified);
+        let (socket, admission) = scoped_udp(address, network).await.unwrap();
+        let mut verified = VerifiedUdp {
+            socket,
+            lease: engine.remember_udp(key.clone(), UdpProbe::Stun, true).unwrap(),
+            _admission: admission,
+            strategy: UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
+            modify_consent: engine.policy.modify_consent(),
+            stun_consent: engine.policy.stun_consent(),
+            engine: engine.clone(),
+            key: key.clone(),
+        };
         engine.fail_udp(&key, UdpProbe::Stun, &old);
         assert!(
             verified.admissible().unwrap(),
