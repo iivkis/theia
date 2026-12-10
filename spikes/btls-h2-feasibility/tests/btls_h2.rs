@@ -1,6 +1,6 @@
 //! CI-only feasibility: BoringSSL real TCP/TLS first flight and strict PKI.
 //! This crate is not part of the shipping Rust Theia binary.
-#[path = "../../m0_1/src/client_hello.rs"]
+#[path = "../../transport-feasibility/src/client_hello.rs"]
 mod client_hello;
 
 use btls::ssl::SslVersion;

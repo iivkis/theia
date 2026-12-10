@@ -1,4 +1,4 @@
-// F-15 native BFE transaction fixture. No driver, packet injection, permit,
+// Native BFE transaction fixture for desktop ingress. No driver, packet injection, permit,
 // global firewall defaults or automatic startup. Use only a disposable
 // machine and a specifically reviewed non-loopback interface.
 #define WIN32_LEAN_AND_MEAN

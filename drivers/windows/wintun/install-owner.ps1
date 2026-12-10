@@ -287,7 +287,7 @@ if ((Test-Path -LiteralPath $journal) -and (Get-ItemProperty -LiteralPath $journ
     $phase = 33
     throw 'Pending machine recovery. No installation changes made.'
 }
-if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start TheiaF20Owner service')) { return }
+if (!$PSCmdlet.ShouldProcess($root, 'Install protected demand-start Theia Anti-DPI TUN service')) { return }
 $phase = 21
 try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
 $archiveBytes = if ($DownloadWintun) { Fetch-PinnedWintun } else { Read-Bounded (Resolve-Leaf $WintunArchive) 32MB }

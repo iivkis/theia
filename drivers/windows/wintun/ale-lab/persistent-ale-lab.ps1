@@ -1,4 +1,4 @@
-# F-20 Gate C persistent ALE fixture. Only the two documentation addresses
+# Persistent ALE system-isolation fixture for Anti-DPI. Only the two documentation addresses
 # and TCP/UDP port 49003. Never use as a product or host-wide guard.
 [CmdletBinding()]
 param(

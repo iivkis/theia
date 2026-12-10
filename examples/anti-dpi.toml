@@ -1,4 +1,4 @@
-# F-20 offline configuration example. No network or proxy changes on validation.
+# Theia Anti-DPI offline configuration example. No network or proxy changes on validation.
 # Empty routing deliberately applies no Anti-DPI rules. Resolver selection and
 # consent must be explicit; runtime Connect is not implemented by this example.
 schema_version = 1
