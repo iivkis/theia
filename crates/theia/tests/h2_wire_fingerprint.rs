@@ -247,7 +247,7 @@ async fn measure(backend: Backend) -> Observation {
             )
             .expect("explicitly trusted named browser-like H2 client"),
         };
-        let result = client.open(Address::Dns("localhost".into()), 443).await;
+        let result = client.open(Address::Dns("localhost".into()), 443, fixture_digest()).await;
         assert!(
             matches!(result, Err(ClientError::Unauthorized)),
             "HTTP 403 before OPEN_OK must never create a tunnel"
@@ -357,4 +357,8 @@ async fn real_experimental_btls_and_rustls_share_h2_engine_not_chrome_profile() 
         "M3.4f control: minimal Go H2 SETTINGS={go_probe_settings:?}, pseudo_names={go_probe_pseudo:?}; Go uTLS HelloChrome_133 only defines TCP/TLS, not Chrome H2 SETTINGS. F-13 blocked."
     );
     assert_eq!(btls.ordinary_fields, 2);
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }

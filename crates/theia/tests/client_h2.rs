@@ -151,7 +151,7 @@ async fn verified_client_opens_dns_target_and_relays_both_fins() {
         });
         let client = H2Client::new(&endpoint, "localhost", &token(), roots).unwrap();
         let tunnel = client
-            .open(Address::Dns("localhost".into()), port)
+            .open(Address::Dns("localhost".into()), port, fixture_digest())
             .await
             .unwrap();
         let (mut app, local) = tokio::io::duplex(4096);
@@ -180,7 +180,7 @@ async fn certificate_auth_and_acl_failures_never_return_tunnel() {
         let wrong_name =
             H2Client::new(&endpoint, "wrong.example", &token(), roots.clone()).unwrap();
         assert!(matches!(
-            wrong_name.open(addr.clone(), port).await,
+            wrong_name.open(addr.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -188,7 +188,7 @@ async fn certificate_auth_and_acl_failures_never_return_tunnel() {
         untrusted.add(unrelated.cert.der().clone()).unwrap();
         let wrong_ca = H2Client::new(&endpoint, "localhost", &token(), untrusted).unwrap();
         assert!(matches!(
-            wrong_ca.open(addr.clone(), port).await,
+            wrong_ca.open(addr.clone(), port, fixture_digest()).await,
             Err(ClientError::Tls)
         ));
         let wrong_token = H2Client::new(
@@ -199,12 +199,12 @@ async fn certificate_auth_and_acl_failures_never_return_tunnel() {
         )
         .unwrap();
         assert!(matches!(
-            wrong_token.open(addr.clone(), port).await,
+            wrong_token.open(addr.clone(), port, fixture_digest()).await,
             Err(ClientError::Unauthorized)
         ));
         let valid = H2Client::new(&endpoint, "localhost", &token(), roots).unwrap();
         assert!(matches!(
-            valid.open(addr, port).await,
+            valid.open(addr, port, fixture_digest()).await,
             Err(ClientError::Open(ErrorCode::PolicyDenied))
         ));
         assert!(timeout(Duration::from_millis(250), target.accept())
@@ -1399,4 +1399,8 @@ fn retired_product_security_profiles_are_rejected_before_network() {
         );
         assert!(theia::config::parse(&invalid).is_err());
     }
+}
+
+fn fixture_digest() -> [u8; 32] {
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
 }
