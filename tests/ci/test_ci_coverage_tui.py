@@ -1,4 +1,5 @@
 import importlib.util
+import io
 from pathlib import Path
 import tempfile
 import subprocess
@@ -26,6 +27,17 @@ DOWNLOAD = "error: failed to download fixture v1.0.0\nCaused by:\n  attempting t
 
 
 class CoverageTuiTests(unittest.TestCase):
+    def test_child_output_survives_legacy_windows_encoding(self):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        tui.emit_child_line("──── PASS [ 0.1s] fixture\n", stream)
+        self.assertIn(b"PASS [ 0.1s] fixture", raw.getvalue())
+        self.assertIn(b"\\u2500", raw.getvalue())
+        utf8 = io.BytesIO()
+        stream2 = io.TextIOWrapper(utf8, encoding="utf-8", errors="strict")
+        tui.emit_child_line("──── PASS\n", stream2)
+        self.assertEqual(utf8.getvalue().decode("utf-8"), "──── PASS\n")
+
     def test_exact_target_uses_offline_cache(self):
         execute = Mock(return_value=(0, OK))
         tui.run({"RUNNER_OS": "Windows"}, execute)
