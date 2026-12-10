@@ -11,6 +11,7 @@ pub enum ServerError {
     Tls,
     Http2,
     Protocol,
+    PolicyDenied,
     TimedOut,
 }
 
@@ -23,6 +24,7 @@ impl fmt::Display for ServerError {
             Self::Tls => "TLS handshake or certificate failed",
             Self::Http2 => "HTTP/2 session closed or flow control failed",
             Self::Protocol => "SmartTheia protocol violation",
+            Self::PolicyDenied => "server routing publication revoked",
             Self::TimedOut => "server operation timed out",
         };
         f.write_str(description)
@@ -38,6 +40,7 @@ pub(crate) const fn server_error_kind(error: ServerError) -> &'static str {
         ServerError::Tls => "tls",
         ServerError::Http2 => "h2",
         ServerError::Protocol => "protocol",
+        ServerError::PolicyDenied => "policy_denied",
         ServerError::TimedOut => "timeout",
     }
 }

@@ -572,45 +572,72 @@ impl ServerContext {
         })
     }
 
-    pub(crate) async fn dial_target(
-        &self,
-        address: &Address,
-        port: u16,
-        permit: &SessionPermit,
-        phase: &watch::Receiver<GenerationPhase>,
-    ) -> Result<TcpStream, ErrorCode> {
-        let routing = self
-            .routing_publication()
-            .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target(
-            address,
-            port,
-            &self.policy,
-            routing.snapshot.policy(),
-            || !generation_draining(phase) && self.permit_current(permit),
-        )
-        .await
+    /// An established tunnel pins the exact routing publication, not the
+    /// auth-only snapshot. Credential/grant-only Apply and generation drain
+    /// retain admitted relays; a replaced routing publication is terminal.
+    fn payload_current(&self, permit: &SessionPermit) -> bool {
+        self.authorization.load().is_ok_and(|current| {
+            current.routing.get(&self.inbound_id).is_some_and(|routing| {
+                Arc::ptr_eq(routing, &permit.routing)
+                    && routing.snapshot.digest() == permit.routing.snapshot.digest()
+            })
+        })
     }
 
-    pub(crate) async fn dial_udp_target(
+    pub(crate) fn check_payload(&self, permit: &SessionPermit) -> Result<(), ServerError> {
+        if self.payload_current(permit) {
+            Ok(())
+        } else {
+            Err(ServerError::PolicyDenied)
+        }
+    }
+
+    pub(crate) async fn guard_payload<T>(
+        &self,
+        permit: &SessionPermit,
+        operation: impl std::future::Future<Output = Result<T, ServerError>>,
+    ) -> Result<T, ServerError> {
+        tokio::select! {
+            biased;
+            _ = self.authorization.wait_invalid(|| self.payload_current(permit)) =>
+                Err(ServerError::PolicyDenied),
+            result = operation => result,
+        }
+    }
+
+    /// Common OPEN/dial authorization for H2 and H3. The exact publication
+    /// admitted at HTTP is used for DNS and ACL; no late policy substitution.
+    pub(crate) async fn dial_open(
         &self,
         address: &Address,
         port: u16,
+        udp: bool,
         permit: &SessionPermit,
         phase: &watch::Receiver<GenerationPhase>,
-    ) -> Result<tokio::net::UdpSocket, ErrorCode> {
-        let routing = self
-            .routing_publication()
-            .map_err(|_| ErrorCode::PolicyDenied)?;
-        connect_target_with(
-            address,
-            port,
-            &self.policy,
-            routing.snapshot.policy(),
-            crate::udp_relay::connect,
-            || !generation_draining(phase) && self.permit_current(permit),
-        )
-        .await
+    ) -> Result<crate::udp_relay::Target, ErrorCode> {
+        let authorized = || !generation_draining(phase) && self.permit_current(permit);
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        let mut drain = phase.clone();
+        let target = tokio::select! {
+            biased;
+            _ = await_generation_drain(&mut drain) => return Err(ErrorCode::PolicyDenied),
+            _ = self.authorization.wait_invalid(authorized) => return Err(ErrorCode::PolicyDenied),
+            result = async {
+                if udp {
+                    connect_target_with(address, port, &self.policy, permit.routing.snapshot.policy(),
+                        crate::udp_relay::connect, authorized).await.map(crate::udp_relay::Target::Udp)
+                } else {
+                    connect_target(address, port, &self.policy, permit.routing.snapshot.policy(),
+                        authorized).await.map(crate::udp_relay::Target::Tcp)
+                }
+            } => result?,
+        };
+        if !authorized() {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        Ok(target)
     }
 
     /// Identical admission, route, content type, credential and user quota
@@ -1577,7 +1604,7 @@ async fn relay_request(
     }
     // A timeout or transport failure can interrupt an already partially
     // written frame. Reset rather than appending an ABORT to corrupt bytes.
-    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2)) {
+    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2 | ServerError::PolicyDenied)) {
         outgoing.send_reset(h2::Reason::CANCEL);
         return Ok(());
     }
@@ -1720,14 +1747,8 @@ async fn handle_frames(
         "hello_and_open_validated",
         "session" = Value::Count(session_id)
     );
-    let udp = state.udp();
-    let mut drain = phase.clone();
-    let dial = if generation_draining(phase) || !context.permit_current(permit) {
-        Err(ErrorCode::PolicyDenied)
-    } else {
-        tokio::select! {
+    let dial = tokio::select! {
             biased;
-            _ = await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
             next = async {
                 loop {
                     match decoder.next(incoming).await? {
@@ -1742,14 +1763,10 @@ async fn handle_frames(
                 next?;
                 return Err(ServerError::Protocol);
             }
-            result = async {
-                if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
-                else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
-            } => result,
+            result = context.dial_open(&address, port, state.udp(), permit, phase) => result,
             _ = std::future::poll_fn(|cx| outgoing.poll_reset(cx)) => {
                 return Err(ServerError::Http2);
             }
-        }
     };
     let dial = dial.and_then(|target| {
         if !generation_draining(phase) && context.permit_current(permit) {
@@ -1790,20 +1807,23 @@ async fn handle_frames(
         "open_ok_sent",
         "session" = Value::Count(session_id)
     );
-    match tcp {
-        crate::udp_relay::Target::Tcp(tcp) => {
-            relay_tcp(tcp, incoming, outgoing, decoder, state, session_id).await
+    context.guard_payload(permit, async {
+        match tcp {
+            crate::udp_relay::Target::Tcp(tcp) => {
+                relay_tcp(tcp, incoming, outgoing, decoder, state, session_id, context, permit).await
+            }
+            crate::udp_relay::Target::Udp(udp) => {
+                relay_udp(udp, incoming, outgoing, decoder, state, context, permit).await
+            }
         }
-        crate::udp_relay::Target::Udp(udp) => {
-            relay_udp(udp, incoming, outgoing, decoder, state).await
-        }
-    }
+    }).await
 }
 
 /// Drive the two TCP directions independently. In particular, lack of H2
 /// response credit must never block writes to the target TCP connection.
 /// Each directional FSM starts at OPEN_OK; only its own DATA/FIN transitions
 /// are applied. Both tasks must finish successfully for graceful completion.
+#[allow(clippy::too_many_arguments)]
 async fn relay_tcp(
     tcp: TcpStream,
     incoming: &mut h2::RecvStream,
@@ -1811,6 +1831,8 @@ async fn relay_tcp(
     mut decoder: IncomingFrames,
     mut state: Session,
     session_id: u64,
+    context: &ServerContext,
+    permit: &SessionPermit,
 ) -> Result<(), ServerError> {
     let traffic = crate::traffic::enter(crate::Role::Server, false);
     let (mut read, mut write) = tcp.into_split();
@@ -1834,6 +1856,7 @@ async fn relay_tcp(
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
                     );
+                    context.check_payload(permit)?;
                     timeout(FRAME_IDLE_TIMEOUT, write.write_all(&data))
                         .await
                         .map_err(|_| ServerError::TimedOut)?
@@ -1915,6 +1938,7 @@ async fn relay_tcp(
             tx_state
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ServerError::Protocol)?;
+            context.check_payload(permit)?;
             timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &frame))
                 .await
                 .map_err(|_| ServerError::TimedOut)??;
@@ -1935,7 +1959,7 @@ async fn relay_tcp(
         .await
         .map_err(|error| {
             // Preserve timeout diagnostics; other errors can interrupt an H2 frame.
-            if matches!(error, ServerError::TimedOut) {
+            if matches!(error, ServerError::TimedOut | ServerError::PolicyDenied) {
                 error
             } else {
                 ServerError::Http2
@@ -4110,6 +4134,8 @@ async fn relay_udp(
     outgoing: &mut h2::SendStream<Bytes>,
     mut decoder: IncomingFrames,
     state: Session,
+    context: &ServerContext,
+    permit: &SessionPermit,
 ) -> Result<(), ServerError> {
     let traffic = crate::traffic::enter_udp(crate::Role::Server, false, false);
     let mut rx_state = state.clone();
@@ -4124,6 +4150,7 @@ async fn relay_udp(
                 .map_err(|_| ServerError::Protocol)?;
             match frame {
                 Frame::Datagram(data) => {
+                    context.check_payload(permit)?;
                     crate::udp_relay::send_datagram(&socket, &data)
                         .await
                         .map_err(|_| ServerError::Io)?;
@@ -4148,6 +4175,7 @@ async fn relay_udp(
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ServerError::Protocol)?;
             writing.store(true, std::sync::atomic::Ordering::Relaxed);
+            context.check_payload(permit)?;
             timeout(FRAME_IDLE_TIMEOUT, send_frame(outgoing, &frame))
                 .await
                 .map_err(|_| ServerError::TimedOut)??;

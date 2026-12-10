@@ -914,14 +914,8 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     );
     // Dial only a shared-policy vetted address. Detect early body/EOF/reset
     // while connecting; a client is not allowed to send DATA before OPEN_OK.
-    let udp = state.udp();
-    let mut drain = phase.clone();
-    let dial = if server::generation_draining(phase) || !context.permit_current(permit) {
-        Err(ErrorCode::PolicyDenied)
-    } else {
-        tokio::select! {
+    let dial = tokio::select! {
             biased;
-            _ = server::await_generation_drain(&mut drain) => Err(ErrorCode::PolicyDenied),
             next = async {
                 loop {
                     match incoming.next(rx).await? {
@@ -936,11 +930,7 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
                 next?;
                 return Err(ServerError::Protocol);
             }
-            result = async {
-                if udp { context.dial_udp_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Udp) }
-                else { context.dial_target(&address, port, permit, phase).await.map(crate::udp_relay::Target::Tcp) }
-            } => result,
-        }
+            result = context.dial_open(&address, port, state.udp(), permit, phase) => result,
     };
     let dial = dial.and_then(|target| {
         if !server::generation_draining(phase) && context.permit_current(permit) {
@@ -976,12 +966,15 @@ async fn handle_frames<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
         "open_ok_sent",
         "session" = Value::Count(session_id)
     );
-    match tcp {
-        crate::udp_relay::Target::Tcp(tcp) => relay(tcp, tx, rx, incoming, state, session_id).await,
-        crate::udp_relay::Target::Udp(udp) => relay_udp(udp, tx, rx, incoming, state).await,
-    }
+    context.guard_payload(permit, async {
+        match tcp {
+            crate::udp_relay::Target::Tcp(tcp) => relay(tcp, tx, rx, incoming, state, session_id, context, permit).await,
+            crate::udp_relay::Target::Udp(udp) => relay_udp(udp, tx, rx, incoming, state, context, permit).await,
+        }
+    }).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     tcp: TcpStream,
     tx: &mut RequestStream<T, Bytes>,
@@ -989,6 +982,8 @@ async fn relay<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     mut incoming: Incoming,
     mut state: Session,
     session_id: u64,
+    context: &ServerContext,
+    permit: &crate::server::SessionPermit,
 ) -> Result<(), ServerError> {
     let traffic = crate::traffic::enter(crate::Role::Server, true);
     let (mut read, mut write) = tcp.into_split();
@@ -1012,6 +1007,7 @@ async fn relay<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
                     );
+                    context.check_payload(permit)?;
                     timeout(IDLE_TIMEOUT, write.write_all(&data))
                         .await
                         .map_err(|_| ServerError::TimedOut)?
@@ -1087,6 +1083,7 @@ async fn relay<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
             download_state
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ServerError::Protocol)?;
+            context.check_payload(permit)?;
             send(tx, &frame).await?;
             if n == 0 {
                 activity.half_closed();
@@ -1115,6 +1112,8 @@ async fn relay_udp<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
     rx: &mut RequestStream<R, Bytes>,
     mut decoder: Incoming,
     state: Session,
+    context: &ServerContext,
+    permit: &crate::server::SessionPermit,
 ) -> Result<(), ServerError> {
     let traffic = crate::traffic::enter_udp(crate::Role::Server, true, false);
     let mut rx_state = state.clone();
@@ -1129,6 +1128,7 @@ async fn relay_udp<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
                 .map_err(|_| ServerError::Protocol)?;
             match frame {
                 Frame::Datagram(data) => {
+                    context.check_payload(permit)?;
                     crate::udp_relay::send_datagram(&socket, &data)
                         .await
                         .map_err(|_| ServerError::Io)?;
@@ -1164,6 +1164,7 @@ async fn relay_udp<T: quic::SendStream<Bytes>, R: quic::RecvStream>(
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ServerError::Protocol)?;
             writing.store(true, std::sync::atomic::Ordering::Relaxed);
+            context.check_payload(permit)?;
             send(tx, &frame).await?;
             writing.store(false, std::sync::atomic::Ordering::Relaxed);
             traffic.download(n);
