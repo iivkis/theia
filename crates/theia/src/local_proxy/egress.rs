@@ -239,7 +239,9 @@ async fn modify_ips(
     // Empty is the explicit transient DNS fallback case above. Every
     // nonempty set must unanimously authorize the exact Modify action.
     if !ips.is_empty()
-        && snapshot.policy().classify_resolved(name, &ips, Action::Allowed)
+        && snapshot
+            .policy()
+            .classify_resolved(name, &ips, Action::Allowed)
             != Ok(crate::routing::Classification::Matched(Action::DirectDpi))
     {
         return Err(ClientError::Open(ErrorCode::PolicyDenied));

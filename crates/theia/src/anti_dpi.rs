@@ -365,10 +365,15 @@ impl PreparedPolicy {
         // The role-specific public-address ACL applies to the whole set
         // before selecting a common route. The shared policy classifier
         // preserves unknown application evidence and local default Pass.
-        if addresses.iter().any(|&ip| !allowed_destination(canonical_ip(ip), false)) {
+        if addresses
+            .iter()
+            .any(|&ip| !allowed_destination(canonical_ip(ip), false))
+        {
             return Decision::Drop;
         }
-        match self.policy.classify_resolved(name, addresses, Action::Direct)
+        match self
+            .policy
+            .classify_resolved(name, addresses, Action::Direct)
             .map_or(Decision::Drop, local_decision)
         {
             Decision::Pass => Decision::Pass,

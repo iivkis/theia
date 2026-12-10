@@ -56,7 +56,10 @@ pub(crate) async fn direct_candidates(
     port: u16,
     pinned: Option<Vec<IpAddr>>,
 ) -> Result<Vec<std::net::SocketAddr>, crate::net::error::ClientError> {
-    use crate::{net::error::ClientError, protocol::{Address, ErrorCode}};
+    use crate::{
+        net::error::ClientError,
+        protocol::{Address, ErrorCode},
+    };
     use std::net::SocketAddr;
     const MAX_CANDIDATES: usize = 64;
     if port == 0 {
@@ -66,7 +69,9 @@ pub(crate) async fn direct_candidates(
         if ips.len() > MAX_CANDIDATES {
             return Err(ClientError::Open(ErrorCode::ResourceLimit));
         }
-        ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
     } else {
         match address {
             Address::V4(ip) => vec![SocketAddr::from((ip, port))],
@@ -81,7 +86,8 @@ pub(crate) async fn direct_candidates(
     if candidates.len() > MAX_CANDIDATES {
         return Err(ClientError::Open(ErrorCode::ResourceLimit));
     }
-    Ok(candidates.into_iter()
+    Ok(candidates
+        .into_iter()
         .filter(|addr| !addr.ip().is_unspecified() && !addr.ip().is_multicast())
         .collect())
 }
@@ -89,7 +95,10 @@ pub(crate) async fn direct_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{net::error::ClientError, protocol::{Address, ErrorCode}};
+    use crate::{
+        net::error::ClientError,
+        protocol::{Address, ErrorCode},
+    };
     use std::net::SocketAddr;
 
     #[tokio::test]
@@ -98,17 +107,45 @@ mod tests {
         let v4: IpAddr = "127.0.0.1".parse().unwrap();
         // Invalid DNS name is intentional: any implicit lookup is a failure.
         let name = Address::Dns("not a hostname".into());
-        let pins = vec![v6, "0.0.0.0".parse().unwrap(), v4, "224.0.0.1".parse().unwrap()];
-        assert_eq!(direct_candidates(name.clone(), 443, Some(pins)).await.unwrap(),
-                   vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)]);
-        assert!(direct_candidates(name.clone(), 443, Some(Vec::new())).await.unwrap().is_empty());
-        assert!(matches!(direct_candidates(name.clone(), 443, Some(vec![v4; 65])).await,
-                         Err(ClientError::Open(ErrorCode::ResourceLimit))));
-        assert!(matches!(direct_candidates(name, 0, Some(vec![v4])).await,
-                         Err(ClientError::Protocol)));
-        assert_eq!(direct_candidates(Address::V4([127, 0, 0, 1]), 80, None).await.unwrap(),
-                   vec![SocketAddr::new(v4, 80)]);
-        assert_eq!(direct_candidates(Address::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 80, None).await.unwrap(),
-                   vec![SocketAddr::new(v6, 80)]);
+        let pins = vec![
+            v6,
+            "0.0.0.0".parse().unwrap(),
+            v4,
+            "224.0.0.1".parse().unwrap(),
+        ];
+        assert_eq!(
+            direct_candidates(name.clone(), 443, Some(pins))
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(v6, 443), SocketAddr::new(v4, 443)]
+        );
+        assert!(direct_candidates(name.clone(), 443, Some(Vec::new()))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            direct_candidates(name.clone(), 443, Some(vec![v4; 65])).await,
+            Err(ClientError::Open(ErrorCode::ResourceLimit))
+        ));
+        assert!(matches!(
+            direct_candidates(name, 0, Some(vec![v4])).await,
+            Err(ClientError::Protocol)
+        ));
+        assert_eq!(
+            direct_candidates(Address::V4([127, 0, 0, 1]), 80, None)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(v4, 80)]
+        );
+        assert_eq!(
+            direct_candidates(
+                Address::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                80,
+                None
+            )
+            .await
+            .unwrap(),
+            vec![SocketAddr::new(v6, 80)]
+        );
     }
 }

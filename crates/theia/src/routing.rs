@@ -1059,7 +1059,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn resolved_set_consensus_preserves_role_defaults_and_unknown_evidence() {
         let v4: IpAddr = "1.1.1.1".parse().unwrap();
@@ -1068,22 +1067,36 @@ mod tests {
         let name = "example.org";
         let empty = Policy::compile(&[], &[], &[]).unwrap();
         for default in [Action::Direct, Action::Allowed] {
-            assert_eq!(empty.classify_resolved(name, &[v4, v6], default),
-                       Ok(Classification::Matched(default)));
-            assert_eq!(empty.classify_resolved(name, &[], default),
-                       Ok(Classification::Unresolved));
-            let mixed = Policy::compile(&[rule(Action::DirectDpi, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
-            assert_eq!(mixed.classify_resolved(name, &[v4, mapped], default),
-                       Ok(Classification::Matched(Action::DirectDpi)));
+            assert_eq!(
+                empty.classify_resolved(name, &[v4, v6], default),
+                Ok(Classification::Matched(default))
+            );
+            assert_eq!(
+                empty.classify_resolved(name, &[], default),
+                Ok(Classification::Unresolved)
+            );
+            let mixed = Policy::compile(&[rule(Action::DirectDpi, &[], &["1.1.1.0/24"])], &[], &[])
+                .unwrap();
+            assert_eq!(
+                mixed.classify_resolved(name, &[v4, mapped], default),
+                Ok(Classification::Matched(Action::DirectDpi))
+            );
             for addresses in [[v4, v6], [v6, v4]] {
-                assert_eq!(mixed.classify_resolved(name, &addresses, default),
-                           Ok(Classification::Matched(Action::Blocked)));
+                assert_eq!(
+                    mixed.classify_resolved(name, &addresses, default),
+                    Ok(Classification::Matched(Action::Blocked))
+                );
             }
             let mut app_rule = rule(Action::Blocked, &[], &[]);
-            app_rule.applications.push("sha256:".to_owned() + &"ab".repeat(32));
-            let unknown = Policy::compile(&[app_rule, rule(Action::Direct, &[name], &[])], &[], &[]).unwrap();
-            assert_eq!(unknown.classify_resolved(name, &[v4, v6], default),
-                       Ok(Classification::Unresolved));
+            app_rule
+                .applications
+                .push("sha256:".to_owned() + &"ab".repeat(32));
+            let unknown =
+                Policy::compile(&[app_rule, rule(Action::Direct, &[name], &[])], &[], &[]).unwrap();
+            assert_eq!(
+                unknown.classify_resolved(name, &[v4, v6], default),
+                Ok(Classification::Unresolved)
+            );
         }
     }
 
@@ -1092,11 +1105,16 @@ mod tests {
         let addresses = ["1.1.1.1".parse().unwrap(), "8.8.8.8".parse().unwrap()];
         for default in [Action::Direct, Action::Allowed] {
             let p = Policy::compile(&[rule(default, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
-            assert_eq!(p.classify_resolved("example.org", &addresses, default),
-                       Ok(Classification::Matched(default)));
-            let blocked = Policy::compile(&[rule(Action::Blocked, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
-            assert_eq!(blocked.classify_resolved("example.org", &addresses, default),
-                       Ok(Classification::Matched(Action::Blocked)));
+            assert_eq!(
+                p.classify_resolved("example.org", &addresses, default),
+                Ok(Classification::Matched(default))
+            );
+            let blocked =
+                Policy::compile(&[rule(Action::Blocked, &[], &["1.1.1.0/24"])], &[], &[]).unwrap();
+            assert_eq!(
+                blocked.classify_resolved("example.org", &addresses, default),
+                Ok(Classification::Matched(Action::Blocked))
+            );
         }
     }
 
