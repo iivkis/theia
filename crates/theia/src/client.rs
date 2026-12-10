@@ -644,20 +644,21 @@ impl H2Client {
     /// Resolve only the configured server endpoint. DNS target names are
     /// encoded verbatim as OPEN_TCP and are never resolved by this client.
     /// A successful return is possible only after a valid OPEN_OK.
-    pub async fn open(&self, address: Address, port: u16) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenTcp { address, port }).await
+    pub async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
+        self.open_frame(Frame::OpenTcp { address, port }, digest).await
     }
 
     pub(crate) async fn open_udp(
         &self,
         address: Address,
         port: u16,
+        digest: [u8; 32],
     ) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenUdp { address, port }).await
+        self.open_frame(Frame::OpenUdp { address, port }, digest).await
     }
 
-    async fn open_frame(&self, open: Frame) -> Result<Tunnel, ClientError> {
-        session::open(self, open).await
+    async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
+        session::open(self, open, digest).await
     }
 
     pub(crate) async fn warm_carrier(&self) -> Result<(), ClientError> {
@@ -785,11 +786,12 @@ impl H2Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|| self.prepare_slot()).await
+        self.slots.maintain(|digest| self.prepare_slot(digest)).await
     }
 
     async fn prepare_slot(
         &self,
+        digest: [u8; 32],
     ) -> Result<(crate::network_scope::Scope, bool, PreparedH2), ClientError> {
         let scope = self
             .endpoint
@@ -803,7 +805,7 @@ impl H2Client {
         };
         let mut stage = crate::split_http::HelloOutcome::Pending;
         let prepared = self
-            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true)
+            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true, digest)
             .await?;
         if self
             .endpoint
@@ -821,6 +823,7 @@ impl H2Client {
     async fn open_inner(
         &self,
         open: &Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &mut crate::split_http::HelloOutcome,
@@ -831,7 +834,7 @@ impl H2Client {
             .ok()
             .and_then(crate::network_scope::observe);
         let ready = if self.slots_enabled() {
-            self.slots.take(route, stream_up, |slot| {
+            self.slots.take(route, stream_up, digest, |slot| {
                 slot.lease.accepting_new_streams()
                     && !slot.lease.connection().driver.0.is_finished()
             })
@@ -850,7 +853,7 @@ impl H2Client {
                 slot
             }
             None => {
-                self.prepare_inner(operation, stream_up, stage, false)
+                self.prepare_inner(operation, stream_up, stage, false, digest)
                     .await?
             }
         };
@@ -859,7 +862,7 @@ impl H2Client {
         prepared.lease.begin_open();
         let result = self.finish_open(prepared, open, operation, stream_up).await;
         if result.is_ok() && self.slots_enabled() {
-            self.slots.request();
+            self.slots.request(digest);
         }
         result
     }
@@ -870,6 +873,7 @@ impl H2Client {
         stream_up: bool,
         stage: &mut crate::split_http::HelloOutcome,
         warm_only: bool,
+        digest: [u8; 32],
     ) -> Result<PreparedH2, ClientError> {
         let route = self
             .endpoint
@@ -956,6 +960,7 @@ impl H2Client {
                             Leg::Download,
                             &self.authorization,
                             pair_id,
+                            digest,
                         )?)?,
                     )?,
                     true,
@@ -972,6 +977,7 @@ impl H2Client {
                             Leg::Upload,
                             &self.authorization,
                             pair_id,
+                            digest,
                         )?)?,
                     )?,
                     false,
@@ -979,7 +985,7 @@ impl H2Client {
                 .map_err(&mut admission_error)?;
             let hello_sent = send_frame(&mut tx, &hello, false).await;
             let upload = upload.await.map_err(&mut admission_error)?;
-            split_http::check_status(upload.status())?;
+            split_http::check_tunnel_status(upload.status())?;
             let mut empty = upload.into_body();
             if empty.data().await.is_some()
                 || empty
@@ -996,11 +1002,7 @@ impl H2Client {
                 hello_sent,
             )
         } else {
-            let request = Request::post(self.uri.clone())
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::AUTHORIZATION, self.authorization.clone())
-                .body(())
-                .map_err(|_| ClientError::Configuration)?;
+            let request = crate::split_http::single_request(&self.uri, &self.authorization, digest)?;
             let (response, mut tx) = sender
                 .send_request(
                     crate::channel_binding::attach(binding, self.padding.request(request)?)?,
@@ -1021,13 +1023,7 @@ impl H2Client {
             "op" = Value::Count(operation),
             "status" = Value::Count(u64::from(response.status().as_u16()))
         );
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(ClientError::Unauthorized);
-            }
-            other => return Err(ClientError::Rejected(other.as_u16())),
-        }
+        crate::split_http::check_tunnel_status(response.status())?;
         let mut incoming = response.into_body();
         let mut decoder = IncomingFrames::default();
         hello_sent?;
@@ -1206,11 +1202,12 @@ impl OpenAdapter for H2Client {
     async fn open_attempt<'a>(
         &'a self,
         open: &'a Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &'a mut crate::split_http::HelloOutcome,
     ) -> Result<Tunnel, ClientError> {
-        self.open_inner(open, operation, stream_up, stage).await
+        self.open_inner(open, digest, operation, stream_up, stage).await
     }
 }
 
