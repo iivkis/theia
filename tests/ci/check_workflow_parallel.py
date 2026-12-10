@@ -366,6 +366,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
 # written by the existing successful Windows shard 1, not a new job.
 rustls_plan = required_step(cov, "Plan exact vendored rustls dependency cache")
 rustls_restore = required_step(cov, "Restore exact instrumented rustls dependency family")
+rustls_discard = required_step(cov, "Discard non-exact rustls family cache restore")
 rustls_activate = required_step(cov, "Activate exact vendored dependency freshness")
 rustls_save = required_step(cov, "Save exact instrumented rustls family from trusted coverage producer")
 contains(rustls_plan, "if: runner.os == 'Windows'", "id: coverage-rustls-plan",
@@ -377,6 +378,8 @@ contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-pl
          "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
          "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
 require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
+contains(rustls_discard, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
+         "python scripts/ci-coverage-rustls-cache.py discard")
 contains(rustls_activate, "if: runner.os == 'Windows' && steps.coverage-rustls.outputs.cache-hit == 'true'",
          "CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}",
          "CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}",
@@ -387,6 +390,7 @@ contains(rustls_save, "if: success() && runner.os == 'Windows' && matrix.shard =
 require(cov.index("uses: Swatinem/rust-cache@v2") <
         cov.index("Plan exact vendored rustls dependency cache") <
         cov.index("Restore exact instrumented rustls dependency family") <
+        cov.index("Discard non-exact rustls family cache restore") <
         cov.index("Activate exact vendored dependency freshness") <
         cov.index("cargo llvm-cov clean --profraw-only"),
         "exact dependency cache must replace broad variants before fresh native counters")
