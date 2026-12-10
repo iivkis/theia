@@ -76,7 +76,7 @@ pub(crate) fn parse_request_digest(
         }
     }
     let mut digest = [0; 32];
-    for (out, pair) in digest.iter_mut().zip(raw.chunks_exact(2)) {
+    for (out, pair) in digest.iter_mut().zip(raw.as_chunks::<2>().0) {
         *out = (nibble(pair[0]).ok_or(bad)? << 4) | nibble(pair[1]).ok_or(bad)?;
     }
     Ok(digest)

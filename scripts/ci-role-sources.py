@@ -7,7 +7,7 @@ import re
 
 FORBIDDEN = {
     "server": (
-        "client.rs", "h3_client.rs", "connection_pool.rs", "xhttp",
+        "client.rs", "h3_client.rs", "connection_pool.rs", "xhttp/session.rs", "xhttp/slots.rs",
         "local_proxy.rs", "local_proxy", "anti_dpi.rs", "anti_dpi",
         "routing/client_state.rs", "routing/dpi.rs", "routing/dpi",
         "routing/flow.rs", "routing/packet_modify.rs", "routing/policy_lease.rs",
@@ -21,7 +21,7 @@ FORBIDDEN = {
         "tui_reality_enroll.rs", "tui/standalone.rs",
     ),
     "client": (
-        "server.rs", "h3_server.rs", "live_auth.rs", "quota.rs",
+        "server.rs", "h3_server.rs", "live_auth.rs", "quota.rs", "xhttp/server_session.rs",
         "reality_generation.rs", "reality_live.rs", "reality_quic.rs", "reality_tcp.rs",
         "reality_root_history.rs", "runtime_generation.rs", "reload_preflight.rs",
         "restart_guard.rs", "identity_publication.rs", "reality_checkpoint.rs",
@@ -33,9 +33,11 @@ FORBIDDEN = {
 
 REQUIRED = {
     "server": {"lib.rs", "server.rs", "h3_server.rs", "routing.rs", "udp_relay.rs",
+               "xhttp/mod.rs", "xhttp/server_session.rs",
                "reality_bootstrap/server.rs", "reality_config/server.rs",
                "tui_editor/server.rs", "tui_runtime.rs", "tui_server_process.rs"},
     "client": {"lib.rs", "client.rs", "h3_client.rs", "routing.rs", "local_proxy.rs",
+               "xhttp/mod.rs", "xhttp/session.rs", "xhttp/slots.rs",
                "routing/dpi.rs", "routing/tun_stack.rs", "udp_relay/client_relay.rs",
                "reality_bootstrap/client.rs", "reality_config/client.rs", "tui_editor/client.rs"},
 }
