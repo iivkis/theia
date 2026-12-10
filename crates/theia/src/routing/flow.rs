@@ -832,6 +832,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn guarded_bidirectional_relay_drops_both_directions_on_revocation() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        flow.commit(PacketAction::Redirect).unwrap();
+
+        async fn direction(
+            started: tokio::sync::oneshot::Sender<()>,
+            lifetime: tokio::sync::oneshot::Sender<()>,
+        ) -> Result<(), ClientError> {
+            let _lifetime = lifetime;
+            started.send(()).unwrap();
+            std::future::pending().await
+        }
+
+        let (up_started, up_ready) = tokio::sync::oneshot::channel();
+        let (down_started, down_ready) = tokio::sync::oneshot::channel();
+        let (up_live, up_closed) = tokio::sync::oneshot::channel();
+        let (down_live, down_closed) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                flow.guard(async {
+                    tokio::try_join!(
+                        direction(up_started, up_live),
+                        direction(down_started, down_live)
+                    )
+                    .map(|_| ())
+                }),
+                async {
+                    up_ready.await.unwrap();
+                    down_ready.await.unwrap();
+                    engine.authorize_policy(None);
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(up_closed.await.is_err());
+        assert!(down_closed.await.is_err());
+    }
+
     #[test]
     fn committed_flow_loses_egress_after_retirement() {
         let (table, engine) = setup();

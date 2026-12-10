@@ -1093,12 +1093,13 @@ async fn udp_https(
                 #[allow(unreachable_code)]
                 Ok::<(), ClientError>(())
             };
-            tokio::select! {
-                biased;
-                result = flow.wait_revoked() => result,
-                result = relay => result,
-                result = forward => result,
-            }
+            flow.guard(async {
+                tokio::select! {
+                    biased;
+                    result = relay => result,
+                    result = forward => result,
+                }
+            }).await
         };
         let app = async {
             let server_name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
