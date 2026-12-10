@@ -353,14 +353,40 @@ def zero_executable_source(source: bytes, root=None) -> bool:
         root = rust_syntax_root(source)
     if whole_file_test_only(source, root):
         return True
-    # Out-of-line module declarations have no executable lines. The
-    # declared modules themselves remain in the exact-SHA inventory.
+    # Keep every file in the exact-SHA inventory. A declaration-only
+    # module may legitimately have no LLVM executable lines, even if it
+    # contains test-only code. Only prove the narrow, known syntax below;
+    # macros, unknown attributes and computed initializers remain fail-closed.
+    pending = []
     for child in root.named_children:
         if child.type in {"line_comment", "block_comment"}:
             continue
-        if child.type != "mod_item" or child.child_by_field_name("body") is not None:
+        if child.type == "attribute_item":
+            pending.append(child)
+            continue
+        if pending:
+            if any(test_only_attribute(source[a.start_byte:a.end_byte]) for a in pending):
+                pending = []
+                continue
             return False
-    return True
+        if child.type == "mod_item" and child.child_by_field_name("body") is None:
+            continue
+        if child.type == "const_item":
+            value = child.child_by_field_name("value")
+            kind = child.child_by_field_name("type")
+            if value is not None and kind is not None:
+                raw_type = re.sub(rb"\s+", b"", source[kind.start_byte:kind.end_byte])
+                raw_value = source[value.start_byte:value.end_byte]
+                # Plain string/byte-string literals are data, not code.
+                # A call, const block, macro, interpolation or expression
+                # is never accepted by this intentionally narrow predicate.
+                if (raw_type == b"&str" and
+                        re.fullmatch(rb'(?:r"[^"\r\n]*"|"[^"\\\r\n]*")', raw_value)):
+                    continue
+                if raw_type == b"&[u8]" and re.fullmatch(rb'b"[^"\\\r\n]*"', raw_value):
+                    continue
+        return False
+    return not pending
 
 
 def test_only_lines(source: bytes, root=None) -> set[int]:

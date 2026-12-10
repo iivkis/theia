@@ -58,9 +58,11 @@ mod tests {
             .collect();
         let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, &name);
         let mut sid = String::from("S-1-5-80");
-        for part in hash.as_ref().chunks_exact(4) {
+        let (parts, remainder) = hash.as_ref().as_chunks::<4>();
+        assert!(remainder.is_empty());
+        for part in parts {
             use std::fmt::Write as _;
-            write!(sid, "-{}", u32::from_le_bytes(part.try_into().unwrap())).unwrap();
+            write!(sid, "-{}", u32::from_le_bytes(*part)).unwrap();
         }
         assert_eq!(sid, SERVICE_SID);
     }

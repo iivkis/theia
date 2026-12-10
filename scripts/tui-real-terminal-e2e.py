@@ -6,6 +6,7 @@ The real compiled server and its native IPC are started by the Rust test.
 """
 import argparse
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import socket
@@ -307,36 +308,51 @@ def read_exact(sock, count):
     return bytes(data)
 
 
-def test_tunnels(http_port, socks_port, echo_port):
-    marker = b"theia-conpty-real-open-ok"
-    with socket.create_connection(("127.0.0.1", http_port), timeout=5) as sock:
-        sock.sendall(
-            f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode("ascii")
-        )
-        header = bytearray()
-        while not header.endswith(b"\r\n\r\n"):
-            assert len(header) < 8192, "oversized CONNECT response"
-            header.extend(read_exact(sock, 1))
-        assert header.startswith(b"HTTP/1.1 200 "), "CONNECT did not reach OPEN_OK"
-        sock.sendall(marker)
-        assert read_exact(sock, len(marker)) == marker
-    with socket.create_connection(("127.0.0.1", socks_port), timeout=5) as sock:
-        sock.sendall(b"\x05\x01\x00")
-        assert read_exact(sock, 2) == b"\x05\x00"
-        sock.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", echo_port))
-        prefix = read_exact(sock, 4)
-        assert prefix[:3] == b"\x05\x00\x00", "SOCKS did not reach OPEN_OK"
-        if prefix[3] == 1:
-            read_exact(sock, 6)
-        elif prefix[3] == 4:
-            read_exact(sock, 18)
-        elif prefix[3] == 3:
-            read_exact(sock, read_exact(sock, 1)[0] + 2)
-        else:
-            raise AssertionError("invalid SOCKS address")
-        sock.sendall(marker)
-        assert read_exact(sock, len(marker)) == marker
+def test_tunnels(http_port, socks_port, echo_port, parallel=False):
+    def http():
+        marker = b"theia-conpty-http-open-ok"
+        with socket.create_connection(("127.0.0.1", http_port), timeout=5) as sock:
+            sock.sendall(
+                f"CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{echo_port}\r\n\r\n".encode("ascii")
+            )
+            header = bytearray()
+            while not header.endswith(b"\r\n\r\n"):
+                assert len(header) < 8192, "oversized CONNECT response"
+                header.extend(read_exact(sock, 1))
+            assert header.startswith(b"HTTP/1.1 200 "), "CONNECT did not reach OPEN_OK"
+            sock.sendall(marker)
+            assert read_exact(sock, len(marker)) == marker
+
+    def socks():
+        marker = b"theia-conpty-socks-open-ok"
+        with socket.create_connection(("127.0.0.1", socks_port), timeout=5) as sock:
+            sock.sendall(b"\x05\x01\x00")
+            assert read_exact(sock, 2) == b"\x05\x00"
+            sock.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", echo_port))
+            prefix = read_exact(sock, 4)
+            assert prefix[:3] == b"\x05\x00\x00", "SOCKS did not reach OPEN_OK"
+            if prefix[3] == 1:
+                read_exact(sock, 6)
+            elif prefix[3] == 4:
+                read_exact(sock, 18)
+            elif prefix[3] == 3:
+                read_exact(sock, read_exact(sock, 1)[0] + 2)
+            else:
+                raise AssertionError("invalid SOCKS address")
+            sock.sendall(marker)
+            assert read_exact(sock, len(marker)) == marker
+
+    if parallel:
+        # Distinct application flows and markers; each must pass its own
+        # protocol negotiation, OPEN_OK and exact echo. Join both failures.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            probes = [pool.submit(http), pool.submit(socks)]
+            for probe in probes:
+                probe.result()
+    else:
+        http()
+        socks()
 
 
 def drive_client_proxy(binary, config, http_port, socks_port, echo_port):
@@ -526,6 +542,27 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         if tty.alive():
             tty.close(expect_success=False)
 
+    # A refused rollback is nonmutating and needs no REALITY enrollment.
+    # Exercise it in a separate real terminal during the startup window.
+    # Keep the exact pre-cancellation bytes for the later confirmed rollback.
+    before_rollback = server.read_bytes()
+    tty = Terminal(server_cmd)
+    try:
+        tty.wait("Параметры · Enter")
+        tty.send("v")
+        tty.wait("Версия прав доступа: 2")
+        tty.send("b")
+        tty.wait("Откат авторизации, revision=2")
+        tty.send("n")
+        tty.wait("Параметры · Enter")
+        revision(binary, 2)
+        assert server.read_bytes() == before_rollback
+        tty.send("q")
+        tty.close()
+    finally:
+        if tty.alive():
+            tty.close(expect_success=False)
+
     # Headless Own-TLS client is a real native executable using protected IPC.
     if os.name == "nt":
         os.environ["THEIA_CLIENT_CONTROL_PIPE"] = f"tui-dual-{os.getpid()}"
@@ -641,7 +678,7 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         tty.send("y")
         tty.wait("Локальный прокси работает. Это не подтверждает связь с сервером.")
         try:
-            test_tunnels(http_port, socks_port, echo_port)
+            test_tunnels(http_port, socks_port, echo_port, parallel=True)
         except (AssertionError, OSError) as error:
             # Keep diagnostics bounded and do not print confidential PTY input.
             with tty.lock:
@@ -668,9 +705,9 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
             headless.kill()
             headless.wait(timeout=3)
 
-    # Rollback is a separate, confirmed native server action. Refuse the
-    # first review and verify both revisions and exact saved bytes.
-    before = server.read_bytes()
+    # Actual rollback remains a separate confirmed native server action,
+    # after successful REALITY application exchange and client shutdown.
+    assert server.read_bytes() == before_rollback
     tty = Terminal(server_cmd)
     try:
         tty.wait("Параметры · Enter")
@@ -678,17 +715,10 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         tty.wait("Версия прав доступа: 2")
         tty.send("b")
         tty.wait("Откат авторизации, revision=2")
-        tty.send("n")
-        tty.wait("Параметры · Enter")
-        revision(binary, 2)
-        tty.send("v")
-        tty.wait("Версия прав доступа: 2")
-        tty.send("b")
-        tty.wait("Откат авторизации, revision=2")
         tty.send("y")
         tty.wait("Авторизация восстановлена, новая revision=3")
         revision(binary, 3)
-        assert server.read_bytes() == before
+        assert server.read_bytes() == before_rollback
         finish(tty)
     finally:
         if tty.alive():

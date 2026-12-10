@@ -479,6 +479,37 @@ fn finish(prepared: Prepared) -> u32 {
         self.assertEqual(lengths[A], 13)
         self.assertEqual(zero, set())
 
+    def test_literal_identity_module_keeps_inventory_without_fake_executable_lines(self):
+        try:
+            import tree_sitter
+            import tree_sitter_rust
+        except ImportError:
+            if os.environ.get("THEIA_COVERAGE_SYNTAX_TESTS") == "required":
+                raise
+            self.skipTest("syntax parser installed in coverage-gate")
+        source = rb'''//! installed namespace
+pub(super) const NAME: &str = "TheiaAntiDpiOwner";
+pub(super) const PIPE: &str = r"\\.\pipe\theia-anti-dpi-machine-v1";
+pub(super) const MARKER: &[u8] = b"setup-v1";
+#[cfg(test)]
+mod tests { #[test] fn check() {} }
+'''
+        excluded, lengths, zero = cov.classify_sources({A: source})
+        self.assertEqual(zero, {A})
+        self.assertEqual(excluded[A], {5, 6})
+        self.assertEqual(lengths[A], 6)
+        for live in (
+            b'const NAME: &str = build_name();',
+            b'const NAME: &str = { "name" };',
+            b'const NAME: &str = concat!("a", "b");',
+            b'const NAME: &str = "name";\nfn live() {}',
+            b'#[custom]\nconst NAME: &str = "name";',
+            b'#[cfg(any(test, windows))]\nfn live() {}',
+            b'static NAME: &str = "name";',
+        ):
+            with self.subTest(live=live):
+                self.assertFalse(cov.zero_executable_source(live))
+
     def test_module_indexes_and_test_only_files_keep_inventory_without_fake_lines(self):
         try:
             import tree_sitter

@@ -89,6 +89,21 @@ class SpecContractTests(unittest.TestCase):
                 if file.endswith(".ps1"):
                     self.assertIn(executable, source)
                 self.assertNotRegex(source, r"(?i)theia[-_ /]?f-?20")
+        native_harness = read("crates/theia/tests/access_key_cross_host.rs")
+        self.assertIn(f'"{service}"', native_harness)
+        self.assertIn(f'"{root}"', native_harness)
+        self.assertNotRegex(native_harness, r"(?i)theia[-_ /]?f-?20")
+        # Include ignored native integration harnesses and every Windows
+        # lab/script, not just the installer files that run on a clean host.
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "crates/theia/tests", "scripts", "drivers/windows"],
+            cwd=ROOT,
+        )
+        for name in tracked.decode("utf-8").split("\0"):
+            if not name or Path(name).suffix not in {".rs", ".py", ".ps1", ".cpp", ".hpp", ".sh"}:
+                continue
+            with self.subTest(path=name):
+                self.assertNotRegex(read(name), r"(?i)theia[-_ /]?f-?20|3826404637")
         installer_ci = read("scripts/windows-tun-installer-ci.ps1")
         self.assertIn("showsid $service", installer_ci)
         self.assertIn(sid, installer_ci)

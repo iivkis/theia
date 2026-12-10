@@ -417,6 +417,17 @@ require(driver.index("replay_deadline = scenario_started + 121.0")
         < driver.index("assert time.monotonic() >= replay_deadline")
         < driver.index("        def enroll():"),
         "REALITY cannot enroll before the full real startup window")
+contains(driver, "before_rollback = server.read_bytes()",
+         "assert server.read_bytes() == before_rollback",
+         "test_tunnels(http_port, socks_port, echo_port, parallel=True)",
+         "with ThreadPoolExecutor(max_workers=2) as pool:",
+         "probes = [pool.submit(http), pool.submit(socks)]", "probe.result()",
+         'b"theia-conpty-http-open-ok"', 'b"theia-conpty-socks-open-ok"')
+require(driver.index("before_rollback = server.read_bytes()")
+        < driver.index("assert time.monotonic() >= replay_deadline")
+        < driver.index("test_tunnels(http_port, socks_port, echo_port, parallel=True)")
+        < driver.index('tty.wait("Авторизация восстановлена, новая revision=3")'),
+        "nonmutating refusal may overlap replay; confirmed rollback follows real REALITY exchange")
 live = (ROOT / "crates/theia/tests/tunnel_liveness.rs").read_text(encoding="utf-8")
 contains(live, "async fn production_h2_h3_asymmetric_traffic_half_close_and_idle()",
          "for transport in [Transport::H2, Transport::H3]", "cases.spawn(async move", "Case::LongUpload,",
