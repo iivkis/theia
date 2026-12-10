@@ -471,6 +471,16 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
     # monotonic barrier therefore cannot expire before startup + 121s.
     scenario_started = time.monotonic()
     replay_deadline = scenario_started + 121.0
+    phase_started = scenario_started
+
+    def phase(name):
+        # Fixed scenario labels and durations only, never terminal contents,
+        # configuration, addresses, tokens or invitation URIs.
+        nonlocal phase_started
+        now = time.monotonic()
+        print(f"REAL_TUI_PHASE {name} {now - phase_started:.3f}s", flush=True)
+        phase_started = now
+
     assert Path(cert).is_file()  # The server fixture must have its certificate.
     # Full compiled-binary paths, not an injected TUI/IPC response. The
     # reference inventory is a local, pre-provisioned fixture; no internet.
@@ -542,6 +552,8 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         if tty.alive():
             tty.close(expect_success=False)
 
+    phase("server-authorization")
+
     # A refused rollback is nonmutating and needs no REALITY enrollment.
     # Exercise it in a separate real terminal during the startup window.
     # Keep the exact pre-cancellation bytes for the later confirmed rollback.
@@ -562,6 +574,8 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
     finally:
         if tty.alive():
             tty.close(expect_success=False)
+
+    phase("rollback-refusal")
 
     # Headless Own-TLS client is a real native executable using protected IPC.
     if os.name == "nt":
@@ -627,34 +641,51 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         headless.terminate()
         headless.wait(timeout=3)
 
-        # All preceding operations use Own-TLS or local server management.
-        # Do not enroll or connect REALITY before the real replay window ends.
+        phase("own-tls")
+        # A local invitation preview validates the signed key but does not
+        # enroll, create material, contact a server or change the runtime.
+        # Move only this read-only screen into the existing waiting window.
+        def preview_enrollment():
+            tty.send("i")
+            tty.wait("Вставьте ключ (скрыто)")
+            tty.send(str(reality_link) + "\r")
+            tty.wait("ПРЕДПРОСМОТР: самодостаточный ключ REALITY")
+
+        before = set(base.glob(".theia-enroll-*"))
+        saved = client.read_bytes()
+        preview_enrollment()
+        assert client.read_bytes() == saved
+        assert set(base.glob(".theia-enroll-*")) == before
+        phase("offline-preview")
+
+        # Do not confirm enrollment or connect before the real replay window.
         replay_wait_started = time.monotonic()
         while (remaining := replay_deadline - time.monotonic()) > 0:
             time.sleep(remaining)
         assert time.monotonic() >= replay_deadline
         replay_wait = time.monotonic() - replay_wait_started
+        phase("replay-wait")
         revision(binary, 2)
 
-        def enroll():
-            tty.send("i")
-            tty.wait("Вставьте ключ (скрыто)")
-            tty.send(str(reality_link) + "\r")
-            tty.wait("ПРЕДПРОСМОТР: самодостаточный ключ REALITY")
+        def confirm_enrollment():
             tty.send("y")
             # Successful managed enrollment opens registration automatically.
             tty.wait("Материалы подготовлены")
 
+        def enroll():
+            preview_enrollment()
+            confirm_enrollment()
+
         # First complete local enrollment, cancel before TOML registration.
-        before = set(base.glob(".theia-enroll-*"))
-        saved = client.read_bytes()
-        enroll()
+        confirm_enrollment()
         assert client.read_bytes() == saved
         assert len(set(base.glob(".theia-enroll-*")) - before) == 1
         tty.send("\x1b")
         tty.wait("Вставьте ключ (скрыто)")
         assert set(base.glob(".theia-enroll-*")) == before
         assert client.read_bytes() == saved
+
+        phase("enrollment-cancel")
 
         # Re-run and actually register: still no implicit activation.
         enroll()
@@ -671,6 +702,7 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
         tty.send("y")
         tty.wait(active_profile_label("reality-profile"))
         assert read_config(client)["client"]["active_profile"] == "reality-profile"
+        phase("registration")
         tty.send("V")
         tty.wait("Запустить локальный прокси")
         tty.send("s")
@@ -686,11 +718,13 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
             error.add_note(f"REALITY local proxy: terminal_alive={tty.alive()}, stack_overflow_marker={overflow}")
             raise
         tty.wait("последнее подтверждённое соединение: H")
+        phase("reality-exchange")
         tty.send("x")
         tty.wait("Остановить локальный прокси?")
         tty.send("y")
         tty.wait("Локальный прокси остановлен")
         finish(tty)
+        phase("client-shutdown")
         tty = None
     finally:
         if tty is not None and tty.alive():
@@ -723,6 +757,8 @@ def drive_dual_product(binary, client_binary, server, client, cert, admission, f
     finally:
         if tty.alive():
             tty.close(expect_success=False)
+
+    phase("confirmed-rollback")
 
     # Preserve the previous active driver budget; only real barrier waiting
     # is excluded. The Rust harness independently enforces the total budget.

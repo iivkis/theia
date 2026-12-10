@@ -10,8 +10,8 @@ use crate::anti_dpi::{
     authority::Candidate,
     catalog::{Catalog, Overlay, MAX_JOB_DOMAINS, VERSION},
     diagnostic::{
-        recommend_tcp, strategy_columns, CellResult, CellStatus, DiagnosticPath, Plan, Reason,
-        Report, Stage,
+        column_by_id, columns as diagnostic_columns, recommend_tcp, CellResult, CellStatus,
+        DiagnosticPath, Plan, Protocol, Reason, Report, Stage,
     },
     Document,
 };
@@ -27,16 +27,7 @@ use std::{
 };
 
 fn column_label(id: &str) -> &str {
-    match id {
-        "direct" | "quic_v1_direct" | "quic_v2_direct" | "stun_direct" => "Прямой",
-        "tcp_header" => "Header",
-        "tcp_middle" => "Middle",
-        "tcp_balanced" => "Balanced",
-        "quic_v1_initial_split" => "QUIC1",
-        "quic_v2_initial_split" => "QUIC2",
-        "stun_fingerprint" => "STUN",
-        _ => id,
-    }
+    column_by_id(id).map_or(id, |column| column.short_label())
 }
 
 fn status(cell: Option<&CellResult>) -> &'static str {
@@ -3627,7 +3618,7 @@ impl Panel {
                 self.column = self.column.saturating_sub(1)
             }
             KeyCode::Right if self.page == DIAGNOSTICS => {
-                self.column = (self.column + 1).min(if self.group == 0 { 3 } else { 1 })
+                self.column = (self.column + 1).min(self.columns().len().saturating_sub(1))
             }
             KeyCode::Char('[') if self.page == DIAGNOSTICS => {
                 self.strategy_details = true;
@@ -3636,7 +3627,7 @@ impl Panel {
             }
             KeyCode::Char(']') if self.page == DIAGNOSTICS => {
                 self.strategy_details = true;
-                self.group = (self.group + 1).min(3);
+                self.group = (self.group + 1).min(Protocol::ALL.len() - 1);
                 self.column = 0;
             }
             KeyCode::F(7) | KeyCode::Char('j') if self.page == DIAGNOSTICS => self.details = true,
@@ -4011,13 +4002,12 @@ impl Panel {
     }
 
     fn columns(&self) -> Vec<Option<&'static str>> {
-        let ids = strategy_columns();
-        match self.group {
-            0 => ids.into_iter().take(4).map(Some).collect(),
-            1 => vec![Some("quic_v1_direct"), Some("quic_v1_initial_split")],
-            2 => vec![Some("quic_v2_direct"), Some("quic_v2_initial_split")],
-            _ => vec![Some("stun_direct"), Some("stun_fingerprint")],
-        }
+        let protocol = Protocol::ALL[self.group.min(Protocol::ALL.len() - 1)];
+        diagnostic_columns()
+            .into_iter()
+            .filter(|column| column.protocol() == protocol)
+            .map(|column| Some(column.id()))
+            .collect()
     }
 
     fn draw_setup_catalogue(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -4201,9 +4191,10 @@ impl Panel {
         }) else {
             return (direct, None);
         };
-        let compared = ["tcp_header", "tcp_middle", "tcp_balanced"]
+        let compared = diagnostic_columns()
             .into_iter()
-            .filter_map(|id| self.results.get(&(host.to_owned(), id)))
+            .filter(|column| column.protocol() == Protocol::TcpHttps && column.modifies())
+            .filter_map(|column| self.results.get(&(host.to_owned(), column.id())))
             .filter(|c| {
                 !c.stale
                     && c.protocol == base.protocol
@@ -4328,7 +4319,7 @@ impl Panel {
             return;
         }
         use ratatui::widgets::Cell;
-        let groups = ["TCP / HTTPS", "QUIC v1", "QUIC v2", "STUN"];
+        let groups = Protocol::ALL.map(Protocol::label);
         let cols = self.columns();
         let counts = self
             .results
@@ -5206,13 +5197,9 @@ mod tests {
                 stale: false,
             };
             panel.results.insert((host.clone(), "direct"), direct);
-            for strategy_id in strategy_columns().into_iter().filter(|id| *id != "direct") {
-                let protocol = match strategy_id {
-                    "quic_v1_direct" | "quic_v1_initial_split" => Protocol::QuicV1,
-                    "quic_v2_direct" | "quic_v2_initial_split" => Protocol::QuicV2,
-                    "stun_direct" | "stun_fingerprint" => Protocol::Stun,
-                    _ => Protocol::TcpHttps,
-                };
+            for column in diagnostic_columns().into_iter().filter(|column| column.id() != "direct") {
+                let strategy_id = column.id();
+                let protocol = column.protocol();
                 panel.results.insert(
                     (host.clone(), strategy_id),
                     CellResult {

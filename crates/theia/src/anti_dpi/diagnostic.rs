@@ -77,6 +77,19 @@ pub enum Protocol {
     Stun,
 }
 
+impl Protocol {
+    pub(crate) const ALL: [Self; 4] = [Self::TcpHttps, Self::QuicV1, Self::QuicV2, Self::Stun];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::TcpHttps => "TCP / HTTPS",
+            Self::QuicV1 => "QUIC v1",
+            Self::QuicV2 => "QUIC v2",
+            Self::Stun => "STUN",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     all(windows, target_arch = "x86_64"),
@@ -182,9 +195,37 @@ impl Column {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn modifies(self) -> bool {
         matches!(self, Self::Tcp(Some(_)) | Self::Udp(Some(_), _))
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Self::Tcp(None) | Self::Udp(None, _) => "Прямой",
+            Self::Tcp(Some(Strategy::Header)) => "Header",
+            Self::Tcp(Some(Strategy::Middle)) => "Middle",
+            Self::Tcp(Some(Strategy::Balanced)) => "Balanced",
+            Self::Udp(Some(_), Protocol::QuicV1) => "QUIC1",
+            Self::Udp(Some(_), Protocol::QuicV2) => "QUIC2",
+            Self::Udp(Some(_), Protocol::Stun) => "STUN",
+            Self::Udp(Some(_), Protocol::TcpHttps) => unreachable!(),
+        }
+    }
+
+    fn preview_label(self) -> &'static str {
+        match self {
+            Self::Tcp(None) => "TCP HTTPS — напрямую (контроль)",
+            Self::Tcp(Some(Strategy::Header)) => "TCP HTTPS — Header",
+            Self::Tcp(Some(Strategy::Middle)) => "TCP HTTPS — Middle",
+            Self::Tcp(Some(Strategy::Balanced)) => "TCP HTTPS — Balanced",
+            Self::Udp(None, Protocol::QuicV1) => "QUIC v1 — напрямую",
+            Self::Udp(None, Protocol::QuicV2) => "QUIC v2 — напрямую",
+            Self::Udp(None, Protocol::Stun) => "STUN — напрямую",
+            Self::Udp(Some(_), Protocol::QuicV1) => "QUIC v1 — Anti-DPI",
+            Self::Udp(Some(_), Protocol::QuicV2) => "QUIC v2 — Anti-DPI",
+            Self::Udp(Some(_), Protocol::Stun) => "STUN — Anti-DPI",
+            Self::Udp(_, Protocol::TcpHttps) => unreachable!(),
+        }
     }
 
     pub(crate) fn port(self) -> u16 {
@@ -245,26 +286,30 @@ impl Column {
     }
 }
 
-fn columns() -> Vec<Column> {
+/// Canonical diagnostic registry: four independent direct controls and
+/// six modifying strategies. Production and diagnostic evidence stay separate.
+pub(crate) fn columns() -> [Column; 10] {
     use crate::{quic_core::wire::Version, routing::dpi::udp::BindingStrategy};
-    std::iter::once(Column::Tcp(None))
-        .chain(
-            Strategy::ALL
-                .into_iter()
-                .map(|strategy| Column::Tcp(Some(strategy))),
-        )
-        .chain([
-            Column::Udp(None, Protocol::QuicV1),
-            Column::Udp(Some(UdpStrategy::Quic(Version::V1)), Protocol::QuicV1),
-            Column::Udp(None, Protocol::QuicV2),
-            Column::Udp(Some(UdpStrategy::Quic(Version::V2)), Protocol::QuicV2),
-            Column::Udp(None, Protocol::Stun),
-            Column::Udp(
-                Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
-                Protocol::Stun,
-            ),
-        ])
-        .collect()
+    let [header, middle, balanced] = Strategy::ALL.map(|strategy| Column::Tcp(Some(strategy)));
+    [
+        Column::Tcp(None),
+        header,
+        middle,
+        balanced,
+        Column::Udp(None, Protocol::QuicV1),
+        Column::Udp(Some(UdpStrategy::Quic(Version::V1)), Protocol::QuicV1),
+        Column::Udp(None, Protocol::QuicV2),
+        Column::Udp(Some(UdpStrategy::Quic(Version::V2)), Protocol::QuicV2),
+        Column::Udp(None, Protocol::Stun),
+        Column::Udp(
+            Some(UdpStrategy::StunBinding(BindingStrategy::Fingerprint)),
+            Protocol::Stun,
+        ),
+    ]
+}
+
+pub(crate) fn column_by_id(id: &str) -> Option<Column> {
+    columns().into_iter().find(|column| column.id() == id)
 }
 
 /// Canonical diagnostic columns are shared by all presentations.
@@ -629,19 +674,7 @@ impl Plan {
         let _ = writeln!(result, "\n←/→ — выбрать «Запустить проверку», Enter — подтвердить. Esc — отменить.\nДо подтверждения запросов нет. DNS и сайты получат ваш публичный IP.\nПрокси Windows, правила и разрешения рабочего трафика не изменятся.");
         let _ = writeln!(result, "\nСпособы проверки:");
         for column in columns() {
-            let name = match column.id() {
-                "direct" => "TCP HTTPS — напрямую (контроль)",
-                "tcp_header" => "TCP HTTPS — Header",
-                "tcp_middle" => "TCP HTTPS — Middle",
-                "tcp_balanced" => "TCP HTTPS — Balanced",
-                "quic_v1_direct" => "QUIC v1 — напрямую",
-                "quic_v2_direct" => "QUIC v2 — напрямую",
-                "stun_direct" => "STUN — напрямую",
-                "quic_v1_initial_split" => "QUIC v1 — Anti-DPI",
-                "quic_v2_initial_split" => "QUIC v2 — Anti-DPI",
-                "stun_fingerprint" => "STUN — Anti-DPI",
-                other => other,
-            };
+            let name = column.preview_label();
             let count = self.target_count(column);
             let state = if count > 0 {
                 format!("целей: {count}")
@@ -1443,6 +1476,42 @@ mod tests {
                 true,
             );
             assert_eq!(cell.status, CellStatus::NotChecked);
+        }
+    }
+
+    #[test]
+    fn canonical_columns_bind_protocol_mode_and_presentation() {
+        let expected = [
+            ("direct", Protocol::TcpHttps, false, "Прямой"),
+            ("tcp_header", Protocol::TcpHttps, true, "Header"),
+            ("tcp_middle", Protocol::TcpHttps, true, "Middle"),
+            ("tcp_balanced", Protocol::TcpHttps, true, "Balanced"),
+            ("quic_v1_direct", Protocol::QuicV1, false, "Прямой"),
+            ("quic_v1_initial_split", Protocol::QuicV1, true, "QUIC1"),
+            ("quic_v2_direct", Protocol::QuicV2, false, "Прямой"),
+            ("quic_v2_initial_split", Protocol::QuicV2, true, "QUIC2"),
+            ("stun_direct", Protocol::Stun, false, "Прямой"),
+            ("stun_fingerprint", Protocol::Stun, true, "STUN"),
+        ];
+        for (column, (id, protocol, modifies, label)) in columns().into_iter().zip(expected) {
+            assert_eq!(column.id(), id);
+            assert_eq!(column.protocol(), protocol);
+            assert_eq!(column.modifies(), modifies);
+            assert_eq!(column.short_label(), label);
+            assert_eq!(column.port(), if protocol == Protocol::Stun { 3478 } else { 443 });
+            assert!(column_by_id(id) == Some(column));
+        }
+        assert!(column_by_id("stun_plain").is_none());
+        assert!(column_by_id("unknown").is_none());
+        for protocol in Protocol::ALL {
+            assert!(!protocol.label().is_empty());
+            assert_eq!(
+                columns()
+                    .iter()
+                    .filter(|column| column.protocol() == protocol && !column.modifies())
+                    .count(),
+                1
+            );
         }
     }
 

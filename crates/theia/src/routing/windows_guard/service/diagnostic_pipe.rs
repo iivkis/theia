@@ -4,7 +4,7 @@ use super::super::identity::MACHINE_DIAGNOSTIC_PIPE;
 use super::{denied, digest, hex, installation, pipe};
 use crate::anti_dpi::{
     catalog::MAX_JOB_DOMAINS,
-    diagnostic::{CellResult, CellStatus, DiagnosticPath, Plan, Protocol, Reason, Report, Stage},
+    diagnostic::{column_by_id, CellResult, CellStatus, DiagnosticPath, Plan, Protocol, Reason, Report, Stage},
     session::{Binding, Control, DiagnosticUpdate},
 };
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,10 @@ struct WireCell {
 impl TryFrom<CellResult> for WireCell {
     type Error = io::Error;
     fn try_from(cell: CellResult) -> io::Result<Self> {
+        let column = column_by_id(cell.strategy_id).ok_or_else(denied)?;
+        if column.protocol() != cell.protocol {
+            return Err(denied());
+        }
         Ok(Self {
             domain: cell.domain,
             protocol: cell.protocol,
@@ -184,10 +188,11 @@ impl TryFrom<CellResult> for WireCell {
 impl TryFrom<WireCell> for CellResult {
     type Error = io::Error;
     fn try_from(cell: WireCell) -> io::Result<Self> {
-        let strategy_id = crate::anti_dpi::diagnostic::strategy_columns()
-            .into_iter()
-            .find(|id| *id == cell.strategy_id.as_str())
-            .ok_or_else(denied)?;
+        let column = column_by_id(&cell.strategy_id).ok_or_else(denied)?;
+        if column.protocol() != cell.protocol {
+            return Err(denied());
+        }
+        let strategy_id = column.id();
         Ok(Self {
             domain: cell.domain,
             protocol: cell.protocol,
@@ -594,6 +599,22 @@ mod tests {
             policy_action: None,
             stale: false,
         };
+        let mut wrong = cell.clone();
+        wrong.protocol = Protocol::QuicV1;
+        assert!(WireCell::try_from(wrong).is_err());
+        let mut wrong = cell.clone();
+        wrong.strategy_id = "stun_plain";
+        assert!(WireCell::try_from(wrong).is_err());
+        let mut wire = WireCell::try_from(cell.clone()).unwrap();
+        wire.protocol = Protocol::QuicV2;
+        assert!(CellResult::try_from(wire).is_err());
+        let mut wire = WireCell::try_from(cell.clone()).unwrap();
+        wire.strategy_id = "stun_fingerprint".into();
+        assert!(CellResult::try_from(wire).is_err());
+        let mut wire = WireCell::try_from(cell.clone()).unwrap();
+        wire.strategy_id = "unknown".into();
+        assert!(CellResult::try_from(wire).is_err());
+
         let (mut a, mut b) = tokio::io::duplex(8192);
         let (sent, got) = tokio::join!(send_frame(&mut a, true, vec![cell.clone()]), frame(&mut b));
         sent.unwrap();

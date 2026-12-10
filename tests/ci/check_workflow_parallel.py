@@ -392,6 +392,11 @@ require((cov + cg).count('--sha "${{ needs.specification.outputs.tested_sha }}"'
 contains((ROOT / "scripts/ci-coverage.py").read_text(encoding="utf-8"), "MIN_PERCENT = 50",
          "read_shards", "identity in seen", 'report["inventory"] != expected',
          "Production sources missing executable evidence", "max(combined[name].get(number, 0), hits)")
+linker_prepare = (ROOT / "scripts/ci-rust-toolchain.py").read_text(encoding="utf-8")
+contains(linker_prepare, "def install_linux_linker():", "Unable to locate package libbpf-dev",
+         "APT::Update::Error-Mode=any", "linker = pool.submit(install_linux_linker)")
+require(workflow.count("run: python scripts/ci-rust-toolchain.py linker") == 2,
+        "both direct native Linux provisioning paths must repair missing APT metadata")
 coverage_tui = (ROOT / "scripts/ci-coverage-tui.py").read_text(encoding="utf-8")
 contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked"',
          '"--no-report", "--test", "tui_real_terminal", "--"',
@@ -417,6 +422,14 @@ require(driver.index("replay_deadline = scenario_started + 121.0")
         < driver.index("assert time.monotonic() >= replay_deadline")
         < driver.index("        def enroll():"),
         "REALITY cannot enroll before the full real startup window")
+contains(driver, "def preview_enrollment():", 'phase("offline-preview")',
+         "def confirm_enrollment():", "assert set(base.glob(\".theia-enroll-*\")) == before",
+         'phase("replay-wait")', 'phase("confirmed-rollback")', "REAL_TUI_PHASE")
+require(driver.index('phase("offline-preview")')
+        < driver.index("assert time.monotonic() >= replay_deadline")
+        < driver.index("        def confirm_enrollment():")
+        < driver.index("        confirm_enrollment()", driver.index("        # First complete local enrollment")),
+        "only offline preview may precede the real replay barrier")
 contains(driver, "before_rollback = server.read_bytes()",
          "assert server.read_bytes() == before_rollback",
          "test_tunnels(http_port, socks_port, echo_port, parallel=True)",
