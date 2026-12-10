@@ -786,82 +786,7 @@ impl H2Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|digest| self.prepare_slot(digest)).await
-    }
-
-    async fn prepare_slot(
-        &self,
-        digest: [u8; 32],
-    ) -> Result<(crate::network_scope::Scope, bool, PreparedH2), ClientError> {
-        let scope = self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe)
-            .ok_or(ClientError::Io)?;
-        let stream_up = session::slot_mode(self.auto_mode.as_ref(), self.stream_up)?;
-        let mut stage = crate::split_http::HelloOutcome::Pending;
-        let prepared = self
-            .prepare_inner(diagnostics::next_id(), stream_up, &mut stage, true, digest)
-            .await?;
-        if self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe)
-            != Some(scope)
-            || !prepared.lease.accepting_new_streams()
-        {
-            return Err(ClientError::Io);
-        }
-        Ok((scope, stream_up, prepared))
-    }
-
-    async fn open_inner(
-        &self,
-        open: &Frame,
-        digest: [u8; 32],
-        operation: u64,
-        stream_up: bool,
-        stage: &mut crate::split_http::HelloOutcome,
-    ) -> Result<Tunnel, ClientError> {
-        let route = self
-            .endpoint
-            .parse()
-            .ok()
-            .and_then(crate::network_scope::observe);
-        let ready = if self.slots_enabled() {
-            self.slots.take(route, stream_up, digest, |slot| {
-                slot.lease.accepting_new_streams()
-                    && !slot.lease.connection().driver.0.is_finished()
-            })
-        } else {
-            None
-        };
-        let mut prepared = match ready {
-            Some(slot) => {
-                *stage = crate::split_http::HelloOutcome::Acked;
-                crate::diag!(
-                    Debug,
-                    "client.h2",
-                    "pre_admitted_slot_used",
-                    "op" = Value::Count(operation)
-                );
-                slot
-            }
-            None => {
-                self.prepare_inner(operation, stream_up, stage, false, digest)
-                    .await?
-            }
-        };
-        // OPEN remains the irreversible boundary. Never retry a used slot
-        // after an uncertain send or response; it is consumed by value.
-        prepared.lease.begin_open();
-        let result = self.finish_open(prepared, open, operation, stream_up).await;
-        if result.is_ok() && self.slots_enabled() {
-            self.slots.request(digest);
-        }
-        result
+        self.slots.maintain(|digest| session::prepare_slot(self, digest)).await
     }
 
     async fn prepare_inner(
@@ -1126,7 +1051,49 @@ impl OpenAdapter for H2Client {
         stream_up: bool,
         stage: &'a mut crate::split_http::HelloOutcome,
     ) -> Result<Tunnel, ClientError> {
-        self.open_inner(open, digest, operation, stream_up, stage).await
+        session::open_prepared(self, open, digest, operation, stream_up, stage).await
+    }
+}
+
+impl session::PreparedAdapter for H2Client {
+    type Prepared = PreparedH2;
+
+    fn route(&self) -> Option<crate::network_scope::Scope> {
+        self.endpoint.parse().ok().and_then(crate::network_scope::observe)
+    }
+
+    fn cache(&self) -> Option<&crate::xhttp::slots::Cache<Self::Prepared>> {
+        self.slots_enabled().then_some(&self.slots)
+    }
+
+    fn usable(prepared: &Self::Prepared) -> bool {
+        prepared.lease.accepting_new_streams()
+            && !prepared.lease.connection().driver.0.is_finished()
+    }
+
+    fn begin_open(prepared: &mut Self::Prepared) {
+        prepared.lease.begin_open();
+    }
+
+    async fn prepare<'a>(
+        &'a self,
+        operation: u64,
+        stream_up: bool,
+        stage: &'a mut crate::split_http::HelloOutcome,
+        warm_only: bool,
+        digest: [u8; 32],
+    ) -> Result<Self::Prepared, ClientError> {
+        self.prepare_inner(operation, stream_up, stage, warm_only, digest).await
+    }
+
+    async fn finish<'a>(
+        &'a self,
+        prepared: Self::Prepared,
+        open: &'a Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> Result<Tunnel, ClientError> {
+        self.finish_open(prepared, open, operation, stream_up).await
     }
 }
 
@@ -1145,7 +1112,7 @@ impl Drop for Driver {
 }
 
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
-struct PreparedH2 {
+pub(crate) struct PreparedH2 {
     #[cfg(test)]
     pre_admitted: bool,
     incoming: h2::RecvStream,

@@ -261,11 +261,82 @@ pub(crate) async fn finish_open(
 
 /// Select the current automatic mode without changing the mode cache.
 /// Slot preparation is destination-free and may not establish retry evidence.
-pub(crate) fn slot_mode(mode: Option<&AutoMode>, explicit: bool) -> Result<bool, ClientError> {
+fn slot_mode(mode: Option<&AutoMode>, explicit: bool) -> Result<bool, ClientError> {
     match mode {
         Some(mode) => Ok(mode.select()?.stream_up),
         None => Ok(explicit),
     }
+}
+
+/// The adapter owns the transport handles. The shared lifecycle owns
+/// pre-admission, exact digest lookup, OPEN commitment and replenishment.
+pub(crate) trait PreparedAdapter: OpenAdapter {
+    type Prepared: Send;
+
+    fn route(&self) -> Option<crate::network_scope::Scope>;
+    fn cache(&self) -> Option<&super::slots::Cache<Self::Prepared>>;
+    fn usable(prepared: &Self::Prepared) -> bool;
+    fn begin_open(prepared: &mut Self::Prepared);
+    fn prepare<'a>(
+        &'a self,
+        operation: u64,
+        stream_up: bool,
+        stage: &'a mut HelloOutcome,
+        warm_only: bool,
+        digest: [u8; 32],
+    ) -> impl Future<Output = Result<Self::Prepared, ClientError>> + Send + 'a;
+    fn finish<'a>(
+        &'a self,
+        prepared: Self::Prepared,
+        open: &'a Frame,
+        operation: u64,
+        stream_up: bool,
+    ) -> impl Future<Output = Result<Self::Tunnel, ClientError>> + Send + 'a;
+}
+
+pub(crate) async fn prepare_slot<A: PreparedAdapter>(
+    adapter: &A,
+    digest: [u8; 32],
+) -> Result<(crate::network_scope::Scope, bool, A::Prepared), ClientError> {
+    let scope = adapter.route().ok_or(ClientError::Io)?;
+    let stream_up = slot_mode(adapter.automatic_mode(), adapter.explicit_stream_up())?;
+    let mut stage = HelloOutcome::Pending;
+    let prepared = adapter.prepare(diagnostics::next_id(), stream_up, &mut stage, true, digest).await?;
+    if adapter.route() != Some(scope) || !A::usable(&prepared) {
+        return Err(ClientError::Io);
+    }
+    Ok((scope, stream_up, prepared))
+}
+
+pub(crate) async fn open_prepared<A: PreparedAdapter>(
+    adapter: &A,
+    open: &Frame,
+    digest: [u8; 32],
+    operation: u64,
+    stream_up: bool,
+    stage: &mut HelloOutcome,
+) -> Result<A::Tunnel, ClientError> {
+    let ready = adapter.cache().and_then(|cache| cache.take(adapter.route(), stream_up, digest, A::usable));
+    let mut prepared = match ready {
+        Some(slot) => {
+            *stage = HelloOutcome::Acked;
+            A::KIND.event(Level::Debug, "pre_admitted_slot_used", &[("op", Value::Count(operation))]);
+            slot
+        }
+        None => adapter.prepare(operation, stream_up, stage, false, digest).await?,
+    };
+    if !A::usable(&prepared) {
+        return Err(ClientError::Io);
+    }
+    // OPEN is irreversible. Only successful OPEN can request another slot.
+    A::begin_open(&mut prepared);
+    let result = adapter.finish(prepared, open, operation, stream_up).await;
+    if result.is_ok() {
+        if let Some(cache) = adapter.cache() {
+            cache.request(digest);
+        }
+    }
+    result
 }
 
 /// Identical admission headers on both carriers. The digest is inserted
