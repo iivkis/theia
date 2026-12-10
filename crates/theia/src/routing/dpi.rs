@@ -227,9 +227,12 @@ pub(crate) struct TcpFirstFlight {
 
 impl TcpFirstFlight {
     pub(crate) fn prepare(first: &[u8], name: &str, strategy: Strategy) -> Option<Self> {
-        let wire = tls::transform(first, name, strategy)
-            .filter(|bytes| bytes.as_slice() != first)?;
-        Some(Self { wire, original_len: first.len() })
+        let wire =
+            tls::transform(first, name, strategy).filter(|bytes| bytes.as_slice() != first)?;
+        Some(Self {
+            wire,
+            original_len: first.len(),
+        })
     }
 
     pub(crate) fn wire(&self) -> &[u8] {
@@ -1343,7 +1346,9 @@ impl<T> RelayOutcome<T> {
     pub(crate) fn require_local(self) -> Result<(), ClientError> {
         match self {
             Self::Finished => Ok(()),
-            Self::Fallback { .. } => Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied)),
+            Self::Fallback { .. } => {
+                Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+            }
         }
     }
 }
@@ -1527,16 +1532,7 @@ pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     emitted: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    relay_modified_stream(
-        client,
-        origin,
-        prepared,
-        Some(flow),
-        check,
-        emitted,
-        None,
-    )
-    .await
+    relay_modified_stream(client, origin, prepared, Some(flow), check, emitted, None).await
 }
 
 impl Tunnel {
@@ -1578,7 +1574,9 @@ impl Tunnel {
         client: T,
         flow: &super::flow::FlowLease,
     ) -> Result<(), ClientError> {
-        self.relay_guarded(client, Some(flow)).await?.require_local()
+        self.relay_guarded(client, Some(flow))
+            .await?
+            .require_local()
     }
 
     #[cfg(any(
@@ -1889,7 +1887,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn prepared_tcp_first_flight_binds_name_strategy_and_original_length() {
         let name = "example.org";
@@ -1916,11 +1913,19 @@ mod tests {
             }
             assert_eq!(transcript, expected);
             let len = expected.len();
-            assert_eq!(sizes, match strategy {
-                Strategy::Header => vec![4, len - 4],
-                Strategy::Middle => vec![len / 2, len - len / 2],
-                Strategy::Balanced => vec![len / 4, len / 2 - len / 4, len * 3 / 4 - len / 2, len - len * 3 / 4],
-            });
+            assert_eq!(
+                sizes,
+                match strategy {
+                    Strategy::Header => vec![4, len - 4],
+                    Strategy::Middle => vec![len / 2, len - len / 2],
+                    Strategy::Balanced => vec![
+                        len / 4,
+                        len / 2 - len / 4,
+                        len * 3 / 4 - len / 2,
+                        len - len * 3 / 4
+                    ],
+                }
+            );
             assert!(TcpFirstFlight::prepare(&first, "wrong.example", strategy).is_none());
             assert!(TcpFirstFlight::prepare(&first[..8], name, strategy).is_none());
             assert!(TcpFirstFlight::prepare(prepared.wire(), name, strategy).is_none());
@@ -1932,7 +1937,8 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (target, origin) = tokio::join!(
-            TcpStream::connect(listener.local_addr().unwrap()), listener.accept()
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
         );
         let mut origin = origin.unwrap().0;
         let tunnel = Tunnel::fixture(target.unwrap(), "example.org");
@@ -1944,10 +1950,25 @@ mod tests {
         };
         assert_eq!(prefix, b"not T");
         let result = RelayOutcome::Fallback { client, prefix }.require_local();
-        assert!(matches!(result, Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))));
+        assert!(matches!(
+            result,
+            Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+        ));
         let mut buf = [0; 8];
-        assert_eq!(timeout(Duration::from_secs(2), origin.read(&mut buf)).await.unwrap().unwrap(), 0);
-        assert_eq!(timeout(Duration::from_secs(2), app.read(&mut buf)).await.unwrap().unwrap(), 0);
+        assert_eq!(
+            timeout(Duration::from_secs(2), origin.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), app.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

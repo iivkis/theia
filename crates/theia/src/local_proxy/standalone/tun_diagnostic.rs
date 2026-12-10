@@ -1274,7 +1274,9 @@ mod tests {
             diagnostic_roundtrip(ipv6, L3::Tcp, 443, &hello, |_, payload| {
                 let prepared = dpi::TcpFirstFlight::prepare(payload, name, strategy).unwrap();
                 assert_ne!(prepared.wire(), payload);
-                assert!(dpi::TcpFirstFlight::prepare(payload, "wrong.example.org", strategy).is_none());
+                assert!(
+                    dpi::TcpFirstFlight::prepare(payload, "wrong.example.org", strategy).is_none()
+                );
                 tcp_outputs.push(prepared.wire().to_vec());
             });
         }
