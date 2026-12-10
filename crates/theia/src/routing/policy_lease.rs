@@ -19,9 +19,11 @@ struct LocalAuthority {
 
 #[derive(Default)]
 pub(crate) struct PolicyState {
-    enabled: AtomicBool,
+    // Low bit is consent; every transition changes the generation in the
+    // same atomic word. A revoke/re-enable cannot be missed by a live flow.
+    enabled: AtomicU64,
     retired: AtomicBool,
-    stun_enabled: AtomicBool,
+    stun_enabled: AtomicU64,
     policy: std::sync::Mutex<Option<LocalPolicy>>,
     policy_epoch: AtomicU64,
     changed: tokio::sync::Notify,
@@ -39,28 +41,54 @@ impl PolicyState {
         stun: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            enabled: AtomicBool::new(true),
-            stun_enabled: AtomicBool::new(stun),
+            enabled: AtomicU64::new(1),
+            stun_enabled: AtomicU64::new(u64::from(stun)),
             policy_epoch: AtomicU64::new(1),
             local: Some(LocalAuthority { digest, live }),
             ..Self::default()
         })
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        if self.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+    fn set_consent(&self, state: &AtomicU64, enabled: bool) {
+        // Reserve the largest even value as permanently disabled on
+        // exhaustion; never wrap a generation into an old authorization.
+        if state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if current == u64::MAX - 1 || (current & 1 != 0) == enabled {
+                    None
+                } else {
+                    Some(current + 1)
+                }
+            })
+            .is_ok()
+        {
             self.changed.notify_waiters();
         }
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.set_consent(&self.enabled, enabled);
     }
 
     pub(crate) fn set_stun_enabled(&self, enabled: bool) {
-        if self.stun_enabled.swap(enabled, Ordering::AcqRel) != enabled {
-            self.changed.notify_waiters();
-        }
+        self.set_consent(&self.stun_enabled, enabled);
+    }
+
+    fn consent_generation(state: &AtomicU64) -> Option<u64> {
+        let current = state.load(Ordering::Acquire);
+        (current & 1 != 0).then_some(current)
+    }
+
+    pub(super) fn modify_consent(&self) -> Option<u64> {
+        Self::consent_generation(&self.enabled)
+    }
+
+    pub(super) fn stun_consent(&self) -> Option<u64> {
+        Self::consent_generation(&self.stun_enabled)
     }
 
     pub(crate) fn stun_enabled(&self) -> bool {
-        self.enabled() && self.stun_enabled.load(Ordering::Acquire)
+        self.enabled() && self.stun_consent().is_some()
     }
 
     pub(super) fn authorize_policy(&self, lease: Option<LocalPolicy>) {
@@ -168,7 +196,7 @@ impl PolicyState {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.modify_consent().is_some()
     }
 
     pub(crate) fn pin(self: &Arc<Self>, digest: [u8; 32]) -> Result<PolicyLease, ClientError> {
@@ -228,8 +256,12 @@ impl PolicyLease {
         Ok(result)
     }
 
+    pub(super) fn modify_consent(&self) -> Option<u64> {
+        self.state.modify_consent()
+    }
+
     pub(crate) fn modify_enabled(&self) -> bool {
-        self.state.enabled()
+        self.modify_consent().is_some()
     }
 }
 
