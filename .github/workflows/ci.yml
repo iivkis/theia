@@ -263,8 +263,11 @@ jobs:
           cargo llvm-cov test --workspace --all-features --locked --no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
           if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override \.\.\. ok') { throw 'Instrumented real WinINet CAS and recovery failed or did not execute' }
       - name: Instrument all native integration tests
-        if: matrix.shard == 2
+        if: runner.os == 'Linux' && matrix.shard == 2
         run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast
+      - name: Instrument all native Windows integration tests with scoped debug profile
+        if: runner.os == 'Windows' && matrix.shard == 2
+        run: python scripts/ci-coverage-tui.py --coverage-windows-integration
       - name: Instrument real dual-mode TUI and startup replay guard
         if: matrix.shard == 3
         shell: pwsh
