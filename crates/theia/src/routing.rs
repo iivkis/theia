@@ -868,6 +868,7 @@ impl Policy {
     /// SmartTheia defaults to Redirect, standalone defaults to Pass.
     /// Unknown application evidence stays unknown. Empty or unresolved sets
     /// cannot authorize a dial, and heterogeneous actions are blocked.
+    #[cfg(any(feature = "client-runtime", test))]
     pub(crate) fn classify_resolved(
         &self,
         name: &str,

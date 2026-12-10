@@ -443,6 +443,17 @@ class SpecContractTests(unittest.TestCase):
         self.assertEqual(egress.count(".classify_resolved(name, &ips, Action::Allowed)"), 2)
         self.assertIn("authorization.check()?", egress)
         self.assertIn("resolved_set_consensus_preserves_role_defaults_and_unknown_evidence", policy)
+        address = read(prefix + "net/address.rs")
+        tcp = read(prefix + "routing/client_state.rs")
+        udp = read(prefix + "udp_relay/client_relay.rs")
+        standalone = read(prefix + "local_proxy/standalone.rs")
+        self.assertIn("pub(crate) async fn direct_candidates(", address)
+        self.assertIn("direct_candidates(address, port, pinned).await?", tcp)
+        self.assertIn("direct_candidates(address, port, pinned).await?", udp)
+        self.assertNotIn("direct_candidates(", standalone)
+        self.assertNotIn("lookup_host(", tcp)
+        self.assertIn("Ipv4Addr::BROADCAST", udp)
+        self.assertIn("direct_candidates_preserve_pins_order_and_never_resolve_an_empty_pin_set", address)
 
     def test_shared_tcp_first_flight_and_local_only_relay_contract(self):
         prefix = "crates/theia/src/"
