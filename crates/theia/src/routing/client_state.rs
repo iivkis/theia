@@ -459,16 +459,20 @@ async fn copy_direction(
         // Either direction may be first (server-first protocols).
         let mut pending = &bytes[..count];
         while !pending.is_empty() {
-            if let Some(check) = scope {
-                check().map_err(|error| DirectRelayError { error, peer: false })?;
-            }
-            first_send
-                .attempt()
-                .map_err(|error| DirectRelayError { error, peer: false })?;
-            let n = output
-                .write(pending)
-                .await
-                .map_err(|_| DirectRelayError::io(upload))?;
+            let n = super::flow::write_once_checked(
+                &mut output,
+                pending,
+                || {
+                    if let Some(check) = scope {
+                        check().map_err(|error| DirectRelayError { error, peer: false })?;
+                    }
+                    first_send
+                        .attempt()
+                        .map_err(|error| DirectRelayError { error, peer: false })
+                },
+                |_| DirectRelayError::io(upload),
+            )
+            .await?;
             if n == 0 {
                 return Err(DirectRelayError::io(upload));
             }
