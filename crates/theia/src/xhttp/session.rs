@@ -52,6 +52,7 @@ pub(crate) trait OpenAdapter: Sync {
     fn open_attempt<'a>(
         &'a self,
         open: &'a Frame,
+        digest: [u8; 32],
         operation: u64,
         stream_up: bool,
         stage: &'a mut HelloOutcome,
@@ -61,6 +62,7 @@ pub(crate) trait OpenAdapter: Sync {
 pub(crate) async fn open<A: OpenAdapter>(
     adapter: &A,
     frame: Frame,
+    digest: [u8; 32],
 ) -> Result<A::Tunnel, ClientError> {
     let operation = diagnostics::next_id();
     A::KIND.event(
@@ -69,7 +71,7 @@ pub(crate) async fn open<A: OpenAdapter>(
         &[("op", Value::Count(operation))],
     );
     protocol::encode(&frame).map_err(|_| ClientError::Configuration)?;
-    let result = timeout(OPEN_TIMEOUT, open_selected(adapter, &frame, operation))
+    let result = timeout(OPEN_TIMEOUT, open_selected(adapter, &frame, digest, operation))
         .await
         .map_err(|_| ClientError::Timeout)
         .and_then(|result| result);
@@ -105,6 +107,7 @@ fn retry_result<T>(kind: CarrierKind, result: Result<T, ClientError>) -> Result<
 async fn open_selected<A: OpenAdapter>(
     adapter: &A,
     open: &Frame,
+    digest: [u8; 32],
     operation: u64,
 ) -> Result<A::Tunnel, ClientError> {
     let mut stage = HelloOutcome::Pending;
@@ -112,6 +115,7 @@ async fn open_selected<A: OpenAdapter>(
         return open_mode(
             adapter,
             open,
+            digest,
             operation,
             adapter.explicit_stream_up(),
             &mut stage,
@@ -120,14 +124,14 @@ async fn open_selected<A: OpenAdapter>(
     };
     let ticket = mode.select()?;
     let stream_up = ticket.stream_up;
-    let result = open_mode(adapter, open, operation, stream_up, &mut stage).await;
+    let result = open_mode(adapter, open, digest, operation, stream_up, &mut stage).await;
     if !mode.after_attempt(ticket, stream_up, stage)? {
         return result;
     }
     // The failed admitted session has been dropped, before any OPEN.
     A::KIND.event(Level::Debug, "xhttp_pre_open_stream_up_retry", &[]);
     let mut stage = HelloOutcome::Pending;
-    let result = open_mode(adapter, open, operation, true, &mut stage).await;
+    let result = open_mode(adapter, open, digest, operation, true, &mut stage).await;
     mode.after_attempt(ticket, true, stage)?;
     retry_result(A::KIND, result)
 }
@@ -136,19 +140,20 @@ async fn open_selected<A: OpenAdapter>(
 async fn open_mode<A: OpenAdapter>(
     adapter: &A,
     open: &Frame,
+    digest: [u8; 32],
     operation: u64,
     stream_up: bool,
     stage: &mut HelloOutcome,
 ) -> Result<A::Tunnel, ClientError> {
     let result = adapter
-        .open_attempt(open, operation, stream_up, stage)
+        .open_attempt(open, digest, operation, stream_up, stage)
         .await;
     if *stage != HelloOutcome::Draining {
         return result;
     }
     *stage = HelloOutcome::Pending;
     let result = adapter
-        .open_attempt(open, operation, stream_up, stage)
+        .open_attempt(open, digest, operation, stream_up, stage)
         .await;
     retry_result(A::KIND, result)
 }
@@ -419,6 +424,7 @@ mod tests {
         async fn open_attempt<'a>(
             &'a self,
             _open: &'a Frame,
+            _digest: [u8; 32],
             _operation: u64,
             _up: bool,
             stage: &'a mut HelloOutcome,
@@ -436,7 +442,7 @@ mod tests {
             (HelloOutcome::Pending, Err(ClientError::QuicUnreachable)),
         ])));
         assert_eq!(
-            open_selected(&mock, &Frame::Fin, 1).await,
+            open_selected(&mock, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Timeout)
         );
         assert!(mock.0.lock().unwrap().is_empty());
@@ -449,7 +455,7 @@ mod tests {
             (HelloOutcome::Acked, Ok(())),
         ])));
         assert_eq!(
-            open_selected(&mock, &Frame::Fin, 1).await,
+            open_selected(&mock, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Http2)
         );
         assert_eq!(mock.0.lock().unwrap().len(), 1);
@@ -458,7 +464,7 @@ mod tests {
             (HelloOutcome::Acked, Ok(())),
         ])));
         assert_eq!(
-            open_selected(&denied, &Frame::Fin, 1).await,
+            open_selected(&denied, &Frame::Fin, [1; 32], 1).await,
             Err(ClientError::Tls)
         );
         assert_eq!(denied.0.lock().unwrap().len(), 1);

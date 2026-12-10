@@ -12,6 +12,7 @@ const TTL: Duration = Duration::from_secs(2);
 struct Slot<T> {
     scope: Scope,
     stream_up: bool,
+    digest: [u8; 32],
     expires: Instant,
     prepared: T,
 }
@@ -20,6 +21,7 @@ pub(crate) struct Cache<T> {
     // Allocate the storage once per cache, not on every admitted slot.
     // Keep carrier values small even when a prepared HTTP stream is large.
     slot: Box<Mutex<Option<Slot<T>>>>,
+    demand: Mutex<Option<[u8; 32]>>,
     wake: Notify,
 }
 
@@ -27,6 +29,7 @@ impl<T> Default for Cache<T> {
     fn default() -> Self {
         Self {
             slot: Box::new(Mutex::new(None)),
+            demand: Mutex::new(None),
             wake: Notify::new(),
         }
     }
@@ -35,19 +38,24 @@ impl<T> Default for Cache<T> {
 impl<T> Cache<T> {
     // At most one future attempt per successful application operation;
     // Notify coalesces demand and cannot accumulate an unbounded queue.
-    pub(crate) fn request(&self) {
-        self.wake.notify_one();
+    pub(crate) fn request(&self, digest: [u8; 32]) {
+        if let Ok(mut demand) = self.demand.lock() {
+            *demand = Some(digest);
+            self.wake.notify_one();
+        }
     }
 
     pub(crate) fn take(
         &self,
         scope: Option<Scope>,
         stream_up: bool,
+        digest: [u8; 32],
         valid: impl FnOnce(&T) -> bool,
     ) -> Option<T> {
         let slot = self.slot.lock().ok()?.take()?;
         if Some(slot.scope) == scope
             && slot.stream_up == stream_up
+            && slot.digest == digest
             && Instant::now() < slot.expires
             && valid(&slot.prepared)
         {
@@ -75,7 +83,7 @@ impl<T> Cache<T> {
     /// On cancellation the guard drops all unused HTTP stream ownership.
     pub(crate) async fn maintain<F, Fut>(&self, prepare: F) -> Result<(), ClientError>
     where
-        F: Fn() -> Fut,
+        F: Fn([u8; 32]) -> Fut,
         Fut: Future<Output = Result<(Scope, bool, T), ClientError>>,
     {
         let _cleanup = Cleanup(self);
@@ -85,8 +93,10 @@ impl<T> Cache<T> {
                 self.wake.notified().await;
             }
             requested = false;
+            let digest = self.demand.lock().map_err(|_| ClientError::Configuration)?.take();
+            let Some(digest) = digest else { continue; };
             let expires = Instant::now() + TTL;
-            let Ok(Ok((scope, stream_up, prepared))) = timeout_at(expires, prepare()).await else {
+            let Ok(Ok((scope, stream_up, prepared))) = timeout_at(expires, prepare(digest)).await else {
                 continue;
             };
             if Instant::now() >= expires {
@@ -95,6 +105,7 @@ impl<T> Cache<T> {
             *self.slot.lock().map_err(|_| ClientError::Configuration)? = Some(Slot {
                 scope,
                 stream_up,
+                digest,
                 expires,
                 prepared,
             });
@@ -105,7 +116,9 @@ impl<T> Cache<T> {
                         break;
                     }
                     _ = self.wake.notified() => {
-                        if !self.occupied()? {
+                        let next = *self.demand.lock().map_err(|_| ClientError::Configuration)?;
+                        if !self.occupied()? || next.is_some_and(|next| next != digest) {
+                            self.clear();
                             requested = true;
                             break;
                         }
@@ -133,6 +146,7 @@ mod tests {
         *cache.slot.lock().unwrap() = Some(Slot {
             scope: route,
             stream_up: mode,
+            digest: [1; 32],
             expires,
             prepared: 7,
         });
@@ -160,18 +174,23 @@ mod tests {
                 Instant::now() + TTL
             };
             put(&cache, scope(1), false, expires);
-            assert!(cache.take(Some(route), mode, |_| alive).is_none());
+            assert!(cache.take(Some(route), mode, [1; 32], |_| alive).is_none());
             assert!(!cache.occupied().unwrap());
         }
         put(&cache, scope(1), false, Instant::now() + TTL);
-        assert_eq!(cache.take(Some(scope(1)), false, |_| true), Some(7));
-        assert!(cache.take(Some(scope(1)), false, |_| true).is_none());
+        assert!(cache.take(Some(scope(1)), false, [2; 32], |_| true).is_none());
+        put(&cache, scope(1), false, Instant::now() + TTL);
+        assert_eq!(cache.take(Some(scope(1)), false, [1; 32], |_| true), Some(7));
+        assert!(cache.take(Some(scope(1)), false, [1; 32], |_| true).is_none());
     }
     #[tokio::test]
     async fn maintenance_cancellation_drops_unused_slot() {
         let cache = Cache::default();
-        cache.request();
-        let mut worker = Box::pin(cache.maintain(|| async { Ok((scope(1), false, 7)) }));
+        cache.request([1; 32]);
+        let mut worker = Box::pin(cache.maintain(|digest| async move {
+            assert_eq!(digest, [1; 32]);
+            Ok((scope(1), false, 7))
+        }));
         tokio::select! {
             result = &mut worker => panic!("unexpected completion: {result:?}"),
             _ = async { while !cache.occupied().unwrap() { tokio::task::yield_now().await; } } => {}
