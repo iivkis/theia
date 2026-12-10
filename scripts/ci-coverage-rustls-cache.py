@@ -56,6 +56,10 @@ def family_entry(directory, name):
     return any(re.fullmatch(re.escape(n) + "-" + tail, name) for n in names)
 
 
+def linked(path):
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def purge_family(root):
     # The general cache has no source-content key for path dependencies.
     # Do not mix its reverse-dependent variants with the exact family cache.
@@ -63,12 +67,12 @@ def purge_family(root):
         parent = root / TARGET / directory
         if not parent.exists():
             continue
-        if parent.is_symlink() or parent.is_junction():
+        if linked(parent):
             raise ValueError("unexpected linked Cargo target directory")
         for entry in parent.iterdir():
             if not family_entry(directory, entry.name):
                 continue
-            if entry.is_symlink() or entry.is_junction():
+            if linked(entry):
                 raise ValueError("unexpected linked dependency cache entry")
             if entry.is_dir():
                 shutil.rmtree(entry)
@@ -103,7 +107,7 @@ def vendor_identity(root):
         for component in (path, *path.parents):
             if component == root:
                 break
-            if component.is_symlink() or component.is_junction():
+            if linked(component):
                 raise ValueError("unexpected linked vendored source")
         digest.update(mode + b"\0" + raw_path + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
