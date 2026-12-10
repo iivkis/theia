@@ -77,6 +77,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
+          python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_rustls_cache.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
       - name: Require full native CI for every merge
         id: scope
@@ -231,6 +232,29 @@ jobs:
           cache-targets: true
           cache-workspace-crates: false
           save-if: ${{ matrix.shard == 1 }}
+      # rust-cache excludes path dependencies inside the checkout. Restore
+      # the six-crate reverse family as a separate exact-content cache, never
+      # a restore-prefix match or workspace/test artifact.
+      - name: Plan exact vendored rustls dependency cache
+        if: runner.os == 'Windows'
+        id: coverage-rustls-plan
+        run: python scripts/ci-coverage-rustls-cache.py plan
+      - name: Restore exact instrumented rustls dependency family
+        if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'
+        id: coverage-rustls
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.coverage-rustls-plan.outputs.paths }}
+          key: windows-instrumented-rustls-v1-llvm-cov-0.9.1-${{ runner.arch }}-${{ needs.specification.outputs.rust_commit }}-${{ steps.coverage-rustls-plan.outputs.source_digest }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py') }}
+      - name: Discard non-exact rustls family cache restore
+        if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
+        run: python scripts/ci-coverage-rustls-cache.py discard
+      - name: Activate exact vendored dependency freshness
+        if: runner.os == 'Windows' && steps.coverage-rustls.outputs.cache-hit == 'true'
+        env:
+          CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}
+          CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}
+        run: python scripts/ci-coverage-rustls-cache.py activate
       # Swatinem deliberately discards the sparse registry index. Preserve
       # only public registry metadata separately; no sources, credentials,
       # executable artifacts or profile counters. The lockfile pins packages.
@@ -331,6 +355,12 @@ jobs:
           path: coverage.json
           if-no-files-found: error
           retention-days: 7
+      - name: Save exact instrumented rustls family from trusted coverage producer
+        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.coverage-rustls-plan.outputs.paths }}
+          key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}
       - name: Save public registry index from trusted coverage dependency producer
         if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
