@@ -5109,7 +5109,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_staged_auth_is_invisible_until_atomic_publish_to_all_inbounds() {
+    fn staged_auth_is_invisible_until_atomic_publish_to_all_inbounds() {
         use crate::live_auth::LiveAuthorization;
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();
@@ -5162,7 +5162,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_failed_candidate_stale_cas_and_foreign_stage_never_change_revision() {
+    fn failed_candidate_stale_cas_and_foreign_stage_never_change_revision() {
         use crate::live_auth::{LiveAuthError, LiveAuthorization};
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();
@@ -5205,7 +5205,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn m4_2b1a_rotating_token_does_not_reset_per_user_quota_or_existing_permit() {
+    fn rotating_token_does_not_reset_per_user_quota_or_existing_permit() {
         use crate::live_auth::LiveAuthorization;
         let document = live_auth_fixture();
         let control = LiveAuthorization::new(document.clone()).unwrap();

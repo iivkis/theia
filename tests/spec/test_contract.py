@@ -135,7 +135,7 @@ class SpecContractTests(unittest.TestCase):
             self.assertIn(token.lower(), (code + tests).lower())
         self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
 
-    def test_f18_picker_discovers_server_range_and_popular_domains_without_manual_seed(self):
+    def test_reality_picker_discovers_server_range_and_popular_domains_without_manual_seed(self):
         # Research and docs do not enable any new production security mode.
         self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
 
@@ -153,7 +153,7 @@ class SpecContractTests(unittest.TestCase):
 
     def test_m01_api_spike_isolated_and_locked(self):
         from pathlib import Path
-        spike = ROOT / "spikes" / "m0_1"
+        spike = ROOT / "spikes" / "transport-feasibility"
         self.assertTrue((spike / "Cargo.toml").is_file())
         self.assertTrue((spike / "Cargo.lock").is_file())
         parser = (spike / "src" / "client_hello.rs").read_text(encoding="utf-8")
@@ -227,14 +227,14 @@ class SpecContractTests(unittest.TestCase):
         root_manifest = ROOT / "Cargo.toml"
         if root_manifest.is_file():
             workspace = tomllib.loads(root_manifest.read_text(encoding="utf-8")).get("workspace", {})
-            self.assertNotIn("spikes/m0_1", workspace.get("members", []),
+            self.assertNotIn("spikes/transport-feasibility", workspace.get("members", []),
                              "Research-only spike must not be part of the production workspace")
 
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
         self.assertEqual(workspace["members"], ["crates/theia"])
-        self.assertIn("spikes/m0_1", workspace["exclude"])
+        self.assertIn("spikes/transport-feasibility", workspace["exclude"])
         self.assertTrue((ROOT / "Cargo.lock").is_file())
         package = toml("crates/theia/Cargo.toml")["package"]
         self.assertEqual(package["name"], "theia")
@@ -395,7 +395,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("h2_h3_stream_up_separate_http_legs_and_identity",
                       read("crates/theia/tests/security_profile.rs"))
 
-    def test_f18_second_stage_is_read_only_and_shared(self):
+    def test_reality_second_stage_is_read_only_and_shared(self):
         review = read("crates/theia/src/tui_reality_review.rs")
         self.assertIn("matches_selection", review)
         self.assertIn("checked_duration_since", review)
@@ -520,14 +520,14 @@ class SpecContractTests(unittest.TestCase):
         gate = workflow.split("\n  extended-gate:\n", 1)[1]
         # Native BBR comparison stays in explicit extended acceptance, not
         # ordinary per-merge MVP CI. Production QUIC regressions remain.
-        self.assertIn("m0-1-api-spike", gate)
-        self.assertIn("m0-1-windows-spike", gate)
-        self.assertNotIn("m0-1-api-spike", fast)
-        self.assertNotIn("m0-1-windows-spike", fast)
-        self.assertNotIn("\n  m3-3-bbr-comparison:\n", workflow)
+        self.assertIn("transport-feasibility-linux", gate)
+        self.assertIn("transport-feasibility-windows", gate)
+        self.assertNotIn("transport-feasibility-linux", fast)
+        self.assertNotIn("transport-feasibility-windows", fast)
+        self.assertNotIn("\n  quic-bbr-comparison:\n", workflow)
         bbr = ("comparison_records_all_controller_scenarios_ci_only "
                "-- --ignored --exact --nocapture")
-        for name in ("m0-1-api-spike", "m0-1-windows-spike"):
+        for name in ("transport-feasibility-linux", "transport-feasibility-windows"):
             match = re.search(
                 r"(?ms)^  " + re.escape(name)
                 + r":\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
@@ -537,9 +537,9 @@ class SpecContractTests(unittest.TestCase):
             block = match.group(1)
             self.assertIn(bbr, block)
             self.assertIn("python tests/benchmark/check_bbr_comparison.py", block)
-            self.assertIn("name: m3-3-quic-comparison-", block)
+            self.assertIn("name: quic-controller-comparison-", block)
             self.assertIn("if-no-files-found: error", block)
-        benchmark = read("spikes/m0_1/tests/quic_congestion_comparison.rs")
+        benchmark = read("spikes/transport-feasibility/tests/quic_congestion_comparison.rs")
         for expected in ("quinn::congestion::Bbr", "quinn::congestion::Cubic",
                          "loss_delay_jitter", "max_transmit_segments",
                          "THEIA_BBR_RESULTS_PATH", "MAX_PENDING_DATAGRAMS"):

@@ -45,8 +45,8 @@ def expected_set(payload):
 
 mandatory = {"specification", "rust-tests", "windows-smoke", "native-checks", "access-key-build",
              "access-key-cross-host", "coverage-native", "coverage-gate"}
-deferred = {"m0-1-api-spike", "m0-1-windows-spike", "native-performance",
-            "classifier-performance", "m3-4-btls-spike", "m3-4e-btls-production-feature",
+deferred = {"transport-feasibility-linux", "transport-feasibility-windows", "native-performance",
+            "classifier-performance", "btls-h2-feasibility", "btls-h2-production-feature",
             "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
 require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},
@@ -441,7 +441,7 @@ contains(job("network-kernel", extended), "sudo -n unshare -n true", "network-ke
          "cargo llvm-cov show-env --sh", "scripts/network-kernel-tests.py --verify-coverage coverage.json")
 contains(job("native-backend-build", extended), "make -C drivers/linux",
          "drivers/windows/windivert/test-package.ps1", "OfficialPackageVerified=$false", "if-no-files-found: error")
-for name in ("m0-1-api-spike", "m0-1-windows-spike"):
+for name in ("transport-feasibility-linux", "transport-feasibility-windows"):
     contains(job(name, extended), "comparison_records_all_controller_scenarios_ci_only",
              "check_bbr_comparison.py", "--test independent_h2_loopback -- --ignored")
 contains(job("native-performance", extended), "abbb89834a406b4c53be0f1ac0b3ab1a65e66f8d",
