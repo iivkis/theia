@@ -2275,7 +2275,9 @@ impl NativeIngress {
             }
         }
         self.check_native_modify(key, digest)?;
-        let tunnel = carrier.open(address, key.destination.port(), flow.digest()).await?;
+        let tunnel = carrier
+            .open(address, key.destination.port(), flow.digest())
+            .await?;
         self.check_native_modify(key, digest)?;
         let stream = crate::net::guarded_io::Prefixed::new(stream, prefix.into());
         match tunnel {

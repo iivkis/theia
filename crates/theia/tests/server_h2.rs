@@ -163,7 +163,13 @@ fn request(token: &str) -> http::Request<()> {
     http::Request::builder()
         .method(http::Method::POST)
         .uri("https://localhost/v1/theia-example/session")
-        .header("theia-routing-digest", fixture_digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .header(
+            "theia-routing-digest",
+            fixture_digest()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(http::header::AUTHORIZATION, token)
         .body(())
@@ -401,7 +407,13 @@ async fn h2_tls_rejects_missing_bearer_before_smarttheia() {
         let req = http::Request::builder()
             .method(http::Method::POST)
             .uri("https://localhost/v1/theia-example/session")
-        .header("theia-routing-digest", fixture_digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .header(
+                "theia-routing-digest",
+                fixture_digest()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .body(())
             .unwrap();
@@ -959,5 +971,8 @@ async fn h2_request_eof_before_open_is_protocol_error_without_dial() {
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

@@ -273,5 +273,8 @@ async fn production_h2_h3_asymmetric_traffic_half_close_and_idle() {
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

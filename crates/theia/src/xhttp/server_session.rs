@@ -18,14 +18,24 @@ pub(crate) trait Reader: Send {
 
 pub(crate) trait Writer: Send {
     const H3: bool;
-    fn send<'a>(&'a mut self, frame: &'a Frame) -> impl Future<Output = Result<(), ServerError>> + Send + 'a;
+    fn send<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send + 'a;
     /// H2 exposes a separate response reset notification; H3 reports
     /// cancellation through its request stream I/O.
     fn reset(&mut self) -> impl Future<Output = ServerError> + Send;
 }
 
 fn event<W: Writer>(level: Level, name: &'static str, fields: &[(&'static str, Value)]) {
-    diagnostics::emit(level, if W::H3 { "server.h3" } else { "server.h2" }, name, fields, file!(), line!());
+    diagnostics::emit(
+        level,
+        if W::H3 { "server.h3" } else { "server.h2" },
+        name,
+        fields,
+        file!(),
+        line!(),
+    );
 }
 
 macro_rules! event {
@@ -86,7 +96,9 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
     .await
     .map_err(|_| ServerError::TimedOut)??;
     let (address, port) = opened;
-    event!(W, Trace,
+    event!(
+        W,
+        Trace,
         "hello_and_open_validated",
         "session" = Value::Count(session_id)
     );
@@ -120,7 +132,9 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
     let tcp = match dial {
         Ok(tcp) => tcp,
         Err(code) => {
-            event!(W, Warn,
+            event!(
+                W,
+                Warn,
                 "target_dial_rejected",
                 "session" = Value::Count(session_id),
                 "code" = Value::Count(code as u64)
@@ -138,32 +152,39 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
     state
         .apply(Direction::Send, &Frame::OpenOk)
         .map_err(|_| ServerError::Protocol)?;
-    context.guard_payload(permit, async {
-        // The last full authorization check is the OPEN commitment
-        // linearization point. Later auth-only Apply retains the relay.
-        if !context.open_current(permit, phase) {
-            return Err(ServerError::PolicyDenied);
-        }
-        context.check_payload(permit)?;
-        outgoing.send(&Frame::OpenOk).await?;
-        event::<W>(Level::Debug, "open_ok_sent", &[("session", Value::Count(session_id))]);
-        match tcp {
-            crate::udp_relay::Target::Tcp(tcp) => {
-                relay_tcp(tcp, incoming, outgoing, state, session_id, context, permit).await
+    context
+        .guard_payload(permit, async {
+            // The last full authorization check is the OPEN commitment
+            // linearization point. Later auth-only Apply retains the relay.
+            if !context.open_current(permit, phase) {
+                return Err(ServerError::PolicyDenied);
             }
-            crate::udp_relay::Target::Udp(udp) => {
-                relay_udp(udp, incoming, outgoing, state, context, permit).await
+            context.check_payload(permit)?;
+            outgoing.send(&Frame::OpenOk).await?;
+            event::<W>(
+                Level::Debug,
+                "open_ok_sent",
+                &[("session", Value::Count(session_id))],
+            );
+            match tcp {
+                crate::udp_relay::Target::Tcp(tcp) => {
+                    relay_tcp(tcp, incoming, outgoing, state, session_id, context, permit).await
+                }
+                crate::udp_relay::Target::Udp(udp) => {
+                    relay_udp(udp, incoming, outgoing, state, context, permit).await
+                }
             }
-        }
-    }).await.map_err(|error| {
-        // Once OPEN_OK may have reached the wire, an interrupted frame can
-        // never be followed by ABORT. H2 resets instead; H3 always resets.
-        if W::H3 || matches!(error, ServerError::TimedOut | ServerError::PolicyDenied) {
-            error
-        } else {
-            ServerError::Http2
-        }
-    })
+        })
+        .await
+        .map_err(|error| {
+            // Once OPEN_OK may have reached the wire, an interrupted frame can
+            // never be followed by ABORT. H2 resets instead; H3 always resets.
+            if W::H3 || matches!(error, ServerError::TimedOut | ServerError::PolicyDenied) {
+                error
+            } else {
+                ServerError::Http2
+            }
+        })
 }
 
 async fn relay_tcp<R: Reader, W: Writer>(
@@ -190,7 +211,9 @@ async fn relay_tcp<R: Reader, W: Writer>(
             match frame {
                 Frame::Padding(_) => tokio::task::yield_now().await,
                 Frame::Data(data) => {
-                    event!(W, Trace,
+                    event!(
+                        W,
+                        Trace,
                         "upload_frame",
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
@@ -204,10 +227,7 @@ async fn relay_tcp<R: Reader, W: Writer>(
                     activity.data(data.len());
                 }
                 Frame::Fin => {
-                    event!(W, Debug,
-                        "upload_fin",
-                        "session" = Value::Count(session_id)
-                    );
+                    event!(W, Debug, "upload_fin", "session" = Value::Count(session_id));
                     timeout(FRAME_IDLE_TIMEOUT, write.shutdown())
                         .await
                         .map_err(|_| ServerError::TimedOut)?
@@ -261,7 +281,9 @@ async fn relay_tcp<R: Reader, W: Writer>(
             } else {
                 Frame::Data(buffer[..size].to_vec())
             };
-            event!(W, Trace,
+            event!(
+                W,
+                Trace,
                 "download_frame",
                 "session" = Value::Count(session_id),
                 "bytes" = Value::Count(size as u64),
@@ -282,7 +304,9 @@ async fn relay_tcp<R: Reader, W: Writer>(
         }
     };
 
-    activity.run(upload, download, ServerError::TimedOut).await?;
+    activity
+        .run(upload, download, ServerError::TimedOut)
+        .await?;
     state
         .apply(Direction::Receive, &Frame::Fin)
         .map_err(|_| ServerError::Protocol)?;
@@ -324,8 +348,12 @@ async fn relay_udp<R: Reader, W: Writer>(
                 Frame::Fin => {
                     // H3 must observe request EOF before STOP_SENDING; H2
                     // already terminates on protocol FIN.
-                    if W::H3 && timeout(CLOSE_TIMEOUT, incoming.next())
-                        .await.map_err(|_| ServerError::TimedOut)??.is_some() {
+                    if W::H3
+                        && timeout(CLOSE_TIMEOUT, incoming.next())
+                            .await
+                            .map_err(|_| ServerError::TimedOut)??
+                            .is_some()
+                    {
                         return Err(ServerError::Protocol);
                     }
                     return Ok::<(), ServerError>(());

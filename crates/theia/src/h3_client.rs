@@ -532,8 +532,14 @@ impl H3Client {
         Ok(self)
     }
 
-    pub async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<H3Tunnel, ClientError> {
-        self.open_frame(Frame::OpenTcp { address, port }, digest).await
+    pub async fn open(
+        &self,
+        address: Address,
+        port: u16,
+        digest: [u8; 32],
+    ) -> Result<H3Tunnel, ClientError> {
+        self.open_frame(Frame::OpenTcp { address, port }, digest)
+            .await
     }
 
     pub(crate) async fn open_udp(
@@ -542,7 +548,8 @@ impl H3Client {
         port: u16,
         digest: [u8; 32],
     ) -> Result<H3Tunnel, ClientError> {
-        self.open_frame(Frame::OpenUdp { address, port }, digest).await
+        self.open_frame(Frame::OpenUdp { address, port }, digest)
+            .await
     }
 
     async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<H3Tunnel, ClientError> {
@@ -737,7 +744,9 @@ impl H3Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|digest| Box::pin(session::prepare_slot(self, digest))).await
+        self.slots
+            .maintain(|digest| Box::pin(session::prepare_slot(self, digest)))
+            .await
     }
 
     async fn prepare_inner(
@@ -866,13 +875,18 @@ impl H3Client {
             kind: CarrierKind::H3,
             operation,
             auto_stream_one: self.auto_mode.is_some() && !stream_up,
-        }.acknowledge(
+        }
+        .acknowledge(
             &mut state,
-            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut H3FrameReader {
+                decoder: &mut decoder,
+                stream: &mut rx,
+            },
             &mut tx,
             &self.padding,
             stage,
-        ).await?;
+        )
+        .await?;
         Ok(PreparedH3 {
             tx,
             rx,
@@ -910,10 +924,14 @@ impl H3Client {
             CarrierKind::H3,
             operation,
             &mut state,
-            &mut H3FrameReader { decoder: &mut decoder, stream: &mut rx },
+            &mut H3FrameReader {
+                decoder: &mut decoder,
+                stream: &mut rx,
+            },
             &mut tx,
             open,
-        ).await?;
+        )
+        .await?;
         lease.admitted();
         Ok(H3Tunnel {
             #[cfg(test)]

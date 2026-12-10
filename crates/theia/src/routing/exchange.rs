@@ -57,7 +57,9 @@ fn digest_text(digest: [u8; 32]) -> String {
 
 /// Exactly one canonical lower-case SHA-256 header. Absence, duplicates,
 /// uppercase, whitespace and malformed encodings are protocol errors.
-pub(crate) fn parse_request_digest(headers: &http::HeaderMap) -> Result<[u8; 32], http::StatusCode> {
+pub(crate) fn parse_request_digest(
+    headers: &http::HeaderMap,
+) -> Result<[u8; 32], http::StatusCode> {
     let bad = http::StatusCode::BAD_REQUEST;
     if headers.get_all(DIGEST_HEADER).iter().count() != 1 {
         return Err(bad);

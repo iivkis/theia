@@ -31,9 +31,22 @@ fn check_request<T>(request: &Request<T>, split: bool) -> Option<(u32, bool)> {
         request.headers()["authorization"].to_str().unwrap(),
         format!("Bearer {}", URL_SAFE_NO_PAD.encode(TOKEN))
     );
-    let digest: String = fixture_digest().iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(request.headers().get_all("theia-routing-digest").iter().count(), 1);
-    assert_eq!(request.headers()["theia-routing-digest"].to_str().unwrap(), digest);
+    let digest: String = fixture_digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        request
+            .headers()
+            .get_all("theia-routing-digest")
+            .iter()
+            .count(),
+        1
+    );
+    assert_eq!(
+        request.headers()["theia-routing-digest"].to_str().unwrap(),
+        digest
+    );
     if !split {
         assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.uri().path(), "/v1/theia-example/session");
@@ -417,8 +430,14 @@ macro_rules! assert_drain {
     ($client:expr, $requests:expr, $drain:expr, $sent:expr) => {{
         let client = $client;
         let address = Address::V4([127, 0, 0, 1]);
-        let first = client.open(address.clone(), TARGET, fixture_digest()).await.unwrap();
-        let second = client.open(address.clone(), TARGET, fixture_digest()).await.unwrap();
+        let first = client
+            .open(address.clone(), TARGET, fixture_digest())
+            .await
+            .unwrap();
+        let second = client
+            .open(address.clone(), TARGET, fixture_digest())
+            .await
+            .unwrap();
         assert!(
             first.shares_transport_with(&second),
             "precondition: real connection reuse"
@@ -438,7 +457,10 @@ macro_rules! assert_drain {
         exchange(&mut left, b"after goaway").await;
         exchange(&mut right, b"second live stream").await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let replacement = client.open(address, TARGET, fixture_digest()).await.unwrap();
+        let replacement = client
+            .open(address, TARGET, fixture_digest())
+            .await
+            .unwrap();
         assert_eq!($requests.recv().await, Some(1));
         let (mut fresh, fresh_io) = tokio::io::duplex(4096);
         let fresh_relay = tokio::spawn(replacement.relay(fresh_io));
@@ -539,5 +561,8 @@ async fn h3_scenario(split: bool) {
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

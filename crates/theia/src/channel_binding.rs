@@ -49,7 +49,10 @@ fn proof<T>(key: &Key, request: &Request<T>) -> Option<HeaderValue> {
     }
     // Bind the exact canonical routing publication when the request
     // carries one, independently of the optional pair identifier.
-    if request.headers().contains_key(crate::routing::exchange::DIGEST_HEADER) {
+    if request
+        .headers()
+        .contains_key(crate::routing::exchange::DIGEST_HEADER)
+    {
         let digest = crate::routing::exchange::parse_request_digest(request.headers()).ok()?;
         context.update(b"routing-digest\0");
         context.update(&digest);
@@ -175,10 +178,14 @@ mod tests {
         let signed = attach(Some(&key), original).unwrap();
         let mut changed = request("POST", "/session", "Bearer fixture");
         crate::routing::exchange::request_digest(&mut changed, [2; 32]).unwrap();
-        changed.headers_mut().insert(HEADER, signed.headers()[HEADER].clone());
+        changed
+            .headers_mut()
+            .insert(HEADER, signed.headers()[HEADER].clone());
         let server = Admission::new(key);
         assert!(!server.admit(&[&changed]));
-        changed.headers_mut().remove(crate::routing::exchange::DIGEST_HEADER);
+        changed
+            .headers_mut()
+            .remove(crate::routing::exchange::DIGEST_HEADER);
         assert!(!server.admit(&[&changed]));
         assert!(server.admit(&[&signed]));
     }

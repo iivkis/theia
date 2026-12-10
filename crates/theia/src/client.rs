@@ -644,8 +644,14 @@ impl H2Client {
     /// Resolve only the configured server endpoint. DNS target names are
     /// encoded verbatim as OPEN_TCP and are never resolved by this client.
     /// A successful return is possible only after a valid OPEN_OK.
-    pub async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenTcp { address, port }, digest).await
+    pub async fn open(
+        &self,
+        address: Address,
+        port: u16,
+        digest: [u8; 32],
+    ) -> Result<Tunnel, ClientError> {
+        self.open_frame(Frame::OpenTcp { address, port }, digest)
+            .await
     }
 
     pub(crate) async fn open_udp(
@@ -654,7 +660,8 @@ impl H2Client {
         port: u16,
         digest: [u8; 32],
     ) -> Result<Tunnel, ClientError> {
-        self.open_frame(Frame::OpenUdp { address, port }, digest).await
+        self.open_frame(Frame::OpenUdp { address, port }, digest)
+            .await
     }
 
     async fn open_frame(&self, open: Frame, digest: [u8; 32]) -> Result<Tunnel, ClientError> {
@@ -786,7 +793,9 @@ impl H2Client {
         if !self.slots_enabled() {
             return std::future::pending().await;
         }
-        self.slots.maintain(|digest| Box::pin(session::prepare_slot(self, digest))).await
+        self.slots
+            .maintain(|digest| Box::pin(session::prepare_slot(self, digest)))
+            .await
     }
 
     async fn prepare_inner(
@@ -874,17 +883,11 @@ impl H2Client {
         let (response, mut outgoing, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
             let (download, _) = sender
-                .send_request(
-                    headers.request(Some(Leg::Download))?,
-                    true,
-                )
+                .send_request(headers.request(Some(Leg::Download))?, true)
                 .map_err(&mut admission_error)?;
             let mut sender = sender.ready().await.map_err(&mut admission_error)?;
             let (upload, mut tx) = sender
-                .send_request(
-                    headers.request(Some(Leg::Upload))?,
-                    false,
-                )
+                .send_request(headers.request(Some(Leg::Upload))?, false)
                 .map_err(&mut admission_error)?;
             let hello_sent = send_frame(&mut tx, &hello, false).await;
             let upload = upload.await.map_err(&mut admission_error)?;
@@ -906,10 +909,7 @@ impl H2Client {
             )
         } else {
             let (response, mut tx) = sender
-                .send_request(
-                    headers.request(None)?,
-                    false,
-                )
+                .send_request(headers.request(None)?, false)
                 .map_err(&mut admission_error)?;
             let hello_sent = send_frame(&mut tx, &hello, false).await;
             (
@@ -933,13 +933,18 @@ impl H2Client {
             kind: CarrierKind::H2,
             operation,
             auto_stream_one: self.auto_mode.is_some() && !stream_up,
-        }.acknowledge(
+        }
+        .acknowledge(
             &mut state,
-            &mut H2FrameReader { decoder: &mut decoder, stream: &mut incoming },
+            &mut H2FrameReader {
+                decoder: &mut decoder,
+                stream: &mut incoming,
+            },
             &mut outgoing,
             &self.padding,
             stage,
-        ).await?;
+        )
+        .await?;
         Ok(PreparedH2 {
             incoming,
             outgoing,
@@ -984,10 +989,14 @@ impl H2Client {
             CarrierKind::H2,
             operation,
             &mut state,
-            &mut H2FrameReader { decoder: &mut decoder, stream: &mut incoming },
+            &mut H2FrameReader {
+                decoder: &mut decoder,
+                stream: &mut incoming,
+            },
             &mut outgoing,
             open,
-        ).await?;
+        )
+        .await?;
         lease.admitted();
         Ok(Tunnel {
             #[cfg(test)]
@@ -1059,7 +1068,10 @@ impl session::PreparedAdapter for H2Client {
     type Prepared = PreparedH2;
 
     fn route(&self) -> Option<crate::network_scope::Scope> {
-        self.endpoint.parse().ok().and_then(crate::network_scope::observe)
+        self.endpoint
+            .parse()
+            .ok()
+            .and_then(crate::network_scope::observe)
     }
 
     fn cache(&self) -> Option<&crate::xhttp::slots::Cache<Self::Prepared>> {

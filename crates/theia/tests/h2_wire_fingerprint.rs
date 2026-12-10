@@ -360,5 +360,8 @@ async fn real_experimental_btls_and_rustls_share_h2_engine_not_chrome_profile() 
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

@@ -842,7 +842,12 @@ impl Carrier {
         }
     }
 
-    async fn open(&self, address: Address, port: u16, digest: [u8; 32]) -> Result<ProxyTunnel, ClientError> {
+    async fn open(
+        &self,
+        address: Address,
+        port: u16,
+        digest: [u8; 32],
+    ) -> Result<ProxyTunnel, ClientError> {
         match self {
             Self::H2(client) => client
                 .open(address, port, digest)
@@ -1410,7 +1415,12 @@ pub async fn serve(
     client: Arc<H2Client>,
 ) -> Result<(), ClientError> {
     // Keep the large maintenance/transport futures out of the caller's stack.
-    Box::pin(serve_proxy(http, socks, ProxyClient::direct(Carrier::H2(client)))).await
+    Box::pin(serve_proxy(
+        http,
+        socks,
+        ProxyClient::direct(Carrier::H2(client)),
+    ))
+    .await
 }
 
 async fn serve_proxy(

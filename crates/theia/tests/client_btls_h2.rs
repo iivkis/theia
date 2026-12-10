@@ -156,7 +156,9 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
             H2Client::new_experimental_btls(&endpoint, "wrong.example", &token(), pem.as_bytes())
                 .unwrap();
         assert!(matches!(
-            wrong_name.open(address.clone(), port, fixture_digest()).await,
+            wrong_name
+                .open(address.clone(), port, fixture_digest())
+                .await,
             Err(ClientError::Tls)
         ));
         let (_, unrelated) = tls_fixture(b"h2");
@@ -176,7 +178,9 @@ async fn experimental_btls_never_opens_after_wrong_ca_name_auth_or_acl() {
         )
         .unwrap();
         assert!(matches!(
-            wrong_token.open(address.clone(), port, fixture_digest()).await,
+            wrong_token
+                .open(address.clone(), port, fixture_digest())
+                .await,
             Err(ClientError::Unauthorized)
         ));
 
@@ -207,7 +211,9 @@ async fn experimental_btls_rejects_non_h2_alpn_and_invalid_trust_at_construction
             H2Client::new_experimental_btls(&endpoint, "localhost", &token(), pem.as_bytes())
                 .unwrap();
         assert!(matches!(
-            client.open(Address::Dns("localhost".into()), 443, fixture_digest()).await,
+            client
+                .open(Address::Dns("localhost".into()), 443, fixture_digest())
+                .await,
             Err(ClientError::Tls)
         ));
         server.abort();
@@ -281,5 +287,8 @@ async fn experimental_production_btls_clienthello_has_real_grease_alps_and_fails
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

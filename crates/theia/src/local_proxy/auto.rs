@@ -311,7 +311,9 @@ impl AutoClient {
         let (generation, cached) = self.prepare().await?;
         if !cached {
             if let Some(tunnel) = self
-                .attempt_h3(generation, || self.h3.open_udp(address.clone(), port, digest))
+                .attempt_h3(generation, || {
+                    self.h3.open_udp(address.clone(), port, digest)
+                })
                 .await?
             {
                 return Ok(crate::udp_relay::Tunnel::H3(Box::new(tunnel)));

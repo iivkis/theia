@@ -71,10 +71,13 @@ pub(crate) async fn open<A: OpenAdapter>(
         &[("op", Value::Count(operation))],
     );
     protocol::encode(&frame).map_err(|_| ClientError::Configuration)?;
-    let result = timeout(OPEN_TIMEOUT, open_selected(adapter, &frame, digest, operation))
-        .await
-        .map_err(|_| ClientError::Timeout)
-        .and_then(|result| result);
+    let result = timeout(
+        OPEN_TIMEOUT,
+        open_selected(adapter, &frame, digest, operation),
+    )
+    .await
+    .map_err(|_| ClientError::Timeout)
+    .and_then(|result| result);
     match &result {
         Ok(_) => A::KIND.event(
             Level::Debug,
@@ -184,7 +187,9 @@ pub(crate) fn begin_hello() -> Result<(Session, Frame), ClientError> {
         version: protocol::VERSION,
         capabilities: protocol::CAP_PADDING,
     };
-    state.apply(Direction::Send, &hello).map_err(|_| ClientError::Protocol)?;
+    state
+        .apply(Direction::Send, &hello)
+        .map_err(|_| ClientError::Protocol)?;
     Ok((state, hello))
 }
 
@@ -215,15 +220,28 @@ impl Handshake {
             }
         } else {
             reader.next().await?
-        }.ok_or(ClientError::Protocol)?;
-        state.apply(Direction::Receive, &ack).map_err(|_| ClientError::Protocol)?;
-        let Frame::HelloAck { accepted_capabilities, .. } = ack else {
+        }
+        .ok_or(ClientError::Protocol)?;
+        state
+            .apply(Direction::Receive, &ack)
+            .map_err(|_| ClientError::Protocol)?;
+        let Frame::HelloAck {
+            accepted_capabilities,
+            ..
+        } = ack
+        else {
             return Err(ClientError::Protocol);
         };
         *stage = HelloOutcome::Acked;
-        self.kind.event(Level::Trace, "hello_ack_received", &[("op", Value::Count(self.operation))]);
+        self.kind.event(
+            Level::Trace,
+            "hello_ack_received",
+            &[("op", Value::Count(self.operation))],
+        );
         if let Some(frame) = padding.frame(accepted_capabilities)? {
-            state.apply(Direction::Send, &frame).map_err(|_| ClientError::Protocol)?;
+            state
+                .apply(Direction::Send, &frame)
+                .map_err(|_| ClientError::Protocol)?;
             writer.send(&frame).await?;
         }
         Ok(())
@@ -240,18 +258,27 @@ pub(crate) async fn finish_open(
     writer: &mut impl FrameWriter,
     open: &Frame,
 ) -> Result<(), ClientError> {
-    state.apply(Direction::Send, open).map_err(|_| ClientError::Protocol)?;
+    state
+        .apply(Direction::Send, open)
+        .map_err(|_| ClientError::Protocol)?;
     writer.send(open).await?;
     loop {
         let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
-        state.apply(Direction::Receive, &frame).map_err(|_| ClientError::Protocol)?;
+        state
+            .apply(Direction::Receive, &frame)
+            .map_err(|_| ClientError::Protocol)?;
         match frame {
             Frame::Padding(_) => tokio::task::yield_now().await,
             Frame::OpenOk if state.tunnel_open() => return Ok(()),
             Frame::OpenError(code) => {
-                kind.event(Level::Warn, "remote_open_refused", &[
-                    ("op", Value::Count(operation)), ("code", Value::Count(code as u64)),
-                ]);
+                kind.event(
+                    Level::Warn,
+                    "remote_open_refused",
+                    &[
+                        ("op", Value::Count(operation)),
+                        ("code", Value::Count(code as u64)),
+                    ],
+                );
                 return Err(ClientError::Open(code));
             }
             _ => return Err(ClientError::Protocol),
@@ -301,7 +328,9 @@ pub(crate) async fn prepare_slot<A: PreparedAdapter>(
     let scope = adapter.route().ok_or(ClientError::Io)?;
     let stream_up = slot_mode(adapter.automatic_mode(), adapter.explicit_stream_up())?;
     let mut stage = HelloOutcome::Pending;
-    let prepared = adapter.prepare(diagnostics::next_id(), stream_up, &mut stage, true, digest).await?;
+    let prepared = adapter
+        .prepare(diagnostics::next_id(), stream_up, &mut stage, true, digest)
+        .await?;
     if adapter.route() != Some(scope) || !A::usable(&prepared) {
         return Err(ClientError::Io);
     }
@@ -316,14 +345,24 @@ pub(crate) async fn open_prepared<A: PreparedAdapter>(
     stream_up: bool,
     stage: &mut HelloOutcome,
 ) -> Result<A::Tunnel, ClientError> {
-    let ready = adapter.cache().and_then(|cache| cache.take(adapter.route(), stream_up, digest, A::usable));
+    let ready = adapter
+        .cache()
+        .and_then(|cache| cache.take(adapter.route(), stream_up, digest, A::usable));
     let mut prepared = match ready {
         Some(slot) => {
             *stage = HelloOutcome::Acked;
-            A::KIND.event(Level::Debug, "pre_admitted_slot_used", &[("op", Value::Count(operation))]);
+            A::KIND.event(
+                Level::Debug,
+                "pre_admitted_slot_used",
+                &[("op", Value::Count(operation))],
+            );
             slot
         }
-        None => adapter.prepare(operation, stream_up, stage, false, digest).await?,
+        None => {
+            adapter
+                .prepare(operation, stream_up, stage, false, digest)
+                .await?
+        }
     };
     if !A::usable(&prepared) {
         return Err(ClientError::Io);
@@ -353,9 +392,19 @@ pub(crate) struct AdmissionHeaders<'a> {
 }
 
 impl AdmissionHeaders<'_> {
-    pub(crate) fn request(&self, leg: Option<crate::split_http::Leg>) -> Result<http::Request<()>, ClientError> {
+    pub(crate) fn request(
+        &self,
+        leg: Option<crate::split_http::Leg>,
+    ) -> Result<http::Request<()>, ClientError> {
         let request = match leg {
-            Some(leg) => crate::split_http::request_for(self.routes, self.uri, leg, self.authorization, self.pair_id, self.digest)?,
+            Some(leg) => crate::split_http::request_for(
+                self.routes,
+                self.uri,
+                leg,
+                self.authorization,
+                self.pair_id,
+                self.digest,
+            )?,
             None => crate::split_http::single_request(self.uri, self.authorization, self.digest)?,
         };
         crate::channel_binding::attach(self.binding, self.padding.request(request)?)
@@ -641,34 +690,75 @@ mod tests {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             for silent in [false, true] {
                 let (mut state, _) = begin_hello().unwrap();
-                let mut reader = HandshakeReader { frames: VecDeque::new(), silent };
+                let mut reader = HandshakeReader {
+                    frames: VecDeque::new(),
+                    silent,
+                };
                 let mut writer = HandshakeWriter::default();
                 let mut stage = HelloOutcome::Pending;
                 assert_eq!(
-                    Handshake { kind, operation: 1, auto_stream_one: true }
-                        .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await,
+                    Handshake {
+                        kind,
+                        operation: 1,
+                        auto_stream_one: true
+                    }
+                    .acknowledge(
+                        &mut state,
+                        &mut reader,
+                        &mut writer,
+                        &crate::descriptor::Padding::default(),
+                        &mut stage
+                    )
+                    .await,
                     Err(ClientError::Timeout)
                 );
-                assert_eq!(stage, if silent { HelloOutcome::Silent } else { HelloOutcome::Pending });
-                assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await, Err(ClientError::Protocol));
+                assert_eq!(
+                    stage,
+                    if silent {
+                        HelloOutcome::Silent
+                    } else {
+                        HelloOutcome::Pending
+                    }
+                );
+                assert_eq!(
+                    finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                    Err(ClientError::Protocol)
+                );
                 assert!(writer.0.is_empty());
             }
 
             let (mut state, _) = begin_hello().unwrap();
             let mut reader = HandshakeReader {
                 frames: VecDeque::from([
-                    Frame::HelloAck { version: protocol::VERSION, accepted_capabilities: 0 },
+                    Frame::HelloAck {
+                        version: protocol::VERSION,
+                        accepted_capabilities: 0,
+                    },
                     Frame::OpenError(crate::protocol::ErrorCode::PolicyDenied),
                 ]),
                 silent: false,
             };
             let mut writer = HandshakeWriter::default();
             let mut stage = HelloOutcome::Pending;
-            Handshake { kind, operation: 1, auto_stream_one: true }
-                .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await.unwrap();
+            Handshake {
+                kind,
+                operation: 1,
+                auto_stream_one: true,
+            }
+            .acknowledge(
+                &mut state,
+                &mut reader,
+                &mut writer,
+                &crate::descriptor::Padding::default(),
+                &mut stage,
+            )
+            .await
+            .unwrap();
             assert_eq!(stage, HelloOutcome::Acked);
-            assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
-                Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied)));
+            assert_eq!(
+                finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+            );
             assert_eq!(writer.0, vec![open.clone()]);
             assert!(!state.tunnel_open());
         }

@@ -156,7 +156,14 @@ impl Fixture {
             pin,
             other_pin,
             stream_up: mode == SecurityMode::PinnedCertStreamUpV1,
-            digest: if mode == SecurityMode::Plain { fixture_digest() } else { theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[]).unwrap().0.digest() },
+            digest: if mode == SecurityMode::Plain {
+                fixture_digest()
+            } else {
+                theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[])
+                    .unwrap()
+                    .0
+                    .digest()
+            },
             silent_h2_hello,
             _servers: servers,
         }
@@ -207,7 +214,10 @@ impl Fixture {
             Some(expected)
         );
         assert_eq!(
-            self.h3(pin, name, token).open(address, port, self.digest).await.err(),
+            self.h3(pin, name, token)
+                .open(address, port, self.digest)
+                .await
+                .err(),
             Some(expected)
         );
     }
@@ -541,26 +551,55 @@ async fn stale_digest_is_terminal_in_both_carriers_and_xhttp_modes() {
         let mut stale = fixture.digest;
         stale[0] ^= 1;
         for split in [false, true] {
-            let h2 = fixture.h2(None, "localhost", &TOKEN).with_stream_up(split).unwrap();
-            let h3 = fixture.h3(None, "localhost", &TOKEN).with_stream_up(split).unwrap();
-            assert_eq!(h2.open(address.clone(), port, stale).await.err(),
-                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied)));
-            assert_eq!(h3.open(address.clone(), port, stale).await.err(),
-                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied)));
-            assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
-            let h2_tunnel = h2.open(address.clone(), port, fixture.digest).await.unwrap();
+            let h2 = fixture
+                .h2(None, "localhost", &TOKEN)
+                .with_stream_up(split)
+                .unwrap();
+            let h3 = fixture
+                .h3(None, "localhost", &TOKEN)
+                .with_stream_up(split)
+                .unwrap();
+            assert_eq!(
+                h2.open(address.clone(), port, stale).await.err(),
+                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied))
+            );
+            assert_eq!(
+                h3.open(address.clone(), port, stale).await.err(),
+                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied))
+            );
+            assert!(timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err());
+            let h2_tunnel = h2
+                .open(address.clone(), port, fixture.digest)
+                .await
+                .unwrap();
             let (h2_target, _) = target.accept().await.unwrap();
-            let h3_tunnel = h3.open(address.clone(), port, fixture.digest).await.unwrap();
+            let h3_tunnel = h3
+                .open(address.clone(), port, fixture.digest)
+                .await
+                .unwrap();
             let (h3_target, _) = target.accept().await.unwrap();
             drop((h2_tunnel, h2_target, h3_tunnel, h3_target));
         }
-    }).await.expect("bounded exact digest matrix");
+    })
+    .await
+    .expect("bounded exact digest matrix");
 }
 
 // Independent wire witness, not a call to the production proof helper.
 fn raw_pinned_request(proof: Option<&HeaderValue>) -> Request<()> {
     let mut request = Request::post("https://localhost/v1/theia-example/session")
-        .header("theia-routing-digest", theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[]).unwrap().0.digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .header(
+            "theia-routing-digest",
+            theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[])
+                .unwrap()
+                .0
+                .digest()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
         .header("content-type", "application/octet-stream")
         .header(
             "authorization",
@@ -589,7 +628,10 @@ fn witness(key: &[u8; 32]) -> HeaderValue {
         data.extend_from_slice(part);
     }
     data.extend_from_slice(b"routing-digest\0");
-    let digest = theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[]).unwrap().0.digest();
+    let digest = theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest();
     data.extend_from_slice(&digest);
     let tag = hmac::sign(&signing_key, &data);
     let mut header = HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(tag.as_ref())).unwrap();
@@ -721,8 +763,14 @@ async fn pooled_own_tls_h2_h3_keep_parallel_tunnels_independent() {
                             .with_stream_up(split)
                             .unwrap()
                             .with_connection_pool();
-                    let a = client.open(address.clone(), port, fixture_digest()).await.unwrap();
-                    let b = client.open(address.clone(), port, fixture_digest()).await.unwrap();
+                    let a = client
+                        .open(address.clone(), port, fixture_digest())
+                        .await
+                        .unwrap();
+                    let b = client
+                        .open(address.clone(), port, fixture_digest())
+                        .await
+                        .unwrap();
                     assert!(
                         a.shares_transport_with(&b),
                         "both tunnels must use the same verified carrier"
@@ -742,8 +790,14 @@ async fn pooled_own_tls_h2_h3_keep_parallel_tunnels_independent() {
                     .with_stream_up(split)
                     .unwrap()
                     .with_connection_pool();
-                    let a = client.open(address.clone(), port, fixture_digest()).await.unwrap();
-                    let b = client.open(address.clone(), port, fixture_digest()).await.unwrap();
+                    let a = client
+                        .open(address.clone(), port, fixture_digest())
+                        .await
+                        .unwrap();
+                    let b = client
+                        .open(address.clone(), port, fixture_digest())
+                        .await
+                        .unwrap();
                     assert!(
                         a.shares_transport_with(&b),
                         "both tunnels must use the same verified carrier"
@@ -782,5 +836,8 @@ async fn pooled_own_tls_h2_h3_keep_parallel_tunnels_independent() {
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

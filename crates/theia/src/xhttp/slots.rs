@@ -93,10 +93,17 @@ impl<T> Cache<T> {
                 self.wake.notified().await;
             }
             requested = false;
-            let digest = self.demand.lock().map_err(|_| ClientError::Configuration)?.take();
-            let Some(digest) = digest else { continue; };
+            let digest = self
+                .demand
+                .lock()
+                .map_err(|_| ClientError::Configuration)?
+                .take();
+            let Some(digest) = digest else {
+                continue;
+            };
             let expires = Instant::now() + TTL;
-            let Ok(Ok((scope, stream_up, prepared))) = timeout_at(expires, prepare(digest)).await else {
+            let Ok(Ok((scope, stream_up, prepared))) = timeout_at(expires, prepare(digest)).await
+            else {
                 continue;
             };
             if Instant::now() >= expires {
@@ -193,27 +200,39 @@ mod tests {
             assert!(!cache.occupied().unwrap());
         }
         put(&cache, scope(1), false, Instant::now() + TTL);
-        assert!(cache.take(Some(scope(1)), false, [2; 32], |_| true).is_none());
+        assert!(cache
+            .take(Some(scope(1)), false, [2; 32], |_| true)
+            .is_none());
         put(&cache, scope(1), false, Instant::now() + TTL);
-        assert_eq!(cache.take(Some(scope(1)), false, [1; 32], |_| true), Some(7));
-        assert!(cache.take(Some(scope(1)), false, [1; 32], |_| true).is_none());
+        assert_eq!(
+            cache.take(Some(scope(1)), false, [1; 32], |_| true),
+            Some(7)
+        );
+        assert!(cache
+            .take(Some(scope(1)), false, [1; 32], |_| true)
+            .is_none());
     }
     #[tokio::test(start_paused = true)]
     async fn same_digest_demand_is_coalesced_but_new_digest_replaces_unused_slot() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         let cache = Arc::new(Cache::default());
         let prepared = Arc::new(AtomicUsize::new(0));
         let worker = tokio::spawn({
             let cache = cache.clone();
             let prepared = prepared.clone();
             async move {
-                cache.maintain(|digest| {
-                    let prepared = prepared.clone();
-                    async move {
-                        prepared.fetch_add(1, Ordering::SeqCst);
-                        Ok((scope(1), false, digest))
-                    }
-                }).await
+                cache
+                    .maintain(|digest| {
+                        let prepared = prepared.clone();
+                        async move {
+                            prepared.fetch_add(1, Ordering::SeqCst);
+                            Ok((scope(1), false, digest))
+                        }
+                    })
+                    .await
             }
         });
         let await_slot = |digest| {
@@ -221,12 +240,20 @@ mod tests {
             async move {
                 tokio::time::timeout(TTL, async {
                     loop {
-                        if cache.slot.lock().unwrap().as_ref().is_some_and(|s| s.digest == digest) {
+                        if cache
+                            .slot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|s| s.digest == digest)
+                        {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         };
         cache.request([1; 32]);

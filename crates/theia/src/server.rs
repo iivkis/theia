@@ -576,10 +576,13 @@ impl ServerContext {
     /// retain admitted relays; a replaced routing publication is terminal.
     fn payload_current(&self, permit: &SessionPermit) -> bool {
         self.authorization.load().is_ok_and(|current| {
-            current.routing.get(&self.inbound_id).is_some_and(|routing| {
-                Arc::ptr_eq(routing, &permit.routing)
-                    && routing.snapshot.digest() == permit.routing.snapshot.digest()
-            })
+            current
+                .routing
+                .get(&self.inbound_id)
+                .is_some_and(|routing| {
+                    Arc::ptr_eq(routing, &permit.routing)
+                        && routing.snapshot.digest() == permit.routing.snapshot.digest()
+                })
         })
     }
 
@@ -719,7 +722,8 @@ impl ServerContext {
         let expected = permit.routing.snapshot.digest();
         let mut matches = true;
         for request in requests {
-            matches &= crate::routing::exchange::parse_request_digest(request.headers())? == expected;
+            matches &=
+                crate::routing::exchange::parse_request_digest(request.headers())? == expected;
         }
         if !crate::channel_binding::admit(binding, requests) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -786,7 +790,9 @@ impl ServerContext {
             return Err(StatusCode::UNAUTHORIZED);
         }
         // Exactly one authorization snapshot and quota permit for both legs.
-        let permit = self.authorize(up.to_str().ok()).map_err(AuthFailure::status)?;
+        let permit = self
+            .authorize(up.to_str().ok())
+            .map_err(AuthFailure::status)?;
         self.authorize_tunnel_digest(permit, &[upload, download], binding)
     }
 
@@ -1605,13 +1611,17 @@ async fn relay_request(
     // Handshake, dial, writes and inactivity have their own deadlines.
     // Do not expire an otherwise progressing TCP tunnel by session age.
     let result = crate::xhttp::server_session::handle_frames(
-        &mut H2Reader { decoder: IncomingFrames::default(), stream: &mut inbound },
+        &mut H2Reader {
+            decoder: IncomingFrames::default(),
+            stream: &mut inbound,
+        },
         &mut H2Writer(&mut outgoing),
         context,
         session_id,
         permit,
         phase,
-    ).await;
+    )
+    .await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -1629,16 +1639,25 @@ async fn relay_request(
     }
     // A timeout or transport failure can interrupt an already partially
     // written frame. Reset rather than appending an ABORT to corrupt bytes.
-    if matches!(result, Err(ServerError::TimedOut | ServerError::Http2 | ServerError::PolicyDenied)) {
+    if matches!(
+        result,
+        Err(ServerError::TimedOut | ServerError::Http2 | ServerError::PolicyDenied)
+    ) {
         outgoing.send_reset(h2::Reason::CANCEL);
         return Ok(());
     }
     // A pre-OPEN protocol error has no pending payload write. Retain the
     // explicit protocol ABORT required by the negative wire fixtures.
-    if result.is_err() && !matches!(
-        timeout(CLOSE_TIMEOUT, send_frame(&mut outgoing, &Frame::Abort(ErrorCode::ProtocolError))).await,
-        Ok(Ok(()))
-    ) {
+    if result.is_err()
+        && !matches!(
+            timeout(
+                CLOSE_TIMEOUT,
+                send_frame(&mut outgoing, &Frame::Abort(ErrorCode::ProtocolError))
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    {
         outgoing.send_reset(h2::Reason::CANCEL);
         return Ok(());
     }
@@ -1725,14 +1744,14 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
     const H3: bool = false;
     async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
         timeout(FRAME_IDLE_TIMEOUT, send_frame(self.0, frame))
-            .await.map_err(|_| ServerError::TimedOut)?
+            .await
+            .map_err(|_| ServerError::TimedOut)?
     }
     async fn reset(&mut self) -> ServerError {
         let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
         ServerError::Http2
     }
 }
-
 
 pub(crate) use crate::net::tls::pem_data;
 
@@ -3888,7 +3907,6 @@ async fn run_document_with_config(
     }
 }
 
-
 #[cfg(all(test, feature = "server-runtime"))]
 mod hardening_tests {
     use super::*;
@@ -4832,29 +4850,58 @@ mod hardening_tests {
         let (a, _) = live_auth_contexts(&control, &document);
         let digest = a.routing_publication().unwrap().snapshot.digest();
         let peer = "127.0.0.1".parse().unwrap();
-        let uri = "https://localhost/v1/theia-example/session".parse().unwrap();
+        let uri = "https://localhost/v1/theia-example/session"
+            .parse()
+            .unwrap();
         let auth = http::HeaderValue::from_str(&live_bearer(7)).unwrap();
         let routes = IdentityRoutes::new(split_http::EXAMPLE_PREFIX).unwrap();
         let single = || split_http::single_request(&uri, &auth, digest).unwrap();
-        let pair = |leg, value| split_http::request_for(Some(&routes), &uri, leg, &auth, 1, value).unwrap();
+        let pair = |leg, value| {
+            split_http::request_for(Some(&routes), &uri, leg, &auth, 1, value).unwrap()
+        };
         assert!(a.authorize_request(&single(), peer, None).is_ok());
         let up = pair(Leg::Upload, digest);
         let down = pair(Leg::Download, digest);
         assert!(a.authorize_split_pair(&up, &down, peer, None).is_ok());
         let mut stale = digest;
         stale[0] ^= 1;
-        assert_eq!(a.authorize_split_pair(&up, &pair(Leg::Download, stale), peer, None).err(), Some(StatusCode::CONFLICT));
-        assert_eq!(a.authorize_request(&split_http::single_request(&uri, &auth, stale).unwrap(), peer, None).err(), Some(StatusCode::CONFLICT));
+        assert_eq!(
+            a.authorize_split_pair(&up, &pair(Leg::Download, stale), peer, None)
+                .err(),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            a.authorize_request(
+                &split_http::single_request(&uri, &auth, stale).unwrap(),
+                peer,
+                None
+            )
+            .err(),
+            Some(StatusCode::CONFLICT)
+        );
         let header = crate::routing::exchange::DIGEST_HEADER;
         let mut missing = single();
         missing.headers_mut().remove(header);
-        assert_eq!(a.authorize_request(&missing, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            a.authorize_request(&missing, peer, None).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
         let mut duplicate = down;
-        duplicate.headers_mut().append(header, up.headers()[header].clone());
-        assert_eq!(a.authorize_split_pair(&up, &duplicate, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        duplicate
+            .headers_mut()
+            .append(header, up.headers()[header].clone());
+        assert_eq!(
+            a.authorize_split_pair(&up, &duplicate, peer, None).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
         let mut malformed = single();
-        malformed.headers_mut().insert(header, http::HeaderValue::from_static("not-a-digest"));
-        assert_eq!(a.authorize_request(&malformed, peer, None).err(), Some(StatusCode::BAD_REQUEST));
+        malformed
+            .headers_mut()
+            .insert(header, http::HeaderValue::from_static("not-a-digest"));
+        assert_eq!(
+            a.authorize_request(&malformed, peer, None).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
     }
 
     struct OpenReader(VecDeque<Frame>);
@@ -4898,7 +4945,10 @@ mod hardening_tests {
         let (_owner, phase) = watch::channel(GenerationPhase::Active);
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut reader = OpenReader(VecDeque::from([
-            Frame::Hello { version: protocol::VERSION, capabilities: 0 },
+            Frame::Hello {
+                version: protocol::VERSION,
+                capabilities: 0,
+            },
             Frame::OpenTcp {
                 address: Address::V4([127, 0, 0, 1]),
                 port: target.local_addr().unwrap().port(),
@@ -4919,7 +4969,12 @@ mod hardening_tests {
         let (result, ()) = timeout(Duration::from_secs(3), async {
             tokio::join!(
                 crate::xhttp::server_session::handle_frames(
-                    &mut reader, &mut writer, &context, 1, &permit, &phase,
+                    &mut reader,
+                    &mut writer,
+                    &context,
+                    1,
+                    &permit,
+                    &phase,
                 ),
                 async {
                     started.await.unwrap();
@@ -4929,7 +4984,9 @@ mod hardening_tests {
                     assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, Err(ServerError::PolicyDenied));
     }
 
@@ -4951,7 +5008,9 @@ mod hardening_tests {
 
         let mut candidate = document.clone();
         candidate.server.users[0].disabled = true;
-        control.publish(control.stage(&candidate, 1).unwrap()).unwrap();
+        control
+            .publish(control.stage(&candidate, 1).unwrap())
+            .unwrap();
         assert!(!a.open_current(&permit, &phase));
         assert_eq!(a.check_payload(&permit), Ok(()));
         assert_eq!(a.guard_payload(&permit, async { Ok(7) }).await, Ok(7));
@@ -4978,12 +5037,15 @@ mod hardening_tests {
                     assert_eq!(control.publish(staged), Ok(3));
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, Err(ServerError::PolicyDenied));
         assert!(closed.await.is_err());
         assert_eq!(a.check_payload(&permit), Err(ServerError::PolicyDenied));
         assert_eq!(
-            a.guard_payload(&permit, async { panic!("revoked payload polled") }).await,
+            a.guard_payload(&permit, async { panic!("revoked payload polled") })
+                .await,
             Err::<(), _>(ServerError::PolicyDenied)
         );
         phase_owner.send_replace(GenerationPhase::Drain);

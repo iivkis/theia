@@ -253,7 +253,10 @@ async fn local_listeners(
     let http_addr = http.local_addr().unwrap();
     let socks_addr = socks.local_addr().unwrap();
     let serving = theia::local_proxy::serve(http, socks, Arc::new(client));
-    assert!(std::mem::size_of_val(&serving) <= 64 * 1024, "listener future must remain bounded");
+    assert!(
+        std::mem::size_of_val(&serving) <= 64 * 1024,
+        "listener future must remain bounded"
+    );
     let task = tokio::spawn(serving);
     (http_addr, socks_addr, task)
 }
@@ -1404,5 +1407,8 @@ fn retired_product_security_profiles_are_rejected_before_network() {
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }

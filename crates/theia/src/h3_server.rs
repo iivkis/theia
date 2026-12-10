@@ -730,7 +730,10 @@ async fn handle_split_request<S: CarrierStream>(
     drop(permit);
 }
 
-async fn relay_request<T: quic::SendStream<Bytes> + Send, R: quic::RecvStream<Buf = Bytes> + Send>(
+async fn relay_request<
+    T: quic::SendStream<Bytes> + Send,
+    R: quic::RecvStream<Buf = Bytes> + Send,
+>(
     mut tx: RequestStream<T, Bytes>,
     mut rx: RequestStream<R, Bytes>,
     context: &ServerContext,
@@ -741,10 +744,17 @@ async fn relay_request<T: quic::SendStream<Bytes> + Send, R: quic::RecvStream<Bu
     // The bounded handshake, dial, send and shared idle deadlines remain.
     // A progressing relay has no absolute session-age limit.
     let result = crate::xhttp::server_session::handle_frames(
-        &mut H3Reader { decoder: Incoming::default(), stream: &mut rx },
+        &mut H3Reader {
+            decoder: Incoming::default(),
+            stream: &mut rx,
+        },
         &mut H3Writer(&mut tx),
-        context, session_id, permit, phase,
-    ).await;
+        context,
+        session_id,
+        permit,
+        phase,
+    )
+    .await;
     match &result {
         Ok(()) => crate::diag!(
             Info,
@@ -858,7 +868,9 @@ struct H3Reader<'a, R> {
     decoder: Incoming,
     stream: &'a mut RequestStream<R, Bytes>,
 }
-impl<R: quic::RecvStream<Buf = Bytes> + Send> crate::xhttp::server_session::Reader for H3Reader<'_, R> {
+impl<R: quic::RecvStream<Buf = Bytes> + Send> crate::xhttp::server_session::Reader
+    for H3Reader<'_, R>
+{
     async fn next(&mut self) -> Result<Option<Frame>, ServerError> {
         self.decoder.next(self.stream).await
     }
@@ -873,5 +885,3 @@ impl<T: quic::SendStream<Bytes> + Send> crate::xhttp::server_session::Writer for
         std::future::pending().await
     }
 }
-
-

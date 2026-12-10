@@ -470,7 +470,9 @@ async fn actual_native_h3_client_initial_reference() {
         )
         .unwrap();
         assert!(matches!(
-            client.open(Address::V4([127, 0, 0, 1]), 443, [0x42; 32]).await,
+            client
+                .open(Address::V4([127, 0, 0, 1]), 443, [0x42; 32])
+                .await,
             Err(ClientError::Unauthorized)
         ));
         let observation = initial

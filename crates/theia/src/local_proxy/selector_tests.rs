@@ -23,7 +23,9 @@ async fn udp_revoked_fallback_fixture(client: &ProxyClient) {
     let fallback = Box::pin(async move {
         // A successful OPEN is insufficient if the local routing lease
         // was revoked before the application datagram could be sent.
-        let tunnel = carrier.open_udp(Address::V4([127, 0, 0, 1]), port, digest).await?;
+        let tunnel = carrier
+            .open_udp(Address::V4([127, 0, 0, 1]), port, digest)
+            .await?;
         authorization.revoke_fixture();
         Ok(tunnel)
     });
@@ -70,8 +72,11 @@ async fn udp_prewrite_fallback_fixture(client: &ProxyClient) {
         panic!("own TLS fixture");
     };
     let carrier = client.carrier.clone();
-    let fallback =
-        Box::pin(async move { carrier.open_udp(Address::V4([127, 0, 0, 1]), port, digest).await });
+    let fallback = Box::pin(async move {
+        carrier
+            .open_udp(Address::V4([127, 0, 0, 1]), port, digest)
+            .await
+    });
     let (up, rx) = mpsc::channel(QUEUE);
     let (down, mut responses) = mpsc::channel(QUEUE);
     up.send(b"first".to_vec()).await.unwrap();
@@ -629,7 +634,11 @@ async fn registered_reality_scenario(drain_only: bool) {
                 // tunnel. Rebind the same Quinn endpoint, not a new
                 // connection or a new admission handshake.
                 let tunnel = h3
-                    .open(crate::protocol::Address::V4([127, 0, 0, 1]), target.port(), client.routing_policy().await.unwrap().digest())
+                    .open(
+                        crate::protocol::Address::V4([127, 0, 0, 1]),
+                        target.port(),
+                        client.routing_policy().await.unwrap().digest(),
+                    )
                     .await
                     .unwrap();
                 let (mut local, remote) = tokio::io::duplex(4096);

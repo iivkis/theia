@@ -252,8 +252,10 @@ pub(crate) fn request_for(
     id: u32,
     digest: [u8; 32],
 ) -> Result<Request<()>, ClientError> {
-    let mut request = routes.ok_or(ClientError::Configuration)?
-        .request(uri, leg, authorization, id)?;
+    let mut request =
+        routes
+            .ok_or(ClientError::Configuration)?
+            .request(uri, leg, authorization, id)?;
     crate::routing::exchange::request_digest(&mut request, digest)?;
     Ok(request)
 }
@@ -414,16 +416,36 @@ mod tests {
     #[test]
     fn both_legs_and_single_request_carry_the_same_canonical_digest() {
         let routes = IdentityRoutes::new(EXAMPLE_PREFIX).unwrap();
-        let uri: Uri = "https://localhost/v1/theia-example/session".parse().unwrap();
+        let uri: Uri = "https://localhost/v1/theia-example/session"
+            .parse()
+            .unwrap();
         let authorization = HeaderValue::from_static("Bearer fixture");
         let digest = [0xab; 32];
         let single = single_request(&uri, &authorization, digest).unwrap();
         let up = request_for(Some(&routes), &uri, Leg::Upload, &authorization, 1, digest).unwrap();
-        let down = request_for(Some(&routes), &uri, Leg::Download, &authorization, 1, digest).unwrap();
+        let down = request_for(
+            Some(&routes),
+            &uri,
+            Leg::Download,
+            &authorization,
+            1,
+            digest,
+        )
+        .unwrap();
         for request in [&single, &up, &down] {
             let headers = request.headers();
-            assert_eq!(headers.get(crate::routing::exchange::DIGEST_HEADER).unwrap().to_str().unwrap(), "ab".repeat(32));
-            assert_eq!(crate::routing::exchange::parse_request_digest(headers), Ok(digest));
+            assert_eq!(
+                headers
+                    .get(crate::routing::exchange::DIGEST_HEADER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "ab".repeat(32)
+            );
+            assert_eq!(
+                crate::routing::exchange::parse_request_digest(headers),
+                Ok(digest)
+            );
         }
     }
 

@@ -212,8 +212,18 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
             roots.clone(),
         )
         .unwrap();
-        let mut h2_open = Some(h2old.open(addr.clone(), target_port, fixture_digest()).await.unwrap());
-        let mut h3_open = Some(h3old.open(addr.clone(), target_port, fixture_digest()).await.unwrap());
+        let mut h2_open = Some(
+            h2old
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .unwrap(),
+        );
+        let mut h3_open = Some(
+            h3old
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .unwrap(),
+        );
 
         // Store the original grant in a separate client configuration.
         // Import does not select the new profile or launch a connection.
@@ -287,8 +297,14 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
             Err(ManagementError::CandidateRejected),
             "stale CAS must not apply twice"
         );
-        let old_h2 = h2old.open(addr.clone(), target_port, fixture_digest()).await.err();
-        let old_h3 = h3old.open(addr.clone(), target_port, fixture_digest()).await.err();
+        let old_h2 = h2old
+            .open(addr.clone(), target_port, fixture_digest())
+            .await
+            .err();
+        let old_h3 = h3old
+            .open(addr.clone(), target_port, fixture_digest())
+            .await
+            .err();
         assert_eq!(old_h2, Some(ClientError::Unauthorized));
         assert_eq!(old_h3, Some(ClientError::Unauthorized));
         let h2new = H2Client::new(
@@ -305,8 +321,14 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
             roots.clone(),
         )
         .unwrap();
-        assert!(h2new.open(addr.clone(), target_port, fixture_digest()).await.is_ok());
-        assert!(h3new.open(addr.clone(), target_port, fixture_digest()).await.is_ok());
+        assert!(h2new
+            .open(addr.clone(), target_port, fixture_digest())
+            .await
+            .is_ok());
+        assert!(h3new
+            .open(addr.clone(), target_port, fixture_digest())
+            .await
+            .is_ok());
 
         // Pre-commit H2/H3 streams still echo after the token is revoked.
         for old in [0u8, 1u8] {
@@ -374,11 +396,17 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
         );
         has_revision(&pipe_id, 3).await;
         assert_eq!(
-            h2new.open(addr.clone(), target_port, fixture_digest()).await.err(),
+            h2new
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .err(),
             Some(ClientError::Unauthorized)
         );
         assert_eq!(
-            h3new.open(addr.clone(), target_port, fixture_digest()).await.err(),
+            h3new
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .err(),
             Some(ClientError::Unauthorized)
         );
 
@@ -440,11 +468,17 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
         )
         .unwrap();
         assert_eq!(
-            h2recovered.open(addr.clone(), target_port, fixture_digest()).await.err(),
+            h2recovered
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .err(),
             Some(ClientError::Unauthorized)
         );
         assert_eq!(
-            h3recovered.open(addr.clone(), target_port, fixture_digest()).await.err(),
+            h3recovered
+                .open(addr.clone(), target_port, fixture_digest())
+                .await
+                .err(),
             Some(ClientError::Unauthorized)
         );
         has_revision(&pipe_id, 3).await;
@@ -463,18 +497,28 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
         has_revision(&pipe_id, 4).await;
         for old in [&h2old, &h2new] {
             assert_eq!(
-                old.open(addr.clone(), target_port, fixture_digest()).await.err(),
+                old.open(addr.clone(), target_port, fixture_digest())
+                    .await
+                    .err(),
                 Some(ClientError::Unauthorized)
             );
         }
         for old in [&h3old, &h3new] {
             assert_eq!(
-                old.open(addr.clone(), target_port, fixture_digest()).await.err(),
+                old.open(addr.clone(), target_port, fixture_digest())
+                    .await
+                    .err(),
                 Some(ClientError::Unauthorized)
             );
         }
-        assert!(h2recovered.open(addr.clone(), target_port, fixture_digest()).await.is_ok());
-        assert!(h3recovered.open(addr, target_port, fixture_digest()).await.is_ok());
+        assert!(h2recovered
+            .open(addr.clone(), target_port, fixture_digest())
+            .await
+            .is_ok());
+        assert!(h3recovered
+            .open(addr, target_port, fixture_digest())
+            .await
+            .is_ok());
 
         echo_task.abort();
         drop(server);
@@ -485,5 +529,8 @@ async fn atomic_apply_rotates_h2_and_h3_without_dropping_open_tunnels_or_quotas(
 }
 
 fn fixture_digest() -> [u8; 32] {
-    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[]).unwrap().0.digest()
+    theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+        .unwrap()
+        .0
+        .digest()
 }
