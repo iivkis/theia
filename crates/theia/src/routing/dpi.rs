@@ -931,7 +931,10 @@ impl Engine {
         pin: &PolicyLease,
     ) -> Result<Vec<(String, crate::net::error::ProbeVerdict, u128)>, ClientError> {
         pin.check_owner(&self.policy)?;
-        if !self.enabled() || ips.is_empty() {
+        let Some(consent) = self.policy.consent(false) else {
+            return Ok(Vec::new());
+        };
+        if ips.is_empty() {
             return Ok(Vec::new());
         }
         if ips.len() > 64
@@ -977,7 +980,7 @@ impl Engine {
                 return Ok(Vec::new());
             };
             for strategy in Strategy::ALL {
-                if !self.key_live(&key) {
+                if !self.key_live(&key) || !consent.current(&self.policy) {
                     return Err(stale_policy());
                 }
                 if matches!(self.cache.evidence(&key), Some((Verdict::Denied, _))) {
@@ -995,12 +998,12 @@ impl Engine {
                     strategy,
                     config.clone(),
                     ATTEMPT,
-                    || self.key_live(&key),
+                    || self.key_live(&key) && consent.current(&self.policy),
                     &mut rtt,
                 )
                 .await;
                 pin.check()?;
-                if !self.key_live(&key) {
+                if !self.key_live(&key) || !consent.current(&self.policy) {
                     return Err(stale_policy());
                 }
                 use tls::ProbeVerdict::*;
@@ -1018,6 +1021,10 @@ impl Engine {
                     started.elapsed().as_millis(),
                 ));
             }
+        }
+        pin.check()?;
+        if !consent.current(&self.policy) {
+            return Err(stale_policy());
         }
         Ok(results)
     }
@@ -1235,21 +1242,23 @@ impl Engine {
     }
 
     pub(crate) fn due_tcp_refresh(&self) -> Option<RefreshTarget> {
-        if !self.enabled() || self.retired() {
+        let consent = self.policy.consent(false)?;
+        if self.retired() {
             return None;
         }
         let (key, strategy, lease) = self.cache.due_tcp()?;
-        self.key_live(&key).then_some(RefreshTarget {
+        (self.key_live(&key) && consent.current(&self.policy)).then_some(RefreshTarget {
             key,
             strategy,
             lease,
+            consent,
         })
     }
 
     /// Caller must freshly resolve protected DNS and classify all pins
     /// against the current snapshot before invoking this background probe.
     pub(crate) fn invalidate_refresh(&self, target: RefreshTarget) {
-        if self.key_live(&target.key) {
+        if self.key_live(&target.key) && target.consent.current(&self.policy) {
             self.cache.deny_tcp(&target.key, &target.lease);
         }
     }
@@ -1259,8 +1268,10 @@ impl Engine {
             key,
             strategy,
             lease,
+            consent,
         } = target;
-        if !self.key_live(&key) {
+        let live = || self.key_live(&key) && consent.current(&self.policy);
+        if !live() {
             return;
         }
         let Some(_guard) = self
@@ -1272,7 +1283,7 @@ impl Engine {
         let Ok(_permit) = self.scheduler.try_acquire() else {
             return;
         };
-        if !self.key_live(&key) || !self.cache.current(&key, strategy, &lease) {
+        if !live() || !self.cache.current(&key, strategy, &lease) {
             return;
         }
         let Ok(Some(config)) = tokio::task::spawn_blocking(tls::native_config).await else {
@@ -1288,11 +1299,11 @@ impl Engine {
             strategy,
             config,
             budget,
-            || self.key_live(&key) && self.cache.current(&key, strategy, &lease),
+            || live() && self.cache.current(&key, strategy, &lease),
             &mut rtt,
         )
         .await;
-        if !self.key_live(&key) || !self.cache.current(&key, strategy, &lease) {
+        if !live() || !self.cache.current(&key, strategy, &lease) {
             return;
         }
         match verdict {
@@ -1321,6 +1332,7 @@ pub(crate) struct RefreshTarget {
     key: Key,
     strategy: Strategy,
     lease: Lease,
+    consent: ConsentWitness,
 }
 impl RefreshTarget {
     pub(crate) fn name(&self) -> &str {
@@ -1879,6 +1891,38 @@ pub(crate) fn test_hello() -> Vec<u8> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    #[tokio::test]
+    async fn prepared_tcp_candidate_cannot_relay_or_fallback_after_consent_toggle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (socket, peer) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut tunnel = Tunnel::fixture_with_digest(socket.unwrap(), "example.org", [1; 32]);
+        let mut peer = peer.unwrap().0;
+        tunnel.engine.set_enabled(true);
+        tunnel.consent = tunnel.engine.policy.consent(false);
+        tunnel.engine.set_enabled(false);
+        tunnel.engine.set_enabled(true);
+        // Even a fallback receipt acquired after re-enable belongs to the
+        // original candidate, not the new consent.
+        assert!(tunnel.fallback_policy().check().is_err());
+        let (client, _app) = tokio::io::duplex(64);
+        assert!(matches!(
+            tunnel.relay_prefix(client, b"not TLS".to_vec(), None).await,
+            Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
+        ));
+        use tokio::io::AsyncReadExt;
+        let mut received = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), peer.read(&mut received))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn deferred_fallback_cannot_reuse_revoked_policy() {
         let engine = Arc::new(Engine::default());
