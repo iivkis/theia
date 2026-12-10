@@ -1,5 +1,6 @@
 //! Local admin/SYSTEM-only machine control. The only mutating command
 //! releases the exact live scope after a separate digest confirmation.
+use super::super::identity::MACHINE_CONTROL_PIPE;
 use super::{denied, digest, hex, installation::ServiceHandle};
 use crate::anti_dpi::session::{Binding, Control, Phase};
 use sha2::{Digest, Sha256};
@@ -26,9 +27,6 @@ use windows_sys::Win32::{
     },
 };
 
-// Registered control endpoint and response marker are distinct compatibility
-// contracts. Renaming either requires a coordinated ownership cutover.
-const MACHINE_CONTROL_PIPE: &str = r"\\.\pipe\theia-f20-machine-v1";
 const LIMIT: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
