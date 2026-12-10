@@ -35,6 +35,17 @@ def repository():
 
 
 class FormatRepairTests(unittest.TestCase):
+    def test_format_commands_cover_existing_workspace_manifests(self):
+        root = SOURCE.parents[1]
+        self.assertEqual(repair.FORMATS, (
+            ("cargo", "fmt", "--all"),
+            ("cargo", "fmt", "--manifest-path", "spikes/transport-feasibility/Cargo.toml", "--all"),
+            ("cargo", "fmt", "--manifest-path", "spikes/btls-h2-feasibility/Cargo.toml", "--all"),
+        ))
+        self.assertTrue((root / "Cargo.toml").is_file())
+        for command in repair.FORMATS[1:]:
+            self.assertTrue((root / command[3]).is_file(), command[3])
+
     def test_real_git_diff_only_regular_modified_rust(self):
         with repository():
             self.assertEqual(repair.changes(), set())
