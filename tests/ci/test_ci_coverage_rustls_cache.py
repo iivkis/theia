@@ -85,13 +85,72 @@ class RustlsCacheTests(unittest.TestCase):
                     (path / "fixture").write_text("data")
                 else:
                     path.write_text("data")
-            globs = cache.cache_paths()
-            self.assertTrue(all(any(path.match(pattern) for pattern in globs)
+            self.assertTrue(all(cache.family_entry(path.parent.name, path.name)
                                 for path in removed))
-            self.assertFalse(any(path.match(pattern) for path in retained for pattern in globs))
+            self.assertFalse(any(cache.family_entry(path.parent.name, path.name)
+                                 for path in retained))
             cache.purge_family(root)
             self.assertTrue(all(not (root / path).exists() for path in removed))
             self.assertTrue(all((root / path).exists() for path in retained))
+
+    def seed_family(self, root):
+        for package in cache.FAMILY:
+            lib = root / cache.TARGET / "deps" / f"lib{package.replace('-', '_')}-{HASH}.rlib"
+            lib.parent.mkdir(parents=True, exist_ok=True)
+            lib.write_bytes(package.encode())
+        fingerprint = root / cache.TARGET / ".fingerprint" / f"rustls-{HASH}"
+        fingerprint.mkdir(parents=True, exist_ok=True)
+        (fingerprint / "lib-rustls").write_bytes(b"fingerprint")
+        return fingerprint
+
+    def test_stage_restore_roundtrip_has_exact_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.seed_family(root)
+            foreign = root / cache.TARGET / "deps" / f"libtheia-{HASH}.rlib"
+            foreign.write_bytes(b"workspace")
+            cache.stage(root)
+            bundle = root / cache.BUNDLE
+            self.assertTrue(bundle.is_dir())
+            self.assertFalse((bundle / "deps" / foreign.name).exists())
+            entries = cache.inventory(bundle, strict=True)
+            cache.purge_family(root)
+            cache.restore(root)
+            self.assertFalse(bundle.exists())
+            self.assertEqual(cache.inventory(root / cache.TARGET), entries)
+            self.assertEqual(foreign.read_bytes(), b"workspace")
+            for package in cache.FAMILY:
+                lib = root / cache.TARGET / "deps" / f"lib{package.replace('-', '_')}-{HASH}.rlib"
+                self.assertEqual(lib.read_bytes(), package.encode())
+
+    def test_incomplete_or_foreign_bundle_rejected_before_target_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.seed_family(root)
+            cache.stage(root)
+            bundle = root / cache.BUNDLE
+            original = root / cache.TARGET / "deps" / f"librustls-{HASH}.rlib"
+            foreign = bundle / "deps" / f"libtheia-{HASH}.rlib"
+            foreign.write_bytes(b"untrusted")
+            with self.assertRaises(ValueError):
+                cache.restore(root)
+            self.assertEqual(original.read_bytes(), b"rustls")
+            foreign.unlink()
+            (bundle / "deps" / original.name).unlink()
+            with self.assertRaises(ValueError):
+                cache.restore(root)
+            self.assertEqual(original.read_bytes(), b"rustls")
+            cache.discard_bundle(root)
+            self.assertFalse(bundle.exists())
+
+    def test_coverage_counters_cannot_be_staged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fingerprint = self.seed_family(root)
+            (fingerprint / "run.profraw").write_bytes(b"counter")
+            with self.assertRaises(ValueError):
+                cache.stage(root)
+            self.assertFalse((root / cache.BUNDLE).exists())
 
     def test_exact_hit_changes_only_vendor_mtime_not_content(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -102,6 +161,9 @@ class RustlsCacheTests(unittest.TestCase):
             self.assertIn("enabled=true", output.getvalue())
             digest, _ = cache.vendor_identity(root)
             self.assertIn(f"source_digest={digest}", output.getvalue())
+            self.assertIn(f"paths={cache.BUNDLE.as_posix()}", output.getvalue())
+            self.seed_family(root)
+            cache.stage(root)
             before = source_file.read_bytes()
             source_time = source_file.stat().st_mtime_ns
             lock_time = (root / "Cargo.lock").stat().st_mtime_ns
