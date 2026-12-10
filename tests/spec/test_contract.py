@@ -89,6 +89,10 @@ class SpecContractTests(unittest.TestCase):
                 if file.endswith(".ps1"):
                     self.assertIn(executable, source)
                 self.assertNotRegex(source, r"(?i)theia[-_ /]?f-?20")
+        native_harness = read("crates/theia/tests/access_key_cross_host.rs")
+        self.assertIn(f'"{service}"', native_harness)
+        self.assertIn(f'"{root}"', native_harness)
+        self.assertNotRegex(native_harness, r"(?i)theia[-_ /]?f-?20")
         installer_ci = read("scripts/windows-tun-installer-ci.ps1")
         self.assertIn("showsid $service", installer_ci)
         self.assertIn(sid, installer_ci)

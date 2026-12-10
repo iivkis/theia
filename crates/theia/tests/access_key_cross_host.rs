@@ -38,7 +38,7 @@ fn installed_wintun_loads_native_abi_and_rejects_wrong_digest() {
         std::env::var("RUNNER_ENVIRONMENT").as_deref(),
         Ok("github-hosted")
     );
-    let root = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("TheiaF20");
+    let root = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join("TheiaAntiDpi");
     assert!(!root.join("setup-pending").exists());
     let manifest = fs::read_to_string(root.join("install.toml")).unwrap();
     let pin = manifest
@@ -95,7 +95,7 @@ fn installed_owner_has_exact_native_security_descriptor() {
     }
     let manager = Handle(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
     assert!(!manager.0.is_null());
-    let name: Vec<u16> = "TheiaF20Owner".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = "TheiaAntiDpiOwner".encode_utf16().chain([0]).collect();
     let service = Handle(unsafe { OpenServiceW(manager.0, name.as_ptr(), READ_CONTROL) });
     assert!(!service.0.is_null());
 
