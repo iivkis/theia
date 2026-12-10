@@ -103,7 +103,7 @@ impl CandidateReview {
         self.batch_preview().plan
     }
 
-    /// Dry-run the existing M3.5 offline planner with a candidate CIDR.
+    /// Dry-run the offline reference planner with a candidate CIDR.
     /// A range must be /24..=/32, contain a real public assigned local IP,
     /// stay within that IP's observed prefix, and not exceed candidate caps.
     /// No DNS or TLS connection is made, and preview scope is not a network
@@ -256,7 +256,7 @@ impl CandidateReview {
         };
         let rating = TlsEvidence::default().suitability(Transport::H2);
         let mut body = format!(
-            "Пассивный разбор F-18: источники кандидатов (без сети)\n\nПодсеть сервера: {server} назначенных публичных IP\n  {}\nПопулярные домены: {domains} (только каталог, без DNS)\n  {}\nДобавленные вручную: {manual} дополнительных IP\n  {}\n\nTLS/H2: неизвестно, score {}/100, confidence {}%, eligible: НЕТ.\nБалл НЕ означает вероятность обхода DPI.\n",
+            "REALITY: источники кандидатов (без сети)\n\nПодсеть сервера: {server} назначенных публичных IP\n  {}\nПопулярные домены: {domains} (только каталог, без DNS)\n  {}\nДобавленные вручную: {manual} дополнительных IP\n  {}\n\nTLS/H2: неизвестно, score {}/100, confidence {}%, eligible: НЕТ.\nБалл НЕ означает вероятность обхода DPI.\n",
             show(CandidateSource::ServerAddress),
             POPULAR_HTTPS_DOMAINS.join(", "),
             show(CandidateSource::AuthorizedSubnet),

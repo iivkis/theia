@@ -1,4 +1,4 @@
-//! Guarded F-18 provisioning and independent enrollment. The signed
+//! Guarded REALITY provisioning and independent enrollment. The signed
 //! descriptor is the single source of reference and offered-mode metadata.
 //! No network activation, no automatic trust-on-first-use, no private key
 //! or OS/file references in an invitation. No REALITY wire behavior claimed.

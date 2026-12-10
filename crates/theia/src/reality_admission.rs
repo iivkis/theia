@@ -1,4 +1,4 @@
-//! F-18 v1 admission candidate. The marker authenticates an exact TLS
+//! REALITY v1 admission candidate. The marker authenticates an exact TLS
 //! ClientHello before normal TLS authentication. A backend must call seal
 //! BEFORE the TLS transcript is committed; rewriting emitted TLS bytes
 //! is not supported. No listener or client backend is enabled here.

@@ -1,4 +1,4 @@
-//! Identity-authenticated F-18 application-plane composition.
+//! Identity-authenticated REALITY application-plane composition.
 //!
 //! This implementation is deliberately restricted to loopback controlled
 //! fixtures. It exercises existing H2/H3 transport, bearer/grants, XHTTP

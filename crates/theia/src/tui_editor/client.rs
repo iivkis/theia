@@ -16,7 +16,7 @@ fn invitation_trust(invite: &Invitation, ca: Option<&str>) -> Result<Option<Stri
 }
 
 impl Editor {
-    /// F-14: commit a completely new client profile from a reviewed invitation.
+    /// Commit a completely new client profile from a reviewed invitation.
     /// The source's bearer is never written to TOML; the file is protected by
     /// a fresh owner-only directory and private ACL/mode on both platforms.
     /// Caller must explicitly review ID/endpoint/SNI/transport and pinned trust.

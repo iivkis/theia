@@ -2429,7 +2429,7 @@ mod tests {
             assert!(flow.committed(super::super::PacketAction::Modify));
         }
 
-        // Independently observe the exact F-20 HTTPS diagnostic transport,
+        // Independently observe the exact Anti-DPI HTTPS diagnostic transport,
         // not only the production relay or a TLS handshake reachability probe.
         let scope = network_scope::observe(address).unwrap();
         let live = || true;
