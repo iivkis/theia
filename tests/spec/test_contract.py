@@ -453,6 +453,8 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("error = self.wait_revoked() => Err(error)", flow)
         self.assertIn("policy_revocation_wakes_all_waiters_before_periodic_check", flow)
         self.assertIn("flow_guard_prioritizes_revoked_policy_and_committed_modify_consent", flow)
+        self.assertIn("flow_guard_rechecks_authorization_after_successful_operation", flow)
+        self.assertIn("self.check_guard()?;", flow)
         self.assertRegex(dpi, r"\.policy\s*\.wait_revoked\(\|\| self.check_live\(\)\)")
         self.assertRegex(egress, r"flow\s*\.guard\(async")
         self.assertRegex(egress, r"authorization\s*\.guard\(carrier.resolve_routing")
