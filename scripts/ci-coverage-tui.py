@@ -60,7 +60,7 @@ def invoke(env, command=COMMAND, root=None):
         size = 0
         for line in proc.stdout:
             emit_child_line(line)
-            if first_running is None and re.search(r"^\s*Running (?:unittests|tests/|tests\\\\|`)", ANSI.sub("", line)):
+            if first_running is None and re.search(r"^\s*Running (?:unittests|tests[/\\]|`)", ANSI.sub("", line)):
                 first_running = time.monotonic()
                 print(f"TUI coverage compile/setup elapsed: {first_running - started:.1f}s", flush=True)
             size += len(line)
