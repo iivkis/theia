@@ -2,10 +2,10 @@
 //! test. This is a research comparison with Theia's measured H2 baseline.
 //! Chromium trusts only the generated loopback fixture SPKI. This does not
 //! establish browser PKI parity; production Theia still verifies PKI.
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
-mod client_hello;
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+mod client_hello;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
 

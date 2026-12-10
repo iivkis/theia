@@ -697,7 +697,10 @@ impl Scratch {
     fn new() -> Self {
         let mut nonce = [0; 8];
         SystemRandom::new().fill(&mut nonce).unwrap();
-        let name = format!("theia-reality-checkpoint-{:016x}", u64::from_be_bytes(nonce));
+        let name = format!(
+            "theia-reality-checkpoint-{:016x}",
+            u64::from_be_bytes(nonce)
+        );
         let path = std::env::temp_dir().join(name);
         fs::create_dir(&path).unwrap();
         Self(path)

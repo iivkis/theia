@@ -45,7 +45,10 @@ fn catalogue_cli_is_offline_and_reports_historical_sources() {
 
 #[test]
 fn diagnostic_preview_is_offline_and_confirmation_is_exact() {
-    let path = std::env::temp_dir().join(format!("theia-anti-dpi-preview-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "theia-anti-dpi-preview-{}.toml",
+        std::process::id()
+    ));
     let example = include_str!("../../../examples/anti-dpi.toml");
     std::fs::write(
         &path,
@@ -132,7 +135,8 @@ fn standalone_apply_is_explicit_and_connect_preview_is_offline() {
 
 #[test]
 fn tun_mode_has_distinct_digest_and_offline_connect_review() {
-    let dir = std::env::temp_dir().join(format!("theia-anti-dpi-tun-preview-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("theia-anti-dpi-tun-preview-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("anti-dpi.toml");
     let source = include_str!("../../../examples/anti-dpi.toml");

@@ -292,9 +292,10 @@ async fn client_scenario(
         invalid_token,
         invalid_ca
     );
-    let dir = Directory(
-        std::env::temp_dir().join(format!("theia-access-key-cross-os-{}-{label}", std::process::id())),
-    );
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "theia-access-key-cross-os-{}-{label}",
+        std::process::id()
+    )));
     fs::create_dir(&dir.0).unwrap();
     let config_path = dir.0.join("client.toml");
     fs::write(&config_path, include_str!("../../../examples/client.toml")).unwrap();
@@ -344,7 +345,10 @@ async fn client_scenario(
     let imported = &client_doc.client.profiles[1];
     assert_eq!(imported.transport, transport);
     if invalid_token {
-        assert_eq!(imported.auth_token, "env:THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN");
+        assert_eq!(
+            imported.auth_token,
+            "env:THEIA_ACCESS_KEY_XHOST_WRONG_TOKEN"
+        );
     } else {
         assert!(imported.auth_token.starts_with("file:"));
         assert_eq!(imported.tls_ca, invitation.trust_reference());
@@ -444,7 +448,11 @@ async fn explicit_xhttp_client_scenario(
     let mut editor = Editor::load(Role::Client, &config_path).unwrap();
     let ca = format!("file:{}", fixture.ca.display());
     editor
-        .import_invitation(&invitation, Some(&ca), Some("env:THEIA_REALITY_XHOST_TOKEN"))
+        .import_invitation(
+            &invitation,
+            Some(&ca),
+            Some("env:THEIA_REALITY_XHOST_TOKEN"),
+        )
         .unwrap();
     let Config::Client(mut imported) = config::read_file(&config_path).unwrap() else {
         panic!("imported client");

@@ -976,9 +976,10 @@ async fn launch_imported_h3_client(
 ) {
     use theia::config::{self, Config, Transport};
     use theia::{tui_editor::Editor, Role};
-    let dir = TestDirectory(
-        std::env::temp_dir().join(format!("theia-access-key-h3-import-ci-{}", std::process::id())),
-    );
+    let dir = TestDirectory(std::env::temp_dir().join(format!(
+        "theia-access-key-h3-import-ci-{}",
+        std::process::id()
+    )));
     std::fs::create_dir(&dir.0).unwrap();
     let ca_path = dir.0.join("trust.pem");
     std::fs::write(&ca_path, pem).unwrap();

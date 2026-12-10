@@ -453,7 +453,10 @@ fn exact_machine_acl(
 }
 
 fn name() -> Vec<u16> {
-    PERSISTENT_GUARD_IDENTITY.encode_utf16().chain([0]).collect()
+    PERSISTENT_GUARD_IDENTITY
+        .encode_utf16()
+        .chain([0])
+        .collect()
 }
 fn marker(plan: &GuardPlan) -> FWP_BYTE_BLOB {
     FWP_BYTE_BLOB {
@@ -471,7 +474,11 @@ fn exact_name(data: FWPM_DISPLAY_DATA0) -> bool {
     if data.name.is_null() || !data.description.is_null() {
         return false;
     }
-    for (i, expected) in PERSISTENT_GUARD_IDENTITY.encode_utf16().chain([0]).enumerate() {
+    for (i, expected) in PERSISTENT_GUARD_IDENTITY
+        .encode_utf16()
+        .chain([0])
+        .enumerate()
+    {
         if unsafe { *data.name.add(i) } != expected {
             return false;
         }

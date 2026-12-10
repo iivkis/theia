@@ -2,10 +2,10 @@
 //! the production H2Client, including its optional BoringSSL TLS backend.
 //! Capture occurs *after* a verified TLS1.3 handshake on test-only loopback.
 //! No TLS secrets, authorization values, HPACK block or raw frames are logged.
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
-mod client_hello;
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
+#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+mod client_hello;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
 

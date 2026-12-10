@@ -10031,11 +10031,7 @@ fn draw_editor(frame: &mut Frame<'_>, area: Rect, editor: &Editor, focused: bool
         MUTED
     };
     let reality = editor.selected_reality();
-    let mode = if reality {
-        "Theia REALITY"
-    } else {
-        "Own-TLS"
-    };
+    let mode = if reality { "Theia REALITY" } else { "Own-TLS" };
     let server = editor.role() == Role::Server;
     let users = if server {
         let users = editor.workspace_users();
@@ -13462,8 +13458,10 @@ mod tests {
             invite::Invitation,
         };
         use std::{fs, thread, time::Instant};
-        let path =
-            std::env::temp_dir().join(format!("theia-access-key-client-ui-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "theia-access-key-client-ui-{}.toml",
+            std::process::id()
+        ));
         let Config::Client(original) =
             config::parse(include_str!("../../../examples/client.toml")).unwrap()
         else {
@@ -13691,8 +13689,10 @@ mod tests {
     #[test]
     fn client_import_refuses_dirty_editor_and_cancellation_does_not_modify_disk() {
         use std::fs;
-        let path =
-            std::env::temp_dir().join(format!("theia-access-key-cancel-ui-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "theia-access-key-cancel-ui-{}.toml",
+            std::process::id()
+        ));
         let source = include_str!("../../../examples/client.toml");
         fs::write(&path, source).unwrap();
         let mut ui = Interaction::new(Some(Editor::load(Role::Client, &path).unwrap()));

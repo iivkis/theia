@@ -292,7 +292,10 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
 /// requests elevation, creates an installation, or uses caller paths.
 pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
     let root = installation::root()?;
-    let bootstrap = root.parent().ok_or_else(denied)?.join(crate::windows_paths::MACHINE_LOG_DIR);
+    let bootstrap = root
+        .parent()
+        .ok_or_else(denied)?
+        .join(crate::windows_paths::MACHINE_LOG_DIR);
     let mut exports = Vec::new();
     let mut last_error = None;
     for directory in [root.join("logs"), bootstrap] {
@@ -521,7 +524,8 @@ pub(crate) fn machine_state_parent(path: &std::path::Path) -> io::Result<Option<
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let actual = std::fs::canonicalize(parent)?;
-    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?.join(crate::windows_paths::MACHINE_DIR);
+    let expected = std::fs::canonicalize(root.parent().ok_or_else(denied)?)?
+        .join(crate::windows_paths::MACHINE_DIR);
     let ledger = expected.join("ledger");
     let same = |a: &std::path::Path, b: &std::path::Path| {
         a.as_os_str()

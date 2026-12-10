@@ -556,9 +556,10 @@ mod setup_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = Scratch(
-            std::env::temp_dir().join(format!("theia-tun-installation-layout-{}-{unique}", std::process::id())),
-        );
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "theia-tun-installation-layout-{}-{unique}",
+            std::process::id()
+        )));
         std::fs::create_dir(&dir.0).unwrap();
         let root = dir.0.join("TheiaF20");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));

@@ -166,8 +166,9 @@ async fn preview(endpoint: &Endpoint, revision: u64, digest: [u8; 32]) -> [u8; 3
 async fn independent_replacement_apply_is_irreversible_across_native_supervisor_restart() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQ.fetch_add(3, Ordering::Relaxed);
-    let directory =
-        Scratch(std::env::temp_dir().join(format!("theia-reality-{}-{sequence}", std::process::id())));
+    let directory = Scratch(
+        std::env::temp_dir().join(format!("theia-reality-{}-{sequence}", std::process::id())),
+    );
     fs::create_dir(&directory.0).unwrap();
     timeout(Duration::from_secs(55), async {
         let (address, reserved_tcp, reserved_udp) = reserve_address();

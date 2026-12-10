@@ -685,10 +685,10 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     }
     setup_allowed(true)?;
     let root = installation::root()?;
-    let stage = root
-        .parent()
-        .ok_or_else(denied)?
-        .join(format!("{}.setup-{stage}", crate::windows_paths::MACHINE_DIR));
+    let stage = root.parent().ok_or_else(denied)?.join(format!(
+        "{}.setup-{stage}",
+        crate::windows_paths::MACHINE_DIR
+    ));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
     let ledger = root.join("ledger");

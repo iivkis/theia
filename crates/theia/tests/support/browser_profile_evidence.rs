@@ -11,6 +11,7 @@ pub fn emit(name: &str, json: &str) {
             .expect("create fresh bounded browser-profile observation");
         file.write_all(json.as_bytes())
             .expect("write sanitized browser-profile observation");
-        file.sync_all().expect("flush sanitized browser-profile observation");
+        file.sync_all()
+            .expect("flush sanitized browser-profile observation");
     }
 }
