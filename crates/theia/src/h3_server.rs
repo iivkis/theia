@@ -866,7 +866,7 @@ impl<R: quic::RecvStream<Buf = Bytes> + Send> crate::xhttp::server_session::Read
 struct H3Writer<'a, T>(&'a mut RequestStream<T, Bytes>);
 impl<T: quic::SendStream<Bytes> + Send> crate::xhttp::server_session::Writer for H3Writer<'_, T> {
     const H3: bool = true;
-    async fn send(&mut self, frame: &Frame) -> Result<(), ServerError> {
+    async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
         send(self.0, frame).await
     }
     async fn reset(&mut self) -> ServerError {

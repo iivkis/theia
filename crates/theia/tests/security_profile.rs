@@ -588,6 +588,9 @@ fn witness(key: &[u8; 32]) -> HeaderValue {
         data.extend_from_slice(&(part.len() as u32).to_be_bytes());
         data.extend_from_slice(part);
     }
+    data.extend_from_slice(b"routing-digest\0");
+    let digest = theia::routing::snapshot::Snapshot::build("test", 1, &[], &[], &[]).unwrap().0.digest();
+    data.extend_from_slice(&digest);
     let tag = hmac::sign(&signing_key, &data);
     let mut header = HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(tag.as_ref())).unwrap();
     header.set_sensitive(true);

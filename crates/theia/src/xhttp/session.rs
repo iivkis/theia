@@ -529,6 +529,80 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
 
+    struct HandshakeReader {
+        frames: VecDeque<Frame>,
+        silent: bool,
+    }
+
+    impl FrameReader for HandshakeReader {
+        async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
+            match self.frames.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn hello_silent(&self) -> bool {
+            self.silent
+        }
+    }
+
+    #[derive(Default)]
+    struct HandshakeWriter(Vec<Frame>);
+
+    impl FrameWriter for HandshakeWriter {
+        async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
+            self.0.push(frame.clone());
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> Result<(), ClientError> {
+            panic!("unexpected FIN during handshake")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_client_handshake_never_opens_before_ack_or_retries_denial() {
+        let open = Frame::OpenTcp {
+            address: crate::protocol::Address::V4([127, 0, 0, 1]),
+            port: 80,
+        };
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for silent in [false, true] {
+                let (mut state, _) = begin_hello().unwrap();
+                let mut reader = HandshakeReader { frames: VecDeque::new(), silent };
+                let mut writer = HandshakeWriter::default();
+                let mut stage = HelloOutcome::Pending;
+                assert_eq!(
+                    Handshake { kind, operation: 1, auto_stream_one: true }
+                        .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await,
+                    Err(ClientError::Timeout)
+                );
+                assert_eq!(stage, if silent { HelloOutcome::Silent } else { HelloOutcome::Pending });
+                assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await, Err(ClientError::Protocol));
+                assert!(writer.0.is_empty());
+            }
+
+            let (mut state, _) = begin_hello().unwrap();
+            let mut reader = HandshakeReader {
+                frames: VecDeque::from([
+                    Frame::HelloAck { version: protocol::VERSION, accepted_capabilities: 0 },
+                    Frame::OpenError(crate::protocol::ErrorCode::PolicyDenied),
+                ]),
+                silent: false,
+            };
+            let mut writer = HandshakeWriter::default();
+            let mut stage = HelloOutcome::Pending;
+            Handshake { kind, operation: 1, auto_stream_one: true }
+                .acknowledge(&mut state, &mut reader, &mut writer, &crate::descriptor::Padding::default(), &mut stage).await.unwrap();
+            assert_eq!(stage, HelloOutcome::Acked);
+            assert_eq!(finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied)));
+            assert_eq!(writer.0, vec![open.clone()]);
+            assert!(!state.tunnel_open());
+        }
+    }
+
     struct Mock<const H3: bool>(Mutex<VecDeque<(HelloOutcome, Result<(), ClientError>)>>);
     impl<const H3: bool> OpenAdapter for Mock<H3> {
         type Tunnel = ();

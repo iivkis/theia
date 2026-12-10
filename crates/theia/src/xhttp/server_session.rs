@@ -139,6 +139,11 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
         .apply(Direction::Send, &Frame::OpenOk)
         .map_err(|_| ServerError::Protocol)?;
     context.guard_payload(permit, async {
+        // The last full authorization check is the OPEN commitment
+        // linearization point. Later auth-only Apply retains the relay.
+        if !context.open_current(permit, phase) {
+            return Err(ServerError::PolicyDenied);
+        }
         context.check_payload(permit)?;
         outgoing.send(&Frame::OpenOk).await?;
         event::<W>(Level::Debug, "open_ok_sent", &[("session", Value::Count(session_id))]);

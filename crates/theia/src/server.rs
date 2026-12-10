@@ -600,7 +600,10 @@ impl ServerContext {
             biased;
             _ = self.authorization.wait_invalid(|| self.payload_current(permit)) =>
                 Err(ServerError::PolicyDenied),
-            result = operation => result,
+            result = operation => {
+                self.check_payload(permit)?;
+                result
+            },
         }
     }
 
@@ -713,13 +716,13 @@ impl ServerContext {
         requests: &[&Request<T>],
         binding: Option<&crate::channel_binding::Admission>,
     ) -> Result<SessionPermit, StatusCode> {
-        if !crate::channel_binding::admit(binding, requests) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
         let expected = permit.routing.snapshot.digest();
         let mut matches = true;
         for request in requests {
             matches &= crate::routing::exchange::parse_request_digest(request.headers())? == expected;
+        }
+        if !crate::channel_binding::admit(binding, requests) {
+            return Err(StatusCode::UNAUTHORIZED);
         }
         if !matches || !self.permit_current(&permit) {
             return Err(StatusCode::CONFLICT);
@@ -1720,7 +1723,7 @@ impl crate::xhttp::server_session::Reader for H2Reader<'_> {
 struct H2Writer<'a>(&'a mut h2::SendStream<Bytes>);
 impl crate::xhttp::server_session::Writer for H2Writer<'_> {
     const H3: bool = false;
-    async fn send(&mut self, frame: &Frame) -> Result<(), ServerError> {
+    async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
         timeout(FRAME_IDLE_TIMEOUT, send_frame(self.0, frame))
             .await.map_err(|_| ServerError::TimedOut)?
     }
@@ -4870,7 +4873,7 @@ mod hardening_tests {
     impl<const H3: bool> crate::xhttp::server_session::Writer for BlockedOpenWriter<H3> {
         const H3: bool = H3;
 
-        async fn send(&mut self, frame: &Frame) -> Result<(), ServerError> {
+        async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ServerError> {
             match frame {
                 Frame::HelloAck { .. } | Frame::Padding(_) => Ok(()),
                 Frame::OpenOk => {
