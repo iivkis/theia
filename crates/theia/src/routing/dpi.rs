@@ -314,7 +314,8 @@ impl VerifiedUdp {
                 .udp_current(&self.key, self.strategy.probe(), &self.lease))
     }
     fn consent_current(&self) -> bool {
-        self.consent.is_some_and(|witness| witness.current(&self.engine.policy))
+        self.consent
+            .is_some_and(|witness| witness.current(&self.engine.policy))
     }
 
     pub(crate) fn prepare_first(&self, first: &[u8]) -> Option<UdpFirstFlight> {
@@ -393,7 +394,9 @@ impl VerifiedUdp {
             Self {
                 socket,
                 strategy,
-                consent: engine.policy.consent(matches!(strategy, UdpStrategy::StunBinding(_))),
+                consent: engine
+                    .policy
+                    .consent(matches!(strategy, UdpStrategy::StunBinding(_))),
                 engine,
                 key,
                 lease,
@@ -1393,7 +1396,10 @@ impl FallbackPolicy {
         if self.engine.policy_epoch(self.digest)? != self.epoch {
             return Err(stale_policy());
         }
-        if self.consent.is_some_and(|witness| !witness.current(&self.engine.policy)) {
+        if self
+            .consent
+            .is_some_and(|witness| !witness.current(&self.engine.policy))
+        {
             return Err(stale_policy());
         }
         if self
@@ -1624,7 +1630,9 @@ impl Tunnel {
     ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
         self.engine.check_key_policy(&self.key)?;
-        if self.consent.is_some_and(|witness| !witness.current(&self.engine.policy))
+        if self
+            .consent
+            .is_some_and(|witness| !witness.current(&self.engine.policy))
             || (flow.is_some() && !self.engine.key_live(&self.key))
         {
             return Err(stale_policy());
@@ -1641,7 +1649,9 @@ impl Tunnel {
         let key = &self.key;
         let check_scope = || {
             if engine.key_live(key)
-                && self.consent.is_none_or(|witness| witness.current(&engine.policy))
+                && self
+                    .consent
+                    .is_none_or(|witness| witness.current(&engine.policy))
             {
                 if let Some(flow) = flow {
                     flow.check_live(super::PacketAction::Modify)?;
@@ -2376,7 +2386,9 @@ mod tests {
         let (socket, admission) = scoped_udp(address, network).await.unwrap();
         let verified = VerifiedUdp {
             socket,
-            lease: engine.remember_udp(key.clone(), UdpProbe::Stun, true).unwrap(),
+            lease: engine
+                .remember_udp(key.clone(), UdpProbe::Stun, true)
+                .unwrap(),
             _admission: admission,
             strategy: UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
             consent: engine.policy.consent(true),

@@ -42,7 +42,9 @@ pub(super) struct ConsentWitness {
 impl ConsentWitness {
     pub(super) fn current(self, state: &PolicyState) -> bool {
         state.modify_consent() == Some(self.modify)
-            && self.stun.is_none_or(|generation| state.stun_consent() == Some(generation))
+            && self
+                .stun
+                .is_none_or(|generation| state.stun_consent() == Some(generation))
     }
 }
 
@@ -105,7 +107,11 @@ impl PolicyState {
     pub(super) fn consent(&self, stun: bool) -> Option<ConsentWitness> {
         let witness = ConsentWitness {
             modify: self.modify_consent()?,
-            stun: if stun { Some(self.stun_consent()?) } else { None },
+            stun: if stun {
+                Some(self.stun_consent()?)
+            } else {
+                None
+            },
         };
         witness.current(self).then_some(witness)
     }
@@ -282,7 +288,6 @@ impl PolicyLease {
     pub(super) fn modify_consent(&self) -> Option<u64> {
         self.state.modify_consent()
     }
-
 }
 
 #[cfg(test)]
