@@ -1,7 +1,7 @@
 //! Client-only SOCKS datagrams and local/guarded UDP relay.
-use super::{connect, send_checked, Activity};
 #[cfg(test)]
 use super::send_datagram;
+use super::{connect, send_checked, Activity};
 use crate::{
     net::error::ClientError,
     protocol::{self, Address, ErrorCode},

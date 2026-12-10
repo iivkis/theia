@@ -21,10 +21,8 @@ pub(super) async fn write_checked(
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
     while !bytes.is_empty() {
-        let n = crate::routing::flow::write_once_checked(
-            socket, bytes, check, |_| ClientError::Io,
-        )
-        .await?;
+        let n = crate::routing::flow::write_once_checked(socket, bytes, check, |_| ClientError::Io)
+            .await?;
         if n == 0 {
             return Err(ClientError::Io);
         }

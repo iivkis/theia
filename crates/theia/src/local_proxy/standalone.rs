@@ -1215,7 +1215,8 @@ impl NativeDatagram {
         {
             return Err(denied());
         }
-        self.flow.check_native_delivery(key, self.target.active.policy().digest())
+        self.flow
+            .check_native_delivery(key, self.target.active.policy().digest())
     }
 
     // Staging is not delivery. Keep the receipt and exact payload until

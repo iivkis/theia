@@ -125,9 +125,15 @@ mod tests {
                     Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 }
             };
-            let error = send_checked(&socket, b"revoked", destination, check, std::convert::identity)
-                .await
-                .unwrap_err();
+            let error = send_checked(
+                &socket,
+                b"revoked",
+                destination,
+                check,
+                std::convert::identity,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             let mut bytes = [0; 32];
             assert_eq!(
@@ -135,9 +141,15 @@ mod tests {
                 io::ErrorKind::WouldBlock
             );
             allowed.store(true, Ordering::Release);
-            send_checked(&socket, b"fresh", destination, check, std::convert::identity)
-                .await
-                .unwrap();
+            send_checked(
+                &socket,
+                b"fresh",
+                destination,
+                check,
+                std::convert::identity,
+            )
+            .await
+            .unwrap();
             let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
                 .await
                 .unwrap()

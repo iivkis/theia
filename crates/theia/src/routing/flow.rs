@@ -420,7 +420,9 @@ impl FlowLease {
         }
         match self.native_action(key, digest, configured)? {
             Some(action) if action == configured => self.check_live(action),
-            None if !payload && self.identity.protocol == Protocol::Tcp => self.check_live(configured),
+            None if !payload && self.identity.protocol == Protocol::Tcp => {
+                self.check_live(configured)
+            }
             _ => Err(denied()),
         }
     }
@@ -593,7 +595,10 @@ mod tests {
 
     #[tokio::test]
     async fn pending_tcp_write_rechecks_before_polling_writer_again() {
-        use std::{future::Future, task::{Context, Poll, Waker}};
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (table, engine) = setup();
         let flow = begin(&table, &engine, PacketAction::Pass).unwrap();
@@ -1018,7 +1023,10 @@ mod tests {
     #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
     #[test]
     fn native_io_requires_exact_tuple_action_and_payload_commitment() {
-        for transport in [super::super::packet::Transport::Tcp, super::super::packet::Transport::Udp] {
+        for transport in [
+            super::super::packet::Transport::Tcp,
+            super::super::packet::Transport::Udp,
+        ] {
             let (_, engine) = setup();
             let table = Arc::new(FlowTable::local_only(1));
             let key = FlowKey {
@@ -1027,23 +1035,46 @@ mod tests {
                 transport,
                 interface: 1,
             };
-            let flow = table.begin_native(engine.clone(), key, [1; 32], PacketAction::Modify).unwrap();
+            let flow = table
+                .begin_native(engine.clone(), key, [1; 32], PacketAction::Modify)
+                .unwrap();
             assert_eq!(
-                flow.check_native_io(key, [1; 32], PacketAction::Modify, false).is_ok(),
+                flow.check_native_io(key, [1; 32], PacketAction::Modify, false)
+                    .is_ok(),
                 transport == super::super::packet::Transport::Tcp
             );
-            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true), Err(denied()));
+            assert_eq!(
+                flow.check_native_io(key, [1; 32], PacketAction::Modify, true),
+                Err(denied())
+            );
             flow.commit(PacketAction::Modify).unwrap();
-            assert!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true).is_ok());
-            assert_eq!(flow.check_native_io(key, [2; 32], PacketAction::Modify, true), Err(denied()));
-            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Pass, true), Err(denied()));
+            assert!(flow
+                .check_native_io(key, [1; 32], PacketAction::Modify, true)
+                .is_ok());
+            assert_eq!(
+                flow.check_native_io(key, [2; 32], PacketAction::Modify, true),
+                Err(denied())
+            );
+            assert_eq!(
+                flow.check_native_io(key, [1; 32], PacketAction::Pass, true),
+                Err(denied())
+            );
             let mut other = key;
             other.source.set_port(1235);
-            assert_eq!(flow.check_native_io(other, [1; 32], PacketAction::Modify, true), Err(denied()));
+            assert_eq!(
+                flow.check_native_io(other, [1; 32], PacketAction::Modify, true),
+                Err(denied())
+            );
             engine.set_enabled(false);
             engine.set_enabled(true);
-            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, true), Err(denied()));
-            assert_eq!(flow.check_native_io(key, [1; 32], PacketAction::Modify, false), Err(denied()));
+            assert_eq!(
+                flow.check_native_io(key, [1; 32], PacketAction::Modify, true),
+                Err(denied())
+            );
+            assert_eq!(
+                flow.check_native_io(key, [1; 32], PacketAction::Modify, false),
+                Err(denied())
+            );
         }
     }
 
