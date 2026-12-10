@@ -590,15 +590,22 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("context.authorize_request", h2)
         self.assertIn("context.authorize_request", h3)
         shared = read("crates/theia/src/xhttp/server_session.rs")
+        # Rustfmt may split a method chain across lines. Assert the same
+        # call sites and ordering before AND after formatting the merge SHA.
+        compact = re.sub(r"\s+", "", shared)
         for carrier in (h2, h3):
-            self.assertIn("server_session::handle_frames", carrier)
+            carrier = re.sub(r"\s+", "", carrier)
+            self.assertIn("server_session::handle_frames(", carrier)
             self.assertNotIn("context.dial_open(", carrier)
             self.assertNotIn("context.check_payload(permit)?", carrier)
-        self.assertIn("context.dial_open", shared)
-        self.assertIn("context.open_current(permit, phase)", shared)
-        self.assertIn("context.guard_payload(permit", shared)
-        self.assertLess(shared.index("context.guard_payload(permit"), shared.index("outgoing.send(&Frame::OpenOk)"))
-        self.assertGreaterEqual(shared.count("context.check_payload(permit)?"), 4)
+        self.assertIn("context.dial_open(", compact)
+        self.assertIn("context.open_current(permit,phase)", compact)
+        guard = "context.guard_payload(permit,"
+        opened = "outgoing.send(&Frame::OpenOk)"
+        self.assertIn(guard, compact)
+        self.assertIn(opened, compact)
+        self.assertLess(compact.index(guard), compact.index(opened))
+        self.assertGreaterEqual(compact.count("context.check_payload(permit)?"), 4)
         self.assertIn("routing_revoke_cancels_blocked_open_ok", h2)
         self.assertIn("permit.routing.snapshot.policy()", h2)
         self.assertIn("routing_publication_revokes_idle_payload_without_revoking_auth_only_apply", h2)
