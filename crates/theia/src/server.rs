@@ -4854,6 +4854,88 @@ mod hardening_tests {
         assert_eq!(a.authorize_request(&malformed, peer, None).err(), Some(StatusCode::BAD_REQUEST));
     }
 
+    struct OpenReader(VecDeque<Frame>);
+
+    impl crate::xhttp::server_session::Reader for OpenReader {
+        async fn next(&mut self) -> Result<Option<Frame>, ServerError> {
+            match self.0.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    struct BlockedOpenWriter<const H3: bool>(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl<const H3: bool> crate::xhttp::server_session::Writer for BlockedOpenWriter<H3> {
+        const H3: bool = H3;
+
+        async fn send(&mut self, frame: &Frame) -> Result<(), ServerError> {
+            match frame {
+                Frame::HelloAck { .. } | Frame::Padding(_) => Ok(()),
+                Frame::OpenOk => {
+                    self.0.take().unwrap().send(()).unwrap();
+                    std::future::pending().await
+                }
+                other => panic!("unexpected server frame: {other:?}"),
+            }
+        }
+
+        async fn reset(&mut self) -> ServerError {
+            std::future::pending().await
+        }
+    }
+
+    async fn blocked_open_revocation<const H3: bool>() {
+        let mut document = live_auth_fixture();
+        document.server.policy.allow_private_ips = true;
+        let control = LiveAuthorization::new(document.clone()).unwrap();
+        let (context, _) = live_auth_contexts(&control, &document);
+        let permit = context.authorize(Some(&live_bearer(7))).unwrap();
+        let (_owner, phase) = watch::channel(GenerationPhase::Active);
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = OpenReader(VecDeque::from([
+            Frame::Hello { version: protocol::VERSION, capabilities: 0 },
+            Frame::OpenTcp {
+                address: Address::V4([127, 0, 0, 1]),
+                port: target.local_addr().unwrap().port(),
+            },
+        ]));
+        let (sending, started) = tokio::sync::oneshot::channel();
+        let mut writer = BlockedOpenWriter::<H3>(Some(sending));
+
+        let mut candidate = document.clone();
+        candidate.server.policy.routing = Some(crate::routing::Settings {
+            revision: 2,
+            geodata_directory: None,
+            rules: Vec::new(),
+            diagnostic_domains: crate::routing::snapshot::default_diagnostic_domains(),
+            datasets: None,
+        });
+        let staged = control.stage(&candidate, 1).unwrap();
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                crate::xhttp::server_session::handle_frames(
+                    &mut reader, &mut writer, &context, 1, &permit, &phase,
+                ),
+                async {
+                    started.await.unwrap();
+                    let (mut socket, _) = target.accept().await.unwrap();
+                    assert_eq!(control.publish(staged), Ok(2));
+                    let mut byte = [0; 1];
+                    assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(ServerError::PolicyDenied));
+    }
+
+    #[tokio::test]
+    async fn routing_revoke_cancels_blocked_open_ok() {
+        blocked_open_revocation::<false>().await;
+        blocked_open_revocation::<true>().await;
+    }
+
     #[tokio::test]
     async fn routing_publication_revokes_idle_payload_without_revoking_auth_only_apply() {
         let document = live_auth_fixture();

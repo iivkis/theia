@@ -344,9 +344,10 @@ class SpecContractTests(unittest.TestCase):
         for term in ("pub async fn serve(", "pub async fn run_file(",
                      "pub use crate::net::address::allowed_destination;", "URL_SAFE_NO_PAD", "Sha256::digest",
                      "ct_eq(", "lookup_host(", "carrier_socket::connect_plain_tcp",
-                     "Frame::OpenOk", "TlsAcceptor", "Carrier::H2.h2_server()",
+                     "server_session::handle_frames", "TlsAcceptor", "Carrier::H2.h2_server()",
                      "Carrier::H2.accepts_tls("):
             self.assertIn(term, implementation)
+        self.assertIn("Frame::OpenOk", read("crates/theia/src/xhttp/server_session.rs"))
         address_policy = read("crates/theia/src/net/address.rs")
         self.assertIn("pub fn allowed_destination(", address_policy)
         self.assertIn("allowed_destination(candidate.ip(), allow_private)", implementation)
@@ -595,7 +596,9 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("context.dial_open", shared)
         self.assertIn("context.open_current(permit, phase)", shared)
         self.assertIn("context.guard_payload(permit", shared)
+        self.assertLess(shared.index("context.guard_payload(permit"), shared.index("outgoing.send(&Frame::OpenOk)"))
         self.assertGreaterEqual(shared.count("context.check_payload(permit)?"), 4)
+        self.assertIn("routing_revoke_cancels_blocked_open_ok", h2)
         self.assertIn("permit.routing.snapshot.policy()", h2)
         self.assertIn("routing_publication_revokes_idle_payload_without_revoking_auth_only_apply", h2)
         auth = read("crates/theia/src/live_auth.rs")
@@ -658,7 +661,7 @@ class SpecContractTests(unittest.TestCase):
         proxy = read("crates/theia/src/local_proxy.rs")
         self.assertIn("enum Carrier", proxy)
         self.assertIn("(None, Some(h3)) => Ok(Self::H3(h3))", proxy)
-        self.assertRegex(proxy, r"Self::H3\(client\)\s*=>\s*client\s*\.open\(address,\s*port\)")
+        self.assertRegex(proxy, r"Self::H3\(client\)\s*=>\s*client\s*\.open\(address,\s*port,\s*digest\)")
         self.assertIn("Err(ClientError::QuicUnreachable)",
                       read("crates/theia/src/local_proxy/auto.rs"))
         server = read("crates/theia/src/server.rs")
