@@ -430,6 +430,37 @@ class SpecContractTests(unittest.TestCase):
                       read("crates/theia/tests/h3_server.rs"))
         self.assertIn("browser bypassed the Theia SOCKS5 path", read("tests/e2e/chromium_socks.py"))
 
+    def test_shared_udp_modify_core_keeps_role_authority_and_first_send_boundary(self):
+        prefix = "crates/theia/src/"
+        dpi = read(prefix + "routing/dpi.rs")
+        egress = read(prefix + "local_proxy/egress.rs")
+        local = read(prefix + "local_proxy/standalone.rs")
+        relay = read(prefix + "udp_relay/client_relay.rs")
+        diagnostic = read(prefix + "local_proxy/standalone/tun_diagnostic.rs")
+        registry = read(prefix + "anti_dpi/diagnostic.rs")
+        self.assertIn("pub(crate) enum UdpFirstFlight", dpi)
+        self.assertIn("pub(crate) fn prepare_first", dpi)
+        self.assertIn("UdpStrategy::select(", egress)
+        self.assertIn("UdpStrategy::select(", local)
+        self.assertNotIn("super::egress::udp_strategy", local)
+        self.assertNotIn("fn udp_strategy(", egress)
+        self.assertIn("prepared: crate::routing::dpi::UdpFirstFlight", relay)
+        self.assertNotIn("stun: bool,", relay)
+        self.assertLess(relay.index("drop(fallback);"),
+                        relay.index("relay_verified_selected(verified, first, upload, download, flow, prepared)"))
+        standalone = relay.split("pub(crate) async fn relay_standalone_verified", 1)[1].split(
+            "async fn relay_verified_selected", 1)[0]
+        self.assertIn("flow.check_pending()?", standalone)
+        self.assertIn("verified.check_live()?", standalone)
+        self.assertIn("verified.prepare_first(&first)", standalone)
+        self.assertIn("ErrorCode::PolicyDenied", standalone)
+        self.assertNotIn("fallback", standalone)
+        self.assertIn("if !authority.stun_valid(&first, &packet)", relay)
+        self.assertIn("protocol.udp_strategy() != Some(strategy)", diagnostic)
+        self.assertIn("Column::Udp(Protocol::Stun.udp_strategy(), Protocol::Stun)", registry)
+        self.assertIn("prepared_stun_rejects_wrong_authority_noop_and_altered_bytes_before_send", relay)
+        self.assertIn("udp_first_flight_binds_classification_version_domain_and_real_change", dpi)
+
     def test_smarttheia_native_xhttp_contract(self):
         split = read("crates/theia/src/split_http.rs")
         self.assertIn("UPLOAD_PATH", split)
