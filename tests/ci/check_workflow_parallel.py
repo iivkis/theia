@@ -337,7 +337,8 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "if: runner.os == 'Linux' && matrix.shard == 2",
          "if: runner.os == 'Linux' && matrix.shard != 3",
          "CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && matrix.shard == 3 }}",
-         "if: runner.os == 'Windows' && matrix.shard <= 3\n        id: coverage-index",
+         "CI_PREPARE_PROTOCOL_FIXTURES: ${{ matrix.shard == 5 }}",
+         "if: runner.os == 'Windows'\n        id: coverage-index",
          "cache-targets: true",
          "if: matrix.shard == 1\n        run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast",
          "if: runner.os == 'Linux' && matrix.shard == 2\n        run: cargo llvm-cov nextest --workspace --test '*' --all-features --locked --no-report --no-fail-fast",
@@ -356,7 +357,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "Instrument real disposable Windows WinINet lifecycle\n        if: runner.os == 'Windows' && matrix.shard == 1",
          "Instrument real disposable Windows ConPTY lifecycle\n        if: runner.os == 'Windows' && matrix.shard == 4",
          "if: matrix.shard >= 4", "$_.shard -eq [int]$env:COVERAGE_SHARD",
-         "No mandatory fixtures assigned to coverage shard", "$name --ignored --exact", "test result: ok",
+         "No mandatory fixtures assigned to coverage shard", "python scripts/ci-coverage-interop.py @target $name",
          "cargo llvm-cov report --lcov --include-build-script",
          "cargo llvm-cov report --json --include-build-script",
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
@@ -401,7 +402,15 @@ require(cov.index("Normalize exact-SHA native line evidence") <
         cov.index("Stage validated instrumented rustls dependency bundle") <
         cov.index("Save exact instrumented rustls family from trusted coverage producer"),
         "only successful exact evidence producer may publish dependency cache")
-contains(job("specification"), "test_ci_coverage_rustls_cache.py")
+contains(job("specification"), "test_ci_coverage_rustls_cache.py", "test_ci_coverage_interop.py")
+interop_source = (ROOT / "scripts/ci-coverage-interop.py").read_text(encoding="utf-8")
+contains(interop_source, '"cargo", "llvm-cov", "test", "--workspace", "--all-features"',
+         '"--locked", "--no-report", *target, "--", name',
+         '"--ignored", "--exact", "--nocapture"',
+         'tui.run_windows_cached', 'len(passed) != 1', 'len(tui.SUCCESS.findall(output)) != 1')
+require("Install independent protocol fixtures for instrumented interoperability" not in cov,
+        "protocol fixtures must overlap exact toolchain preparation")
+
 require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
         and workflow.index("  coverage-native:\n") < workflow.index("  access-key-build:\n"),
         "submit the longest coverage lanes first without adding a gate")
