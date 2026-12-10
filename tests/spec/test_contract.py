@@ -465,13 +465,13 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("first_payload_writers_share_irreversible_action_for_tcp_and_udp", flow)
         self.assertIn("direct_udp_peer_first_commits_before_delivery_and_revokes_idle_relay", flow)
         self.assertIn("pending_local_modify_has_no_consent_fallback", flow)
-        self.assertEqual(relay.count("first_delivery.attempt()"), 2)
+        self.assertEqual(len(re.findall(r"first_delivery\s*\.attempt\(\)", relay)), 2)
         self.assertEqual(standalone.count("tokio::io::copy_bidirectional("), 1)
         self.assertIn("Some((flow.as_ref(), action))", standalone)
         self.assertIn("Some((&flow, action))", diagnostic)
-        self.assertEqual(native.count("flow.guard(supervise_native_udp("), 3)
-        self.assertIn("flow.guard(connected_udp_loop(", standalone)
-        self.assertIn("flow.guard(connected_udp_loop(", diagnostic)
+        self.assertEqual(len(re.findall(r"flow\s*\.guard\(\s*supervise_native_udp\(", native)), 3)
+        self.assertRegex(standalone, r"flow\s*\.guard\(\s*connected_udp_loop\(")
+        self.assertRegex(diagnostic, r"flow\s*\.guard\(\s*connected_udp_loop\(")
 
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"

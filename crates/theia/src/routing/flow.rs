@@ -588,7 +588,7 @@ mod tests {
                 async {
                     assert!(flow.check_delivery().is_err());
                     peer.send(b"server-first").await.unwrap();
-                    assert_eq!(received.recv().await.unwrap(), b"server-first");
+                    assert_eq!(received.recv().await.unwrap().as_slice(), b"server-first");
                     assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
                     assert!(flow.check_delivery().is_ok());
                     assert_eq!(flow.commit(PacketAction::Redirect), Err(denied()));
