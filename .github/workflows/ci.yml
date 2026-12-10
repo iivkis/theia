@@ -78,6 +78,7 @@ jobs:
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_rustls_cache.py' -v
+          python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_interop.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
       - name: Require full native CI for every merge
         id: scope
@@ -209,6 +210,7 @@ jobs:
           CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
           CI_PREPARE_WINDOWS_TERMINAL: ${{ runner.os == 'Windows' && (matrix.shard == 2 || matrix.shard == 3 || matrix.shard == 4) }}
           CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && matrix.shard == 3 }}
+          CI_PREPARE_PROTOCOL_FIXTURES: ${{ matrix.shard == 5 }}
         run: python scripts/ci-rust-toolchain.py prepare --component llvm-tools-preview
       - uses: taiki-e/install-action@v2
         with:
@@ -259,7 +261,7 @@ jobs:
       # only public registry metadata separately; no sources, credentials,
       # executable artifacts or profile counters. The lockfile pins packages.
       - name: Restore exact locked Windows coverage registry index
-        if: runner.os == 'Windows' && matrix.shard <= 3
+        if: runner.os == 'Windows'
         id: coverage-index
         uses: actions/cache/restore@v4
         with:
@@ -271,9 +273,6 @@ jobs:
       - name: Install native eBPF linker dependency (Linux)
         if: runner.os == 'Linux' && matrix.shard != 3
         run: python scripts/ci-rust-toolchain.py linker
-      - name: Install independent protocol fixtures for instrumented interoperability
-        if: matrix.shard >= 5
-        run: python -m pip install h2==4.2.0 aioquic==1.2.0
       - name: Provision instrumented Chromium fixtures on Linux
         if: runner.os == 'Linux' && matrix.shard == 4
         run: |
@@ -332,8 +331,8 @@ jobs:
           foreach ($case in $cases) {
             $target = $case.target
             $name = $case.name
-            cargo llvm-cov test --workspace --all-features --locked --no-report @target -- $name --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
-            if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw "Instrumented fixture failed or did not execute: $name" }
+            python scripts/ci-coverage-interop.py @target $name
+            if ($LASTEXITCODE -ne 0) { throw "Instrumented fixture failed or did not execute: $name" }
           }
       - name: Instrument real disposable Windows ConPTY lifecycle
         if: runner.os == 'Windows' && matrix.shard == 4
