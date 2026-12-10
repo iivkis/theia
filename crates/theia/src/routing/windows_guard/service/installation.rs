@@ -90,7 +90,7 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     } else {
         SetupIssue::InvalidInstallation
     };
-    for name in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+    for name in ["theia-client.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
         entry(&root.join(name), false, missing)?;
     }
     entry(&root.join("ledger"), true, missing)
@@ -211,7 +211,7 @@ impl ServiceHandle {
             return Err(io::Error::last_os_error());
         }
         let service = Self(service);
-        service.verify(&root()?.join("theia.exe"))?;
+        service.verify(&root()?.join("theia-client.exe"))?;
         Ok(service)
     }
     pub(super) fn open_for_start() -> io::Result<Self> {
@@ -343,7 +343,7 @@ impl ServiceHandle {
         let root = root()?;
         layout_for_setup(&root).map_err(super::SetupIssue::error)?;
         let _directory = protected(&root, true)?;
-        let image = root.join("theia.exe");
+        let image = root.join("theia-client.exe");
         let _image = protected(&image, false)?;
         if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)?
             || crate::windows_mode::recovery_pending()?
@@ -473,7 +473,7 @@ impl Installed {
         let root = root()?;
         layout_at(&root).map_err(super::SetupIssue::error)?;
         let directory = protected(&root, true)?;
-        let image = root.join("theia.exe");
+        let image = root.join("theia-client.exe");
         let image_file = protected(&image, false)?;
         if std::fs::canonicalize(std::env::current_exe()?)? != std::fs::canonicalize(&image)? {
             return Err(denied());
@@ -557,11 +557,11 @@ mod setup_tests {
             std::process::id()
         )));
         std::fs::create_dir(&dir.0).unwrap();
-        let root = dir.0.join("TheiaF20");
+        let root = dir.0.join("TheiaAntiDpi");
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
         std::fs::create_dir(&root).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
-        for file in ["theia.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
+        for file in ["theia-client.exe", "wintun.dll", "install.toml", "anti-dpi.toml"] {
             std::fs::write(root.join(file), b"fixture").unwrap();
         }
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));

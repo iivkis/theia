@@ -80,7 +80,7 @@ fn snapshot(record: &Record) -> io::Result<Review> {
 
 fn confirmation(record: &Record, review: Review) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    hash.update(b"theia/f20/machine-recovery/cleanup-and-release/v1\0");
+    hash.update(b"theia/anti-dpi/machine-recovery/cleanup-and-release/v1\0");
     hash.update(encode(record)?);
     match review {
         Review::Ready { guard, phase } => {

@@ -56,19 +56,18 @@ pub(crate) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     path
 }
 
-// Installed Windows identities are compatibility/security contracts, not
-// product terminology. Preserve them until an explicit fail-closed cutover
-// can prove the old SCM/WFP/registry/lock ownership is absent or recovered.
+// Shared protected paths and locks for the current DEV installation.
+// Keep runtime, installer, server path guard and native fixtures in sync.
 #[cfg(target_arch = "x86_64")]
-pub(crate) const MACHINE_DIR: &str = "TheiaF20";
+pub(crate) const MACHINE_DIR: &str = "TheiaAntiDpi";
 #[cfg(target_arch = "x86_64")]
-pub(crate) const MACHINE_LOG_DIR: &str = "TheiaF20Logs";
+pub(crate) const MACHINE_LOG_DIR: &str = "TheiaAntiDpiLogs";
 #[cfg(any(feature = "client-runtime", test))]
-pub(crate) const RECOVERY_REGISTRY_KEY: &str = r"SOFTWARE\TheiaF20MachineGuardV1";
+pub(crate) const RECOVERY_REGISTRY_KEY: &str = r"SOFTWARE\TheiaAntiDpiMachineGuardV1";
 #[cfg(any(feature = "client-runtime", test))]
 pub(crate) const RECOVERY_RECORD_NAME: &str = "RecoveryV1";
 #[cfg(any(feature = "client-runtime", test))]
-pub(crate) const INGRESS_LOCK_FILE: &str = "TheiaF20IngressV1.lock";
+pub(crate) const INGRESS_LOCK_FILE: &str = "TheiaAntiDpiIngressV1.lock";
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn machine_root() -> io::Result<PathBuf> {
@@ -118,16 +117,16 @@ mod tests {
     fn protected_machine_scope_is_not_an_ordinary_server_directory() {
         let root = Path::new(r"C:\Program Files");
         for protected in [
-            r"C:\Program Files\TheiaF20",
-            r"c:\program files\THEIAF20\ledger",
-            r"C:\Program Files\TheiaF20\logs\old",
-            r"C:\Program Files\TheiaF20Logs",
+            r"C:\Program Files\TheiaAntiDpi",
+            r"c:\program files\THEIAANTIDPI\ledger",
+            r"C:\Program Files\TheiaAntiDpi\logs\old",
+            r"C:\Program Files\TheiaAntiDpiLogs",
         ] {
             assert!(protected_parent(root, Path::new(protected)));
         }
         for ordinary in [
             r"C:\Program Files",
-            r"C:\Program Files\TheiaF20-other",
+            r"C:\Program Files\TheiaAntiDpi-other",
             r"C:\TheiaServer",
         ] {
             assert!(!protected_parent(root, Path::new(ordinary)));

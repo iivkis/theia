@@ -696,9 +696,9 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     if std::fs::read_dir(&ledger)?.next().is_some() {
         return Err(denied());
     }
-    let source = stage.join("theia.exe");
-    let destination = root.join("theia.exe");
-    let backup = stage.join("previous-theia.exe");
+    let source = stage.join("theia-client.exe");
+    let destination = root.join("theia-client.exe");
+    let backup = stage.join("previous-theia-client.exe");
     if protected_image_hash(&source)? != new
         || protected_image_hash(&destination)? != old
         || protected_image_hash(&backup)? != old
@@ -1037,7 +1037,7 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         }
     })?;
     let _directory = stage("root_acl", || installation::protected(&root, true))?;
-    let image = root.join("theia.exe");
+    let image = root.join("theia-client.exe");
     let mut file = stage("image_acl", || installation::protected(&image, false))?;
     stage("image_digest", || {
         let mut bytes = Vec::new();
@@ -1323,7 +1323,7 @@ mod tests {
         }
         let root = Scratch(root);
         let path = root.0.join("anti-dpi.toml");
-        let image = root.0.join("theia.exe");
+        let image = root.0.join("theia-client.exe");
         std::fs::write(&path, b"reviewed").unwrap();
         std::fs::write(&image, b"reviewed image").unwrap();
         let plan = Plan {

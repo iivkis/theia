@@ -41,10 +41,10 @@ function Evidence($entry) {
     [IO.File]::AppendAllText($EvidencePath, $json+[Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 }
 Evidence @{ kind = 'start'; sha256 = $TheiaSha256.ToLowerInvariant() }
-$root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaF20'
-$image = Join-Path $root 'theia.exe'
+$root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaAntiDpi'
+$image = Join-Path $root 'theia-client.exe'
 $policy = Join-Path $root 'anti-dpi.toml'
-$record = 'HKLM:\SOFTWARE\TheiaF20MachineGuardV1'
+$record = 'HKLM:\SOFTWARE\TheiaAntiDpiMachineGuardV1'
 function Run-Theia([string[]]$Arguments) {
     $out = & $image @Arguments 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Theia refused: $($out -join ' ')" }
@@ -134,7 +134,7 @@ function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
 function Capture-Adapters {
     @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' })
 }
-if ((Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaF20Owner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
+if ((Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaAntiDpiOwner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
 Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
 $preview = Run-Theia @('anti-dpi','enroll','--config',$policy)
@@ -146,7 +146,7 @@ $preview = Run-Theia @('anti-dpi','connect','--config',$policy)
 if ($preview -notmatch 'Windows TUN:') { throw 'Expected a standalone TUN policy.' }
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',(Policy-Digest $preview)) | Write-Host
 $status = Run-Theia @('anti-dpi','status','--config',$policy)
-if ($status -notmatch '^theia-f20-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {
+if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {
     throw 'Owner did not report connected admission.'
 }
 $adapters = Capture-Adapters
@@ -173,14 +173,14 @@ Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Ho
 $null = & $image anti-dpi tun-disconnect --confirm $releasePin 2>&1
 if ($LASTEXITCODE -eq 0) { throw 'Stale release confirmation accepted by new owner.' }
 Test-Matrix 'reconnected' $false $true
-$owner = Get-CimInstance Win32_Service -Filter "Name='TheiaF20Owner'"
+$owner = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
 if ($owner.ProcessId -eq 0 -or $owner.State -ne 'Running') { throw 'Missing owner process.' }
 Stop-Process -Id $owner.ProcessId -Force
 $deadline = [DateTime]::UtcNow.AddSeconds(15)
-while ((Get-Service TheiaF20Owner).Status -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) {
+while ((Get-Service TheiaAntiDpiOwner).Status -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 100
 }
-if ((Get-Service TheiaF20Owner).Status -ne 'Stopped' -or !(Pending)) {
+if ((Get-Service TheiaAntiDpiOwner).Status -ne 'Stopped' -or !(Pending)) {
     throw 'Unexpected owner death did not retain protective failure state.'
 }
 Test-Matrix 'killed' $true $false

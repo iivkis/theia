@@ -79,7 +79,7 @@ impl PendingConfirmation {
 fn binding_digest(binding: Binding, plan: [u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"theia/f20/native-diagnostic/v1\0");
+    hash.update(b"theia/anti-dpi/native-diagnostic/v1\0");
     hash.update(binding.instance);
     hash.update(binding.revision.to_be_bytes());
     hash.update(binding.digest);
