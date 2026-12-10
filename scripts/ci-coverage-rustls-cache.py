@@ -16,7 +16,9 @@ FAMILY = ("rustls", "tokio-rustls", "rustls-platform-verifier",
 WORKSPACE = {"theia"}
 # Cargo hashes are exactly 16 lowercase hex digits. In particular,
 # rustls-* must not match rustls-webpki or rustls-pki-types.
-HASH_GLOB = "[0-9a-f]" * 16
+BUNDLE = Path("target/ci-rustls-family-cache")
+DIRECTORIES = (".fingerprint", "build", "deps")
+UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 SOURCE_EPOCH = 946684800  # 2000-01-01, only on exact content-key cache hits.
 
 
@@ -33,23 +35,11 @@ def reverse_family(lock):
         found = expanded
 
 
-def cache_paths():
-    paths = []
-    for package in FAMILY:
-        for directory in (".fingerprint", "build"):
-            paths.append(f"{TARGET.as_posix()}/{directory}/{package}-{HASH_GLOB}")
-        crate = package.replace("-", "_")
-        for name, extension in ((f"lib{crate}", "rlib"), (f"lib{crate}", "rmeta"),
-                                (crate, "d"), (crate, "pdb")):
-            paths.append(f"{TARGET.as_posix()}/deps/{name}-{HASH_GLOB}.{extension}")
-    return paths
-
-
 def family_entry(directory, name):
     if directory == "deps":
-        names = [prefix + package.replace("-", "_")
-                 for package in FAMILY for prefix in ("", "lib")]
-        tail = r"[0-9a-f]{16}(?:\..+)?"
+        return any(re.fullmatch(r"lib" + re.escape(package.replace("-", "_")) + r"-[0-9a-f]{16}\.(?:rlib|rmeta)", name)
+                   or re.fullmatch(re.escape(package.replace("-", "_")) + r"-[0-9a-f]{16}\.(?:d|pdb)", name)
+                   for package in FAMILY)
     else:
         names = FAMILY
         tail = r"[0-9a-f]{16}"
@@ -63,14 +53,14 @@ def linked(path):
 def purge_family(root):
     # The general cache has no source-content key for path dependencies.
     # Do not mix its reverse-dependent variants with the exact family cache.
-    for directory in (".fingerprint", "build", "deps"):
+    for directory in DIRECTORIES:
         parent = root / TARGET / directory
         if not parent.exists():
             continue
         if linked(parent):
             raise ValueError("unexpected linked Cargo target directory")
         for entry in parent.iterdir():
-            if not family_entry(directory, entry.name):
+            if not family_entry(directory, entry.name) and not (directory == "build" and entry.name in FAMILY):
                 continue
             if linked(entry):
                 raise ValueError("unexpected linked dependency cache entry")
@@ -78,6 +68,98 @@ def purge_family(root):
                 shutil.rmtree(entry)
             else:
                 entry.unlink()
+
+
+def discard_bundle(root):
+    bundle = root / BUNDLE
+    if linked(bundle):
+        raise ValueError("unexpected linked dependency bundle")
+    if bundle.exists():
+        shutil.rmtree(bundle)
+
+
+def inventory(base, strict=False):
+    if linked(base) or not base.is_dir():
+        raise ValueError("missing or linked dependency inventory")
+    entries = []
+    libraries = set()
+    for parent in base.iterdir():
+        if parent.name not in DIRECTORIES:
+            if strict:
+                raise ValueError("unexpected dependency bundle directory")
+            continue
+        if linked(parent) or not parent.is_dir():
+            raise ValueError("unexpected linked dependency directory")
+        for entry in parent.iterdir():
+            modern = parent.name == "build" and entry.name in FAMILY
+            if not modern and not family_entry(parent.name, entry.name):
+                if strict:
+                    raise ValueError("unexpected dependency bundle entry")
+                continue
+            if linked(entry) or (parent.name == "deps") != entry.is_file():
+                raise ValueError("unexpected dependency artifact type")
+            if modern:
+                # Cargo >=1.100: build/<package>/<unit-hash>/{out,fingerprint,...}.
+                # Retain exact dependency units, never another package or test
+                # result. Each package needs an actual compiled library.
+                units = list(entry.iterdir())
+                if not units or any(not UNIT_HASH.fullmatch(unit.name)
+                                    or not unit.is_dir() or linked(unit)
+                                    for unit in units):
+                    raise ValueError("unexpected Cargo build unit inventory")
+                crate = entry.name.replace("-", "_")
+                for unit in units:
+                    out = unit / "out"
+                    if out.is_dir() and any(
+                        file.is_file() and re.fullmatch(
+                            r"lib" + re.escape(crate) + r"(?:-[0-9a-f]{16})?\.rlib",
+                            file.name)
+                        for file in out.iterdir()
+                    ):
+                        libraries.add(entry.name)
+            if entry.is_dir():
+                for nested in entry.rglob("*"):
+                    if linked(nested) or nested.suffix.lower() in {".profraw", ".profdata"}:
+                        raise ValueError("unexpected dependency artifact contents")
+            entries.append(entry.relative_to(base))
+            if parent.name == "deps" and entry.suffix == ".rlib":
+                for package in FAMILY:
+                    if re.fullmatch("lib" + re.escape(package.replace("-", "_")) +
+                                    r"-[0-9a-f]{16}\.rlib", entry.name):
+                        libraries.add(package)
+    if libraries != set(FAMILY):
+        raise ValueError("incomplete dependency library inventory: " +
+                         ", ".join(sorted(set(FAMILY) - libraries)))
+    return sorted(entries)
+
+
+def stage(root):
+    discard_bundle(root)
+    source = root / TARGET
+    bundle = root / BUNDLE
+    entries = inventory(source)
+    for entry in entries:
+        dest = bundle / entry
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if (source / entry).is_dir():
+            shutil.copytree(source / entry, dest)
+        else:
+            shutil.copy2(source / entry, dest)
+    if inventory(bundle, strict=True) != entries:
+        raise ValueError("dependency staging inventory mismatch")
+    print(f"Staged {len(entries)} validated dependency entries in {BUNDLE}")
+
+
+def restore(root):
+    bundle = root / BUNDLE
+    entries = inventory(bundle, strict=True)
+    purge_family(root)
+    for entry in entries:
+        dest = root / TARGET / entry
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(bundle / entry), str(dest))
+    discard_bundle(root)
+    print(f"Restored {len(entries)} validated dependency entries")
 
 
 def git(root, *args):
@@ -125,9 +207,8 @@ def plan(root, output):
         print("rustls family cache disabled: dependency closure changed")
         return
     digest, _ = vendor_identity(root)
-    purge_family(root)
-    output.write(f"enabled=true\nsource_digest={digest}\npaths<<RUSTLS_PATHS\n")
-    output.write("\n".join(cache_paths()) + "\nRUSTLS_PATHS\n")
+    discard_bundle(root)
+    output.write(f"enabled=true\nsource_digest={digest}\npaths={BUNDLE.as_posix()}\n")
 
 
 def activate(root, expected_digest, exact_hit):
@@ -138,6 +219,7 @@ def activate(root, expected_digest, exact_hit):
     digest, files = vendor_identity(root)
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest) or digest != expected_digest:
         raise ValueError("vendored source content changed after cache planning")
+    restore(root)
     # Cargo path-dependency freshness uses source mtimes. The immutable
     # cache key includes every tracked vendor byte, lockfile, manifests,
     # compiler and coverage profile. Only an exact hit can make these
@@ -160,9 +242,10 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             plan(root, output)
     elif sys.argv[1:] == ["discard"]:
-        # Even an unexpected partial restore must not leave candidate
-        # artifacts in the target directory.
-        purge_family(root)
+        # Partial matches never enter the Cargo target directory.
+        discard_bundle(root)
+    elif sys.argv[1:] == ["stage"]:
+        stage(root)
     elif sys.argv[1:] == ["activate"]:
         activate(root, os.environ["CI_RUSTLS_SOURCE_DIGEST"],
                  os.environ.get("CI_RUSTLS_CACHE_HIT") == "true")

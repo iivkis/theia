@@ -368,13 +368,14 @@ rustls_plan = required_step(cov, "Plan exact vendored rustls dependency cache")
 rustls_restore = required_step(cov, "Restore exact instrumented rustls dependency family")
 rustls_discard = required_step(cov, "Discard non-exact rustls family cache restore")
 rustls_activate = required_step(cov, "Activate exact vendored dependency freshness")
+rustls_stage = required_step(cov, "Stage validated instrumented rustls dependency bundle")
 rustls_save = required_step(cov, "Save exact instrumented rustls family from trusted coverage producer")
 contains(rustls_plan, "if: runner.os == 'Windows'", "id: coverage-rustls-plan",
          "python scripts/ci-coverage-rustls-cache.py plan")
 contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'",
          "actions/cache/restore@v4", "id: coverage-rustls",
          "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
-         "windows-instrumented-rustls-v1-llvm-cov-0.9.1-",
+         "windows-instrumented-rustls-v2-llvm-cov-0.9.1-",
          "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
          "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
 require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
@@ -384,6 +385,8 @@ contains(rustls_activate, "if: runner.os == 'Windows' && steps.coverage-rustls.o
          "CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}",
          "CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}",
          "python scripts/ci-coverage-rustls-cache.py activate")
+contains(rustls_stage, "if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
+         "python scripts/ci-coverage-rustls-cache.py stage")
 contains(rustls_save, "if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
          "actions/cache/save@v4", "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
          "key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}")
@@ -395,6 +398,7 @@ require(cov.index("uses: Swatinem/rust-cache@v2") <
         cov.index("cargo llvm-cov clean --profraw-only"),
         "exact dependency cache must replace broad variants before fresh native counters")
 require(cov.index("Normalize exact-SHA native line evidence") <
+        cov.index("Stage validated instrumented rustls dependency bundle") <
         cov.index("Save exact instrumented rustls family from trusted coverage producer"),
         "only successful exact evidence producer may publish dependency cache")
 contains(job("specification"), "test_ci_coverage_rustls_cache.py")
