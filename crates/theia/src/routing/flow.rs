@@ -219,6 +219,11 @@ impl FlowTable {
             return Err(denied());
         }
         policy.check()?;
+        let modify_witness = if !self.allow_redirect && configured == PacketAction::Modify {
+            OnceLock::from(policy.modify_consent().ok_or_else(denied)?)
+        } else {
+            OnceLock::new()
+        };
         let digest = policy.digest();
         let identity = Identity {
             protocol,
@@ -250,12 +255,6 @@ impl FlowTable {
         );
         if let Some(key) = native {
             state.native.insert(key, id);
-        }
-        let modify_witness = OnceLock::new();
-        if !self.allow_redirect && configured == PacketAction::Modify {
-            if let Some(generation) = policy.modify_consent() {
-                let _ = modify_witness.set(generation);
-            }
         }
         Ok(FlowLease {
             table: self.clone(),
