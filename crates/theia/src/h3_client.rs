@@ -251,12 +251,15 @@ impl H3Client {
                 .send_request(self.padding.request(request)?)
                 .await
                 .map_err(|_| ClientError::Http3)?;
-            stream.finish().await.map_err(|_| ClientError::Http3)?;
+            // A peer may reject the request and cancel its receive side before
+            // our empty request's FIN completes. Preserve the explicit HTTP
+            // rejection, but never accept a successful response after a failed FIN.
+            let finished = stream.finish().await;
             let response = stream
                 .recv_response()
                 .await
                 .map_err(|_| ClientError::Http3)?;
-            crate::split_http::check_status(response.status())?;
+            check_resource_status(response.status(), finished.is_ok())?;
             let expected = crate::identity_data::validate_descriptor_headers(response.headers())?;
             let mut bytes = Vec::new();
             while let Some(mut chunk) = stream.recv_data().await.map_err(|_| ClientError::Http3)? {
@@ -403,12 +406,15 @@ impl H3Client {
                 .send_request(request)
                 .await
                 .map_err(|_| ClientError::Http3)?;
-            stream.finish().await.map_err(|_| ClientError::Http3)?;
+            // A peer may reject the request and cancel its receive side before
+            // our empty request's FIN completes. Preserve the explicit HTTP
+            // rejection, but never accept a successful response after a failed FIN.
+            let finished = stream.finish().await;
             let response = stream
                 .recv_response()
                 .await
                 .map_err(|_| ClientError::Http3)?;
-            crate::split_http::check_status(response.status())?;
+            check_resource_status(response.status(), finished.is_ok())?;
             let expected = crate::routing::exchange::validate_headers(response.headers())?;
             if (diagnostic && expected > crate::routing::exchange::DIAGNOSTIC_LIMIT)
                 || (domain.is_some() && expected > crate::routing::exchange::DNS_LIMIT)
@@ -1237,6 +1243,14 @@ impl Incoming {
     }
 }
 
+fn check_resource_status(status: http::StatusCode, finished: bool) -> Result<(), ClientError> {
+    crate::split_http::check_status(status)?;
+    if !finished {
+        return Err(ClientError::Http3);
+    }
+    Ok(())
+}
+
 async fn send<S: quic::SendStream<Bytes>>(
     stream: &mut RequestStream<S, Bytes>,
     frame: &Frame,
@@ -1253,6 +1267,26 @@ mod probe_tests {
     use super::*;
     use crate::security_profile::CertificatePin;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    #[test]
+    fn early_resource_rejection_preserves_status_without_accepting_failed_fin() {
+        use http::StatusCode;
+        for finished in [false, true] {
+            assert!(matches!(
+                check_resource_status(StatusCode::NOT_FOUND, finished),
+                Err(ClientError::Rejected(404))
+            ));
+            assert!(matches!(
+                check_resource_status(StatusCode::FORBIDDEN, finished),
+                Err(ClientError::Unauthorized)
+            ));
+        }
+        assert!(matches!(
+            check_resource_status(StatusCode::OK, false),
+            Err(ClientError::Http3)
+        ));
+        assert!(check_resource_status(StatusCode::OK, true).is_ok());
+    }
 
     async fn check_no_application_streams(server: &quinn::Endpoint) {
         let incoming = server.accept().await.unwrap();
