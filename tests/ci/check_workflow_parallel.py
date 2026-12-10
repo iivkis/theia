@@ -265,8 +265,9 @@ require(matrix_rows == [
     ("ubuntu-24.04", "native", "Access-key native build (ubuntu-24.04)"),
     ("windows-latest", "native", "Access-key native build (windows-latest)"),
     ("windows-latest", "server-profile", "Isolated Windows server (windows-latest)"),
-], "native access-key matrix must include independent isolated Windows server")
-contains(job("ci-gate"), '"Isolated Windows server (windows-latest)",')
+    ("windows-latest", "client-profile", "Isolated Windows client (windows-latest)"),
+], "native access-key matrix must include independent isolated Windows roles")
+contains(job("ci-gate"), '"Isolated Windows server (windows-latest)",', '"Isolated Windows client (windows-latest)",')
 require(access_build.count("save-if: false") == 1 and "cache-mode: write" not in access_build,
         "all access-key lanes restore dependency cache read-only")
 for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
@@ -287,7 +288,7 @@ contains(linux_step, "if: runner.os == 'Linux'", "for role in server client; do"
          'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"',
          "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
 for role, payload, condition in (
-    ("client", access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'"),
+    ("client", access_build, "if: runner.os == 'Windows' && matrix.lane == 'client-profile'"),
     ("server", access_build, "if: runner.os == 'Windows' && matrix.lane == 'server-profile'"),
 ):
     name = f"Compile-check isolated Windows {role} profile"
@@ -299,9 +300,8 @@ for role, payload, condition in (
              f"if ($LASTEXITCODE -ne 0) {{ throw '{role} source isolation failed' }}")
     require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
     require(workflow.count("- name: " + name + "\n") == 1, "one required native lane per role")
-require(access_build.index("Real elevated TUN installer and repair lifecycle (mandatory)") <
-        access_build.index("Compile-check isolated Windows client profile"),
-        "preserve mandatory installer and early artifact publication")
+contains(required_step(access_build, "Real elevated TUN installer and repair lifecycle (mandatory)"),
+         "if: runner.os == 'Windows' && matrix.lane == 'native'")
 for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
              "Stage exact native BoringSSL libraries and patched headers for Clippy"):
     contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
