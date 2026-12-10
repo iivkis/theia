@@ -64,6 +64,36 @@ pub(crate) async fn send_datagram(socket: &UdpSocket, data: &[u8]) -> io::Result
     Ok(())
 }
 
+/// A pending socket must not retain permission to emit a datagram.
+/// Recheck after each readiness wait, directly before the actual syscall.
+/// WouldBlock retries readiness, never an already emitted datagram.
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) async fn send_checked<E>(
+    socket: &UdpSocket,
+    data: &[u8],
+    destination: Option<SocketAddr>,
+    mut check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(io::Error) -> E,
+) -> Result<(), E> {
+    if data.len() > protocol::MAX_DATAGRAM {
+        return Err(io_error(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+    loop {
+        socket.writable().await.map_err(&io_error)?;
+        check()?;
+        let sent = match destination {
+            Some(destination) => socket.try_send_to(data, destination),
+            None => socket.try_send(data),
+        };
+        match sent {
+            Ok(n) if n == data.len() => return Ok(()),
+            Ok(_) => return Err(io_error(io::Error::from(io::ErrorKind::InvalidData))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+}
+
 #[cfg(any(feature = "client-runtime", test))]
 mod client_relay;
 #[cfg(any(feature = "client-runtime", test))]
