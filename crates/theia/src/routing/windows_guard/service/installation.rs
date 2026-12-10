@@ -90,7 +90,12 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     } else {
         SetupIssue::InvalidInstallation
     };
-    for name in [INSTALLED_CLIENT_EXE, "wintun.dll", "install.toml", "anti-dpi.toml"] {
+    for name in [
+        INSTALLED_CLIENT_EXE,
+        "wintun.dll",
+        "install.toml",
+        "anti-dpi.toml",
+    ] {
         entry(&root.join(name), false, missing)?;
     }
     entry(&root.join("ledger"), true, missing)
@@ -561,7 +566,12 @@ mod setup_tests {
         assert_eq!(layout_at(&root), Err(SetupIssue::MissingInstallation));
         std::fs::create_dir(&root).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
-        for file in [INSTALLED_CLIENT_EXE, "wintun.dll", "install.toml", "anti-dpi.toml"] {
+        for file in [
+            INSTALLED_CLIENT_EXE,
+            "wintun.dll",
+            "install.toml",
+            "anti-dpi.toml",
+        ] {
             std::fs::write(root.join(file), b"fixture").unwrap();
         }
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));

@@ -321,8 +321,8 @@ pub fn init_diagnostics() {
 /// The installed executable must not create an unverified log directory
 /// with its interactive token. Use the same fixed machine location as SCM.
 pub fn init_installed_diagnostics() -> bool {
-    let installed =
-        installation::root().and_then(|root| std::fs::canonicalize(root.join(INSTALLED_CLIENT_EXE)));
+    let installed = installation::root()
+        .and_then(|root| std::fs::canonicalize(root.join(INSTALLED_CLIENT_EXE)));
     let actual = std::env::current_exe().and_then(std::fs::canonicalize);
     if matches!((actual, installed), (Ok(actual), Ok(installed)) if actual == installed) {
         init_diagnostics();
@@ -611,7 +611,9 @@ impl std::fmt::Display for SetupIssue {
             Self::IncompleteInstallation => {
                 "Protected TUN installation is incomplete; repair it before connecting"
             }
-            Self::WrongPolicy => "Open the installed Program Files\\TheiaAntiDpi\\anti-dpi.toml policy",
+            Self::WrongPolicy => {
+                "Open the installed Program Files\\TheiaAntiDpi\\anti-dpi.toml policy"
+            }
             Self::Administrator => "Open the TUN management panel as administrator",
             Self::MissingService => {
                 "Theia Anti-DPI TUN service is not installed; repair the protected installation"

@@ -8,8 +8,7 @@ pub(super) const INSTALLED_CLIENT_EXE: &str = "theia-client.exe";
 pub(super) const PREVIOUS_CLIENT_EXE: &str = "previous-theia-client.exe";
 pub(super) const SERVICE_NAME: &str = "TheiaAntiDpiOwner";
 // Windows derives the service SID from SHA-1 of uppercase UTF-16LE SCM name.
-pub(super) const SERVICE_SID: &str =
-    "S-1-5-80-1096888707-639464780-3898127199-824575990-260445926";
+pub(super) const SERVICE_SID: &str = "S-1-5-80-1096888707-639464780-3898127199-824575990-260445926";
 pub(super) const PERSISTENT_GUARD_IDENTITY: &str = "Theia Anti-DPI persistent machine guard v1";
 pub(super) const MACHINE_OWNER_MUTEX: &str = r"Global\Theia-Anti-DPI-Machine-Owner-V1";
 pub(super) const MACHINE_CONTROL_PIPE: &str = r"\\.\pipe\theia-anti-dpi-machine-v1";
