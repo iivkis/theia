@@ -4998,7 +4998,7 @@ mod tests {
     fn anti_dpi_panel_gallery_capture() {
         use crate::anti_dpi::diagnostic::Protocol;
         use std::io::Write;
-        let root = std::env::temp_dir().join(format!("theia-f20-review-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("theia-anti-dpi-review-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         struct Scratch(PathBuf);
         impl Drop for Scratch {
@@ -5323,7 +5323,7 @@ mod tests {
     fn diagnostic_summary_does_not_compare_stale_or_different_endpoints() {
         use crate::anti_dpi::diagnostic::Protocol;
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-summary-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-summary-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path).unwrap();
         let host = "example.org".to_owned();
@@ -5415,7 +5415,7 @@ mod tests {
     #[test]
     fn four_sections_render_at_common_terminal_sizes_without_network() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-four-sections-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-four-sections-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
@@ -5455,7 +5455,7 @@ mod tests {
     #[test]
     fn offline_panel_selects_catalog_without_network_or_configuration() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-panel-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-panel-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         assert_eq!(panel.page, CONNECTION);
@@ -5551,7 +5551,7 @@ mod tests {
     #[test]
     fn diagnostic_menu_navigation_is_offline_and_report_enter_explains() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-menu-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-menu-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
@@ -5575,7 +5575,7 @@ mod tests {
     #[test]
     fn switching_diagnostic_path_keeps_report_hosts_separate_and_is_offline() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-path-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-path-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
@@ -5596,7 +5596,7 @@ mod tests {
     #[test]
     fn diagnostic_view_is_separate_from_selection_and_catalogue() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-report-view-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-report-view-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
@@ -5617,7 +5617,7 @@ mod tests {
     #[test]
     fn setup_catalogue_preserves_custom_sites_and_diagnostic_selection() {
         let path = std::env::temp_dir()
-            .join(format!("theia-f20-selection-{}", std::process::id()))
+            .join(format!("theia-anti-dpi-selection-{}", std::process::id()))
             .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         let prior = panel.catalog.entries()[0].hostname.clone();
@@ -5645,7 +5645,7 @@ mod tests {
 
     #[test]
     fn guided_settings_preview_changes_only_dns_and_preserves_cancellation() {
-        let root = std::env::temp_dir().join(format!("theia-f20-settings-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("theia-anti-dpi-settings-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let original = include_str!("../../../../examples/anti-dpi.toml");
@@ -5678,7 +5678,7 @@ mod tests {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn tun_setup_menu_is_local_and_declining_open_never_launches_worker() {
-        let root = std::env::temp_dir().join(format!("theia-f20-tun-setup-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("theia-anti-dpi-tun-setup-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let text = include_str!("../../../../examples/anti-dpi.toml")
@@ -5722,7 +5722,7 @@ mod tests {
 
     #[test]
     fn wizard_never_saves_without_review_and_preview_is_localized() {
-        let root = std::env::temp_dir().join(format!("theia-f20-wizard-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("theia-anti-dpi-wizard-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();

@@ -1,4 +1,4 @@
-//! M4.1: keyboard-first terminal landing and bounded config editor.
+//! Keyboard-first terminal landing and bounded configuration editor.
 //!
 //! M4.1c edits safe fields; M4.4b adds one-time server issuance and reveal.
 //! Explicit runtime and Windows proxy actions are isolated in confirmed panels.
@@ -13463,7 +13463,7 @@ mod tests {
         };
         use std::{fs, thread, time::Instant};
         let path =
-            std::env::temp_dir().join(format!("theia-f14-client-ui-{}.toml", std::process::id()));
+            std::env::temp_dir().join(format!("theia-access-key-client-ui-{}.toml", std::process::id()));
         let Config::Client(original) =
             config::parse(include_str!("../../../examples/client.toml")).unwrap()
         else {
@@ -13692,7 +13692,7 @@ mod tests {
     fn client_import_refuses_dirty_editor_and_cancellation_does_not_modify_disk() {
         use std::fs;
         let path =
-            std::env::temp_dir().join(format!("theia-f14-cancel-ui-{}.toml", std::process::id()));
+            std::env::temp_dir().join(format!("theia-access-key-cancel-ui-{}.toml", std::process::id()));
         let source = include_str!("../../../examples/client.toml");
         fs::write(&path, source).unwrap();
         let mut ui = Interaction::new(Some(Editor::load(Role::Client, &path).unwrap()));
