@@ -114,9 +114,22 @@ def install_linux_linker():
         print(result.stdout, end="", flush=True)
 
 
-def prepare_native(expected, components, terminal=False, linux_tui=False):
-    if terminal and linux_tui:
-        raise ValueError("conflicting terminal provisioning modes")
+def prepare_native(expected, components, terminal=False, linux_tui=False, protocol=False):
+    if sum((terminal, linux_tui, protocol)) > 1:
+        raise ValueError("conflicting fixture provisioning modes")
+    if protocol:
+        if "llvm-tools-preview" not in components:
+            raise ValueError("protocol provisioning requires coverage toolchain")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            packages = pool.submit(
+                subprocess.run,
+                [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                 "--no-input", "h2==4.2.0", "aioquic==1.2.0"],
+                check=True,
+            )
+            prepare(expected, components)
+            packages.result()
+        return
     if linux_tui:
         if "llvm-tools-preview" not in components:
             raise ValueError("Linux TUI provisioning requires coverage toolchain")
@@ -169,10 +182,11 @@ def main():
     else:
         terminal = os.environ.get("CI_PREPARE_WINDOWS_TERMINAL", "false")
         linux_tui = os.environ.get("CI_PREPARE_LINUX_TUI", "false")
-        if any(value not in ("true", "false") for value in (terminal, linux_tui)):
+        protocol = os.environ.get("CI_PREPARE_PROTOCOL_FIXTURES", "false")
+        if any(value not in ("true", "false") for value in (terminal, linux_tui, protocol)):
             raise ValueError("invalid terminal provisioning flag")
         prepare_native((os.environ["CI_RUST_RELEASE"], os.environ["CI_RUST_COMMIT"]),
-                       args.component, terminal == "true", linux_tui == "true")
+                       args.component, terminal == "true", linux_tui == "true", protocol == "true")
 
 
 if __name__ == "__main__":

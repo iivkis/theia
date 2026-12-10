@@ -128,6 +128,38 @@ class ToolchainTests(unittest.TestCase):
                 patch.object(rust, "prepare", side_effect=prepare):
             rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], True)
 
+    def test_protocol_dependencies_overlap_compiler_and_are_joined(self):
+        started = threading.Event()
+        ready = threading.Event()
+
+        def packages(args, check):
+            self.assertTrue(check)
+            self.assertEqual(args[-2:], ["h2==4.2.0", "aioquic==1.2.0"])
+            started.set()
+            self.assertTrue(ready.wait(timeout=2))
+
+        def prepare(expected, components):
+            self.assertEqual(expected, (RELEASE, COMMIT))
+            self.assertEqual(components, ["llvm-tools-preview"])
+            self.assertTrue(started.wait(timeout=2))
+            ready.set()
+
+        with patch.object(rust.subprocess, "run", side_effect=packages), \
+                patch.object(rust, "prepare", side_effect=prepare):
+            rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], protocol=True)
+
+    def test_protocol_failure_or_conflicting_provisioning_is_fatal(self):
+        with patch.object(rust, "prepare"), \
+                patch.object(rust.subprocess, "run",
+                             side_effect=subprocess.CalledProcessError(1, ["pip"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                rust.prepare_native((RELEASE, COMMIT), ["llvm-tools-preview"], protocol=True)
+        for terminal, linux_tui, components in ((True, False, ["llvm-tools-preview"]),
+                                                (False, True, ["llvm-tools-preview"]),
+                                                (False, False, [])):
+            with self.assertRaises(ValueError):
+                rust.prepare_native((RELEASE, COMMIT), components, terminal, linux_tui, True)
+
     def test_linux_tui_dependencies_overlap_compiler_and_are_joined(self):
         packages_started = threading.Event()
         linker_started = threading.Event()
