@@ -460,6 +460,25 @@ impl Drop for FlowLease {
     }
 }
 
+/// Revalidate on every poll, including a write that previously returned
+/// Pending. No authorization lock is held across an I/O wait.
+pub(super) async fn write_once_checked<E>(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    mut check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<usize, E> {
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        std::pin::Pin::new(&mut *output)
+            .poll_write(cx, bytes)
+            .map(|result| result.map_err(&io_error))
+    })
+    .await
+}
+
 /// A cheap local latch, used directly at the actual egress writer.
 /// Only the first send acquires the shared table lock. Native writes
 /// also revalidate the pinned policy on each subsequent attempt.
@@ -516,6 +535,34 @@ mod tests {
             [1; 32],
             action,
         )
+    }
+
+    #[tokio::test]
+    async fn pending_tcp_write_rechecks_before_polling_writer_again() {
+        use std::{future::Future, task::{Context, Poll, Waker}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Pass).unwrap();
+        let (mut output, mut peer) = tokio::io::duplex(1);
+        output.write_all(b"a").await.unwrap();
+        let mut first = FirstSend::new(Some(&flow), PacketAction::Pass);
+        let mut write = Box::pin(write_once_checked(
+            &mut output,
+            b"b",
+            || first.attempt(),
+            |_| ClientError::Io,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
+        engine.retire();
+        let mut byte = [0; 1];
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"a");
+        assert_eq!(write.as_mut().poll(&mut cx), Poll::Ready(Err(denied())));
+        drop(write);
+        drop(output);
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
     }
 
     #[test]
