@@ -54,7 +54,7 @@ const OPEN_BUDGET: Duration = Duration::from_secs(6);
 const FIRST_FLIGHT: Duration = Duration::from_secs(5);
 
 pub(crate) use super::policy_lease::stale_policy;
-use super::policy_lease::{PolicyLease, PolicyState};
+use super::policy_lease::{ConsentWitness, PolicyLease, PolicyState};
 
 /// Profile-local, bounded strategy evidence. No state on disk or in logs.
 /// Consent is local configuration, not a command in the server snapshot.
@@ -282,8 +282,7 @@ pub(crate) struct VerifiedUdp {
     key: Key,
     lease: Lease,
     // Captured at probe admission, not when a result is consumed.
-    modify_consent: Option<u64>,
-    stun_consent: Option<u64>,
+    consent: Option<ConsentWitness>,
     _admission: super::carrier_socket::Lease,
 }
 impl VerifiedUdp {
@@ -296,9 +295,8 @@ impl VerifiedUdp {
             engine: self.engine.clone(),
             digest: self.key.policy,
             epoch: self.key.epoch,
-            scope: self.modify_consent.map(|_| (self.key.address, self.key.network)),
-            modify_consent: self.modify_consent,
-            stun_consent: self.stun_consent,
+            scope: self.consent.map(|_| (self.key.address, self.key.network)),
+            consent: self.consent,
             tcp_evidence: None,
         }
     }
@@ -316,11 +314,7 @@ impl VerifiedUdp {
                 .udp_current(&self.key, self.strategy.probe(), &self.lease))
     }
     fn consent_current(&self) -> bool {
-        self.modify_consent.is_some()
-            && self.modify_consent == self.engine.policy.modify_consent()
-            && (!matches!(self.strategy, UdpStrategy::StunBinding(_))
-                || (self.stun_consent.is_some()
-                    && self.stun_consent == self.engine.policy.stun_consent()))
+        self.consent.is_some_and(|witness| witness.current(&self.engine.policy))
     }
 
     pub(crate) fn prepare_first(&self, first: &[u8]) -> Option<UdpFirstFlight> {
@@ -399,12 +393,7 @@ impl VerifiedUdp {
             Self {
                 socket,
                 strategy,
-                modify_consent: engine.policy.modify_consent(),
-                stun_consent: if matches!(strategy, UdpStrategy::StunBinding(_)) {
-                    engine.policy.stun_consent()
-                } else {
-                    None
-                },
+                consent: engine.policy.consent(matches!(strategy, UdpStrategy::StunBinding(_))),
                 engine,
                 key,
                 lease,
@@ -422,8 +411,7 @@ impl VerifiedUdp {
         Self {
             socket,
             strategy: UdpStrategy::Quic(crate::quic_core::wire::Version::V1),
-            modify_consent: None,
-            stun_consent: None,
+            consent: None,
             lease: Lease::new(),
             _admission: Default::default(),
             engine,
@@ -727,15 +715,13 @@ impl Engine {
             return Ok(None);
         }
         let stun = matches!(strategy, UdpStrategy::StunBinding(_));
-        let modify_consent = self.policy.modify_consent();
-        let stun_consent = if stun { self.policy.stun_consent() } else { None };
-        if modify_consent.is_none() || (stun && stun_consent.is_none()) || ips.is_empty() {
+        let Some(consent) = self.policy.consent(stun) else {
+            return Ok(None);
+        };
+        if ips.is_empty() {
             return Ok(None);
         }
-        let consent_current = || {
-            self.policy.modify_consent() == modify_consent
-                && (!stun || self.policy.stun_consent() == stun_consent)
-        };
+        let consent_current = || consent.current(&self.policy);
         if ips.len() > 64
             || !ips
                 .iter()
@@ -879,8 +865,7 @@ impl Engine {
                         _admission: admission,
                         engine: self.clone(),
                         key,
-                        modify_consent,
-                        stun_consent,
+                        consent: Some(consent),
                     }));
                 }
                 Ok(None)
@@ -1046,7 +1031,10 @@ impl Engine {
     ) -> Result<Option<Tunnel>, ClientError> {
         pin.check_owner(&self.policy)?;
         let policy = pin.digest();
-        if !self.enabled() || !matches!(port, 443 | 8443) || ips.is_empty() {
+        let Some(consent) = self.policy.consent(false) else {
+            return Ok(None);
+        };
+        if !matches!(port, 443 | 8443) || ips.is_empty() {
             return Ok(None);
         }
         if ips.len() > 64
@@ -1059,6 +1047,7 @@ impl Engine {
         let epoch = pin.epoch();
         let name = super::domain_name(name).map_err(|_| ClientError::Protocol)?;
         let deadline = tokio::time::Instant::now() + OPEN_BUDGET;
+        let live = |key: &Key| self.key_live(key) && consent.current(&self.policy);
         let result = timeout(OPEN_BUDGET, async {
             for ip in ips.iter().take(2) {
                 let address = SocketAddr::new(*ip, port);
@@ -1079,7 +1068,7 @@ impl Engine {
                 else {
                     return Ok(None);
                 };
-                if !self.key_live(&key) {
+                if !live(&key) {
                     return Err(stale_policy());
                 }
                 let (strategy, lease) = match self.cache.evidence(&key) {
@@ -1111,7 +1100,7 @@ impl Engine {
                         // outcomes before selection so a protective refusal
                         // cannot be hidden behind a faster positive probe.
                         for wave in order.chunks(PROBE_WAVE) {
-                            if !self.key_live(&key) {
+                            if !live(&key) {
                                 return Err(stale_policy());
                             }
                             let probe = |strategy: Strategy| {
@@ -1133,7 +1122,7 @@ impl Engine {
                                         strategy,
                                         config,
                                         budget,
-                                        || self.key_live(key),
+                                        || live(key),
                                         &mut rtt,
                                     )
                                     .await;
@@ -1146,7 +1135,7 @@ impl Engine {
                                     None => None,
                                 }
                             });
-                            if !self.key_live(&key) {
+                            if !live(&key) {
                                 return Err(stale_policy());
                             }
                             use tls::ProbeVerdict::*;
@@ -1179,7 +1168,7 @@ impl Engine {
                                 break;
                             }
                         }
-                        if !self.key_live(&key) {
+                        if !live(&key) {
                             return Err(stale_policy());
                         }
                         let Some(strategy) = verified else {
@@ -1196,7 +1185,7 @@ impl Engine {
                     }
                 };
                 drop(guard);
-                if !self.key_live(&key) {
+                if !live(&key) {
                     return Err(stale_policy());
                 }
                 if self.cache.denied_tcp(&key) {
@@ -1207,7 +1196,7 @@ impl Engine {
                 }
                 match timeout(ATTEMPT, tcp::connect(address)).await {
                     Ok(Ok((target, admission))) => {
-                        if !self.key_live(&key)
+                        if !live(&key)
                             || !target
                                 .local_addr()
                                 .is_ok_and(|local| network.matches_local(local))
@@ -1222,6 +1211,7 @@ impl Engine {
                                 lease,
                                 engine: self.clone(),
                                 key,
+                                consent: Some(consent),
                             }));
                         }
                     }
@@ -1230,7 +1220,7 @@ impl Engine {
                     }
                     _ => {}
                 }
-                if !self.key_live(&key) {
+                if !live(&key) {
                     return Err(stale_policy());
                 }
             }
@@ -1238,7 +1228,7 @@ impl Engine {
         })
         .await;
         pin.check()?;
-        if !self.enabled() {
+        if !consent.current(&self.policy) {
             return Err(stale_policy());
         }
         result.unwrap_or(Ok(None))
@@ -1351,6 +1341,7 @@ pub(crate) struct Tunnel {
     lease: Lease,
     engine: Arc<Engine>,
     key: Key,
+    consent: Option<ConsentWitness>,
 }
 
 /// Fallback is legal only before the first write to the selected origin.
@@ -1378,8 +1369,7 @@ pub(crate) struct FallbackPolicy {
     digest: [u8; 32],
     epoch: u64,
     scope: Option<(SocketAddr, network_scope::Scope)>,
-    modify_consent: Option<u64>,
-    stun_consent: Option<u64>,
+    consent: Option<ConsentWitness>,
     tcp_evidence: Option<Key>,
 }
 impl FallbackPolicy {
@@ -1391,11 +1381,7 @@ impl FallbackPolicy {
         if self.engine.policy_epoch(self.digest)? != self.epoch {
             return Err(stale_policy());
         }
-        if self.modify_consent.is_some_and(|generation| {
-            self.engine.policy.modify_consent() != Some(generation)
-        }) || self.stun_consent.is_some_and(|generation| {
-            self.engine.policy.stun_consent() != Some(generation)
-        }) {
+        if self.consent.is_some_and(|witness| !witness.current(&self.engine.policy)) {
             return Err(stale_policy());
         }
         if self
@@ -1578,12 +1564,10 @@ impl Tunnel {
             engine: self.engine.clone(),
             digest: self.key.policy,
             epoch: self.key.epoch,
-            scope: self
-                .engine
-                .enabled()
-                .then_some((self.key.address, self.key.network)),
-            modify_consent: None,
-            stun_consent: None,
+            scope: self.consent
+                .or_else(|| self.engine.policy.consent(false))
+                .map(|_| (self.key.address, self.key.network)),
+            consent: self.consent,
             tcp_evidence: Some(self.key.clone()),
         }
     }
@@ -1630,7 +1614,9 @@ impl Tunnel {
     ) -> Result<RelayOutcome<T>, ClientError> {
         // A superseded/expired policy is not permission for VPS fallback.
         self.engine.check_key_policy(&self.key)?;
-        if flow.is_some() && !self.engine.key_live(&self.key) {
+        if self.consent.is_some_and(|witness| !witness.current(&self.engine.policy))
+            || (flow.is_some() && !self.engine.key_live(&self.key))
+        {
             return Err(stale_policy());
         }
         if self.engine.cache.denied_tcp(&self.key) {
@@ -1644,7 +1630,9 @@ impl Tunnel {
         let engine = &self.engine;
         let key = &self.key;
         let check_scope = || {
-            if engine.key_live(key) {
+            if engine.key_live(key)
+                && self.consent.is_none_or(|witness| witness.current(&engine.policy))
+            {
                 if let Some(flow) = flow {
                     flow.check_live(super::PacketAction::Modify)?;
                 }
@@ -1702,6 +1690,7 @@ impl Tunnel {
             strategy: Strategy::Header,
             lease: Lease::new(),
             engine,
+            consent: None,
             key: Key {
                 name: name.into(),
                 address,
@@ -1902,8 +1891,7 @@ mod tests {
             digest,
             epoch: engine.policy_epoch(digest).unwrap(),
             scope: None,
-            modify_consent: None,
-            stun_consent: None,
+            consent: None,
             tcp_evidence: None,
         };
         assert!(authorization.check().is_ok());
@@ -2326,8 +2314,7 @@ mod tests {
             lease: Lease::new(),
             _admission: admission,
             strategy: UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
-            modify_consent: engine.policy.modify_consent(),
-            stun_consent: engine.policy.stun_consent(),
+            consent: engine.policy.consent(true),
             engine: engine.clone(),
             key: key.clone(),
         };
@@ -2345,13 +2332,12 @@ mod tests {
         let old = verified.lease.clone();
         drop(verified);
         let (socket, admission) = scoped_udp(address, network).await.unwrap();
-        let mut verified = VerifiedUdp {
+        let verified = VerifiedUdp {
             socket,
             lease: engine.remember_udp(key.clone(), UdpProbe::Stun, true).unwrap(),
             _admission: admission,
             strategy: UdpStrategy::StunBinding(udp::BindingStrategy::Fingerprint),
-            modify_consent: engine.policy.modify_consent(),
-            stun_consent: engine.policy.stun_consent(),
+            consent: engine.policy.consent(true),
             engine: engine.clone(),
             key: key.clone(),
         };
