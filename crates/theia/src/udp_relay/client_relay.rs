@@ -1,5 +1,7 @@
 //! Client-only SOCKS datagrams and local/guarded UDP relay.
-use super::{connect, send_datagram, Activity};
+use super::{connect, send_checked, Activity};
+#[cfg(test)]
+use super::send_datagram;
 use crate::{
     net::error::ClientError,
     protocol::{self, Address, ErrorCode},
@@ -525,11 +527,17 @@ async fn relay_local_batch(
         // after any attempt is terminal; no replay of the original flight.
         timeout(deadline, async {
             for part in &parts {
-                live()?;
-                first_send.attempt().map_err(LocalRelayError::Application)?;
-                send_datagram(socket, part)
-                    .await
-                    .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
+                send_checked(
+                    socket,
+                    part,
+                    None,
+                    || {
+                        live()?;
+                        first_send.attempt().map_err(LocalRelayError::Application)
+                    },
+                    |_| LocalRelayError::Peer(ClientError::Io),
+                )
+                .await?;
             }
             Ok::<(), LocalRelayError>(())
         })
@@ -546,11 +554,17 @@ async fn relay_local_batch(
     }
     let send = async {
         while let Some(data) = next_datagram(&mut first, &mut upload).await {
-            live()?;
-            first_send.attempt().map_err(LocalRelayError::Application)?;
-            send_datagram(socket, &data)
-                .await
-                .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
+            send_checked(
+                socket,
+                &data,
+                None,
+                || {
+                    live()?;
+                    first_send.attempt().map_err(LocalRelayError::Application)
+                },
+                |_| LocalRelayError::Peer(ClientError::Io),
+            )
+            .await?;
             if let Some(traffic) = &traffic {
                 traffic.upload(data.len());
             }
@@ -631,12 +645,21 @@ async fn relay_stun(
     if !authority.stun_valid(&first, &packet) {
         return Err(LocalRelayError::Application(ClientError::Protocol));
     }
-    live()?;
-    first_send.attempt().map_err(LocalRelayError::Application)?;
-    timeout(FIRST_RESPONSE, send_datagram(socket, &packet))
-        .await
-        .map_err(|_| LocalRelayError::Peer(ClientError::Timeout))?
-        .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
+    timeout(
+        FIRST_RESPONSE,
+        send_checked(
+            socket,
+            &packet,
+            None,
+            || {
+                live()?;
+                first_send.attempt().map_err(LocalRelayError::Application)
+            },
+            |_| LocalRelayError::Peer(ClientError::Io),
+        ),
+    )
+    .await
+    .map_err(|_| LocalRelayError::Peer(ClientError::Timeout))??;
     authority.emitted()?;
     if packet.len() != first.len() && authority.production() {
         crate::traffic::udp_stun_fingerprint();
@@ -660,11 +683,17 @@ async fn relay_stun(
             }
             let packet = prepare_binding(&data, BindingStrategy::Fingerprint)
                 .ok_or(LocalRelayError::Application(ClientError::Protocol))?;
-            live()?;
-            first_send.attempt().map_err(LocalRelayError::Application)?;
-            send_datagram(socket, &packet)
-                .await
-                .map_err(|_| LocalRelayError::Peer(ClientError::Io))?;
+            send_checked(
+                socket,
+                &packet,
+                None,
+                || {
+                    live()?;
+                    first_send.attempt().map_err(LocalRelayError::Application)
+                },
+                |_| LocalRelayError::Peer(ClientError::Io),
+            )
+            .await?;
             if packet.len() != data.len() && authority.production() {
                 crate::traffic::udp_stun_fingerprint();
             }
