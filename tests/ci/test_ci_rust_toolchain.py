@@ -28,16 +28,16 @@ class ToolchainTests(unittest.TestCase):
 
     def test_existing_exact_compiler_and_component_can_be_reused(self):
         with patch.object(rust, "command", side_effect=[VERSION, INSTALLED]):
-            self.assertTrue(rust.ready("stable", (RELEASE, COMMIT), ["llvm-tools-preview"]))
+            self.assertEqual(rust.missing_components("stable", (RELEASE, COMMIT), ["llvm-tools-preview"]), [])
         with patch.object(rust, "command", side_effect=[VERSION, INSTALLED]):
-            self.assertFalse(rust.ready("stable", (RELEASE, COMMIT), ["clippy"]))
+            self.assertEqual(rust.missing_components("stable", (RELEASE, COMMIT), ["clippy"]), ["clippy"])
         with patch.object(rust, "command", return_value=VERSION):
-            self.assertFalse(rust.ready("stable", (RELEASE, "b" * 40), []))
+            self.assertIsNone(rust.missing_components("stable", (RELEASE, "b" * 40), []))
         with patch.object(rust, "command", side_effect=subprocess.CalledProcessError(1, ["rustup"])):
-            self.assertFalse(rust.ready("stable", (RELEASE, COMMIT), []))
+            self.assertIsNone(rust.missing_components("stable", (RELEASE, COMMIT), []))
 
     def test_ready_toolchain_does_not_trigger_install(self):
-        with patch.object(rust, "ready", return_value=True) as ready, \
+        with patch.object(rust, "missing_components", return_value=[]) as ready, \
                 patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
                 patch.object(rust.subprocess, "run") as run:
             rust.prepare((RELEASE, COMMIT), [])
@@ -45,7 +45,7 @@ class ToolchainTests(unittest.TestCase):
             run.assert_called_once_with(["rustup", "default", "stable"], check=True)
 
     def test_stale_stable_installs_only_exact_minimal_release(self):
-        with patch.object(rust, "ready", side_effect=[False, False, True]), \
+        with patch.object(rust, "missing_components", side_effect=[None, None, []]), \
                 patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
                 patch.object(rust.subprocess, "run") as run:
             rust.prepare((RELEASE, COMMIT), ["clippy"])
@@ -56,18 +56,57 @@ class ToolchainTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_existing_exact_release_avoids_install(self):
-        with patch.object(rust, "ready", side_effect=[False, True]), \
+        with patch.object(rust, "missing_components", side_effect=[None, []]), \
                 patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
                 patch.object(rust.subprocess, "run") as run:
             rust.prepare((RELEASE, COMMIT), ["clippy"])
             run.assert_called_once_with(["rustup", "default", RELEASE], check=True)
 
     def test_exact_release_missing_required_components_is_rejected(self):
-        with patch.object(rust, "ready", side_effect=[False, False, False]), \
+        with patch.object(rust, "missing_components", side_effect=[None, None, None]), \
                 patch.object(rust.subprocess, "run") as run:
             with self.assertRaises(ValueError):
                 rust.prepare((RELEASE, COMMIT), ["clippy"])
             self.assertEqual(run.call_count, 1)
+
+    def test_exact_stable_adds_only_missing_optional_component(self):
+        with patch.object(rust, "missing_components", side_effect=[["llvm-tools-preview"], []]) as inspect, \
+                patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
+                patch.object(rust.subprocess, "run") as run:
+            rust.prepare((RELEASE, COMMIT), ["llvm-tools-preview"])
+            self.assertEqual(inspect.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0],
+                             ["rustup", "component", "add", "--toolchain", "stable",
+                              "llvm-tools-preview"])
+            self.assertEqual(run.call_args_list[1].args[0], ["rustup", "default", "stable"])
+            self.assertEqual(run.call_count, 2)
+
+    def test_exact_numbered_release_adds_only_missing_component(self):
+        with patch.object(rust, "missing_components", side_effect=[None, ["clippy"], []]), \
+                patch.object(rust, "command", side_effect=[VERSION, "cargo 1.100.1"]), \
+                patch.object(rust.subprocess, "run") as run:
+            rust.prepare((RELEASE, COMMIT), ["clippy"])
+            self.assertEqual(run.call_args_list[0].args[0],
+                             ["rustup", "component", "add", "--toolchain", RELEASE, "clippy"])
+            self.assertEqual(run.call_args_list[1].args[0], ["rustup", "default", RELEASE])
+
+    def test_component_repair_drift_or_missing_is_fatal(self):
+        for result in (None, ["clippy"]):
+            with patch.object(rust, "missing_components", side_effect=[["clippy"], result]), \
+                    patch.object(rust.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    rust.prepare((RELEASE, COMMIT), ["clippy"])
+                self.assertEqual(run.call_count, 1)
+        with patch.object(rust, "missing_components", return_value=["clippy"]), \
+                patch.object(rust.subprocess, "run",
+                             side_effect=subprocess.CalledProcessError(1, ["rustup"])) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                rust.prepare((RELEASE, COMMIT), ["clippy"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_missing_base_tools_cannot_be_repaired_as_optional(self):
+        with patch.object(rust, "command", side_effect=[VERSION, f"rustc-{HOST}"]):
+            self.assertIsNone(rust.missing_components("stable", (RELEASE, COMMIT), ["clippy"]))
 
     def test_terminal_provisioning_runs_concurrently_with_toolchain(self):
         started = threading.Event()
@@ -142,7 +181,7 @@ class ToolchainTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_wrong_active_compiler_is_not_accepted(self):
-        with patch.object(rust, "ready", return_value=True), \
+        with patch.object(rust, "missing_components", return_value=[]), \
                 patch.object(rust, "command", return_value=VERSION.replace(COMMIT, "b" * 40)), \
                 patch.object(rust.subprocess, "run"):
             with self.assertRaises(ValueError):
