@@ -1946,7 +1946,7 @@ mod tests {
             listener.accept()
         );
         let mut origin = origin.unwrap().0;
-        let tunnel = Tunnel::fixture(target.unwrap(), "example.org");
+        let tunnel = Tunnel::fixture_with_digest(target.unwrap(), "example.org", [1; 32]);
         let (client, mut app) = tokio::io::duplex(64);
         app.write_all(b"not TLS").await.unwrap();
         let result = tunnel.relay_guarded(client, None).await.unwrap();
@@ -2431,7 +2431,7 @@ mod tests {
             timeout(Duration::from_secs(8), async {
                 let (app, client) = pair().await;
                 let (target, mut origin) = pair().await;
-                let mut tunnel = Tunnel::fixture(target, "example.org");
+                let mut tunnel = Tunnel::fixture_with_digest(target, "example.org", [1; 32]);
                 tunnel.key.network = (0..16)
                     .find_map(|_| network_scope::observe(tunnel.key.address))
                     .unwrap();
@@ -2668,7 +2668,7 @@ mod tests {
             let app = app.unwrap();
             let local = accepted.unwrap().0;
             let target = TcpStream::connect(address).await.unwrap();
-            let mut tunnel = Tunnel::fixture(target, "localhost");
+            let mut tunnel = Tunnel::fixture_with_digest(target, "localhost", [1; 32]);
             tunnel.strategy = strategy;
             tunnel.key.network = (0..16)
                 .find_map(|_| network_scope::observe(address))

@@ -32,7 +32,7 @@ async fn capture_production_h2_hello() -> ClientHelloSummary {
             .expect("valid production H2 configuration");
         let opening = tokio::spawn(async move {
             client
-                .open(Address::Dns("example.org".into()), 443)
+                .open(Address::Dns("example.org".into()), 443, [0x42; 32])
                 .await
                 .is_err()
         });

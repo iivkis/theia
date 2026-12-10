@@ -531,6 +531,32 @@ async fn own_tls_auto_h2_h3_rejects_auth_and_accepts_normal_stream_one() {
     .expect("own TLS auto modes preserve H2/H3 auth and OPEN semantics");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_digest_is_terminal_in_both_carriers_and_xhttp_modes() {
+    timeout(Duration::from_secs(30), async {
+        let fixture = Fixture::start(SecurityMode::Plain).await;
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let address = Address::V4([127, 0, 0, 1]);
+        let mut stale = fixture.digest;
+        stale[0] ^= 1;
+        for split in [false, true] {
+            let h2 = fixture.h2(None, "localhost", &TOKEN).with_stream_up(split).unwrap();
+            let h3 = fixture.h3(None, "localhost", &TOKEN).with_stream_up(split).unwrap();
+            assert_eq!(h2.open(address.clone(), port, stale).await.err(),
+                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied)));
+            assert_eq!(h3.open(address.clone(), port, stale).await.err(),
+                Some(ClientError::Open(theia::protocol::ErrorCode::PolicyDenied)));
+            assert!(timeout(Duration::from_millis(100), target.accept()).await.is_err());
+            let h2_tunnel = h2.open(address.clone(), port, fixture.digest).await.unwrap();
+            let (h2_target, _) = target.accept().await.unwrap();
+            let h3_tunnel = h3.open(address.clone(), port, fixture.digest).await.unwrap();
+            let (h3_target, _) = target.accept().await.unwrap();
+            drop((h2_tunnel, h2_target, h3_tunnel, h3_target));
+        }
+    }).await.expect("bounded exact digest matrix");
+}
+
 // Independent wire witness, not a call to the production proof helper.
 fn raw_pinned_request(proof: Option<&HeaderValue>) -> Request<()> {
     let mut request = Request::post("https://localhost/v1/theia-example/session")

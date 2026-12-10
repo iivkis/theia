@@ -31,6 +31,9 @@ fn check_request<T>(request: &Request<T>, split: bool) -> Option<(u32, bool)> {
         request.headers()["authorization"].to_str().unwrap(),
         format!("Bearer {}", URL_SAFE_NO_PAD.encode(TOKEN))
     );
+    let digest: String = fixture_digest().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(request.headers().get_all("theia-routing-digest").iter().count(), 1);
+    assert_eq!(request.headers()["theia-routing-digest"].to_str().unwrap(), digest);
     if !split {
         assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.uri().path(), "/v1/theia-example/session");
