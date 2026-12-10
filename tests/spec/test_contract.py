@@ -641,6 +641,9 @@ class SpecContractTests(unittest.TestCase):
                 if adapter in ("client", "h3_client"):
                     self.assertIn("session::relay_tcp(", source)
                     source = read("crates/theia/src/xhttp/session.rs")
+                else:
+                    self.assertIn("server_session::handle_frames", source)
+                    source = read("crates/theia/src/xhttp/server_session.rs")
                 self.assertIn("relay_liveness::Activity::new()", source)
                 self.assertIn("activity.data(", source)
                 self.assertIn("activity.half_closed()", source)
@@ -656,6 +659,9 @@ class SpecContractTests(unittest.TestCase):
             relay = source.split("async fn relay_request", 1)[1].split("\nasync fn ", 1)[0]
             self.assertNotIn("SESSION_TIMEOUT", relay)
             self.assertNotIn("Duration::from_secs(300)", relay)
+        server_session = read("crates/theia/src/xhttp/server_session.rs")
+        self.assertNotIn("SESSION_TIMEOUT", server_session)
+        self.assertNotIn("Duration::from_secs(300)", server_session)
         self.assertIn("h2_request_trailers_after_fin_reset_the_stream",
                       read("crates/theia/tests/server_h2.rs"))
 
