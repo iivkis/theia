@@ -397,7 +397,17 @@ contains(linker_prepare, "def install_linux_linker():", "Unable to locate packag
          "APT::Update::Error-Mode=any", "linker = pool.submit(install_linux_linker)")
 require(workflow.count("run: python scripts/ci-rust-toolchain.py linker") == 2,
         "both direct native Linux provisioning paths must repair missing APT metadata")
+require(cov.index("Prepare common Windows coverage profile") < cov.index("uses: Swatinem/rust-cache@v2")
+        < cov.index("Instrument all native unit and binary tests"),
+        "Windows coverage producer and consumers must hash the same profile before cache restore")
+contains(cov, "if: runner.os == 'Windows'\n        id: coverage-profile",
+         "python scripts/ci-coverage-tui.py --prepare-windows-coverage-profile",
+         "always() && runner.os == 'Windows' && steps.coverage-profile.outcome == 'success'",
+         "python scripts/ci-coverage-tui.py --cleanup-windows-coverage-profile")
 coverage_tui = (ROOT / "scripts/ci-coverage-tui.py").read_text(encoding="utf-8")
+contains(coverage_tui, "def profile_bytes(", "def check_windows_profile(",
+         "with windows_coverage_profile(root):", "with windows_coverage_profile(Path.cwd()):",
+         'with path.open("xb") as config:', "check_windows_profile(root).unlink()")
 contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked"',
          '"--no-report", "--test", "tui_real_terminal", "--"',
          '"compiled_dual_mode_tui_invitation_import_apply_and_rollback"',

@@ -209,6 +209,13 @@ jobs:
         if: matrix.shard <= 2
         with:
           tool: cargo-nextest@0.9.140
+      # Producer and consumers must share the exact same profile before the
+      # cache key is computed. The previous profile remains a restore-prefix
+      # fallback; Cargo validates all fingerprints and rebuilds stale entries.
+      - name: Prepare common Windows coverage profile
+        if: runner.os == 'Windows'
+        id: coverage-profile
+        run: python scripts/ci-coverage-tui.py --prepare-windows-coverage-profile
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -326,6 +333,9 @@ jobs:
         with:
           path: ~/.cargo/registry/index
           key: windows-coverage-registry-index-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Remove exact temporary Windows coverage profile
+        if: always() && runner.os == 'Windows' && steps.coverage-profile.outcome == 'success'
+        run: python scripts/ci-coverage-tui.py --cleanup-windows-coverage-profile
       - name: Preserve raw LLVM evidence when coverage collection fails
         if: failure()
         uses: actions/upload-artifact@v4
