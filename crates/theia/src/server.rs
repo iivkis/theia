@@ -4967,7 +4967,10 @@ mod hardening_tests {
         });
         // Routing edits use managed preflight and the shared-cell rebase,
         // not the intentionally auth-only structural stage.
-        assert!(matches!(control.stage(&candidate, 1), Err(crate::live_auth::LiveAuthError::RequiresRestart)));
+        assert!(matches!(
+            control.stage(&candidate, 1),
+            Err(crate::live_auth::LiveAuthError::RequiresRestart)
+        ));
         crate::reload_preflight::assess_managed_reload(&document, &candidate).unwrap();
         let (_, staged) = control.prepare_tls_rebase(&candidate, 1).unwrap();
         let (result, ()) = timeout(Duration::from_secs(3), async {
@@ -5028,7 +5031,10 @@ mod hardening_tests {
         });
         // Routing edits use managed preflight and the shared-cell rebase,
         // not the intentionally auth-only structural stage.
-        assert!(matches!(control.stage(&candidate, 2), Err(crate::live_auth::LiveAuthError::RequiresRestart)));
+        assert!(matches!(
+            control.stage(&candidate, 2),
+            Err(crate::live_auth::LiveAuthError::RequiresRestart)
+        ));
         crate::reload_preflight::assess_managed_reload(&document, &candidate).unwrap();
         let (_, staged) = control.prepare_tls_rebase(&candidate, 2).unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();
