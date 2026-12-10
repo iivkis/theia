@@ -368,7 +368,20 @@ def zero_executable_source(source: bytes, root=None) -> bool:
             if any(test_only_attribute(source[a.start_byte:a.end_byte]) for a in pending):
                 pending = []
                 continue
-            return False
+            # Built-in cfg only controls whether an external module exists;
+            # its implementation remains a separately inventoried source.
+            # Never accept cfg_attr or procedural attributes here.
+            if child.type != "mod_item" or child.child_by_field_name("body") is not None:
+                return False
+            for attribute in pending:
+                raw = re.sub(rb"\s+", b"", source[attribute.start_byte:attribute.end_byte])
+                if not raw.startswith(b"#[cfg(") or not raw.endswith(b")]"):
+                    return False
+                try:
+                    cfg_production_values(raw[6:-2])
+                except EvidenceError:
+                    return False
+            pending = []
         if child.type == "mod_item" and child.child_by_field_name("body") is None:
             continue
         if child.type == "const_item":

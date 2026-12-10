@@ -519,11 +519,17 @@ mod tests { #[test] fn check() {} }
                 raise
             self.skipTest("syntax parser installed in coverage-gate")
         for source in (b"//! module index\npub(crate) mod tls;\nmod error;\n",
+                       b"#[cfg(feature = \"server-runtime\")]\npub(crate) mod server_session;\n"
+                       b"#[cfg(any(feature = \"client-runtime\", test))]\npub(crate) mod session;\n",
                        b"#![cfg(test)]\nuse super::*;\nfn helper() {}\n"):
             self.assertTrue(cov.zero_executable_source(source))
         for source in (b"mod inline { fn live() {} }", b"mod tls;\nfn live() {}",
                        b"#![cfg(any(test, windows))]\nfn live() {}",
                        b"#[cfg(test)]\nfn helper() {}\nfn live() {}",
+                       b'#[cfg(feature = "client-runtime")]\nmod inline { fn live() {} }',
+                       b'#[cfg(feature = "client-runtime")]\nfn live() {}',
+                       b'#[cfg_attr(unix, custom)]\nmod tls;',
+                       b'#[custom]\nmod tls;',
                        b'include!("generated.rs");', b"macro_rules! live { () => {} }"):
             self.assertFalse(cov.zero_executable_source(source))
         self.assertEqual(cov.test_only_lines(b"#![cfg(test)]\nfn helper() {}\n"), {1, 2})
