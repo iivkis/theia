@@ -335,14 +335,24 @@ jobs:
           retention-days: 3
 
   f14-build:
-    name: F-14 native build (${{ matrix.os }})
+    name: ${{ matrix.job_name }}
     needs: specification
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     strategy:
       fail-fast: false
       matrix:
-        # Build against the same Ubuntu release as the WSL 2 execution host.
-        os: [ubuntu-24.04, windows-latest]
+        # Preserve early native producers and give the independent Windows
+        # server profile its own parallel lane in this mandatory matrix.
+        include:
+          - os: ubuntu-24.04
+            lane: native
+            job_name: F-14 native build (ubuntu-24.04)
+          - os: windows-latest
+            lane: native
+            job_name: F-14 native build (windows-latest)
+          - os: windows-latest
+            lane: server-profile
+            job_name: F-14 isolated Windows server (windows-latest)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     env:
@@ -367,6 +377,7 @@ jobs:
           cache-bin: false
           save-if: false
       - name: Verify native product graph has no Quinn packages
+        if: matrix.lane == 'native'
         shell: bash
         run: |
           cargo tree --locked -p theia -e normal,build --all-features --prefix none > normal-dependencies.txt
@@ -375,6 +386,7 @@ jobs:
             exit 1
           fi
       - name: Verify isolated dependency profiles on Linux and Windows
+        if: matrix.lane == 'native'
         shell: bash
         run: |
           set -euo pipefail
@@ -409,7 +421,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Stage Windows E2E binaries from Cargo JSON artifact paths
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -445,7 +457,7 @@ jobs:
           Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'f14_cross_host.exe')
           Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia-client.exe')
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         with:
           name: f14-windows-compiled-a${{ github.run_attempt }}
           path: |
@@ -454,24 +466,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Stage exact native BoringSSL libraries and patched headers for Clippy
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
         run: |
           python scripts/ci-boringssl.py stage --events "$env:RUNNER_TEMP/f14-cargo-events.jsonl" --bundle "$env:RUNNER_TEMP/theia-boringssl" --sha "${{ needs.specification.outputs.tested_sha }}"
           if ($LASTEXITCODE -ne 0) { throw 'BoringSSL bundle staging failed' }
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         with:
           name: f14-windows-boringssl-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-boringssl
           if-no-files-found: error
           retention-days: 1
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: powershell
         run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/f14_cross_host.exe"
       # Type-check both roles on each native OS, checking the compiler's exact
-      # source list without creating another CI job or coverage exclusion.
+      # source list. No test or coverage exclusions.
       - name: Compile-check isolated Linux profiles
         if: runner.os == 'Linux'
         shell: bash
@@ -486,7 +498,7 @@ jobs:
             python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
           done
       - name: Compile-check isolated Windows client profile
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
         run: |
           $events = "role-check-client.jsonl"
@@ -494,11 +506,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated client compilation failed' }
           python scripts/ci-role-sources.py --role client --target-os windows --events $events
           if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
+      - name: Compile-check isolated Windows server profile
+        if: runner.os == 'Windows' && matrix.lane == 'server-profile'
+        shell: pwsh
+        run: |
+          $events = "role-check-server.jsonl"
+          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
+          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
+          python scripts/ci-role-sources.py --role server --target-os windows --events $events
+          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostic-traces-f14-build-${{ matrix.os }}
+          name: diagnostic-traces-f14-build-${{ matrix.os }}-${{ matrix.lane }}
           path: ${{ env.THEIA_TRACE_DIR }}/*.log*
           if-no-files-found: ignore
           retention-days: 3
@@ -620,18 +641,6 @@ jobs:
       - name: Native Windows integration tests
         if: matrix.shard == 2
         run: python scripts/ci-coverage-tui.py --native-windows-integration
-      # The server check is independent of the F-14 installer and client
-      # profile. Run it on the existing integration lane to shorten the
-      # critical path while retaining native exact-SHA compiler evidence.
-      - name: Compile-check isolated Windows server profile
-        if: matrix.shard == 2
-        shell: pwsh
-        run: |
-          $events = "role-check-server.jsonl"
-          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
-          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
-          python scripts/ci-role-sources.py --role server --target-os windows --events $events
-          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
       - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
         if: matrix.shard == 1
         shell: pwsh
@@ -880,6 +889,7 @@ jobs:
           required_jobs = {
               "specification", "F-14 Linux VM server to native Windows client",
               "Native prerequisite (windows-clippy)", "Production line coverage >= 50%",
+              "F-14 isolated Windows server (windows-latest)",
               *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
               *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
               *(f"F-14 native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),

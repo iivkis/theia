@@ -166,6 +166,29 @@ class TimingTests(unittest.TestCase):
         with self.assertRaises(timing.EvidenceError):
             timing.compare(old, current)
 
+    def test_parallel_role_matrix_is_complete_and_separate_from_previous_matrix(self):
+        run, jobs = snapshot(merged=True)
+        template = deepcopy(jobs["jobs"][0])
+        jobs["jobs"] = [{**deepcopy(template), "name": name}
+                        for name in sorted(timing.PARALLEL_ROLE_MVP_JOBS)]
+        jobs["total_count"] = len(jobs["jobs"])
+        result = timing.summarize(run, jobs)
+        self.assertEqual(len(result["jobs"]), 22)
+        self.assertEqual(set(result["jobs"]), timing.PARALLEL_ROLE_MVP_JOBS)
+        lane = "F-14 isolated Windows server (windows-latest)"
+        for field, value in (("conclusion", "failure"), ("name", "unexpected profile")):
+            broken = deepcopy(jobs)
+            next(job for job in broken["jobs"] if job["name"] == lane)[field] = value
+            with self.assertRaises(timing.EvidenceError):
+                timing.summarize(run, broken)
+        old_run, old_jobs = snapshot(2, merged=True)
+        old_template = deepcopy(old_jobs["jobs"][0])
+        old_jobs["jobs"] = [{**deepcopy(old_template), "name": name}
+                            for name in sorted(timing.CURRENT_MVP_JOBS)]
+        old_jobs["total_count"] = len(old_jobs["jobs"])
+        with self.assertRaises(timing.EvidenceError):
+            timing.compare(timing.summarize(old_run, old_jobs), result)
+
     def test_real_sanitized_api_snapshots_match_observed_durations(self):
         path = SOURCE.parents[1] / "tests" / "ci" / "fixtures" / "timing-snapshots.json"
         snapshots = json.loads(path.read_text(encoding="utf-8"))

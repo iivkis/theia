@@ -60,13 +60,20 @@ COMPACT_MVP_JOBS = MVP_MERGED_JOBS | frozenset({"Native prerequisite (windows-cl
 # Preserve exact historical inventories, including the 23-job 50% matrix.
 SIX_SHARD_MVP_JOBS = (COMPACT_MVP_JOBS - {"Production line coverage >= 80%"}
                       | {"Production line coverage >= 50%"})
-# Current matrix consolidates independent interoperability into one job
+# Five-shard matrix consolidates independent interoperability into one job
 # per OS without removing any fixture or changing the coverage threshold.
 CURRENT_MVP_JOBS = frozenset(
     {name for name in SIX_SHARD_MVP_JOBS if not name.startswith("Coverage instrumented (")}
     | {f"Coverage instrumented ({os_name}, shard {n}/5)"
        for os_name in ("ubuntu-latest", "windows-latest") for n in range(1, 6)}
 )
+
+
+# The server profile is mandatory but no longer serialized after native tests.
+# Keep the prior 21-job inventory for historical observations only.
+PARALLEL_ROLE_MVP_JOBS = CURRENT_MVP_JOBS | frozenset({
+    "F-14 isolated Windows server (windows-latest)",
+})
 
 
 class EvidenceError(ValueError):
@@ -118,7 +125,9 @@ def summarize(run: dict, response: dict) -> dict:
     if merged and isinstance(jobs, list):
         names = {job.get("name") for job in jobs if isinstance(job, dict)
                  and isinstance(job.get("name"), str)}
-        if names == CURRENT_MVP_JOBS:
+        if names == PARALLEL_ROLE_MVP_JOBS:
+            expected_jobs = PARALLEL_ROLE_MVP_JOBS
+        elif names == CURRENT_MVP_JOBS:
             expected_jobs = CURRENT_MVP_JOBS
         elif names == SIX_SHARD_MVP_JOBS:
             expected_jobs = SIX_SHARD_MVP_JOBS
