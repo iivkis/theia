@@ -186,36 +186,38 @@ async fn route_egress(
         action.packet_action(),
     )?;
     authorization.check()?;
-    let egress = flow.guard(async {
-        Ok(match action.packet_action() {
-        PacketAction::Pass => request.direct(address, port, pinned).await?,
-        PacketAction::Redirect => request.redirect(carrier, address, port).await?,
-        PacketAction::Modify => {
-            match open_local_modify(
-                carrier,
-                cache,
-                &address,
-                port,
-                request,
-                &snapshot,
-                pinned,
-                &authorization,
-            )
-            .await?
-            {
-                Some(local) => local,
-                None => {
-                    authorization.check()?;
-                    let redirected = request.redirect(carrier, address, port).await?;
-                    authorization.check()?;
-                    request.record_fallback();
-                    redirected
+    let egress = flow
+        .guard(async {
+            Ok(match action.packet_action() {
+                PacketAction::Pass => request.direct(address, port, pinned).await?,
+                PacketAction::Redirect => request.redirect(carrier, address, port).await?,
+                PacketAction::Modify => {
+                    match open_local_modify(
+                        carrier,
+                        cache,
+                        &address,
+                        port,
+                        request,
+                        &snapshot,
+                        pinned,
+                        &authorization,
+                    )
+                    .await?
+                    {
+                        Some(local) => local,
+                        None => {
+                            authorization.check()?;
+                            let redirected = request.redirect(carrier, address, port).await?;
+                            authorization.check()?;
+                            request.record_fallback();
+                            redirected
+                        }
+                    }
                 }
-            }
-        }
-        PacketAction::Drop => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
+                PacketAction::Drop => return Err(ClientError::Open(ErrorCode::PolicyDenied)),
+            })
         })
-    }).await?;
+        .await?;
     authorization.check()?;
     flow.check_pending()?;
     Ok((egress, flow))

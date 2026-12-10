@@ -400,14 +400,18 @@ async fn open_modify_tcp(
         PacketAction::Modify,
         native,
     )?;
-    let tunnel = flow.guard(async {
-        let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(|_| denied())?;
-        engine.open_checked_pinned(name, port, &[target.peer.ip()], &pin)
-            .await?.ok_or_else(denied)
-    }).await?;
+    let tunnel = flow
+        .guard(async {
+            let _permit = timeout(Duration::from_secs(6), runtime.resolver_slots.production(2))
+                .await
+                .map_err(|_| ClientError::Timeout)?
+                .map_err(|_| denied())?;
+            engine
+                .open_checked_pinned(name, port, &[target.peer.ip()], &pin)
+                .await?
+                .ok_or_else(denied)
+        })
+        .await?;
     flow.check_pending()?;
     Ok((tunnel, flow))
 }

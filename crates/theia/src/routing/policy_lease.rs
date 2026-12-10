@@ -256,7 +256,6 @@ mod tests {
         assert!(authority.pin([8; 32]).is_err());
     }
 
-
     #[tokio::test(start_paused = true)]
     async fn external_validity_is_checked_without_in_process_notification() {
         use std::time::Duration;
@@ -268,13 +267,16 @@ mod tests {
         let expected = ClientError::Open(crate::protocol::ErrorCode::PolicyDenied);
         let started = tokio::time::Instant::now();
         let (error, ()) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(2), lease.wait_revoked(|| {
-                lease.check()?;
-                if !external_live.load(Ordering::Acquire) {
-                    return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
-                }
-                Ok(())
-            })),
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                lease.wait_revoked(|| {
+                    lease.check()?;
+                    if !external_live.load(Ordering::Acquire) {
+                        return Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied));
+                    }
+                    Ok(())
+                })
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 external_live.store(false, Ordering::Release);
@@ -308,9 +310,19 @@ mod tests {
             },
         );
         assert_eq!(result.unwrap(), Err(expected));
-        assert!(receiver.await.is_err(), "owned resolver future must be dropped");
-        assert!(authority.pin(digest).unwrap().guard(async { Ok(7) }).await.is_ok());
-        let stale: Result<(), ClientError> = lease.guard(async { panic!("stale operation polled") }).await;
+        assert!(
+            receiver.await.is_err(),
+            "owned resolver future must be dropped"
+        );
+        assert!(authority
+            .pin(digest)
+            .unwrap()
+            .guard(async { Ok(7) })
+            .await
+            .is_ok());
+        let stale: Result<(), ClientError> = lease
+            .guard(async { panic!("stale operation polled") })
+            .await;
         assert!(stale.is_err());
     }
 

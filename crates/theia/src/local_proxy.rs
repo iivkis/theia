@@ -632,7 +632,9 @@ impl RoutedTcp {
         self.tunnel.open_code()
     }
     async fn relay(self, socket: TcpStream) -> Result<(), ClientError> {
-        self.flow.guard(self.tunnel.relay_guarded(socket, Some(&self.flow))).await
+        self.flow
+            .guard(self.tunnel.relay_guarded(socket, Some(&self.flow)))
+            .await
     }
 
     async fn relay_http(self, socket: TcpStream, request: Vec<u8>) -> Result<(), ClientError> {
