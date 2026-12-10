@@ -27,7 +27,7 @@ MAX_TRANSFER_BYTES = 256 * 1024 * 1024
 
 
 def wsl_command(*args: str) -> list[str]:
-    return ["wsl.exe", "--distribution", DISTRO, "--", *args]
+    return ["wsl.exe", "--distribution", DISTRO, "--user", "root", "--", *args]
 
 
 def linux(*args: str, timeout: float = 20) -> str:

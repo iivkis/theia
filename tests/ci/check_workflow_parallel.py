@@ -310,19 +310,25 @@ for name in ("Verify native product graph has no Quinn packages",
     contains(required_step(access_build, name), "if: matrix.lane == 'native'")
 require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
         "do not serialize isolated server compilation after integration tests")
-contains(cross, "runs-on: windows-2025", "wsl-version: 2", "distribution: Ubuntu-24.04",
-         "name: access-key-linux-server", "name: access-key-windows-compiled", "scripts/access-key-cross-os-ci.py",
-         "--windows-client", "--windows-test", "Verify guest fixture dependencies; install only when missing",
-         "command -v python3 >/dev/null && command -v openssl >/dev/null",
-         "apt-get update", "apt-get install --yes --no-install-recommends python3 openssl",
-         "sys.version_info >= (3, 10)", "openssl version")
+contains(cross, "runs-on: windows-2025", "scripts/ci-wsl.py",
+         "name: access-key-linux-server", "name: access-key-windows-compiled",
+         "scripts/access-key-cross-os-ci.py", "--windows-client", "--windows-test",
+         "Provision exact Ubuntu guest and prove separate Linux VM kernel")
+wsl = (ROOT / "scripts/ci-wsl.py").read_text(encoding="utf-8")
+contains(wsl, 'DISTRO = "Ubuntu-24.04"', '"--web-download"', '"--no-launch"',
+         '"--set-default-version", "2"', 'version != 2',
+         '"uname", "-s"', '"uname", "-r"', '"apt-get", "update"',
+         '"--no-install-recommends", "python3", "openssl"', "timeout=timeout")
+require("Vampire/setup-wsl" not in cross, "do not reintroduce unbounded external WSL setup")
 contains(cross, "actions: read", "scripts/ci-wait-coverage.py --native cross-host")
-require(cross.index("Prove separate Linux VM kernel") < cross.index("--native cross-host")
+require(cross.index("Provision exact Ubuntu guest and prove separate Linux VM kernel") < cross.index("--native cross-host")
         < cross.index("actions/download-artifact@v4") < cross.index("Run native Windows import"),
         "prepare WSL before waiting; run only after both native images arrive")
 require("additional-packages:" not in cross, "avoid unconditional WSL apt update")
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")
+contains(cov, "CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}",
+         "CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}")
 contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
          "cargo llvm-cov clean --profraw-only", 'workspaces: ". -> target/llvm-cov-target"',

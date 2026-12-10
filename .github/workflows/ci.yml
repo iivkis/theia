@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 -m compileall -q scripts tests
           python3 tests/ci/test_access_key_guest_ip.py
+          python3 -m unittest discover -s tests/ci -p 'test_ci_wsl.py'
           python3 -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
@@ -185,8 +186,10 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      # LLVM region maps do not require DWARF/PDB symbols. Keep all five
+      # Windows lanes on the same dependency profile; Linux is unchanged.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}
+      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -757,30 +760,11 @@ jobs:
         with:
           ref: ${{ needs.specification.outputs.tested_sha }}
           persist-credentials: false
-      # Pin the audited v7.2.0 tag commit, not a mutable branch.
-      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4
-        with:
-          distribution: Ubuntu-24.04
-          wsl-version: 2
-      - name: Verify guest fixture dependencies; install only when missing
-        shell: pwsh
-        run: |
-          wsl.exe --distribution Ubuntu-24.04 -- sh -ec 'command -v python3 >/dev/null && command -v openssl >/dev/null'
-          if ($LASTEXITCODE -ne 0) {
-            wsl.exe --distribution Ubuntu-24.04 --user root -- apt-get update
-            if ($LASTEXITCODE -ne 0) { throw 'WSL package index update failed' }
-            wsl.exe --distribution Ubuntu-24.04 --user root -- apt-get install --yes --no-install-recommends python3 openssl
-            if ($LASTEXITCODE -ne 0) { throw 'WSL fixture dependency installation failed' }
-          }
-          wsl.exe --distribution Ubuntu-24.04 -- python3 -c 'import sys; assert sys.version_info >= (3, 10)'
-          if ($LASTEXITCODE -ne 0) { throw 'WSL fixture requires Python >= 3.10' }
-          wsl.exe --distribution Ubuntu-24.04 -- openssl version
-          if ($LASTEXITCODE -ne 0) { throw 'WSL OpenSSL fixture unavailable' }
-      - name: Prove separate Linux VM kernel before starting E2E
-        shell: pwsh
-        run: |
-          $kernel = wsl.exe --distribution Ubuntu-24.04 -- uname -s
-          if ($LASTEXITCODE -ne 0 -or $kernel.Trim() -ne 'Linux') { throw 'No real Linux WSL2 kernel' }
+      - name: Provision exact Ubuntu guest and prove separate Linux VM kernel
+        # The hosted image must already support WSL2. No interactive first
+        # launch, Store action, global update or unbounded installation.
+        run: python scripts/ci-wsl.py
+        timeout-minutes: 3
       - name: Wait for exact current-attempt Linux and Windows images
         env:
           GH_TOKEN: ${{ github.token }}

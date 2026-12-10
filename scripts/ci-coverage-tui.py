@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 COMMAND = (
     "cargo", "llvm-cov", "test", "--workspace", "--all-features", "--locked",
@@ -40,6 +41,8 @@ def offline_resolution_miss(output):
 def invoke(env):
     # Preserve the real test's diagnostics and exit code. Bound retained
     # diagnostic text; overflow never qualifies for a retry.
+    started = time.monotonic()
+    first_running = None
     with subprocess.Popen(COMMAND, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace", bufsize=1) as proc:
@@ -47,10 +50,17 @@ def invoke(env):
         size = 0
         for line in proc.stdout:
             print(line, end="", flush=True)
+            if first_running is None and re.search(r"^\s*Running (?:unittests|tests/|tests\\\\|`)", ANSI.sub("", line)):
+                first_running = time.monotonic()
+                print(f"TUI coverage compile/setup elapsed: {first_running - started:.1f}s", flush=True)
             size += len(line)
             if size <= 1_000_000:
                 retained.append(line)
-        return proc.wait(), ANSI.sub("", "".join(retained)) if size <= 1_000_000 else ""
+        status = proc.wait()
+        print(f"TUI coverage total elapsed: {time.monotonic() - started:.1f}s", flush=True)
+        if first_running is not None:
+            print(f"TUI coverage execution elapsed: {time.monotonic() - first_running:.1f}s", flush=True)
+        return status, ANSI.sub("", "".join(retained)) if size <= 1_000_000 else ""
 
 
 # These exact crates were rebuilt in the critical native Windows coverage
