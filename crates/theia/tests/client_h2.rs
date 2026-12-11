@@ -15,7 +15,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
 
 #[path = "support/shared_port.rs"]
 mod shared_port;
@@ -88,15 +87,7 @@ fn listener_with_pem_bound_mode(
     let pem = cert.cert.pem();
     let der = cert.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![der.clone()], key.into())
-    .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.into())).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
     let inbound = Inbound {
@@ -125,7 +116,7 @@ fn listener_with_pem_bound_mode(
     };
     let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
     let endpoint = listener.local_addr().unwrap().to_string();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let acceptor = config;
     let task = tokio::spawn(serve(listener, acceptor, context));
     (endpoint, roots, pem, task)
 }
@@ -1272,15 +1263,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![der.clone()], key.clone_key().into())
-        .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.clone_key().into())).unwrap();
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved
         // before starting either transport, retrying only local port choice.
@@ -1319,7 +1302,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         let h3_context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
         let h2 = tokio::spawn(serve(
             listener,
-            TlsAcceptor::from(Arc::new(tls)),
+            tls,
             h2_context,
         ));
         let h3 = tokio::spawn(theia::h3_server::serve(udp, h3_context));

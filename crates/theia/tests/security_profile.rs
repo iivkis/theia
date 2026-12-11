@@ -22,7 +22,6 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 
@@ -55,18 +54,7 @@ impl Fixture {
         // Both leaf identities have valid chain and SAN with these roots;
         // the pin alone distinguishes the two trusted certificates.
         roots.add(other.cert.der().clone()).unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![der.clone()],
-            PrivatePkcs8KeyDer::from(key.clone()).into(),
-        )
-        .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
         let udp = theia::quic_transport::server_endpoint(
@@ -106,7 +94,7 @@ impl Fixture {
         let witness = silent_h2_hello.clone();
         let h2_context = context.clone();
         servers.spawn(async move {
-            let acceptor = TlsAcceptor::from(Arc::new(tls));
+            let acceptor = tls;
             if silent {
                 // Independently admit stream-one and deliberately hold back
                 // HELLO_ACK. Inspect every received frame until cancellation.

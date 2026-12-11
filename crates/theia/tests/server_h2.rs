@@ -17,7 +17,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use theia::server::TlsAcceptor;
+use tokio_rustls::TlsConnector;
 
 const SECRET: [u8; 32] = [0x42; 32];
 
@@ -64,15 +65,7 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
         .expect("test-only in-memory certificate");
     let cert = generated.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
-    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key.into())
-    .unwrap();
-    server.alpn_protocols = vec![b"h2".to_vec()];
+    let server = theia::server::TlsAcceptor::from_der(&[cert.clone()], &(key.into())).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -84,7 +77,7 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     .with_no_client_auth();
     client.alpn_protocols = vec![b"h2".to_vec()];
     (
-        TlsAcceptor::from(Arc::new(server)),
+        server,
         TlsConnector::from(Arc::new(client)),
     )
 }

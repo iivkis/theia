@@ -26,8 +26,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(feature = "server-runtime")]
 use tokio::{net::TcpListener, task::JoinSet};
-#[cfg(feature = "server-runtime")]
-use tokio_rustls::TlsAcceptor;
 
 pub(crate) fn validate_descriptor_headers(headers: &http::HeaderMap) -> Result<usize, ClientError> {
     use http::header;
@@ -94,7 +92,7 @@ impl FixtureControl {
 #[cfg(feature = "server-runtime")]
 pub struct PreparedFixture {
     tcp: TcpListener,
-    h2: TlsAcceptor,
+    h2: crate::server::H2Acceptor,
     h3: Option<crate::h3_server::OwnTlsEndpoint>,
     context: Arc<ServerContext>,
 }
@@ -180,17 +178,18 @@ impl PreparedFixture {
             Arc::from(signed),
         )?);
         let tls = match &admission {
-            Some((secret, guard)) => crate::identity_tls::checked_server_tls(
+            Some((secret, guard)) => crate::identity_tls::checked_boring_server_for_reference(
                 identity,
                 &value,
                 Branch::H2,
                 secret.clone(),
                 guard.clone(),
+                usize::from(value.descriptor().active_reference),
             ),
-            None => identity.server_tls("localhost", Branch::H2),
+            None => identity.boring_server("localhost", Branch::H2),
         }
         .map_err(|_| ServerError::Tls)?;
-        let h2 = TlsAcceptor::from(Arc::new(tls));
+        let h2 = crate::server::H2Acceptor::Renewing(tls);
         let h3 = if value.descriptor().h3 {
             Some(
                 crate::h3_server::OwnTlsEndpoint::bind(
@@ -228,7 +227,7 @@ impl PreparedFixture {
 
     pub async fn serve(self) -> Result<(), ServerError> {
         let mut tasks = JoinSet::new();
-        tasks.spawn(crate::server::serve(
+        tasks.spawn(crate::server::serve_owned(
             self.tcp,
             self.h2,
             self.context.clone(),

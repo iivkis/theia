@@ -699,67 +699,6 @@ mod tests {
     /// reference while the native client has its own end-to-end regressions.
     #[cfg(feature = "server-runtime")]
     #[tokio::test]
-    async fn boringssl_reality_server_checks_actual_tls_client_hello() {
-        use std::{sync::Arc, time::Duration};
-        use tokio::{net::{TcpListener, TcpStream}, time::timeout};
-        use tokio_rustls::TlsConnector;
-        let identity = crate::identity_tls::Identity::generate(scope()).unwrap();
-        let now = crate::reference_health::unix_now().unwrap();
-        let name = "ref.example.org";
-        let input = |secret| HandshakeAdmission {
-            scope: scope(),
-            public: identity.public_key(),
-            reference: name.to_owned(),
-            branch: Branch::H2,
-            not_before: now - 60,
-            not_after: now + 60,
-            secret,
-        };
-        let secret = Arc::new(Secret::new([4; 32]).unwrap());
-        let guard = Arc::new(ReplayGuard::new(16, now - 1000).unwrap());
-        let server = crate::identity_tls::checked_boring_server(
-            &identity, input(secret.clone()), guard,
-        ).unwrap();
-        for (marker_secret, accepted) in [
-            (None, false),
-            (Some(Arc::new(Secret::new([5; 32]).unwrap())), false),
-            (Some(secret.clone()), true),
-        ] {
-            let mut client = crate::identity_tls::client_tls(
-                &scope(), identity.public_key(), Branch::H2,
-            ).unwrap();
-            client.client_hello_random = marker_secret.map(|secret| {
-                Arc::new(input(secret)) as Arc<dyn rustls::client::ClientHelloRandom>
-            });
-            let connector = TlsConnector::from(Arc::new(client));
-            let acceptor = server.certificate_at(time::OffsetDateTime::now_utc()).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let peer = listener.local_addr().unwrap();
-            let (client, server_result) = timeout(Duration::from_secs(5), async {
-                tokio::join!(
-                    async { connector.connect(name.try_into().unwrap(), TcpStream::connect(peer).await.unwrap()).await },
-                    async { acceptor.accept(listener.accept().await.unwrap().0).await },
-                )
-            }).await.unwrap();
-            if accepted {
-                let client = client.unwrap();
-                let server = server_result.unwrap();
-                let client_key = client.get_ref().1.export_keying_material(
-                    [0; 32], crate::channel_binding::LABEL, Some(crate::channel_binding::H2),
-                ).unwrap();
-                let server_key = crate::net::boringssl::exporter(
-                    server.ssl(), crate::transport_policy::Carrier::H2,
-                ).unwrap();
-                assert_eq!(&client_key[..], &server_key[..]);
-            } else {
-                assert!(client.is_err());
-                assert!(server_result.is_err());
-            }
-        }
-    }
-
-    #[cfg(feature = "server-runtime")]
-    #[tokio::test]
     async fn native_boringssl_reality_h2_requires_admission_and_agrees_on_exporter() {
         use std::{sync::Arc, time::Duration};
         use tokio::{net::{TcpListener, TcpStream}, time::timeout};

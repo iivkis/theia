@@ -30,7 +30,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+pub use crate::h2_btls::Server as TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1099,17 +1099,16 @@ pub(crate) async fn await_generation_drain(phase: &mut watch::Receiver<Generatio
     }
 }
 
-/// Own-TLS and admitted REALITY production listeners use BoringSSL.
-/// The Rustls variant is retained for explicit independent reference fixtures.
+/// Native TLS listeners, including renewing identity fixtures.
 #[derive(Clone)]
 pub(crate) enum H2Acceptor {
-    Btls(crate::h2_btls::Server),
-    Rustls(TlsAcceptor),
+    Btls(TlsAcceptor),
+    Renewing(Arc<crate::identity_tls::RenewingLeaf<TlsAcceptor>>),
 }
 
 impl From<TlsAcceptor> for H2Acceptor {
     fn from(value: TlsAcceptor) -> Self {
-        Self::Rustls(value)
+        Self::Btls(value)
     }
 }
 
@@ -1121,7 +1120,7 @@ pub async fn serve(
     serve_owned(listener, acceptor.into(), context).await
 }
 
-async fn serve_owned(
+pub(crate) async fn serve_owned(
     listener: TcpListener,
     acceptor: H2Acceptor,
     context: Arc<ServerContext>,
@@ -1220,50 +1219,27 @@ pub(crate) async fn serve_h2_socket<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let _slot = slot;
-    match tls_acceptor.into() {
-        H2Acceptor::Btls(acceptor) => {
-            let Some(tls) = verified_handshake(acceptor.accept(socket), connection_id).await else {
+    let acceptor = match tls_acceptor.into() {
+        H2Acceptor::Btls(acceptor) => Arc::new(acceptor),
+        H2Acceptor::Renewing(cache) => {
+            let Ok(acceptor) = cache.certificate_at(time::OffsetDateTime::now_utc()) else {
                 return;
             };
-            let binding = if context.requires_channel_binding() {
-                let Ok(key) = crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2) else {
-                    return;
-                };
-                Some(Arc::new(crate::channel_binding::Admission::new(key)))
-            } else {
-                None
-            };
-            serve_verified_h2(tls, context, peer, connection_id, phase, binding).await;
+            acceptor
         }
-        H2Acceptor::Rustls(acceptor) => {
-            let Some(tls) = verified_handshake(acceptor.accept(socket), connection_id).await else {
-                return;
-            };
-            if !crate::transport_policy::Carrier::H2.accepts_tls(
-                tls.get_ref().1.protocol_version(),
-                tls.get_ref().1.alpn_protocol(),
-            ) {
-                crate::diag!(Warn, "server.h2", "alpn_rejected",
-                    "connection" = Value::Count(connection_id));
-                return;
-            }
-            let binding = if context.requires_channel_binding() {
-                let Ok(key) = tls.get_ref().1.export_keying_material(
-                    [0u8; 32],
-                    crate::channel_binding::LABEL,
-                    Some(crate::channel_binding::H2),
-                ) else {
-                    return;
-                };
-                Some(Arc::new(crate::channel_binding::Admission::new(
-                    zeroize::Zeroizing::new(key),
-                )))
-            } else {
-                None
-            };
-            serve_verified_h2(tls, context, peer, connection_id, phase, binding).await;
-        }
-    }
+    };
+    let Some(tls) = verified_handshake(acceptor.accept(socket), connection_id).await else {
+        return;
+    };
+    let binding = if context.requires_channel_binding() {
+        let Ok(key) = crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2) else {
+            return;
+        };
+        Some(Arc::new(crate::channel_binding::Admission::new(key)))
+    } else {
+        None
+    };
+    serve_verified_h2(tls, context, peer, connection_id, phase, binding).await;
 }
 
 async fn verified_handshake<T, E>(
@@ -4535,20 +4511,12 @@ mod hardening_tests {
         } else {
             let listener = TcpListener::bind(carrier_bind).await.unwrap();
             let remote = listener.local_addr().unwrap();
-            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key.into())
-            .unwrap();
-            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let tls = TlsAcceptor::from_der(&[cert], &key.into()).unwrap();
             (
                 remote,
                 tokio::spawn(serve_generation(
                     listener,
-                    TlsAcceptor::from(Arc::new(tls)),
+                    tls,
                     context,
                     phase,
                 )),

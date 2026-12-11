@@ -105,14 +105,14 @@ pub(crate) use client::Client;
 
 #[cfg(any(feature = "server-runtime", test))]
 #[derive(Clone)]
-pub(crate) struct Server {
+pub struct Server {
     acceptor: btls::ssl::SslAcceptor,
     carrier: Carrier,
 }
 
 #[cfg(any(feature = "server-runtime", test))]
 impl Server {
-    pub(crate) fn from_der(
+    pub fn from_der(
         chain: &[rustls_pki_types::CertificateDer<'_>],
         private: &rustls_pki_types::PrivateKeyDer<'_>,
     ) -> Result<Self, crate::net::error::ServerError> {
@@ -160,7 +160,7 @@ impl Server {
         btls::ssl::Ssl::new(self.acceptor.context()).map_err(|_| crate::net::error::ServerError::Tls)
     }
 
-    pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self, socket: S,
     ) -> Result<Pin<Box<SslStream<S>>>, crate::net::error::ServerError> {
         use crate::net::error::ServerError;

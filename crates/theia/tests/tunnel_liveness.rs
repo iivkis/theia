@@ -20,7 +20,6 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout, Instant},
 };
-use tokio_rustls::TlsAcceptor;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 
@@ -54,18 +53,7 @@ impl Fixture {
         let key = cert.key_pair.serialize_der();
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![der.clone()],
-            PrivatePkcs8KeyDer::from(key.clone()).into(),
-        )
-        .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
         let udp = theia::quic_transport::server_endpoint(
@@ -103,7 +91,7 @@ impl Fixture {
         let mut servers = JoinSet::new();
         servers.spawn(server::serve(
             tcp,
-            TlsAcceptor::from(Arc::new(tls)),
+            tls,
             context.clone(),
         ));
         servers.spawn(theia::h3_server::serve(udp, context));

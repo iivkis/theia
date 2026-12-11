@@ -1695,23 +1695,12 @@ async fn real_local_proxy_modes_fixture() {
         std::slice::from_ref(&user),
         &policy,
     ));
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = tcp.local_addr().unwrap();
     let h2 = tokio::spawn(crate::server::serve(
         tcp,
-        tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone())),
+        tls.clone(),
         context.clone(),
     ));
     let quic = crate::quic_transport::server_endpoint(
@@ -1918,7 +1907,7 @@ async fn real_local_proxy_modes_fixture() {
                     let native_remote = listener.local_addr().unwrap();
                     let native_server = tokio::spawn(crate::server::serve(
                         listener,
-                        tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone())),
+                        tls.clone(),
                         native_context,
                     ));
                     let path = directory.join("native.toml");
@@ -2135,7 +2124,7 @@ async fn real_local_proxy_modes_fixture() {
     let tcp_addr = tcp.local_addr().unwrap();
     let h2 = tokio::spawn(crate::server::serve(
         tcp,
-        tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+        tls,
         context.clone(),
     ));
     let quic = crate::quic_transport::server_endpoint(
