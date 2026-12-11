@@ -1151,6 +1151,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn revoked_open_credit_wait_aborts_without_retry_or_ack_read() {
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            let (mut state, _) = begin_hello().unwrap();
+            state.apply(Direction::Receive, &Frame::HelloAck {
+                version: protocol::VERSION,
+                accepted_capabilities: 0,
+            }).unwrap();
+            let open = Frame::OpenTcp {
+                address: crate::protocol::Address::V4([127, 0, 0, 1]),
+                port: 80,
+            };
+            let (blocked, observed) = tokio::sync::oneshot::channel();
+            let mut writer = CloseWriter {
+                finished: None,
+                blocked: Some(blocked),
+                aborted: false,
+            };
+            let mut reader = HandshakeReader {
+                frames: VecDeque::from([Frame::OpenOk]),
+                silent: false,
+            };
+            let live = AtomicBool::new(true);
+            let check = || if live.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(ClientError::Io)
+            };
+            {
+                let operation = finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &check);
+                tokio::pin!(operation);
+                tokio::select! {
+                    _ = &mut operation => panic!("OPEN unexpectedly completed"),
+                    result = observed => result.unwrap(),
+                }
+                live.store(false, Ordering::Release);
+                assert_eq!(operation.await, Err(ClientError::Io));
+            }
+            assert!(writer.aborted);
+            assert!(!state.tunnel_open());
+            assert_eq!(reader.frames.len(), 1);
+        }
+    }
+
     struct Mock<const H3: bool>(Mutex<VecDeque<(HelloOutcome, Result<(), ClientError>)>>);
     impl<const H3: bool> OpenAdapter for Mock<H3> {
         type Tunnel = ();
