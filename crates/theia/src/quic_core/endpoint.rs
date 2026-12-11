@@ -86,7 +86,9 @@ async fn guarded_packet_send(
     send: impl std::future::Future<Output = MarkedSend>,
     gate: Option<&dyn PacketGate>,
 ) -> Option<MarkedSend> {
-    let Some(gate) = gate else { return Some(send.await); };
+    let Some(gate) = gate else {
+        return Some(send.await);
+    };
     tokio::pin!(send);
     loop {
         tokio::select! {
@@ -842,7 +844,9 @@ impl LabSession {
     }
 
     pub(crate) async fn flush_checked(
-        &mut self, now: Instant, gate: Option<&dyn PacketGate>,
+        &mut self,
+        now: Instant,
+        gate: Option<&dyn PacketGate>,
     ) -> Result<bool, Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -899,7 +903,11 @@ impl LabSession {
         .map_err(Error::Packet)
     }
 
-    async fn flush_inner(&mut self, now: Instant, gate: Option<&dyn PacketGate>) -> Result<bool, Error> {
+    async fn flush_inner(
+        &mut self,
+        now: Instant,
+        gate: Option<&dyn PacketGate>,
+    ) -> Result<bool, Error> {
         if let Some(tail) = self.handshake_tail.as_mut() {
             if let Some(eliciting) = tail
                 .flush(&self.socket, self.paths.active(), now)
@@ -972,9 +980,12 @@ impl LabSession {
         let result = guarded_packet_send(
             self.socket.send_marked(&packet, self.paths.active(), ect),
             if ids.is_empty() { None } else { gate },
-        ).await;
+        )
+        .await;
         let Some(result) = result else {
-            self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+            self.scheduler
+                .burn_unsent(number, now)
+                .map_err(Error::Schedule)?;
             return Ok(true);
         };
         match result {
@@ -1423,7 +1434,10 @@ impl LabSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::{AtomicBool, Ordering}, task::Poll};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::Poll,
+    };
     use tokio::sync::Notify;
 
     struct TestGate {
@@ -1432,7 +1446,10 @@ mod tests {
     }
 
     impl PacketGate for TestGate {
-        fn poll_send(&self, attempt: &mut dyn FnMut() -> Poll<MarkedSend>) -> Poll<Option<MarkedSend>> {
+        fn poll_send(
+            &self,
+            attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+        ) -> Poll<Option<MarkedSend>> {
             if self.cancelled.load(Ordering::Acquire) {
                 Poll::Ready(None)
             } else {
@@ -1440,12 +1457,17 @@ mod tests {
             }
         }
 
-        fn ready(&self) -> &Notify { &self.ready }
+        fn ready(&self) -> &Notify {
+            &self.ready
+        }
     }
 
     #[tokio::test]
     async fn cancellation_wakes_pending_packet_without_socket_readiness() {
-        let gate = TestGate { cancelled: AtomicBool::new(false), ready: Notify::new() };
+        let gate = TestGate {
+            cancelled: AtomicBool::new(false),
+            ready: Notify::new(),
+        };
         let entered = Notify::new();
         let send = std::future::poll_fn(|_| {
             entered.notify_one();
@@ -1457,7 +1479,9 @@ mod tests {
                 gate.cancelled.store(true, Ordering::Release);
                 gate.ready.notify_one();
             })
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(result.is_none());
     }
 }

@@ -1658,7 +1658,11 @@ mod tests {
     fn cancelled_batch_aliases_and_pto_never_resurrect_stream_data() {
         let now = Instant::now();
         for bbr in [false, true] {
-            let mut s = if bbr { Scheduler::with_bbr(now) } else { Scheduler::default() };
+            let mut s = if bbr {
+                Scheduler::with_bbr(now)
+            } else {
+                Scheduler::default()
+            };
             s.enqueue(vec![0x0a, 2, 1, 42]).unwrap();
             s.enqueue(vec![0x0a, 6, 1, 43]).unwrap();
             let (ids, _, probe) = s.candidate_batch(now, 1100).unwrap().unwrap();
