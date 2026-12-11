@@ -172,7 +172,7 @@ async fn load_client_with_budget(
                 .add(cert.map_err(|_| ClientError::Configuration)?)
                 .map_err(|_| ClientError::Configuration)?;
         }
-        (crate::own_tls::Trust::Roots(roots), identity)
+        (crate::own_tls::Trust::Roots(roots.into()), identity)
     };
     let checkpoint = client_state::checkpoint_path(config_path, profile, identity)?;
     let token = read_token(profile)?;

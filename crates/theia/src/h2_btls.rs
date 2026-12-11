@@ -169,11 +169,11 @@ mod tests {
         roots.add(der.clone()).unwrap();
         let anchor = Anchor::from_bytes(Sha256::digest(der.as_ref()).into());
         let wrong_anchor = Anchor::from_bytes(Sha256::digest(other.cert.der().as_ref()).into());
-        assert!(Client::from_trust("localhost", &Trust::Roots(RootCertStore::empty())).is_err());
+        assert!(Client::from_trust("localhost", &Trust::Roots(crate::pki::TrustRoots::empty())).is_err());
         for (trust, name, accepted) in [
-            (Trust::Roots(roots.clone()), "localhost", true),
+            (Trust::Roots(roots.clone().into()), "localhost", true),
             (Trust::Pinned(anchor), "localhost", true),
-            (Trust::Roots(roots), "wrong.invalid", false),
+            (Trust::Roots(roots.into()), "wrong.invalid", false),
             (Trust::Pinned(anchor), "wrong.invalid", false),
             (Trust::Pinned(wrong_anchor), "localhost", false),
         ] {
@@ -210,7 +210,7 @@ mod tests {
         for correct_alpn in [true, false] {
             reference_server.alpn_protocols = vec![if correct_alpn { b"h2".to_vec() } else { b"h3".to_vec() }];
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(reference_server.clone()));
-            let client = Client::from_trust("localhost", &Trust::Roots(roots.clone())).unwrap();
+            let client = Client::from_trust("localhost", &Trust::Roots(roots.clone().into())).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer = listener.local_addr().unwrap();
             let (client, reference) = timeout(Duration::from_secs(5), async {

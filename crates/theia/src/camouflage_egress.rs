@@ -290,7 +290,7 @@ pub async fn observe_public_egress(
     if !matches!(server_name, ServerName::DnsName(_)) {
         return Err(EgressError::InvalidRequest);
     }
-    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots), Profile::Http11)
+    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots.into()), Profile::Http11)
         .map_err(|_| EgressError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, &request.server_name)
         .map_err(|_| EgressError::TlsRejected)?;

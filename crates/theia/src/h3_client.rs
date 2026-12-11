@@ -52,7 +52,7 @@ impl H3Client {
         token: &str,
         roots: RootCertStore,
     ) -> Result<Self, ClientError> {
-        Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots))
+        Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots.into()))
     }
 
     pub(crate) fn new_with_trust(
@@ -189,7 +189,7 @@ impl H3Client {
             name: name.to_owned(),
             uri,
             authorization: bearer_header(token)?,
-            own_trust: crate::own_tls::Trust::Roots(RootCertStore::empty()),
+            own_trust: crate::own_tls::Trust::Roots(crate::pki::TrustRoots::empty()),
             identity_quic: Some(Arc::new(quic)),
             native_lab: None,
             native_pins: None,

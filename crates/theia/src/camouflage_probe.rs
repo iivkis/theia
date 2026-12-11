@@ -125,7 +125,7 @@ pub async fn probe_tls_h2(
     }
     // REALITY requires a real TLS 1.3 X25519 witness. A successful
     // handshake using a different group is not that evidence.
-    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2)
+    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots.into()), Profile::ReferenceH2)
         .map_err(|_| ProbeError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, server_name.to_str().as_ref())
         .map_err(|_| ProbeError::TlsRejected)?;

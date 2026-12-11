@@ -50,6 +50,7 @@ pub mod management;
 mod net;
 mod network_scope;
 mod own_tls;
+pub mod pki;
 mod padding;
 pub mod product;
 pub mod protocol;

@@ -89,7 +89,7 @@ pub async fn probe_quic_h3(
             .map_err(|_| H3ProbeError::BindFailed)?;
         let name = ServerName::try_from(request.server_name)
             .map_err(|_| H3ProbeError::InvalidServerName)?;
-        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
+        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots.into()))
             .map_err(|_| H3ProbeError::HandshakeRejected)?;
         let (_, session) = dial::connect_config(
             request.address,
@@ -164,7 +164,7 @@ pub async fn probe_quic_h3_native(
             .acquire()
             .await
             .map_err(|_| H3ProbeError::BindFailed)?;
-        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
+        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots.into()))
             .map_err(|_| H3ProbeError::HandshakeRejected)?;
         let (actual, session) = dial::connect_config(
             request.address,

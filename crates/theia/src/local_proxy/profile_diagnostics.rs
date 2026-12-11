@@ -819,7 +819,7 @@ async fn application_head(
     tls: Arc<rustls::RootCertStore>,
 ) -> Result<u16, ClientError> {
     use crate::net::boringssl;
-    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone()), boringssl::Profile::Application)?;
+    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone().into()), boringssl::Profile::Application)?;
     let ssl = boringssl::client_ssl(&connector, name)?;
     let mut stream = boringssl::connect(ssl, local).await.map_err(|_| ClientError::Tls)?;
     stream
@@ -1105,7 +1105,7 @@ async fn udp_https(
             }).await
         };
         let app = async {
-            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone()))?;
+            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone().into()))?;
             let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, config, Version::V1)).await.map_err(|error| {
                 #[cfg(test)]
                 eprintln!("diagnostic loopback handshake: {error:?}");

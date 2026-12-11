@@ -88,7 +88,7 @@ impl H2Client {
         token: &str,
         roots: RootCertStore,
     ) -> Result<Self, ClientError> {
-        Self::new_with_trust(endpoint, name, token, &crate::own_tls::Trust::Roots(roots))
+        Self::new_with_trust(endpoint, name, token, &crate::own_tls::Trust::Roots(roots.into()))
     }
 
     pub(crate) fn new_with_trust(

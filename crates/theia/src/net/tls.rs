@@ -122,3 +122,11 @@ mod tests {
         );
     }
 }
+
+// Temporary conversion at the old public/fixture TLS boundary. The trust
+// store itself is independent of the legacy TLS engine.
+impl From<RootCertStore> for crate::pki::TrustRoots {
+    fn from(roots: RootCertStore) -> Self {
+        Self::from_anchors(roots.roots)
+    }
+}

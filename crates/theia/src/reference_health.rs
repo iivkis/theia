@@ -346,7 +346,7 @@ impl Drop for Driver {
 /// One complete PKI-verified TLS 1.3/X25519 + H2 request, not just ALPN.
 /// No arbitrary path, redirect, authentication or application payload.
 async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2).ok()?;
+    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots.into()), Profile::ReferenceH2).ok()?;
     let ssl = boringssl::client_ssl(&connector, &target.server_name).ok()?;
     let tcp = crate::routing::carrier_socket::connect_plain_tcp(target.address)
         .await
@@ -374,7 +374,7 @@ async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
 /// Separate H3 application witness over the existing strict QUIC verifier.
 /// A QUIC handshake alone cannot produce a successful observation.
 async fn h3_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
+    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots.into())).ok()?;
     let (_, session) = dial::connect_config(
         target.address,
         tls,

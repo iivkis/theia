@@ -298,7 +298,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
 
-        let bc = Arc::new(h2_btls::Client::for_carrier("localhost", &Trust::Roots(roots.clone()), Carrier::H3).unwrap());
+        let bc = Arc::new(h2_btls::Client::for_carrier("localhost", &Trust::Roots(roots.clone().into()), Carrier::H3).unwrap());
         let bs = Arc::new(h2_btls::Server::for_carrier(std::slice::from_ref(&der), &key, Carrier::H3).unwrap());
         let mut reference_server = Carrier::H3.server_tls(vec![der], key).unwrap();
         reference_server.send_tls13_tickets = 0;

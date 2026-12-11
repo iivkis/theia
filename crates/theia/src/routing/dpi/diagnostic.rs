@@ -122,7 +122,7 @@ pub(crate) async fn https_application(
         return Err(Failure::Denied);
     }
     let connector = verified_tls::connector(
-        name, &crate::own_tls::Trust::Roots(roots.clone()), verified_tls::Profile::ApplicationHttp11,
+        name, &crate::own_tls::Trust::Roots(roots.clone().into()), verified_tls::Profile::ApplicationHttp11,
     ).map_err(|_| Failure::Tls)?;
     let ssl = verified_tls::client_ssl(&connector, name).map_err(|_| Failure::Tls)?;
     let mut stream = verified_tls::connect(ssl, GuardedIo::new(stream, live))
@@ -415,7 +415,7 @@ pub(crate) async fn captured_h3_application(
     if !live() {
         return Err(Failure::Denied);
     }
-    let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
+    let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone().into()))
         .map_err(|_| Failure::Tls)?;
     let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
         socket,
@@ -459,7 +459,7 @@ pub(crate) async fn quic_https(
         if !scoped() {
             return Err(Failure::Denied);
         }
-        let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
+        let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone().into()))
             .map_err(|_| Failure::Tls)?;
         let (remote, _admission) = udp_socket(peer, scope).await?;
         // Failure of the private probe transport is local setup, not
