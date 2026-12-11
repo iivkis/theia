@@ -589,19 +589,9 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                             ("bytes", Value::Count(data.len() as u64)),
                         ],
                     );
-                    timeout(IO_TIMEOUT, async {
-                        let mut remaining = data.as_slice();
-                        while !remaining.is_empty() {
-                            let n = crate::relay_liveness::poll_io_checked(
-                                |cx| std::pin::Pin::new(&mut write).poll_write(cx, remaining),
-                                || delivery.attempt(),
-                                |_| ClientError::Io,
-                            ).await?;
-                            if n == 0 { return Err(ClientError::Io); }
-                            remaining = &remaining[n..];
-                        }
-                        Ok::<(), ClientError>(())
-                    })
+                    timeout(IO_TIMEOUT, crate::relay_liveness::write_all_checked(
+                        &mut write, &data, || delivery.attempt(), |_| ClientError::Io,
+                    ))
                     .await
                     .map_err(|_| ClientError::Timeout)??;
                     record_data(data.len());
