@@ -631,6 +631,39 @@ mod tests {
     }
 
     #[test]
+    fn common_pre_transcript_contract_preserves_input_and_checks_expiry_and_replay() {
+        let now = crate::reference_health::unix_now().unwrap();
+        for branch in [Branch::H2, Branch::H3] {
+            let mut input = HandshakeAdmission {
+                scope: scope(),
+                public: [3; 32],
+                reference: "ref.example.org".into(),
+                branch,
+                not_before: now - 60,
+                not_after: now + 60,
+                secret: std::sync::Arc::new(Secret::new([4; 32]).unwrap()),
+            };
+            let original = hello(&input.reference, branch);
+            let mut wire = original.clone();
+            let marker = input.before_transcript(&original).unwrap();
+            wire[RANDOM_START..RANDOM_END].copy_from_slice(&marker);
+            assert_eq!(original[..RANDOM_START], wire[..RANDOM_START]);
+            assert_eq!(original[RANDOM_END..], wire[RANDOM_END..]);
+            assert_eq!(original, hello(&input.reference, branch));
+            let guard = ReplayGuard::new(4, now - 1000).unwrap();
+            let mut changed = wire.clone();
+            *changed.last_mut().unwrap() ^= 1;
+            assert!(input.verify(&guard, &changed).is_err());
+            assert_eq!(input.verify(&guard, &wire), Ok(()));
+            assert_eq!(input.verify(&guard, &wire), Err(Error::Replay));
+            assert_eq!(input.before_transcript(&vec![0; MAX_HELLO + 1]), Err(Error::Format));
+            input.not_after = now;
+            assert_eq!(input.before_transcript(&original), Err(Error::Clock));
+            assert_eq!(input.verify(&guard, &wire), Err(Error::Clock));
+        }
+    }
+
+    #[test]
     fn admission_is_scope_branch_and_exact_hello_bound_and_one_use() {
         let scope = scope();
         let context = Context {
