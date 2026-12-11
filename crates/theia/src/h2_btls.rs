@@ -40,7 +40,10 @@ mod client {
 
         pub(crate) fn for_carrier(name: &str, trust: &Trust, carrier: Carrier) -> Result<Self, ClientError> {
             let expected = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
-            let verifier = trust.verifier().map_err(|_| ClientError::Tls)?;
+            if !trust.usable() {
+                return Err(ClientError::Tls);
+            }
+            let trust = trust.clone();
             let mut builder = builder()?;
             // No implicit system trust. The exact configured authority is the
             // only certificate acceptance predicate in this transitional adapter.
@@ -56,9 +59,8 @@ mod client {
                     .map_err(|_| refused())?
                     .into_iter().map(CertificateDer::from).collect::<Vec<_>>();
                 let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
-                verifier.verify_server_cert(
-                    leaf, intermediates, &expected,
-                    ssl.ocsp_status().unwrap_or_default(), UnixTime::now(),
+                trust.verify_chain(
+                    leaf, intermediates, &expected, UnixTime::now(),
                 ).map_err(|_| refused())?;
                 Ok(())
             });

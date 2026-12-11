@@ -1800,6 +1800,8 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "sha2",
  "smoltcp",

@@ -18,6 +18,40 @@ use subtle::ConstantTimeEq;
 const PREFIX: &str = "anchor-sha256:";
 const MAX_CHAIN: usize = 32;
 
+// Standalone WebPKI: preserve the existing ring chain-signature policy,
+// independently of any TLS handshake implementation.
+const CHAIN_ALGORITHMS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] = &[
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P256_SHA384,
+    webpki::ring::ECDSA_P384_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+    webpki::ring::ED25519,
+    webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+];
+
+fn verify_chain(
+    leaf: &CertificateDer<'_>,
+    chain: &[CertificateDer<'_>],
+    roots: &[rustls_pki_types::TrustAnchor<'_>],
+    name: &ServerName<'_>,
+    now: UnixTime,
+) -> Result<(), webpki::Error> {
+    if chain.len() >= MAX_CHAIN || roots.is_empty() {
+        return Err(webpki::Error::UnknownIssuer);
+    }
+    let leaf = webpki::EndEntityCert::try_from(leaf)?;
+    leaf.verify_for_usage(CHAIN_ALGORITHMS, roots, chain, now, webpki::KeyUsage::server_auth(), None, None)?;
+    leaf.verify_is_valid_for_subject_name(name)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Anchor([u8; 32]);
 
@@ -189,19 +223,31 @@ impl Trust {
         }
     }
 
-    /// Transitional H2 handshake adapter: keep the exact existing trust
-    /// semantics while replacing the TLS record/handshake engine.
-    #[cfg(any(feature = "client-runtime", test))]
-    pub(crate) fn verifier(&self) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+    /// Verify the original peer DER directly, without invoking Rustls's
+    /// TLS verifier. BoringSSL authenticates CertificateVerify/Finished.
+    pub(crate) fn verify_chain(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<(), webpki::Error> {
         match self {
-            Self::Roots(roots) => {
-                let verifier = WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots.clone()),
-                    Arc::new(rustls::crypto::ring::default_provider()),
-                ).build().map_err(|_| invalid())?;
-                Ok(verifier)
+            Self::Roots(roots) => verify_chain(leaf, chain, &roots.roots, name, now),
+            Self::Pinned(pin) => {
+                if chain.len() >= MAX_CHAIN {
+                    return Err(webpki::Error::UnknownIssuer);
+                }
+                let (anchor, intermediates) = if pin.matches(leaf.as_ref()) {
+                    (leaf, &chain[..0])
+                } else {
+                    let i = chain.iter().position(|cert| pin.matches(cert.as_ref()))
+                        .ok_or(webpki::Error::UnknownIssuer)?;
+                    (&chain[i], &chain[..i])
+                };
+                let root = webpki::anchor_from_trusted_cert(anchor)?;
+                verify_chain(leaf, intermediates, std::slice::from_ref(&root), name, now)
             }
-            Self::Pinned(anchor) => Ok(Arc::new(*anchor)),
         }
     }
 

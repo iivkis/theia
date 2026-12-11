@@ -56,6 +56,8 @@ h3 = "=0.0.8"
 http = "=1.3.1"
 rustls = { version = "=0.23.46", features = ["ring"] }
 rustls-pemfile = "=2.2.0"
+rustls-pki-types = "=1.16.0"
+webpki = { package = "rustls-webpki", version = "=0.103.17", features = ["ring", "std"] }
 rustls-native-certs = "=0.8.5"
 sha2 = "=0.10.9"
 # Existing locked ring package: TLS exporter-bound HTTP admission HMAC.
