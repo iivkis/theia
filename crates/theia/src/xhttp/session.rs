@@ -44,6 +44,53 @@ impl CarrierKind {
     }
 }
 
+/// HTTP admission may wait for stream credit; OPEN follows verified HELLO_ACK.
+/// Both adapters must recheck the same carrier contract at each handoff.
+#[derive(Clone, Copy)]
+pub(crate) enum Handoff {
+    HttpAdmission,
+    Open,
+}
+
+pub(crate) fn validate_handoff<C>(
+    kind: CarrierKind,
+    operation: u64,
+    lease: &crate::connection_pool::Lease<C>,
+    expected_scope: Option<crate::network_scope::Scope>,
+    observed_scope: Option<crate::network_scope::Scope>,
+    driver_finished: bool,
+    handoff: Handoff,
+) -> Result<(), ClientError> {
+    if expected_scope.is_some() && expected_scope != observed_scope {
+        kind.event(
+            Level::Warn,
+            match handoff {
+                Handoff::HttpAdmission => "scope_changed_before_http_admission",
+                Handoff::Open => "scope_changed_before_open",
+            },
+            &[("op", Value::Count(operation))],
+        );
+        lease.retire();
+        return Err(ClientError::Io);
+    }
+    let transport_error = match kind {
+        CarrierKind::H2 => ClientError::Http2,
+        CarrierKind::H3 => ClientError::Http3,
+    };
+    if driver_finished {
+        lease.retire();
+        return Err(transport_error);
+    }
+    if !lease.accepting_new_streams() {
+        lease.retire();
+        return Err(match handoff {
+            Handoff::HttpAdmission => transport_error,
+            Handoff::Open => ClientError::Io,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) trait OpenAdapter: Sync {
     type Tunnel: Send;
     const KIND: CarrierKind;
@@ -1027,6 +1074,36 @@ mod tests {
             let (outcome, result) = self.0.lock().unwrap().pop_front().unwrap();
             *stage = outcome;
             result
+        }
+    }
+
+    #[tokio::test]
+    async fn common_handoff_rejects_retirement_scope_change_and_dead_driver() {
+        use crate::connection_pool::Pool;
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for handoff in [Handoff::HttpAdmission, Handoff::Open] {
+                for failure in 0..3 {
+                    let pool = Pool::default();
+                    let route = Some("127.0.0.1:0".parse().unwrap());
+                    let mut live = pool
+                        .acquire(route, true, |_| true, async { Ok(7u32) })
+                        .await
+                        .unwrap();
+                    live.admitted();
+                    let prepared = pool.try_existing(route, |_| true).unwrap();
+                    assert!(validate_handoff(kind, 1, &prepared, route, route, false, handoff).is_ok());
+                    if failure == 0 {
+                        live.retire();
+                    }
+                    let observed = if failure == 1 { None } else { route };
+                    assert!(validate_handoff(
+                        kind, 1, &prepared, route, observed, failure == 2, handoff,
+                    ).is_err());
+                    assert!(!live.accepting_new_streams());
+                    drop(prepared);
+                    assert_eq!(*live.connection(), 7);
+                }
+            }
         }
     }
 

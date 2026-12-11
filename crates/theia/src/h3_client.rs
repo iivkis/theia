@@ -782,21 +782,15 @@ impl H3Client {
                 )
                 .await?
         };
-        // A network transition during a queued/dialing admission invalidates
-        // reuse before any HTTP headers or bearer are sent.
-        if route.is_some() && crate::network_scope::observe(self.remote) != route {
-            crate::diag!(
-                Warn,
-                "client.h3",
-                "scope_changed_before_http_admission",
-                "op" = Value::Count(operation)
-            );
-            lease.retire();
-            return Err(ClientError::Io);
-        }
-        if !lease.accepting_new_streams() {
-            return Err(ClientError::Http3);
-        }
+        session::validate_handoff(
+            CarrierKind::H3,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.0.is_finished(),
+            session::Handoff::HttpAdmission,
+        )?;
         // Only a protocol-level graceful refusal during HTTP admission can
         // retry. The lease's Drop removes the draining connection from reuse
         // while other admitted leases retain it.
@@ -836,11 +830,31 @@ impl H3Client {
                 .await
                 .map_err(&mut admission_error)?;
             download.finish().await.map_err(&mut admission_error)?;
+            session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.0.is_finished(),
+                session::Handoff::HttpAdmission,
+            )?;
             let mut upload = sender
                 .send_request(headers.request(Some(Leg::Upload))?)
                 .await
                 .map_err(&mut admission_error)?;
-            let hello_sent = send(&mut upload, &hello).await;
+            let hello_sent = match session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.0.is_finished(),
+                session::Handoff::HttpAdmission,
+            ) {
+                Ok(()) => send(&mut upload, &hello).await,
+                Err(error) => Err(error),
+            };
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
             split_http::check_tunnel_status(upload_response.status())?;
             if upload
@@ -868,7 +882,18 @@ impl H3Client {
                 .send_request(headers.request(None)?)
                 .await
                 .map_err(&mut admission_error)?;
-            let hello_sent = send(&mut stream, &hello).await;
+            let hello_sent = match session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.0.is_finished(),
+                session::Handoff::HttpAdmission,
+            ) {
+                Ok(()) => send(&mut stream, &hello).await,
+                Err(error) => Err(error),
+            };
             let response = stream.recv_response().await.map_err(&mut admission_error)?;
             let (tx, rx) = stream.split();
             (response, tx, rx, hello_sent)
@@ -929,22 +954,15 @@ impl H3Client {
         let mut state = prepared.state;
         let mut lease = prepared.lease;
         let route = prepared.route;
-        if route.is_some() && crate::network_scope::observe(self.remote) != route {
-            crate::diag!(
-                Warn,
-                "client.h3",
-                "scope_changed_before_open",
-                "op" = Value::Count(operation)
-            );
-            lease.retire();
-            return Err(ClientError::Io);
-        }
-        // Rotation/GOAWAY may be published after the initial prepared
-        // slot check. Recheck at the final target handoff.
-        if lease.connection().driver.0.is_finished() {
-            lease.retire();
-            return Err(ClientError::Http3);
-        }
+        session::validate_handoff(
+            CarrierKind::H3,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.0.is_finished(),
+            session::Handoff::Open,
+        )?;
         lease.begin_open()?;
         session::finish_open(
             CarrierKind::H3,

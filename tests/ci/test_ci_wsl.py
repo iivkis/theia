@@ -50,6 +50,35 @@ class WslProvisionTests(unittest.TestCase):
                                     "--web-download", "--no-launch"])
         self.assertEqual(sum("--install" in c for c in calls), 1)
 
+    def test_cold_boot_has_longer_limit_but_warm_boot_does_not(self):
+        for registered, expected in ((None, 45), (2, 20)):
+            with self.subTest(registered=registered):
+                execute = self.execute()
+                registration = Mock(side_effect=[registered, 2])
+                wsl.provision(registration, execute, clock=lambda: 0)
+                kernel = next(c for c in execute.call_args_list
+                              if c.args[0][-2:] == ["uname", "-s"])
+                self.assertEqual(kernel.kwargs["timeout"], expected)
+
+    def test_cold_boot_is_clipped_to_remaining_global_budget(self):
+        execute = self.execute()
+        base = execute.side_effect
+        elapsed = 0
+
+        def invoke(args, **kw):
+            nonlocal elapsed
+            if "--install" in args:
+                elapsed = 120
+            if args[-2:] == ["uname", "-s"]:
+                self.assertEqual(kw["timeout"], 25)
+                raise subprocess.TimeoutExpired(args, kw["timeout"])
+            return base(args, **kw)
+
+        execute.side_effect = invoke
+        with self.assertRaisesRegex(ValueError, "kernel timed out"):
+            wsl.provision(lambda: None, execute, clock=lambda: elapsed)
+        self.assertEqual(execute.call_count, 3)
+
     def test_apt_only_when_missing(self):
         execute = self.execute(missing=("openssl",))
         wsl.provision(lambda: 2, execute)
