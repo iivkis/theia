@@ -133,6 +133,22 @@ impl HandshakeAdmission {
     pub(crate) fn verify(&self, guard: &ReplayGuard, hello: &[u8]) -> Result<(), Error> {
         guard.admit(&self.secret, &self.context(), hello, self.now()?)
     }
+
+    /// BoringSSL's early certificate callback supplies the reassembled TLS
+    /// ClientHello body, not the four-byte TLS handshake header. Restore only
+    /// the canonical header; do not normalize or rewrite any body bytes.
+    #[cfg(any(feature = "server-runtime", test))]
+    pub(crate) fn verify_client_hello_body(&self, guard: &ReplayGuard, body: &[u8]) -> Result<(), Error> {
+        if !(RANDOM_END - 4..=MAX_HELLO - 4).contains(&body.len()) {
+            return Err(Error::Format);
+        }
+        let length = (body.len() as u32).to_be_bytes();
+        let mut message = Vec::with_capacity(body.len() + 4);
+        message.push(1);
+        message.extend_from_slice(&length[1..]);
+        message.extend_from_slice(body);
+        self.verify(guard, &message)
+    }
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -656,6 +672,16 @@ mod tests {
             assert!(input.verify(&guard, &changed).is_err());
             assert_eq!(input.verify(&guard, &wire), Ok(()));
             assert_eq!(input.verify(&guard, &wire), Err(Error::Replay));
+
+            // Independently initialized TLS-boundary replay window checks
+            // exactly the same bytes as the routing admission.
+            let tls_guard = ReplayGuard::new(4, now - 1000).unwrap();
+            assert!(input.verify_client_hello_body(&tls_guard, &changed[4..]).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &wire).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &[]).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &vec![0; MAX_HELLO]).is_err());
+            assert_eq!(input.verify_client_hello_body(&tls_guard, &wire[4..]), Ok(()));
+            assert_eq!(input.verify_client_hello_body(&tls_guard, &wire[4..]), Err(Error::Replay));
             assert_eq!(input.before_transcript(&vec![0; MAX_HELLO + 1]), Err(Error::Format));
             input.not_after = now;
             assert_eq!(input.before_transcript(&original), Err(Error::Clock));

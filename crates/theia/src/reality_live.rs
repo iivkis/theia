@@ -15,15 +15,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, RwLock,
 };
-use tokio_rustls::TlsAcceptor;
+use crate::{h2_btls::Server, identity_tls::RenewingLeaf, quic_core::handshake_udp::Config};
 
 pub(crate) struct Route {
     lease: Arc<Lease>,
     successor: bool,
     reference: usize,
     pub(crate) context: Arc<ServerContext>,
-    pub(crate) tcp: TlsAcceptor,
-    pub(crate) quic: Option<Arc<rustls::ServerConfig>>,
+    pub(crate) tcp: Arc<RenewingLeaf<Server>>,
+    pub(crate) quic: Option<Config>,
 }
 impl Route {
     fn material(&self) -> &PublishedIdentity {
@@ -126,23 +126,30 @@ impl Generation {
                 std::iter::once(active).chain((0..d.references.len()).filter(|i| *i != active))
             {
                 let reference = &d.references[index];
-                let mut tls = material
-                    .identity()
-                    .server_tls(&reference.server_name, Branch::H2)
-                    .map_err(|_| ServerError::Tls)?;
-                tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-                let tcp = TlsAcceptor::from(Arc::new(tls));
+                let tcp = crate::identity_tls::checked_boring_server_for_reference(
+                    material.identity(),
+                    value,
+                    Branch::H2,
+                    lease.admission(),
+                    handshake.clone(),
+                    index,
+                ).map_err(|_| ServerError::Tls)?;
                 let quic = if d.h3 && reference.h3 {
-                    let tls = crate::identity_tls::checked_server_tls_for_reference(
+                    let cache = crate::identity_tls::checked_boring_server_for_reference(
                         material.identity(),
                         value,
                         Branch::H3,
                         lease.admission(),
                         handshake.clone(),
                         index,
-                    )
-                    .map_err(|_| ServerError::Tls)?;
-                    Some(Arc::new(tls))
+                    ).map_err(|_| ServerError::Tls)?;
+                    Some(Config::Boring {
+                        server: true,
+                        factory: Arc::new(move || {
+                            cache.certificate_at(time::OffsetDateTime::now_utc())
+                                .map_err(|_| ())?.ssl().map_err(|_| ())
+                        }),
+                    })
                 } else {
                     None
                 };
@@ -176,10 +183,8 @@ impl Generation {
     pub(crate) fn relay_value(&self, now: u64) -> Option<&Verified> {
         relay_value(&self.lease, now)
     }
-    pub(crate) fn default_quic(&self) -> Option<rustls::ServerConfig> {
-        self.routes
-            .iter()
-            .find_map(|r| r.quic.as_ref().map(|cfg| (**cfg).clone()))
+    pub(crate) fn default_quic(&self) -> Option<Config> {
+        self.routes.iter().find_map(|r| r.quic.clone())
     }
 }
 
@@ -204,8 +209,8 @@ pub(crate) struct Live {
     base: Arc<ServerContext>,
     slot: RwLock<Option<Arc<Generation>>>,
     gate: RwLock<Arc<RwLock<bool>>>,
-    // A routing replay window is shared by every generation. The QUIC TLS
-    // boundary has a separate equally long-lived replay window.
+    // A routing replay window is shared by every generation. Both native
+    // TLS boundaries use a separate equally long-lived replay window.
     pub(crate) guard: Arc<ReplayGuard>,
     handshake: Arc<ReplayGuard>,
     h3: bool,

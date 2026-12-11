@@ -870,7 +870,7 @@ impl PreparedQuic {
                         let context = route.context.clone();
                         native_tasks.spawn(async move {
                             let _slot = slot;
-                            if let Ok(session) = handshake_udp::accept(candidate, config).await {
+                            if let Ok(session) = handshake_udp::accept_config(candidate, config, handshake_udp::Congestion::Bbr).await {
                                 let _ = crate::h3_server::run_native_session(session, context, connection_phase).await;
                             }
                         });

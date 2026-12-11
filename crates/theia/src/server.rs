@@ -1099,8 +1099,8 @@ pub(crate) async fn await_generation_drain(phase: &mut watch::Receiver<Generatio
     }
 }
 
-/// Own-TLS production listeners use BoringSSL. The temporary Rustls
-/// variant is explicit for REALITY and independent reference fixtures.
+/// Own-TLS and admitted REALITY production listeners use BoringSSL.
+/// The Rustls variant is retained for explicit independent reference fixtures.
 #[derive(Clone)]
 pub(crate) enum H2Acceptor {
     Btls(crate::h2_btls::Server),

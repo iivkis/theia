@@ -107,6 +107,15 @@ impl Server {
         private: &rustls_pki_types::PrivateKeyDer<'_>,
         carrier: Carrier,
     ) -> Result<Self, crate::net::error::ServerError> {
+        Self::for_carrier_with(chain, private, carrier, |_| Ok(()))
+    }
+
+    pub(crate) fn for_carrier_with(
+        chain: &[rustls_pki_types::CertificateDer<'_>],
+        private: &rustls_pki_types::PrivateKeyDer<'_>,
+        carrier: Carrier,
+        configure: impl FnOnce(&mut btls::ssl::SslAcceptorBuilder) -> Result<(), crate::net::error::ServerError>,
+    ) -> Result<Self, crate::net::error::ServerError> {
         use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod}, x509::X509};
         use crate::net::error::ServerError;
         let (leaf, intermediates) = chain.split_first().ok_or(ServerError::Tls)?;
@@ -126,6 +135,7 @@ impl Server {
             Carrier::H3 => b"\x02h3",
         };
         builder.set_alpn_select_callback(move |_, offered| select_next_proto(alpn, offered).ok_or(AlpnError::ALERT_FATAL));
+        configure(&mut builder)?;
         Ok(Self { acceptor: builder.build(), carrier })
     }
 

@@ -348,19 +348,22 @@ impl Identity {
 /// Cache a short-lived leaf per immutable identity, name and branch.
 /// Existing sessions retain their negotiated keys; renewal affects only
 /// new full handshakes. The resolver never chooses a different signer.
-struct CachedLeaf {
+struct CachedLeaf<T> {
     issued_at: OffsetDateTime,
-    key: Arc<rustls::sign::CertifiedKey>,
+    key: Arc<T>,
 }
 
-struct RenewingLeaf {
+type LeafBuilder<T> = dyn Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync;
+
+pub(crate) struct RenewingLeaf<T> {
     identity: Identity,
     name: String,
     branch: Branch,
-    leaf: Mutex<CachedLeaf>,
+    build: Box<LeafBuilder<T>>,
+    leaf: Mutex<CachedLeaf<T>>,
 }
 
-impl fmt::Debug for RenewingLeaf {
+impl<T> fmt::Debug for RenewingLeaf<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RenewingLeaf")
             .field("branch", &self.branch)
@@ -368,25 +371,38 @@ impl fmt::Debug for RenewingLeaf {
     }
 }
 
-impl RenewingLeaf {
+impl RenewingLeaf<rustls::sign::CertifiedKey> {
+    fn new(identity: &Identity, name: &str, branch: Branch) -> Result<Self, Error> {
+        Self::with_builder(identity, name, branch, |identity, name, branch, now| {
+            let (cert, private) = identity.leaf(name, branch, now)?;
+            let provider = rustls::crypto::ring::default_provider();
+            rustls::sign::CertifiedKey::from_der(vec![cert], private, &provider)
+                .map_err(|_| Error::Tls)
+        })
+    }
+}
+
+impl<T> RenewingLeaf<T> {
     fn issue(
+        build: &LeafBuilder<T>,
         identity: &Identity,
         name: &str,
         branch: Branch,
         now: OffsetDateTime,
-    ) -> Result<CachedLeaf, Error> {
-        let (cert, private) = identity.leaf(name, branch, now)?;
-        let provider = rustls::crypto::ring::default_provider();
-        let key = rustls::sign::CertifiedKey::from_der(vec![cert], private, &provider)
-            .map_err(|_| Error::Tls)?;
+    ) -> Result<CachedLeaf<T>, Error> {
         Ok(CachedLeaf {
             issued_at: now,
-            key: Arc::new(key),
+            key: Arc::new(build(identity, name, branch, now)?),
         })
     }
 
-    fn new(identity: &Identity, name: &str, branch: Branch) -> Result<Self, Error> {
-        let leaf = Self::issue(identity, name, branch, OffsetDateTime::now_utc())?;
+    fn with_builder(
+        identity: &Identity,
+        name: &str,
+        branch: Branch,
+        build: impl Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let leaf = Self::issue(&build, identity, name, branch, OffsetDateTime::now_utc())?;
         Ok(Self {
             identity: Identity {
                 scope: identity.scope.clone(),
@@ -395,27 +411,24 @@ impl RenewingLeaf {
             },
             name: name.to_owned(),
             branch,
+            build: Box::new(build),
             leaf: Mutex::new(leaf),
         })
     }
 
-    fn certificate_at(
-        &self,
-        now: OffsetDateTime,
-    ) -> Result<Arc<rustls::sign::CertifiedKey>, Error> {
+    pub(crate) fn certificate_at(&self, now: OffsetDateTime) -> Result<Arc<T>, Error> {
         let mut leaf = self.leaf.lock().map_err(|_| Error::Tls)?;
         if now < leaf.issued_at {
-            // Do not extend a validity period on clock rollback.
             return Err(Error::Clock);
         }
         if now - leaf.issued_at >= Duration::seconds(LEAF_RENEWAL) {
-            *leaf = Self::issue(&self.identity, &self.name, self.branch, now)?;
+            *leaf = Self::issue(self.build.as_ref(), &self.identity, &self.name, self.branch, now)?;
         }
         Ok(Arc::clone(&leaf.key))
     }
 }
 
-impl rustls::server::ResolvesServerCert for RenewingLeaf {
+impl rustls::server::ResolvesServerCert for RenewingLeaf<rustls::sign::CertifiedKey> {
     fn resolve(
         &self,
         hello: rustls::server::ClientHello<'_>,
@@ -522,6 +535,47 @@ pub(crate) fn checked_server_tls_for_reference(
     tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     tls.client_hello_check = Some(Arc::new(AdmissionCheck { input, guard }));
     Ok(tls)
+}
+
+/// Server-side BoringSSL REALITY. The dispatcher has its own replay window;
+/// this callback checks the actual ClientHello seen by TLS against the
+/// separate handshake window. No outbound ClientHello mutation is involved.
+#[cfg(feature = "server-runtime")]
+pub(crate) fn checked_boring_server_for_reference(
+    identity: &Identity,
+    value: &descriptor::Verified,
+    branch: Branch,
+    secret: Arc<crate::reality_admission::Secret>,
+    guard: Arc<crate::reality_admission::ReplayGuard>,
+    index: usize,
+) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+    let input = Arc::new(HandshakeAdmission::for_reference(value, branch, secret, index)?);
+    if identity.scope() != &input.scope || identity.public_key() != input.public {
+        return Err(Error::Key);
+    }
+    let name = input.reference.clone();
+    let cache = RenewingLeaf::with_builder(identity, &name, branch, move |identity, name, branch, now| {
+        let (certificate, private) = identity.leaf(name, branch, now)?;
+        let input = Arc::clone(&input);
+        let guard = Arc::clone(&guard);
+        crate::h2_btls::Server::for_carrier_with(
+            &[certificate],
+            &private,
+            branch.carrier(),
+            move |builder| {
+                // The admitted first flight is required to carry X25519.
+                // Keep the handshake on that offered group without HRR.
+                builder.set_curves_list("X25519")
+                    .map_err(|_| crate::net::error::ServerError::Tls)?;
+                builder.set_select_certificate_callback(move |hello| {
+                    input.verify_client_hello_body(&guard, hello.as_bytes())
+                        .map_err(|_| btls::ssl::SelectCertError::ERROR)
+                });
+                Ok(())
+            },
+        ).map_err(|_| Error::Tls)
+    })?;
+    Ok(Arc::new(cache))
 }
 
 fn storage_error(error: WriteFailure) -> Error {
