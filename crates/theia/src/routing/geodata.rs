@@ -11,6 +11,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    #[cfg(test)]
     sync::Arc,
     time::Duration,
 };
@@ -195,32 +196,24 @@ struct Reply {
     bytes: Vec<u8>,
 }
 
-fn roots() -> Result<rustls::RootCertStore, Error> {
-    let mut roots = rustls::RootCertStore::empty();
+fn roots() -> Result<crate::pki::TrustRoots, Error> {
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if roots.is_empty() {
         return Err(Error::Tls);
     }
     Ok(roots)
 }
-async fn get_once(uri: Uri, limit: usize, roots: &rustls::RootCertStore) -> Result<Reply, Error> {
+async fn get_once(uri: Uri, limit: usize, roots: &crate::pki::TrustRoots) -> Result<Reply, Error> {
     let host = uri.host().ok_or(Error::Format)?.to_owned();
-    let tls = crate::transport_policy::Carrier::H2
-        .client_tls(roots.clone())
-        .map_err(|_| Error::Tls)?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let connector = crate::h2_btls::Client::from_trust(
+        &host, &crate::own_tls::Trust::Roots(roots.clone()),
+    ).map_err(|_| Error::Tls)?;
     let (mut sender, _driver) = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let tcp = tokio::net::TcpStream::connect((host.as_str(), 443))
             .await
             .map_err(|_| Error::Network)?;
-        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| Error::Tls)?;
-        let tls = connector.connect(name, tcp).await.map_err(|_| Error::Tls)?;
-        if !crate::transport_policy::Carrier::H2.accepts_tls(
-            tls.get_ref().1.protocol_version(),
-            tls.get_ref().1.alpn_protocol(),
-        ) {
-            return Err(Error::Tls);
-        }
+        let tls = connector.connect(tcp).await.map_err(|_| Error::Tls)?;
         let (sender, conn) = h2::client::Builder::new()
             .max_header_list_size(16 * 1024)
             .handshake::<_, bytes::Bytes>(tls)

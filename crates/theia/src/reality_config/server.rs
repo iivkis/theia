@@ -64,9 +64,7 @@ pub(crate) fn first_server_candidate(r: &ServerRequest, now: u64) -> Result<Conf
     }
     let (inbound, _, _) = approved_server_inbound(r, now)?;
     let mut random = Zeroizing::new([0u8; 32]);
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut random[..])
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random[..])
         .map_err(|_| Error::Storage)?;
     let candidate = Config::Server(config::ServerDocument {
         schema_version: 1,

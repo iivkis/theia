@@ -88,13 +88,14 @@ pub(crate) enum Profile {
     ReferenceH2,
     Http11,
     Application,
+    ApplicationH2,
     ApplicationHttp11,
 }
 
 impl Profile {
     fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Carrier(Carrier::H2) | Self::ReferenceH2 => b"\x02h2",
+            Self::Carrier(Carrier::H2) | Self::ReferenceH2 | Self::ApplicationH2 => b"\x02h2",
             Self::Carrier(Carrier::H3) => b"\x02h3",
             #[cfg(any(feature = "client-runtime", test))]
             Self::Reality(Carrier::H2) => b"\x02h2",
@@ -106,7 +107,7 @@ impl Profile {
     }
 
     fn application(self) -> bool {
-        matches!(self, Self::Application | Self::ApplicationHttp11)
+        matches!(self, Self::Application | Self::ApplicationH2 | Self::ApplicationHttp11)
     }
 }
 

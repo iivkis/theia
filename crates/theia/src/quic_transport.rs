@@ -1,7 +1,7 @@
 //! Native QUIC public composition boundary. The runtime has no alternate
 //! QUIC backend; independent comparison fixtures live under tests/support.
 #[cfg(feature = "server-runtime")]
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::fmt;
 #[cfg(feature = "server-runtime")]
 use std::net::SocketAddr;

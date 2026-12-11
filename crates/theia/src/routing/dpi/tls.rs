@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, OnceLock},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 pub(super) const RECORD_LIMIT: usize = 16 * 1024;
 pub(super) const FLIGHT_LIMIT: usize = 32 * 1024 + 16 * 5;
@@ -258,12 +258,12 @@ pub(super) fn server_hello(mut message: &[u8]) -> bool {
     true
 }
 
-pub(super) fn tls_config(roots: rustls::RootCertStore) -> Option<Arc<rustls::ClientConfig>> {
-    crate::net::tls::application_probe(roots).ok().map(Arc::new)
+pub(super) fn tls_config(roots: crate::pki::TrustRoots) -> Option<Arc<crate::pki::TrustRoots>> {
+    (!roots.is_empty()).then(|| Arc::new(roots))
 }
 
-pub(super) fn native_config() -> Option<Arc<rustls::ClientConfig>> {
-    static CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
+pub(super) fn native_config() -> Option<Arc<crate::pki::TrustRoots>> {
+    static CONFIG: OnceLock<Option<Arc<crate::pki::TrustRoots>>> = OnceLock::new();
     CONFIG
         .get_or_init(|| tls_config(crate::net::tls::native_roots()))
         .clone()
@@ -279,7 +279,7 @@ pub(super) async fn probe(
     address: SocketAddr,
     scope: Option<crate::network_scope::Scope>,
     strategy: Strategy,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<crate::pki::TrustRoots>,
 ) -> Option<()> {
     (probe_guarded(
         name,
@@ -301,9 +301,9 @@ pub(super) async fn probe_guarded(
     address: SocketAddr,
     scope: Option<crate::network_scope::Scope>,
     strategy: Strategy,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<crate::pki::TrustRoots>,
     budget: std::time::Duration,
-    live: impl Fn() -> bool,
+    live: impl Fn() -> bool + Sync,
 ) -> ProbeVerdict {
     let mut rtt = None;
     probe_measured(
@@ -318,9 +318,9 @@ pub(super) async fn probe_measured(
     address: SocketAddr,
     scope: Option<crate::network_scope::Scope>,
     strategy: Strategy,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<crate::pki::TrustRoots>,
     budget: std::time::Duration,
-    live: impl Fn() -> bool,
+    live: impl Fn() -> bool + Sync,
     rtt: &mut Option<std::time::Duration>,
 ) -> ProbeVerdict {
     use tokio::time::{timeout_at, Instant};
@@ -328,16 +328,20 @@ pub(super) async fn probe_measured(
     if !live() {
         return Denied;
     }
-    let Ok(server_name) = rustls::pki_types::ServerName::try_from(name.to_owned()) else {
-        return Denied;
+    use crate::net::{boringssl, guarded_io::{GuardedIo, revoked}};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Ok(connector) = boringssl::connector(
+        name, &crate::own_tls::Trust::Roots((*config).clone()), boringssl::Profile::Application,
+    ) else {
+        return IdentityRejected;
     };
-    let Ok(mut tls) = rustls::ClientConnection::new(config, server_name) else {
-        return Unavailable;
+    let Ok(ssl) = boringssl::client_ssl(&connector, name) else {
+        return IdentityRejected;
     };
     let deadline = Instant::now() + budget;
     *rtt = None;
     let connected_at = std::time::Instant::now();
-    let (mut socket, _admission) = match timeout_at(deadline, super::tcp::connect(address)).await {
+    let (socket, _admission) = match timeout_at(deadline, super::tcp::connect(address)).await {
         Ok(Ok(value)) => value,
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => return Denied,
         _ => return if live() { Unavailable } else { Denied },
@@ -354,79 +358,58 @@ pub(super) async fn probe_measured(
     // TCP connect duration is a portable SYN round-trip estimate, not
     // kernel TCP_INFO SRTT. Only authenticated success publishes it.
     *rtt = Some(connected_at.elapsed());
-    let mut attempted = false;
-    let result = timeout_at(deadline, async {
-        let mut first = true;
-        let mut input = [0; RECORD_LIMIT];
-        loop {
-            while tls.wants_write() {
-                let mut output = Vec::new();
-                if !matches!(tls.write_tls(&mut output), Ok(n) if n != 0) {
-                    return Unavailable;
-                }
-                if first {
-                    let Some(transformed) = transform(&output, name, strategy) else {
-                        return Unavailable;
-                    };
-                    if transformed == output {
-                        return Unavailable;
-                    }
-                    output = transformed;
-                    first = false;
-                }
-                let mut pending = output.as_slice();
-                while !pending.is_empty() {
-                    if !live() {
-                        return Denied;
-                    }
-                    attempted = true;
-                    match socket.write(pending).await {
-                        Ok(n) if n > 0 => pending = &pending[n..],
-                        _ => return StrategyFailed,
-                    }
-                }
+    let attempted = AtomicBool::new(false);
+    let scoped = || live() && scope.is_none_or(|scope| crate::network_scope::observe(address) == Some(scope));
+    let operation = async {
+        let (local, mut relay) = tokio::io::duplex(64 * 1024);
+        let mut socket = GuardedIo::new(socket, &scoped);
+        let app = async {
+            match boringssl::connect(ssl, GuardedIo::new(local, &scoped)).await {
+                Ok(_) if attempted.load(Ordering::Acquire) => Verified,
+                Ok(_) => Unavailable,
+                Err(error) => match super::diagnostic::handshake_failure(&error) {
+                    super::diagnostic::Failure::Denied => Denied,
+                    super::diagnostic::Failure::Tls => IdentityRejected,
+                    _ if attempted.load(Ordering::Acquire) => StrategyFailed,
+                    _ => Unavailable,
+                },
             }
-            if !tls.is_handshaking() {
-                return if !live() {
-                    Denied
-                } else if attempted {
-                    Verified
-                } else {
-                    Unavailable
-                };
+        };
+        let forwarding = async {
+            let mut first = Vec::new();
+            if !matches!(super::tcp::read_hello(&mut relay, &mut first).await, Ok(true)) {
+                return Err(Unavailable);
             }
-            if !tls.wants_read() {
-                return StrategyFailed;
+            let prepared = super::TcpFirstFlight::prepare(&first, name, strategy).ok_or(Unavailable)?;
+            if !scoped() {
+                return Err(Denied);
             }
-            let count = match socket.read(&mut input).await {
-                Ok(n) if n > 0 => n,
-                _ => return StrategyFailed,
-            };
-            let mut bytes = &input[..count];
-            while !bytes.is_empty() {
-                if !matches!(tls.read_tls(&mut bytes), Ok(n) if n != 0) {
-                    return StrategyFailed;
-                }
-                if let Err(error) = tls.process_new_packets() {
-                    return match error {
-                        rustls::Error::InvalidCertificate(_)
-                        | rustls::Error::NoCertificatesPresented
-                        | rustls::Error::InvalidCertRevocationList(_)
-                        | rustls::Error::UnsupportedNameType
-                        | rustls::Error::DecryptError => IdentityRejected,
-                        _ => StrategyFailed,
-                    };
-                }
-            }
+            attempted.store(true, Ordering::Release);
+            socket.write_all(prepared.wire()).await.map_err(|_| StrategyFailed)?;
+            tokio::io::copy_bidirectional(&mut relay, &mut socket).await.map_err(|_| StrategyFailed)?;
+            Ok(())
+        };
+        tokio::pin!(app, forwarding);
+        tokio::select! {
+            biased;
+            result = &mut app => result,
+            result = &mut forwarding => match result {
+                Ok(()) => app.await,
+                Err(error) => error,
+            },
         }
-    })
-    .await;
+    };
+    let result = tokio::select! {
+        biased;
+        _ = revoked(&scoped) => return Denied,
+        result = timeout_at(deadline, operation) => result,
+    };
     if !live() {
         return Denied;
     }
     match result {
         Ok(value) => value,
-        Err(_) if attempted => StrategyFailed,
+        Err(_) if attempted.load(Ordering::Acquire) => StrategyFailed,
         Err(_) => Unavailable,
     }
 }
