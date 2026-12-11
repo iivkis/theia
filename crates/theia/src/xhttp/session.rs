@@ -913,7 +913,7 @@ mod tests {
         struct MeterWriter(Option<tokio::sync::oneshot::Sender<()>>);
         impl FrameWriter for MeterWriter {
             async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
-                assert!(matches!(frame, Frame::Datagram(data) if data == &[1, 2, 3]));
+                assert!(matches!(frame, Frame::Datagram(data) if data.as_slice() == [1, 2, 3]));
                 Ok(())
             }
             async fn finish(&mut self) -> Result<(), ClientError> {
