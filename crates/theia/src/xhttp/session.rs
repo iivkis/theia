@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::mpsc,
     time::timeout,
 };
@@ -465,22 +465,43 @@ pub(crate) async fn relay_udp(
                     }
                 }
                 Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Fin => return Ok::<(), ClientError>(()),
+                Frame::Fin => return crate::relay_liveness::terminal_eof(
+                    reader.next(), ClientError::Timeout, ClientError::Protocol,
+                ).await,
                 Frame::Abort(code) => return Err(ClientError::Open(code)),
                 _ => return Err(ClientError::Protocol),
             }
         }
     };
-    let result = tokio::select! {
-        result = send_loop => result,
-        result = receive_loop => result,
-        () = activity.expire() => Ok(()),
+    // Retain the same reader future across local FIN. Dropping a pending
+    // receive could lose partial carrier/decoder progress. Do not append
+    // FIN to a cancelled, possibly partial frame write.
+    tokio::pin!(receive_loop);
+    let (result, peer_finished) = tokio::select! {
+        result = send_loop => (result, false),
+        result = &mut receive_loop => (result, true),
+        () = activity.expire() => (Ok(()), false),
     };
     if writing.load(Ordering::Relaxed) || result.is_err() {
         writer.abort();
         return result.and(Err(ClientError::Timeout));
     }
-    writer.finish().await
+    let close = async {
+        if let Some(flow) = flow {
+            flow.check_live(PacketAction::Redirect)?;
+        }
+        writer.finish().await?;
+        if !peer_finished {
+            timeout(crate::relay_liveness::CLOSE_TIMEOUT, &mut receive_loop)
+                .await
+                .map_err(|_| ClientError::Timeout)??;
+        }
+        Ok(())
+    }.await;
+    if close.is_err() {
+        writer.abort();
+    }
+    close
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,6 +556,9 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ClientError::Protocol)?;
             if size == 0 {
+                if let Some(flow) = flow {
+                    flow.check_live(PacketAction::Redirect)?;
+                }
                 writer.finish().await?;
                 activity.half_closed();
                 let _ = upload_done.send(());
@@ -548,6 +572,7 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     let download = async {
+        let mut delivery = FirstSend::new(flow, PacketAction::Redirect);
         loop {
             let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
             download_state
@@ -556,9 +581,6 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
             match frame {
                 Frame::Padding(_) => tokio::task::yield_now().await,
                 Frame::Data(data) => {
-                    if let Some(flow) = flow {
-                        flow.commit(PacketAction::Redirect)?;
-                    }
                     kind.event(
                         Level::Trace,
                         "download_frame",
@@ -567,10 +589,21 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                             ("bytes", Value::Count(data.len() as u64)),
                         ],
                     );
-                    timeout(IO_TIMEOUT, write.write_all(&data))
-                        .await
-                        .map_err(|_| ClientError::Timeout)?
-                        .map_err(|_| ClientError::Io)?;
+                    timeout(IO_TIMEOUT, async {
+                        let mut remaining = data.as_slice();
+                        while !remaining.is_empty() {
+                            let n = crate::relay_liveness::poll_io_checked(
+                                |cx| std::pin::Pin::new(&mut write).poll_write(cx, remaining),
+                                || delivery.attempt(),
+                                |_| ClientError::Io,
+                            ).await?;
+                            if n == 0 { return Err(ClientError::Io); }
+                            remaining = &remaining[n..];
+                        }
+                        Ok::<(), ClientError>(())
+                    })
+                    .await
+                    .map_err(|_| ClientError::Timeout)??;
                     record_data(data.len());
                     traffic.download(data.len());
                     activity.data(data.len());
@@ -581,10 +614,13 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                         "download_fin",
                         &[("op", Value::Count(operation))],
                     );
-                    timeout(IO_TIMEOUT, write.shutdown())
-                        .await
-                        .map_err(|_| ClientError::Timeout)?
-                        .map_err(|_| ClientError::Io)?;
+                    timeout(IO_TIMEOUT, crate::relay_liveness::poll_io_checked(
+                        |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
+                        || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect)),
+                        |_| ClientError::Io,
+                    ))
+                    .await
+                    .map_err(|_| ClientError::Timeout)??;
                     activity.half_closed();
                     break;
                 }
@@ -628,6 +664,7 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                 ("reason", Value::Label(error_kind(&error))),
             ],
         );
+        writer.abort();
         return Err(error);
     }
     kind.event(
