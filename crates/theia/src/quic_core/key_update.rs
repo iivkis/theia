@@ -2,6 +2,7 @@
 //! ACKs, handshake confirmation and the old-key retirement deadline.
 //! Used by the isolated loopback endpoint; not a production key lifecycle.
 use super::{
+    key_material::TrafficSecret,
     packet::{Error, Opened, ReplayWindow},
     wire::decode_number,
 };
@@ -10,9 +11,33 @@ use std::time::Instant;
 
 const MAX_PACKET: usize = 65527;
 
+// A direction owns its schedule. Rustls is retained solely for old
+// handshake callers; BoringSSL supplies an already extracted traffic secret.
+enum Schedule {
+    Legacy { secrets: Secrets, local: bool },
+    Native(TrafficSecret),
+}
+
+impl Schedule {
+    fn advance(&mut self) -> Result<Box<dyn PacketKey>, Error> {
+        match self {
+            Self::Legacy { secrets, local } => {
+                let keys = secrets.next_packet_keys();
+                Ok(if *local { keys.local } else { keys.remote })
+            }
+            Self::Native(current) => {
+                let next = current.next_secret().map_err(|_| Error::Crypto)?;
+                let key = next.packet_key().map_err(|_| Error::Crypto)?;
+                *current = next;
+                Ok(Box::new(key))
+            }
+        }
+    }
+}
+
 pub struct Sender {
     keys: DirectionalKeys,
-    secrets: Secrets,
+    secrets: Schedule,
     next: u64,
     first: u64,
     phase: bool,
@@ -22,6 +47,16 @@ pub struct Sender {
 
 impl Sender {
     pub fn new(keys: DirectionalKeys, secrets: Secrets) -> Self {
+        Self::with_schedule(keys, Schedule::Legacy { secrets, local: true })
+    }
+
+    /// The caller must pass the local 1-RTT secret, never a peer read secret.
+    pub fn from_traffic_secret(secret: TrafficSecret) -> Result<Self, Error> {
+        let keys = secret.keys().map_err(|_| Error::Crypto)?.into();
+        Ok(Self::with_schedule(keys, Schedule::Native(secret)))
+    }
+
+    fn with_schedule(keys: DirectionalKeys, secrets: Schedule) -> Self {
         Self {
             keys,
             secrets,
@@ -60,8 +95,9 @@ impl Sender {
     }
 
     fn advance(&mut self) -> Result<(), Error> {
-        self.generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
-        self.keys.packet = self.secrets.next_packet_keys().local;
+        let generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
+        self.keys.packet = self.secrets.advance()?;
+        self.generation = generation;
         self.first = self.next;
         self.phase = !self.phase;
         self.acknowledged = false;
@@ -118,7 +154,7 @@ pub struct Receiver {
     header: Box<dyn HeaderProtectionKey>,
     current: Box<dyn PacketKey>,
     next: Box<dyn PacketKey>,
-    secrets: Secrets,
+    secrets: Schedule,
     previous: Option<Previous>,
     phase: bool,
     first_current: u64,
@@ -130,6 +166,19 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(keys: DirectionalKeys, mut secrets: Secrets) -> Self {
         let next = secrets.next_packet_keys().remote;
+        Self::with_schedule(keys, next, Schedule::Legacy { secrets, local: false })
+    }
+
+    /// The caller must pass the remote 1-RTT secret. Prepare the next
+    /// generation without discarding the original header protection key.
+    pub fn from_traffic_secret(secret: TrafficSecret) -> Result<Self, Error> {
+        let keys = secret.keys().map_err(|_| Error::Crypto)?.into();
+        let mut schedule = Schedule::Native(secret);
+        let next = schedule.advance()?;
+        Ok(Self::with_schedule(keys, next, schedule))
+    }
+
+    fn with_schedule(keys: DirectionalKeys, next: Box<dyn PacketKey>, secrets: Schedule) -> Self {
         Self {
             header: keys.header,
             current: keys.packet,
@@ -229,8 +278,9 @@ impl Receiver {
         }
         self.replay.accept(pn)?;
         if is_next {
-            self.generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
-            let next = self.secrets.next_packet_keys().remote;
+            let generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
+            let next = self.secrets.advance()?;
+            self.generation = generation;
             let old = std::mem::replace(&mut self.current, std::mem::replace(&mut self.next, next));
             self.previous = Some(Previous {
                 key: old,
