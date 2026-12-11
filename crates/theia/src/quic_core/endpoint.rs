@@ -70,6 +70,35 @@ pub(crate) struct Established {
     pub post_handshake: Option<Box<super::handshake::Driver>>,
 }
 
+pub(crate) type MarkedSend = io::Result<(usize, super::ecn::Mark)>;
+
+/// Serialize one nonblocking socket poll with frontend cancellation.
+/// The guard never lives across Pending or any await.
+pub(crate) trait PacketGate: Sync {
+    fn poll_send(
+        &self,
+        attempt: &mut dyn FnMut() -> std::task::Poll<MarkedSend>,
+    ) -> std::task::Poll<Option<MarkedSend>>;
+    fn ready(&self) -> &tokio::sync::Notify;
+}
+
+async fn guarded_packet_send(
+    send: impl std::future::Future<Output = MarkedSend>,
+    gate: Option<&dyn PacketGate>,
+) -> Option<MarkedSend> {
+    let Some(gate) = gate else { return Some(send.await); };
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            biased;
+            result = std::future::poll_fn(|cx| {
+                gate.poll_send(&mut || std::future::Future::poll(send.as_mut(), cx))
+            }) => return result,
+            _ = gate.ready().notified() => {}
+        }
+    }
+}
+
 pub struct LabSession {
     socket: SessionIo,
     paths: Paths,
@@ -809,6 +838,12 @@ impl LabSession {
     /// Send at most one datagram per call, ACKs first. The caller owns the
     /// drive loop and timer. Any uncertain send outcome is terminal.
     pub async fn flush(&mut self, now: Instant) -> Result<bool, Error> {
+        self.flush_checked(now, None).await
+    }
+
+    pub(crate) async fn flush_checked(
+        &mut self, now: Instant, gate: Option<&dyn PacketGate>,
+    ) -> Result<bool, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -819,7 +854,7 @@ impl LabSession {
         let result = if self.shutdown.phase() == ShutdownPhase::Closing {
             self.flush_close(now).await
         } else {
-            self.flush_inner(now).await
+            self.flush_inner(now, gate).await
         };
         if result.is_err() {
             self.abort();
@@ -864,7 +899,7 @@ impl LabSession {
         .map_err(Error::Packet)
     }
 
-    async fn flush_inner(&mut self, now: Instant) -> Result<bool, Error> {
+    async fn flush_inner(&mut self, now: Instant, gate: Option<&dyn PacketGate>) -> Result<bool, Error> {
         if let Some(tail) = self.handshake_tail.as_mut() {
             if let Some(eliciting) = tail
                 .flush(&self.socket, self.paths.active(), now)
@@ -930,11 +965,19 @@ impl LabSession {
         };
         let (number, packet) = self.seal(&payload)?;
         let ect = self.confirmed && !ids.is_empty() && !probe && self.scheduler.should_mark_ecn();
-        match self
-            .socket
-            .send_marked(&packet, self.paths.active(), ect)
-            .await
-        {
+        // ACK-only, path and handshake traffic are independent of stream
+        // cancellation. For reliable application packets, a cancelled
+        // socket wait is definitively unsent; burn its PN, retain the
+        // unaffected ready frames and let the next driver turn process RESET.
+        let result = guarded_packet_send(
+            self.socket.send_marked(&packet, self.paths.active(), ect),
+            if ids.is_empty() { None } else { gate },
+        ).await;
+        let Some(result) = result else {
+            self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+            return Ok(true);
+        };
+        match result {
             Ok((n, mark)) if n == packet.len() => {
                 self.scheduler
                     .record_batch(number, n, &ids, probe, now)
