@@ -1,7 +1,5 @@
 //! Opt-in two-host, release-profile transport benchmark. No bearer,
 //! arbitrary destination relay, production activation or pass thresholds.
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 
 use bytes::{Buf, Bytes};
 use h3::quic;
@@ -166,54 +164,36 @@ async fn server(backend: &str, bind: SocketAddr, peer: IpAddr, count: usize, siz
     ))
     .unwrap()
     .unwrap();
-    if backend == "quinn" {
-        let endpoint = quinn_reference::server_endpoint(bind, certs, key).unwrap();
-        println!("BENCH_READY");
-        for _ in 0..count {
-            let incoming = loop {
-                let incoming = endpoint.accept().await.unwrap();
-                if incoming.remote_address().ip() == peer {
-                    break incoming;
-                }
-                incoming.refuse();
-            };
-            let connection = quinn_reference::accept(incoming).await.unwrap();
-            echo(h3_quinn::Connection::new(connection), size).await;
-        }
-        endpoint.close(0u32.into(), b"benchmark complete");
-        endpoint.wait_idle().await;
-    } else {
-        let mut tls =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        tls.send_tls13_tickets = 0;
-        let (version, congestion) = native_backend(backend);
-        let scope = NetworkScope::pinned([bind.ip(); 2], [peer; 2]).unwrap();
-        let mut listener = Listener::with_scope(
-            UdpSocket::bind(bind).await.unwrap(),
-            8,
-            VersionPolicy::exact(version),
-            scope,
-        )
-        .unwrap();
-        println!("BENCH_READY");
-        let tls = Arc::new(tls);
-        for _ in 0..count {
-            let session = handshake_udp::accept_with_congestion(
-                listener.accept().await.unwrap(),
-                tls.clone(),
-                congestion,
-            )
-            .await
+    let mut tls =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
             .unwrap();
-            let (connection, _) = NativeConnection::start(session).unwrap();
-            echo(connection, size).await;
-        }
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.send_tls13_tickets = 0;
+    let (version, congestion) = native_backend(backend);
+    let scope = NetworkScope::pinned([bind.ip(); 2], [peer; 2]).unwrap();
+    let mut listener = Listener::with_scope(
+        UdpSocket::bind(bind).await.unwrap(),
+        8,
+        VersionPolicy::exact(version),
+        scope,
+    )
+    .unwrap();
+    println!("BENCH_READY");
+    let tls = Arc::new(tls);
+    for _ in 0..count {
+        let session = handshake_udp::accept_with_congestion(
+            listener.accept().await.unwrap(),
+            tls.clone(),
+            congestion,
+        )
+        .await
+        .unwrap();
+        let (connection, _) = NativeConnection::start(session).unwrap();
+        echo(connection, size).await;
     }
     println!("BENCH_COMPLETE,{count}");
 }
@@ -224,18 +204,7 @@ async fn client(backend: &str, bind: SocketAddr, peer: SocketAddr, count: usize,
     let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     for sample in 0..count {
         let start = Instant::now();
-        let (handshake, opened, relay, wall_start, wall_end) = if backend == "quinn" {
-            let endpoint = quinn_reference::client_endpoint(bind, roots.clone()).unwrap();
-            let connection = quinn_reference::connect(&endpoint, peer, &name)
-                .await
-                .unwrap();
-            let elapsed = start.elapsed().as_micros().max(1);
-            let (opened, relay, wall_start, wall_end) =
-                exchange(h3_quinn::Connection::new(connection), &data).await;
-            endpoint.close(0u32.into(), b"benchmark complete");
-            endpoint.wait_idle().await;
-            (elapsed, opened, relay, wall_start, wall_end)
-        } else {
+        let (handshake, opened, relay, wall_start, wall_end) = {
             let (version, congestion) = native_backend(backend);
             let scope = NetworkScope::pinned([bind.ip(); 2], [peer.ip(); 2]).unwrap();
             let (actual, session) = handshake_udp::connect_versions_scoped_with_congestion(
@@ -271,7 +240,7 @@ async fn native_quic_two_host_release() {
     let backend = env("THEIA_BENCH_BACKEND");
     assert!(matches!(
         backend.as_str(),
-        "quinn" | "native-v1" | "native-v2" | "native-cubic-v1" | "native-cubic-v2"
+        "native-v1" | "native-v2" | "native-cubic-v1" | "native-cubic-v2"
     ));
     let role = env("THEIA_BENCH_ROLE");
     let bind: SocketAddr = env("THEIA_BENCH_BIND").parse().unwrap();

@@ -1,5 +1,4 @@
-//! Native QUIC foundation. Not a selectable endpoint until interoperability,
-//! security and performance gates pass. Existing H3 remains on Quinn.
+//! Native QUIC v1/v2 transport foundation and HTTP/3 integration.
 #![forbid(unsafe_code)]
 
 pub mod ack;

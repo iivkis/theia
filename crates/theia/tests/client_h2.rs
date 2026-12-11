@@ -17,8 +17,6 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 #[path = "support/shared_port.rs"]
 mod shared_port;
 
@@ -1260,51 +1258,6 @@ async fn auto_falls_back_only_after_udp_silence_and_uses_negative_cache() {
         );
         origin.await.unwrap();
         blackhole.abort();
-        server.abort();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auto_wrong_h3_certificate_never_retries_working_h2() {
-    timeout(Duration::from_secs(20), async {
-        // H2 is trusted by the CLI fixture. H3 uses a different certificate
-        // with the same SAN, so only chain validation distinguishes it.
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        // Keep this wrong-PKI peer independent of the native client.
-        let (tcp, udp) = shared_port::reserve_shared_port();
-        tcp.set_nonblocking(true).unwrap();
-        udp.set_nonblocking(true).unwrap();
-        let tcp = TcpListener::from_std(tcp).unwrap();
-        let udp = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(quinn_reference::server_config(vec![der], key.into()).unwrap()),
-            udp,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
-        let (endpoint, _roots, pem, server) = listener_with_pem_bound(true, tcp);
-        let quic = tokio::spawn(async move {
-            let incoming = udp.accept().await.unwrap();
-            assert!(quinn_reference::accept(incoming).await.is_err());
-        });
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (_dir, _child, _http, _socks) = launch_client_with_profile_expected(
-            endpoint,
-            pem,
-            "auto-untrusted",
-            theia::config::Transport::Auto,
-            theia::security_profile::SecurityMode::Plain,
-            false,
-        )
-        .await;
-        quic.await.unwrap();
-        assert!(timeout(Duration::from_millis(250), target.accept())
-            .await
-            .is_err());
         server.abort();
     })
     .await

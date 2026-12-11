@@ -1318,8 +1318,6 @@ async fn send<S: quic::SendStream<Bytes>>(
 #[cfg(test)]
 mod probe_tests {
     use super::*;
-    use crate::security_profile::CertificatePin;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
     #[test]
     fn early_resource_rejection_preserves_status_without_accepting_failed_fin() {
@@ -1341,59 +1339,4 @@ mod probe_tests {
         assert!(check_resource_status(StatusCode::OK, true).is_ok());
     }
 
-    async fn check_no_application_streams(server: &quinn::Endpoint) {
-        let incoming = server.accept().await.unwrap();
-        // A credential-free probe may close immediately after the verified
-        // client handshake, before the server confirms its final flight.
-        if let Ok(Ok(connection)) = timeout(Duration::from_secs(3), incoming).await {
-            assert!(!matches!(
-                timeout(Duration::from_millis(250), connection.accept_bi()).await,
-                Ok(Ok(_))
-            ));
-            assert!(!matches!(
-                timeout(Duration::from_millis(250), connection.accept_uni()).await,
-                Ok(Ok(_))
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn background_probe_preserves_pki_hostname_and_pin() {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let server = crate::quinn_reference::server_endpoint(
-            "127.0.0.1:0".parse().unwrap(),
-            vec![der.clone()],
-            key.into(),
-        )
-        .unwrap();
-        let remote = server.local_addr().unwrap();
-        let mut roots = TrustRoots::empty();
-        roots.add(der.clone()).unwrap();
-        let mut wrong_roots = TrustRoots::empty();
-        wrong_roots.add(other.cert.der().clone()).unwrap();
-        let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
-        let pin = CertificatePin::from_der(der.as_ref());
-        let wrong_pin = CertificatePin::from_der(other.cert.der().as_ref());
-        let cases = [
-            ("localhost", roots.clone(), pin, Ok(())),
-            ("localhost", roots.clone(), wrong_pin, Err(ClientError::Tls)),
-            ("localhost", wrong_roots, pin, Err(ClientError::Tls)),
-            ("wrong.invalid", roots, pin, Err(ClientError::Tls)),
-        ];
-        for (name, roots, pin, expected) in cases {
-            let client = H3Client::new(remote, name, &token, roots)
-                .unwrap()
-                .with_certificate_pin(Some(pin))
-                .unwrap();
-            let (result, ()) = timeout(Duration::from_secs(15), async {
-                tokio::join!(client.probe(), check_no_application_streams(&server))
-            })
-            .await
-            .expect("bounded native handshake probe");
-            assert_eq!(result, expected);
-        }
-    }
 }

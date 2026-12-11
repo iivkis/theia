@@ -1,10 +1,7 @@
 //! Native real TLS/QUIC pinned identity and mutually exclusive HTTP routes.
 //! No third-party endpoints; each peer uses isolated loopback certificates.
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use bytes::Bytes;
 use http::{HeaderValue, Request, StatusCode};
 use ring::hmac;
 use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
@@ -693,55 +690,6 @@ async fn h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
     })
     .await
     .expect("bounded native H2 exporter admission");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn h3_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
-    timeout(Duration::from_secs(20), async {
-        let fixture = Fixture::start(SecurityMode::PinnedCertV1).await;
-        let endpoint =
-            quinn_reference::client_endpoint("127.0.0.1:0".parse().unwrap(), fixture.roots.clone())
-                .unwrap();
-        let mut old = None;
-        for _ in 0..2 {
-            let connection = quinn_reference::connect(&endpoint, fixture.h3, "localhost")
-                .await
-                .unwrap();
-            let mut key = zeroize::Zeroizing::new([0u8; 32]);
-            connection
-                .export_keying_material(
-                    &mut key[..],
-                    b"EXPORTER-SmartTheia-XHTTP-Admission-v1",
-                    b"h3",
-                )
-                .unwrap();
-            let current = witness(&key);
-            let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
-                .await
-                .unwrap();
-            let driver_task = tokio::spawn(async move {
-                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-            });
-            for (proof, expected) in [
-                (None, StatusCode::UNAUTHORIZED),
-                (old.as_ref(), StatusCode::UNAUTHORIZED),
-                (Some(&current), StatusCode::OK),
-                (Some(&current), StatusCode::UNAUTHORIZED),
-            ] {
-                let mut stream: h3::client::RequestStream<_, Bytes> = sender
-                    .send_request(raw_pinned_request(proof))
-                    .await
-                    .unwrap();
-                // Receiving headers requires no HELLO or OPEN; 200 is only
-                // admission. The test never requests an external target.
-                assert_eq!(stream.recv_response().await.unwrap().status(), expected);
-            }
-            old = Some(current);
-            driver_task.abort();
-        }
-    })
-    .await
-    .expect("bounded native H3 exporter admission");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

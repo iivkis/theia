@@ -1379,13 +1379,13 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         udp_socket.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(crate::quinn_reference::server_config(vec![cert], key.into()).unwrap()),
-            udp_socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
+        let tls = crate::transport_policy::Carrier::H3
+            .server_tls(vec![cert], key.into()).unwrap();
+        let mut tls = tls;
+        tls.send_tls13_tickets = 0;
+        let mut endpoint = crate::quic_core::listener::Listener::new(
+            tokio::net::UdpSocket::from_std(udp_socket).unwrap(), 4,
+        ).unwrap();
         let tcp = Driver(tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let Ok(tls) = acceptor.accept(socket).await else {
@@ -1408,13 +1408,14 @@ mod tests {
         }));
         let udp = Driver(tokio::spawn(async move {
             let incoming = endpoint.accept().await.unwrap();
-            let Ok(connection) = crate::quinn_reference::accept(incoming).await else {
+            let Ok(session) = crate::quic_core::handshake_udp::accept(incoming, Arc::new(tls)).await else {
                 return;
             };
+            let (connection, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut builder = h3::server::builder();
             builder.max_field_section_size(8192);
             let mut server = builder
-                .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                .build::<_, Bytes>(connection)
                 .await
                 .unwrap();
             while let Ok(Some(resolver)) = server.accept().await {
@@ -1453,7 +1454,7 @@ mod tests {
     // Private fixture bypasses only the public-IP/DNS gate, not PKI or ALPN.
     // Production callers can reach these functions only through check().
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn independent_local_h2_h3_head_responses_are_observed() {
+    async fn local_h2_h3_head_responses_are_observed() {
         let (target, roots, _tcp, _udp) = application_fixture(204, 302).await;
         let (h2, h3) = tokio::join!(
             timeout(ATTEMPT, h2_head(&target, roots.clone())),

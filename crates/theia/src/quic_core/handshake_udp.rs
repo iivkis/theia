@@ -53,8 +53,7 @@ pub enum Error {
 }
 
 /// Explicit controller selection for interoperability and benchmark trials.
-/// Existing native entry points retain their BBR default; production
-/// configuration and the accepted Quinn backend are not changed.
+/// Native entry points retain their BBR default; CUBIC is explicit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Congestion {
     Cubic,

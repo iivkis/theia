@@ -214,13 +214,13 @@ jobs:
           cache-workspace-crates: false
           cache-bin: false
           save-if: false
-      - name: Verify native product graph has no Quinn packages
+      - name: Verify full native graph has no Quinn packages
         if: matrix.lane == 'native'
         shell: bash
         run: |
-          cargo tree --locked -p theia -e normal,build --all-features --prefix none > normal-dependencies.txt
+          cargo tree --locked -p theia -e normal,build,dev --all-features --target all --prefix none > normal-dependencies.txt
           if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' normal-dependencies.txt; then
-            echo "::error::Quinn leaked into product dependencies"
+            echo "::error::Quinn leaked into native or test dependencies"
             exit 1
           fi
       - name: Verify isolated dependency profiles on Linux and Windows

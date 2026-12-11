@@ -427,7 +427,7 @@ async fn run_h3<C, F>(
             Ok(Some(resolver)) => resolver,
             Ok(None) if draining => {
                 // Do not drop already-admitted streams when the H3 accept
-                // side reports no further requests. Quinn drives DATA/FIN.
+                // side reports no further requests. The transport drives DATA/FIN.
                 while handlers.join_next().await.is_some() {}
                 let _ = timeout(CLOSE_TIMEOUT, &mut closed).await;
                 break;

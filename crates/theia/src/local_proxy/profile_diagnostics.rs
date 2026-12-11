@@ -1299,20 +1299,23 @@ pub(super) async fn transport_fixture(
             .unwrap()
             .find(|addr| addr.ip().is_loopback())
             .unwrap();
-        let endpoint = crate::quinn_reference::server_endpoint(
-            bind,
+        let mut tls = crate::transport_policy::Carrier::H3.server_tls(
             vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let port = endpoint.local_addr().unwrap().port();
+            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        ).unwrap();
+        tls.send_tls13_tickets = 0;
+        let mut endpoint = crate::quic_core::listener::Listener::new(
+            tokio::net::UdpSocket::bind(bind).await.unwrap(), 4,
+        ).unwrap();
+        let port = endpoint.local_addr().port();
         let (done, mut completed) = oneshot::channel::<()>();
         let origin = async {
-            let conn = crate::quinn_reference::accept(endpoint.accept().await.unwrap())
-                .await
-                .unwrap();
+            let session = crate::quic_core::handshake_udp::accept(
+                endpoint.accept().await.unwrap(), Arc::new(tls),
+            ).await.unwrap();
+            let (conn, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut driver = h3::server::builder()
-                .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
+                .build::<_, bytes::Bytes>(conn)
                 .await
                 .unwrap();
             let (request, mut stream) = driver
@@ -1356,7 +1359,7 @@ pub(super) async fn transport_fixture(
             tokio::join!(probe, origin)
         })
         .await
-        .expect("bounded independent HTTP/3 diagnostic fixture");
+        .expect("bounded native HTTP/3 diagnostic fixture");
         assert_eq!(code, 204);
         assert!(
             matches!(route, ActualRoute::Xhttp { carrier, fallback, .. } if carrier == label && matches!(fallback, Some(FallbackCause::Disabled)) == (automatic && action == Action::DirectDpi))

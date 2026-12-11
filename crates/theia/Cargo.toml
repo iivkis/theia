@@ -73,9 +73,6 @@ tokio-rustls = "=0.26.6"
 smoltcp = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [dev-dependencies]
-# Independent reference baseline only; not included in the product graph.
-h3-quinn = "=0.0.10"
-quinn = "=0.11.12"
 # Deterministic liveness deadlines; no new package or production feature.
 tokio = { version = "=1.52.1", features = ["test-util"] }
 

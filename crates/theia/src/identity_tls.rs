@@ -748,69 +748,6 @@ mod tests {
         assert!(!tcp_attempt(wrong_branch, client(), name).await);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn h3_full_quic_handshake_accepts_only_the_independent_identity() {
-        timeout(StdDuration::from_secs(15), async {
-            let identity = Identity::generate(scope()).unwrap();
-            let wrong = Identity::generate(scope()).unwrap();
-            let endpoint = quinn::Endpoint::server(
-                crate::quinn_reference::server_from_tls(
-                    identity.server_tls("edge.example.org", Branch::H3).unwrap(),
-                )
-                .unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap();
-            let remote = endpoint.local_addr().unwrap();
-            let worker = tokio::spawn(async move {
-                let incoming = endpoint.accept().await.unwrap();
-                let connection = crate::quinn_reference::accept(incoming).await.unwrap();
-                let _ = connection.closed().await;
-            });
-            let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            client.set_default_client_config(
-                crate::quinn_reference::client_from_tls(
-                    client_tls(&scope(), identity.public_key(), Branch::H3).unwrap(),
-                )
-                .unwrap(),
-            );
-            let connection = crate::quinn_reference::connect(&client, remote, "edge.example.org")
-                .await
-                .unwrap();
-            connection.close(0u32.into(), b"test done");
-            worker.await.unwrap();
-
-            let endpoint = quinn::Endpoint::server(
-                crate::quinn_reference::server_from_tls(
-                    identity.server_tls("edge.example.org", Branch::H3).unwrap(),
-                )
-                .unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap();
-            let remote = endpoint.local_addr().unwrap();
-            let worker = tokio::spawn(async move {
-                let incoming = endpoint.accept().await.unwrap();
-                assert!(crate::quinn_reference::accept(incoming).await.is_err());
-            });
-            let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            client.set_default_client_config(
-                crate::quinn_reference::client_from_tls(
-                    client_tls(&scope(), wrong.public_key(), Branch::H3).unwrap(),
-                )
-                .unwrap(),
-            );
-            assert!(
-                crate::quinn_reference::connect(&client, remote, "edge.example.org")
-                    .await
-                    .is_err()
-            );
-            worker.await.unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn native_quic_retry_preserves_independent_identity_and_exporter() {
         use crate::quic_core::{handshake_udp, listener::Listener, wire::Version};
