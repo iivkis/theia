@@ -615,15 +615,20 @@ impl H3Client {
            + '_ {
         Box::pin(async move {
             let tls = match &self.identity_quic {
-                Some(config) => config.clone(),
-                None => Arc::new(
-                    self.own_trust
-                        .tls(crate::transport_policy::Carrier::H3)
-                        .map_err(|_| ClientError::Tls)?,
-                ),
+                Some(config) => handshake_udp::Config::Client {
+                    tls: config.clone(),
+                    name: ServerName::try_from(self.name.clone()).map_err(|_| ClientError::Configuration)?,
+                },
+                None => {
+                    let factory = crate::h2_btls::Client::for_carrier(
+                        &self.name, &self.own_trust, crate::transport_policy::Carrier::H3,
+                    )?;
+                    handshake_udp::Config::Boring {
+                        server: false,
+                        factory: Arc::new(move || factory.ssl().map_err(|_| ())),
+                    }
+                }
             };
-            let name =
-                ServerName::try_from(self.name.clone()).map_err(|_| ClientError::Configuration)?;
             let session = if let Some(version) = self.native_lab {
                 // Keep explicit test scopes; never broaden a caller's pinned
                 // addresses or bypass an identity/pin using the lab selectors.
@@ -633,23 +638,22 @@ impl H3Client {
                 timeout(self.connect_timeout, async {
                     let (_, mut session) = match self.native_pins {
                         Some((local, scope)) => {
-                            handshake_udp::connect_versions_scoped(
+                            handshake_udp::connect_config_scoped(
                                 local,
                                 self.remote,
                                 VersionPolicy::exact(version),
                                 tls,
-                                name,
                                 scope,
                             )
                             .await
                         }
                         None => {
-                            handshake_udp::connect_versions(
+                            handshake_udp::connect_config_scoped(
                                 SocketAddr::new(self.remote.ip(), 0),
                                 self.remote,
                                 VersionPolicy::exact(version),
                                 tls,
-                                name,
+                                crate::quic_core::scope::NetworkScope::loopback(),
                             )
                             .await
                         }
@@ -668,7 +672,7 @@ impl H3Client {
                 } else {
                     VersionPolicy::both()
                 };
-                dial::connect(self.remote, name, tls, None, policy, self.connect_timeout)
+                dial::connect_config(self.remote, tls, None, policy, self.connect_timeout)
                     .await
                     .map_err(dial_error)?
                     .1
