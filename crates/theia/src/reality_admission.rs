@@ -36,6 +36,105 @@ pub enum Error {
     Indeterminate,
 }
 
+/// Connection-local admission input, derived exclusively from a verified
+/// descriptor and independently provisioned secret. Debug must not print
+/// either secret material or the admission field.
+pub(crate) struct HandshakeAdmission {
+    pub(crate) scope: Scope,
+    pub(crate) public: [u8; 32],
+    pub(crate) reference: String,
+    branch: Branch,
+    not_before: u64,
+    not_after: u64,
+    secret: std::sync::Arc<Secret>,
+}
+
+impl std::fmt::Debug for HandshakeAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeAdmission")
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HandshakeAdmission {
+    pub(crate) fn new(
+        value: &crate::descriptor::Verified,
+        branch: Branch,
+        secret: std::sync::Arc<Secret>,
+    ) -> Result<Self, crate::identity_tls::Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| crate::identity_tls::Error::Clock)?;
+        value.check_time(now).map_err(|_| crate::identity_tls::Error::Descriptor)?;
+        Self::for_reference(
+            value,
+            branch,
+            secret,
+            usize::from(value.descriptor().active_reference),
+        )
+    }
+
+    pub(crate) fn for_reference(
+        value: &crate::descriptor::Verified,
+        branch: Branch,
+        secret: std::sync::Arc<Secret>,
+        index: usize,
+    ) -> Result<Self, crate::identity_tls::Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| crate::identity_tls::Error::Clock)?;
+        value.check_time(now).map_err(|_| crate::identity_tls::Error::Descriptor)?;
+        let d = value.descriptor();
+        let reference = d.references.get(index).ok_or(crate::identity_tls::Error::Descriptor)?;
+        if branch == Branch::H3 && (!d.h3 || !reference.h3 || !value.effective_modes().h3) {
+            return Err(crate::identity_tls::Error::Descriptor);
+        }
+        if branch == Branch::H2 && !value.effective_modes().h2 {
+            return Err(crate::identity_tls::Error::Descriptor);
+        }
+        Ok(Self {
+            scope: d.scope.clone(),
+            public: value.signer(),
+            reference: reference.server_name.clone(),
+            branch,
+            not_before: d.not_before,
+            not_after: d.not_after,
+            secret,
+        })
+    }
+
+    fn now(&self) -> Result<u64, Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| Error::Clock)?;
+        if now < self.not_before || now >= self.not_after {
+            return Err(Error::Clock);
+        }
+        Ok(now)
+    }
+
+    fn context(&self) -> Context<'_> {
+        Context {
+            scope: &self.scope,
+            identity: self.public,
+            reference: &self.reference,
+            branch: self.branch,
+        }
+    }
+
+    /// Backend must pass the final, complete ClientHello before committing
+    /// its transcript. This method never rewrites emitted bytes.
+    pub(crate) fn before_transcript(&self, hello: &[u8]) -> Result<[u8; 32], Error> {
+        if !(RANDOM_END..=MAX_HELLO).contains(&hello.len()) {
+            return Err(Error::Format);
+        }
+        let mut candidate = hello.to_vec();
+        seal(&self.secret, &self.context(), &mut candidate, self.now()?)?;
+        candidate[RANDOM_START..RANDOM_END].try_into().map_err(|_| Error::Format)
+    }
+
+    /// The original handshake bytes and the same replay guard must be
+    /// passed exactly once for each admission decision.
+    pub(crate) fn verify(&self, guard: &ReplayGuard, hello: &[u8]) -> Result<(), Error> {
+        guard.admit(&self.secret, &self.context(), hello, self.now()?)
+    }
+}
+
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
