@@ -202,7 +202,7 @@ impl Bridge {
         let ok = unsafe {
             let result = ffi::SSL_do_handshake(self.ssl.as_ptr());
             result == 1 || ffi::SSL_get_error(self.ssl.as_ptr(), result)
-                == ffi::SSL_ERROR_WANT_READ as i32
+                == ffi::SSL_ERROR_WANT_READ
         };
         if !ok { self.failed = true; return Err(()); }
         Ok(())
@@ -212,6 +212,7 @@ impl Bridge {
         if self.failed { return Err(()); }
         let total = self.received[level as usize].checked_add(bytes.len()).ok_or(())?;
         if total > MAX_CRYPTO { self.failed = true; return Err(()); }
+        if bytes.is_empty() { return Ok(()); }
         self.received[level as usize] = total;
         // SAFETY: unique live SSL and valid slice for synchronous call.
         if unsafe { ffi::SSL_provide_quic_data(self.ssl.as_ptr(), level.raw(), bytes.as_ptr(), bytes.len()) } != 1 {
@@ -264,11 +265,10 @@ fn bounded_callback_state_refuses_early_data_duplicate_secrets_and_overflow() {
     assert!(!state.crypto(Level::Initial, &[0]));
 }
 
-#[test]
-fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
+fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
     use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
         x509::{store::X509StoreBuilder, X509}};
-    use crate::{net::boringssl, transport_policy::Carrier};
+    use crate::net::boringssl;
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = X509::from_der(identity.cert.der().as_ref()).unwrap();
     let key = PKey::private_key_from_der(&identity.key_pair.serialize_der()).unwrap();
@@ -282,30 +282,51 @@ fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
     let mut client = SslConnector::builder(SslMethod::tls()).unwrap();
     boringssl::full_handshake(&mut client).unwrap();
     let mut roots = X509StoreBuilder::new().unwrap();
-    roots.add_cert(cert).unwrap();
+    if trusted {
+        roots.add_cert(cert).unwrap();
+    } else {
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        roots.add_cert(X509::from_der(other.cert.der().as_ref()).unwrap()).unwrap();
+    }
     client.set_verify_cert_store(roots.build()).unwrap();
     client.set_verify(SslVerifyMode::PEER);
-    client.set_alpn_protos(b"\x02h3").unwrap();
-    let client = client.build().configure().unwrap().into_ssl("localhost").unwrap();
-    let mut client = Bridge::new(client, false, &[1, 1, 1]).unwrap();
-    let mut server = Bridge::new(server, true, &[1, 1, 2]).unwrap();
-    client.advance().unwrap();
-    type Secret = (Level, bool, u16, Zeroizing<Vec<u8>>);
-    fn transfer(from: &mut Bridge, to: &mut Bridge, keys: &mut Vec<Secret>) -> bool {
-        let mut progress = false;
-        while let Some(event) = from.next().unwrap() {
-            progress = true;
-            match event {
-                Event::Crypto(level, data) => to.receive(level, &data).unwrap(),
-                Event::Secret { level, write, suite, bytes } => keys.push((level, write, suite, bytes)),
+    client.set_alpn_protos(alpn).unwrap();
+    let client = client.build().configure().unwrap().into_ssl(name).unwrap();
+    (
+        Bridge::new(client, false, &[1, 1, 1]).unwrap(),
+        Bridge::new(server, true, &[1, 1, 2]).unwrap(),
+    )
+}
+
+type Secret = (Level, bool, u16, Zeroizing<Vec<u8>>);
+
+fn transfer(from: &mut Bridge, to: &mut Bridge, keys: &mut Vec<Secret>) -> Result<bool, ()> {
+    let mut progress = false;
+    while let Some(event) = from.next()? {
+        progress = true;
+        match event {
+            // Fragment the ordered TLS CRYPTO stream at the API boundary.
+            // Network reordering/reassembly belongs to the existing driver.
+            Event::Crypto(level, data) => {
+                for part in data.chunks(37) {
+                    to.receive(level, part)?;
+                }
             }
+            Event::Secret { level, write, suite, bytes } => keys.push((level, write, suite, bytes)),
         }
-        progress
     }
+    Ok(progress)
+}
+
+#[test]
+fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
+    use crate::{net::boringssl, transport_policy::Carrier};
+    let (mut client, mut server) = fixture_pair("localhost", b"\x02h3", true);
+    client.advance().unwrap();
     let (mut ck, mut sk) = (Vec::new(), Vec::new());
     for _ in 0..16 {
-        let a = transfer(&mut client, &mut server, &mut ck);
-        let b = transfer(&mut server, &mut client, &mut sk);
+        let a = transfer(&mut client, &mut server, &mut ck).unwrap();
+        let b = transfer(&mut server, &mut client, &mut sk).unwrap();
         if !a && !b { break; }
     }
     assert!(boringssl::verified(&client.ssl, Carrier::H3));
@@ -319,4 +340,33 @@ fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
     }
     assert_eq!(&boringssl::exporter(&client.ssl, Carrier::H3).unwrap()[..],
                &boringssl::exporter(&server.ssl, Carrier::H3).unwrap()[..]);
+}
+
+#[test]
+fn boringssl_quic_refuses_wrong_name_root_or_alpn_without_exporter() {
+    use crate::{net::boringssl, transport_policy::Carrier};
+    for (name, alpn, trusted) in [
+        ("wrong.invalid", b"\x02h3".as_slice(), true),
+        ("localhost", b"\x02h3".as_slice(), false),
+        ("localhost", b"\x02h2".as_slice(), true),
+    ] {
+        let (mut client, mut server) = fixture_pair(name, alpn, trusted);
+        client.advance().unwrap();
+        let (mut ck, mut sk) = (Vec::new(), Vec::new());
+        let mut rejected = false;
+        for _ in 0..16 {
+            if transfer(&mut client, &mut server, &mut ck).is_err()
+                || transfer(&mut server, &mut client, &mut sk).is_err()
+            {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected);
+        assert!(client.failed || server.failed);
+        assert!(boringssl::exporter(&client.ssl, Carrier::H3).is_err());
+        assert!(boringssl::exporter(&server.ssl, Carrier::H3).is_err());
+        assert!(client.params().is_err());
+        assert!(server.params().is_err());
+    }
 }
