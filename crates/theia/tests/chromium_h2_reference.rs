@@ -31,7 +31,7 @@ fn emit_tls(name: &str, capture: &Arc<Mutex<Capture>>) {
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use h2_wire::{inspect, Observation, MAX_CAPTURE_BYTES};
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls_pki_types::PrivatePkcs8KeyDer;
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -46,7 +46,8 @@ use tokio::{
     net::TcpListener,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 #[derive(Default)]
 struct Capture {
@@ -117,19 +118,8 @@ async fn actual_chromium_h2_settings_and_pseudo_order_reference() {
             rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
                 .unwrap();
         let spki = STANDARD.encode(Sha256::digest(cert.key_pair.public_key_der()));
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let tls_acceptor = TlsAcceptor::from(Arc::new(config));
+        let config = tls_fixture::Acceptor::new(&[cert.cert.der().clone()], &(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into()), b"h2");
+        let tls_acceptor = config;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
 
@@ -155,10 +145,10 @@ async fn actual_chromium_h2_settings_and_pseudo_order_reference() {
                 }
             }
             let tls = verified.expect("a real Chromium h2 TLS connection must succeed");
-            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(b"h2".as_slice()));
             assert_eq!(
-                tls.get_ref().1.protocol_version(),
-                Some(rustls::ProtocolVersion::TLSv1_3)
+                tls.ssl().version2(),
+                Some(btls::ssl::SslVersion::TLS1_3)
             );
             let capture = Arc::new(Mutex::new(Capture::default()));
             let tapped = Tap {

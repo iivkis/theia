@@ -1,10 +1,7 @@
 //! Native Linux/Windows loopback H2/TLS 1.3 tests; no external endpoints.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
-use rustls::{
-    pki_types::{PrivatePkcs8KeyDer, ServerName},
-    RootCertStore,
-};
+use rustls_pki_types::PrivatePkcs8KeyDer;
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Duration};
 use theia::{
@@ -18,7 +15,9 @@ use tokio::{
     time::timeout,
 };
 use theia::server::TlsAcceptor;
-use tokio_rustls::TlsConnector;
+#[path = "support/tls.rs"]
+mod tls_fixture;
+use tls_fixture::Connector as TlsConnector;
 
 const SECRET: [u8; 32] = [0x42; 32];
 
@@ -66,20 +65,7 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     let cert = generated.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
     let server = theia::server::TlsAcceptor::from_der(&[cert.clone()], &(key.into())).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert).unwrap();
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    client.alpn_protocols = vec![b"h2".to_vec()];
-    (
-        server,
-        TlsConnector::from(Arc::new(client)),
-    )
+    (server, TlsConnector::new(&[cert]))
 }
 
 async fn send(stream: &mut h2::SendStream<Bytes>, frame: &Frame, end: bool) {
@@ -137,12 +123,12 @@ async fn client_with_window(
     let socket = TcpStream::connect(address).await.unwrap();
     let tls = connector
         .connect(
-            ServerName::try_from("localhost".to_owned()).unwrap(),
+            "localhost",
             socket,
         )
         .await
         .expect("validated TLS chain + hostname");
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
     let mut builder = h2::client::Builder::new();
     builder.initial_window_size(window);
     let (sender, connection) = builder.handshake(tls).await.expect("h2 client handshake");
@@ -444,7 +430,7 @@ async fn tls_wrong_hostname_and_untrusted_ca_fail_closed() {
         let socket = TcpStream::connect(address).await.unwrap();
         assert!(connector
             .connect(
-                ServerName::try_from("wrong.example".to_owned()).unwrap(),
+                "wrong.example",
                 socket,
             )
             .await
@@ -452,21 +438,11 @@ async fn tls_wrong_hostname_and_untrusted_ca_fail_closed() {
 
         // A distinct, valid CA must not authenticate this listener.
         let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(unrelated.cert.der().clone()).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
-        let untrusted = TlsConnector::from(Arc::new(tls));
+        let untrusted = TlsConnector::new(&[unrelated.cert.der().clone()]);
         let socket = TcpStream::connect(address).await.unwrap();
         assert!(untrusted
             .connect(
-                ServerName::try_from("localhost".to_owned()).unwrap(),
+                "localhost",
                 socket,
             )
             .await

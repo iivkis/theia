@@ -3,7 +3,7 @@
 //! The default binary and H3 transport never select this experiment.
 #![cfg(feature = "experimental-btls-h2")]
 
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+#[path = "support/client_hello.rs"]
 mod client_hello;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -11,7 +11,7 @@ use client_hello::{parse_tls_records, ParseError};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
 };
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls_pki_types::PrivatePkcs8KeyDer;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use theia::{
@@ -26,7 +26,8 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 const TEST_DEADLINE: Duration = Duration::from_secs(25);
@@ -41,7 +42,7 @@ fn token() -> String {
 /// the leaf as a self-signed certificate despite an explicit trusted root.
 enum FixtureAcceptor {
     Native(theia::server::TlsAcceptor),
-    Reference(TlsAcceptor),
+    Reference(tls_fixture::Acceptor),
 }
 
 fn tls_fixture(alpn: &[u8]) -> (FixtureAcceptor, String) {
@@ -72,19 +73,11 @@ fn tls_fixture(alpn: &[u8]) -> (FixtureAcceptor, String) {
             ca.pem(),
         );
     }
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone(), ca.der().clone()],
-        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-    )
-    .unwrap();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    (FixtureAcceptor::Reference(TlsAcceptor::from(Arc::new(config))), ca.pem())
+    (FixtureAcceptor::Reference(tls_fixture::Acceptor::new(
+        &[leaf.der().clone(), ca.der().clone()],
+        &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        alpn,
+    )), ca.pem())
 }
 
 async fn production_listener(allow_private: bool, alpn: &[u8]) -> (String, String, ServerTask) {

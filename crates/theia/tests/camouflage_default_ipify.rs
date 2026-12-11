@@ -5,8 +5,7 @@ use theia::pki::TrustRoots;
 use std::time::Duration;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-};
+    };
 use theia::camouflage_egress::{
     default_ipify_request, observe_default_ipify, observe_public_egress, EgressApproval,
     EgressError, IpifyConsent, DEFAULT_EGRESS_SERVICE_HOST, DEFAULT_EGRESS_SERVICE_URL,
@@ -16,7 +15,8 @@ use tokio::{
     net::TcpListener,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 #[test]
 fn default_service_is_exact_dual_stack_ipify_org_and_plain_text() {
@@ -52,18 +52,10 @@ async fn ipify_fixture(
     let signed = generate_simple_self_signed(vec![DEFAULT_EGRESS_SERVICE_HOST.into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key.into())
-    .unwrap();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let cfg = tls_fixture::Acceptor::new(&[cert.clone()], &(key.into()), b"http/1.1");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = cfg;
     let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let task = tokio::spawn(async move {

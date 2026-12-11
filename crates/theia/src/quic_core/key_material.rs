@@ -289,32 +289,28 @@ impl PacketKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::{crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256, quic, Side};
-
+    // RFC 9001/9369 Initial IVs; AEAD and HP answers independently
+    // generated with HKDF-SHA256 and AES-GCM/AES-ECB for the same DCID.
     #[test]
-    fn both_initial_directions_match_independent_existing_provider() {
-        for version in [Version::V1, Version::V2] {
-            for server in [false, true] {
-                let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
-                let native = initial(version, &dcid, server).unwrap().keys().unwrap();
-                let reference = TLS13_AES_128_GCM_SHA256.tls13().unwrap().quic_suite().unwrap()
-                    .keys(&dcid, if server { Side::Server } else { Side::Client },
-                          match version { Version::V1 => quic::Version::V1, Version::V2 => quic::Version::V2 }).local;
-                let header = [0xc3, 1, 2, 3, 0, 0, 0, 7];
-                let mut a = *b"independent keys";
-                let mut b = a;
-                let tag_a = native.packet.seal(7, &header, &mut a).unwrap();
-                let tag_b = reference.packet.encrypt_in_place(7, &header, &mut b).unwrap();
-                assert_eq!(a, b);
-                assert_eq!(tag_a.as_ref(), tag_b.as_ref());
-                let sample = [7; 16];
-                let mask = native.header.new_mask(&sample).unwrap();
-                let mut first = 0xc3;
-                let mut pn = [0; 4];
-                reference.header.encrypt_in_place(&sample, &mut first, &mut pn).unwrap();
-                assert_eq!(first, 0xc3 ^ (mask[0] & 0x0f));
-                assert_eq!(pn, mask[1..]);
-            }
+    fn both_initial_directions_match_known_answers() {
+        fn hex(s: &str) -> Vec<u8> {
+            s.as_bytes().chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+        }
+        for (version, server, iv, protected, hp) in [
+            (Version::V1, false, "fa044b2f42a3fd3b46fb255c", "d32f15ba7211967bc2a79ef812c0582a0e6ca945e10d5854e7237c62bb361307", "54812c2ced"),
+            (Version::V1, true, "0ac1493ca1905853b0bba03e", "75edd7486d50a0e22ff0763acbdb0257243241b5ee7fb4efd02a785006037549", "1523b4407a"),
+            (Version::V2, false, "91f73e2351d8fa91660e909f", "6894fc432dfbe3ffc75f2d0e32efb08e716bd5bc8da662bfd693bab41363a340", "8632f74e6f"),
+            (Version::V2, true, "dd13c276499c0249d3310652", "765aaa416143987012bcb38d4dfcd62ec6593b390204ab0f47d3dc74144a4d2f", "5d4ae398fa"),
+        ] {
+            let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+            let keys = initial(version, &dcid, server).unwrap().keys().unwrap();
+            assert_eq!(keys.packet.iv().as_slice(), hex(iv).as_slice());
+            let header = [0xc3, 1, 2, 3, 0, 0, 0, 7];
+            let mut bytes = b"independent keys".to_vec();
+            let tag = keys.packet.seal(7, &header, &mut bytes).unwrap();
+            bytes.extend_from_slice(tag.as_ref());
+            assert_eq!(bytes, hex(protected));
+            assert_eq!(keys.header.new_mask(&[7; 16]).unwrap().as_slice(), hex(hp).as_slice());
         }
     }
 

@@ -1,11 +1,5 @@
 //! Single versioned production resource and TLS contract for native H2/H3.
 //! This is a Theia security policy, not a browser fingerprint or parity claim.
-#[cfg(test)]
-use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer},
-    ClientConfig, RootCertStore, ServerConfig,
-};
-
 pub const VERSION: u32 = 1;
 pub const MAX_HEADER_LIST_BYTES: u32 = 8192;
 pub const MAX_BIDI_STREAMS: u32 = 32;
@@ -30,46 +24,6 @@ impl Carrier {
 
     pub(crate) fn accepts_alpn(self, negotiated: Option<&[u8]>) -> bool {
         negotiated == Some(self.alpn())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn accepts_tls(
-        self,
-        version: Option<rustls::ProtocolVersion>,
-        negotiated: Option<&[u8]>,
-    ) -> bool {
-        version == Some(rustls::ProtocolVersion::TLSv1_3) && self.accepts_alpn(negotiated)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn configure_client(self, config: &mut ClientConfig) {
-        crate::net::tls::configure_client(config, self.alpn());
-    }
-
-    #[cfg(test)]
-    pub(crate) fn configure_server(self, config: &mut ServerConfig) {
-        config.alpn_protocols = vec![self.alpn().to_vec()];
-        config.max_early_data_size = 0;
-    }
-
-    /// PKI is always supplied explicitly. Identity-specific admission and
-    /// resumption restrictions are applied separately by the identity layer.
-    #[cfg(test)]
-    pub(crate) fn client_tls(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
-        crate::net::tls::roots_tls13(roots, self.alpn())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn server_tls(
-        self,
-        certificates: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-    ) -> Result<ServerConfig, rustls::Error> {
-        let mut config = crate::net::tls::server_tls13_builder()?
-            .with_no_client_auth()
-            .with_single_cert(certificates, key)?;
-        self.configure_server(&mut config);
-        Ok(config)
     }
 
     pub(crate) fn h2_client(self) -> h2::client::Builder {
@@ -102,33 +56,10 @@ mod tests {
         assert_eq!(QUIC_STREAM_RECEIVE_BYTES, 262144);
         assert_eq!(QUIC_CONNECTION_RECEIVE_BYTES, 4194304);
         assert_eq!(QUIC_SEND_WINDOW_BYTES, 4194304);
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(certificate.cert.der().clone()).unwrap();
         for (carrier, wrong) in [(Carrier::H2, Carrier::H3), (Carrier::H3, Carrier::H2)] {
-            let client = carrier.client_tls(roots.clone()).unwrap();
-            assert_eq!(client.alpn_protocols, vec![carrier.alpn().to_vec()]);
-            assert!(!client.enable_early_data);
-            let server = carrier
-                .server_tls(
-                    vec![certificate.cert.der().clone()],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(
-                        certificate.key_pair.serialize_der(),
-                    )
-                    .into(),
-                )
-                .unwrap();
-            assert_eq!(server.alpn_protocols, vec![carrier.alpn().to_vec()]);
-            assert_eq!(server.max_early_data_size, 0);
-            assert!(carrier.client_tls(RootCertStore::empty()).is_err());
-            let version = Some(rustls::ProtocolVersion::TLSv1_3);
-            assert!(carrier.accepts_tls(version, Some(carrier.alpn())));
-            assert!(!carrier.accepts_tls(version, Some(wrong.alpn())));
-            assert!(!carrier.accepts_tls(version, None));
-            assert!(
-                !carrier.accepts_tls(Some(rustls::ProtocolVersion::TLSv1_2), Some(carrier.alpn()))
-            );
-            assert!(!carrier.accepts_tls(None, Some(carrier.alpn())));
+            assert!(carrier.accepts_alpn(Some(carrier.alpn())));
+            assert!(!carrier.accepts_alpn(Some(wrong.alpn())));
+            assert!(!carrier.accepts_alpn(None));
         }
     }
 }

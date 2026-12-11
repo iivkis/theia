@@ -1355,25 +1355,15 @@ mod tests {
         h3_status: u16,
     ) -> (Target, TrustRoots, Driver, Driver) {
         use rcgen::generate_simple_self_signed;
-        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use rustls_pki_types::PrivatePkcs8KeyDer;
         use tokio::net::TcpListener;
-        use tokio_rustls::TlsAcceptor;
 
         let signed = generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
         let cert = signed.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
         let mut roots = TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key.clone_key().into())
-        .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let acceptor = crate::test_tls::Acceptor::new(&[cert.clone()], &key.clone_key().into(), b"h2");
         let (listener, udp_socket) = crate::shared_port::reserve_shared_port();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();

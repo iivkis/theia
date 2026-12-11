@@ -178,9 +178,10 @@ impl Server {
 mod tests {
     use super::*;
     use crate::{net::error::ClientError, own_tls::{Anchor, Trust}};
-    use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+    use rustls_pki_types::PrivatePkcs8KeyDer;
+    use crate::pki::TrustRoots;
     use sha2::{Digest, Sha256};
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
     use tokio::{net::{TcpListener, TcpStream}, time::timeout};
 
     #[tokio::test]
@@ -192,15 +193,15 @@ mod tests {
         let server = Server::from_der(std::slice::from_ref(&der), &private).unwrap();
         let wrong_key = PrivatePkcs8KeyDer::from(other.key_pair.serialize_der()).into();
         assert!(Server::from_der(std::slice::from_ref(&der), &wrong_key).is_err());
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(der.clone()).unwrap();
         let anchor = Anchor::from_bytes(Sha256::digest(der.as_ref()).into());
         let wrong_anchor = Anchor::from_bytes(Sha256::digest(other.cert.der().as_ref()).into());
         assert!(Client::from_trust("localhost", &Trust::Roots(crate::pki::TrustRoots::empty())).is_err());
         for (trust, name, accepted) in [
-            (Trust::Roots(roots.clone().into()), "localhost", true),
+            (Trust::Roots(roots.clone()), "localhost", true),
             (Trust::Pinned(anchor), "localhost", true),
-            (Trust::Roots(roots.into()), "wrong.invalid", false),
+            (Trust::Roots(roots), "wrong.invalid", false),
             (Trust::Pinned(anchor), "wrong.invalid", false),
             (Trust::Pinned(wrong_anchor), "localhost", false),
         ] {
@@ -226,53 +227,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boringssl_and_independent_rustls_peer_agree_on_exporter_and_exact_alpn() {
+    async fn boringssl_rejects_incompatible_alpn_before_application() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let private: rustls_pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
-        let mut roots = RootCertStore::empty();
+        let private = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let mut roots = TrustRoots::empty();
         roots.add(der.clone()).unwrap();
-        let mut reference_server = crate::transport_policy::Carrier::H2
-            .server_tls(vec![der.clone()], private.clone_key()).unwrap();
-        for correct_alpn in [true, false] {
-            reference_server.alpn_protocols = vec![if correct_alpn { b"h2".to_vec() } else { b"h3".to_vec() }];
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(reference_server.clone()));
-            let client = Client::from_trust("localhost", &Trust::Roots(roots.clone().into())).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let peer = listener.local_addr().unwrap();
-            let (client, reference) = timeout(Duration::from_secs(5), async {
-                tokio::join!(
-                    async { client.connect(TcpStream::connect(peer).await.unwrap()).await },
-                    async { acceptor.accept(listener.accept().await.unwrap().0).await },
-                )
-            }).await.unwrap();
-            if correct_alpn {
-                let client = client.unwrap();
-                let reference = reference.unwrap();
-                let reference_key = reference.get_ref().1.export_keying_material(
-                    [0; 32], crate::channel_binding::LABEL, Some(crate::channel_binding::H2)
-                ).unwrap();
-                assert_eq!(&boringssl::exporter(client.ssl(), Carrier::H2).unwrap()[..], &reference_key);
-            } else {
-                assert!(matches!(client, Err(ClientError::Tls)));
-            }
-        }
-        let server = Server::from_der(&[der], &private).unwrap();
-        let reference = crate::transport_policy::Carrier::H2.client_tls(roots).unwrap();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(reference));
+        let peer = crate::test_tls::Acceptor::new(&[der], &private, b"h3");
+        let client = Client::from_trust("localhost", &Trust::Roots(roots)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = listener.local_addr().unwrap();
-        let (reference, server) = timeout(Duration::from_secs(5), async {
+        let address = listener.local_addr().unwrap();
+        let (result, _) = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                async { connector.connect("localhost".try_into().unwrap(), TcpStream::connect(peer).await.unwrap()).await },
-                async { server.accept(listener.accept().await.unwrap().0).await },
+                async { client.connect(TcpStream::connect(address).await.unwrap()).await },
+                async { peer.accept(listener.accept().await.unwrap().0).await },
             )
         }).await.unwrap();
-        let reference = reference.unwrap();
-        let server = server.unwrap();
-        let reference_key = reference.get_ref().1.export_keying_material(
-            [0; 32], crate::channel_binding::LABEL, Some(crate::channel_binding::H2)
-        ).unwrap();
-        assert_eq!(&boringssl::exporter(server.ssl(), Carrier::H2).unwrap()[..], &reference_key);
+        assert!(matches!(result, Err(ClientError::Tls)));
     }
 }

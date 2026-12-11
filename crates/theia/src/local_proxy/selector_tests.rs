@@ -215,12 +215,12 @@ async fn udp_socks_fixture(client: &ProxyClient) {
 async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add(der.clone()).unwrap();
     let origin = crate::quinn_reference::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![der],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
     )
     .unwrap();
     let origin_port = origin.local_addr().unwrap().port();
@@ -1105,7 +1105,7 @@ fn recheck_deadline_is_not_extended_and_only_one_generation_can_claim_it() {
 async fn auto_retries_only_two_silent_pre_authentication_attempts() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
@@ -1165,9 +1165,9 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
     let server = crate::quinn_reference::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![cert.cert.der().clone()],
@@ -1695,7 +1695,7 @@ async fn real_local_proxy_modes_fixture() {
         std::slice::from_ref(&user),
         &policy,
     ));
-    let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
+    let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = tcp.local_addr().unwrap();
     let h2 = tokio::spawn(crate::server::serve(
@@ -1706,7 +1706,7 @@ async fn real_local_proxy_modes_fixture() {
     let quic = crate::quic_transport::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
     )
     .unwrap();
     let quic_addr = quic.local_addr().unwrap();
@@ -2130,7 +2130,7 @@ async fn real_local_proxy_modes_fixture() {
     let quic = crate::quic_transport::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![cert.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
     )
     .unwrap();
     let quic_addr = quic.local_addr().unwrap();

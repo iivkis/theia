@@ -4,7 +4,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use http::{HeaderValue, Request, StatusCode};
 use ring::hmac;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+#[path = "support/tls.rs"]
+mod tls_fixture;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use theia::{
@@ -29,7 +31,7 @@ struct Fixture {
     h2: SocketAddr,
     h3: SocketAddr,
     roots: theia::pki::TrustRoots,
-    reference_roots: RootCertStore,
+    reference_roots: Vec<CertificateDer<'static>>,
     pin: CertificatePin,
     other_pin: CertificatePin,
     stream_up: bool,
@@ -55,9 +57,7 @@ impl Fixture {
         // Both leaf identities have valid chain and SAN with these roots;
         // the pin alone distinguishes the two trusted certificates.
         roots.add(other.cert.der().clone()).unwrap();
-        let mut reference_roots = RootCertStore::empty();
-        reference_roots.add(der.clone()).unwrap();
-        reference_roots.add(other.cert.der().clone()).unwrap();
+        let reference_roots = vec![der.clone(), other.cert.der().clone()];
         let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
@@ -633,35 +633,19 @@ fn witness(key: &[u8; 32]) -> HeaderValue {
 async fn h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
     timeout(Duration::from_secs(20), async {
         let fixture = Fixture::start(SecurityMode::PinnedCertV1).await;
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(fixture.reference_roots.clone())
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let connector = tls_fixture::Connector::new(&fixture.reference_roots);
         let mut old = None;
         for _ in 0..2 {
             let socket = tokio::net::TcpStream::connect(fixture.h2).await.unwrap();
             let tls = connector
                 .connect(
-                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    "localhost",
                     socket,
                 )
                 .await
                 .unwrap();
-            let key = zeroize::Zeroizing::new(
-                tls.get_ref()
-                    .1
-                    .export_keying_material(
-                        [0u8; 32],
-                        b"EXPORTER-SmartTheia-XHTTP-Admission-v1",
-                        Some(b"h2"),
-                    )
-                    .unwrap(),
-            );
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            tls.ssl().export_keying_material(&mut key[..], "EXPORTER-SmartTheia-XHTTP-Admission-v1", Some(b"h2")).unwrap();
             let current = witness(&key);
             let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
             let driver = tokio::spawn(connection);

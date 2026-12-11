@@ -48,6 +48,9 @@ pub mod live_auth;
 pub mod local_proxy;
 pub mod management;
 mod net;
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
 mod network_scope;
 mod own_tls;
 pub mod pki;

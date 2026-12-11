@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{Request, Response};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use theia::pki::TrustRoots as RootCertStore;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 use theia::{
     client::{ClientError, H2Client},
     protocol::{self, Address, Decoder, Frame},
@@ -19,7 +19,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 const TARGET: u16 = 12345;
@@ -195,7 +196,7 @@ type Drain = (oneshot::Receiver<()>, oneshot::Sender<()>);
 
 async fn h2_peer(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    acceptor: tls_fixture::Acceptor,
     drain: Drain,
     requests: mpsc::UnboundedSender<usize>,
     split: bool,
@@ -347,18 +348,7 @@ async fn h2_scenario(split: bool) {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certificate.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tls_fixture::Acceptor::new(&[certificate.cert.der().clone()], &(PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()), b"h2");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (drain, command) = oneshot::channel();
@@ -366,7 +356,7 @@ async fn h2_scenario(split: bool) {
     let (witness, mut requests) = mpsc::unbounded_channel();
     let peer = tokio::spawn(h2_peer(
         listener,
-        TlsAcceptor::from(Arc::new(tls)),
+        tls,
         (command, sent),
         witness,
         split,

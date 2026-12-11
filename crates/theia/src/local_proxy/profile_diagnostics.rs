@@ -1203,15 +1203,10 @@ pub(super) async fn transport_fixture(
     let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let tls = Arc::new(roots.clone());
-    let server_tls = Arc::new(
-        crate::net::tls::server_tls13_builder()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-            )
-            .unwrap(),
+    let server_tls = crate::test_tls::Acceptor::new(
+        &[cert.cert.der().clone()],
+        &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        b"",
     );
     for automatic in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1235,7 +1230,7 @@ pub(super) async fn transport_fixture(
                 .is_err());
             continue;
         }
-        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls.clone());
+        let acceptor = server_tls.clone();
         let origin = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = acceptor.accept(socket).await.unwrap();
@@ -1571,16 +1566,10 @@ mod tests {
         let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
         let tls = Arc::new(roots);
-        let server = Arc::new(
-            crate::net::tls::server_tls13_builder()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![der],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())
-                        .into(),
-                )
-                .unwrap(),
+        let server = crate::test_tls::Acceptor::new(
+            &[der],
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            b"",
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = TcpStream::connect(listener.local_addr().unwrap())
@@ -1588,7 +1577,7 @@ mod tests {
             .unwrap();
         let worker = async {
             let (socket, _) = listener.accept().await.unwrap();
-            let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(server).accept(socket).await
+            let Ok(mut stream) = server.accept(socket).await
             else {
                 return;
             };

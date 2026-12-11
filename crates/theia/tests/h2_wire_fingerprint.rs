@@ -4,7 +4,7 @@
 //! No TLS secrets, authorization values, HPACK block or raw frames are logged.
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+#[path = "support/client_hello.rs"]
 mod client_hello;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
@@ -51,7 +51,8 @@ use tokio::{
     net::TcpListener,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 const DEADLINE: Duration = Duration::from_secs(25);
 
@@ -118,7 +119,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Tap<T> {
 
 /// Private ephemeral root and signed leaf with distinct certificate subjects.
 /// This tests real PKI, not InsecureSkipVerify or a fake TLS fixture.
-fn tls_fixture() -> (TlsAcceptor, String, RootCertStore) {
+fn tls_fixture() -> (tls_fixture::Acceptor, String, RootCertStore) {
     let mut ca_params = CertificateParams::new(vec!["fixture-root.invalid".into()]).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -137,21 +138,10 @@ fn tls_fixture() -> (TlsAcceptor, String, RootCertStore) {
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone(), ca.der().clone()],
-        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-    )
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tls_fixture::Acceptor::new(&[leaf.der().clone(), ca.der().clone()], &(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()), b"h2");
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    (TlsAcceptor::from(Arc::new(tls)), ca.pem(), roots)
+    (tls, ca.pem(), roots)
 }
 
 #[derive(Clone, Copy)]
@@ -183,7 +173,7 @@ async fn measure(backend: Backend) -> Observation {
                 capture.raw.fill(0);
                 capture.raw.clear();
             }
-            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(b"h2".as_slice()));
             let capture = Arc::new(Mutex::new(Capture::default()));
             let tapped = Tap {
                 inner: tls,

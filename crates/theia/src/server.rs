@@ -4484,7 +4484,7 @@ mod hardening_tests {
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = signed.cert.der().clone();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target.local_addr().unwrap().port();

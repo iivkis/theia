@@ -5,7 +5,6 @@ use rustls_pki_types::PrivatePkcs8KeyDer;
 use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 use theia::{
@@ -16,7 +15,8 @@ use theia::{
     camouflage_workflow::{build_preview, PreviewScope},
 };
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 struct Fixture {
     address: SocketAddr,
@@ -28,16 +28,8 @@ async fn fixture(alpn: &[u8]) -> Fixture {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key.into())
-    .unwrap();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let tls = tls_fixture::Acceptor::new(&[cert.clone()], &(key.into()), alpn);
+    let acceptor = tls;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let mut roots = TrustRoots::empty();
