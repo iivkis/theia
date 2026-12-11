@@ -366,6 +366,10 @@ impl ReceiveFlow {
         Ok((n, self.max_data, limit))
     }
 
+    pub(crate) fn can_retire(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(ReceiveBuffer::terminal)
+    }
+
     /// Return cumulative peer stream credit and connection credit only once,
     /// after the application has released a terminal receive direction.
     /// Active allocation stays bounded while cumulative IDs grow to the
