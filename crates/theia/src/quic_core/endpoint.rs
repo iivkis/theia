@@ -554,6 +554,11 @@ impl LabSession {
         if !self.active() {
             return Err(Error::Closed);
         }
+        // A FIN/RESET acknowledged in full is already terminal on the
+        // wire. Do not create a new terminal frame after that state.
+        if self.send.terminal(id) && !self.scheduler.stream_pending(id) {
+            return Ok(());
+        }
         // Commit final offset once, discard every unsent/retransmittable
         // STREAM reference, then use the bounded terminal reserve. A full
         // data queue must not let a cancelled stream continue emitting.
@@ -608,13 +613,18 @@ impl LabSession {
             }
             return Ok(true);
         }
+        if !self.receive.can_retire(id) {
+            return Ok(false);
+        }
+        // Terminal final size is known. Remove obsolete controls before
+        // reserving space for the cumulative credit update.
+        self.scheduler.cancel_receive_stream(id);
         if !self.scheduler.can_queue_n(2) {
             return Ok(false);
         }
         let Some((grant, data)) = self.receive.retire(id) else {
             return Ok(false);
         };
-        self.scheduler.cancel_receive_stream(id);
         if let Some(limit) = grant {
             let bidi = id & 2 == 0;
             if bidi {
