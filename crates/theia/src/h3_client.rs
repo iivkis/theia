@@ -843,7 +843,7 @@ impl H3Client {
                 .send_request(headers.request(Some(Leg::Upload))?)
                 .await
                 .map_err(&mut admission_error)?;
-            session::validate_handoff(
+            let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
                 &lease,
@@ -851,8 +851,10 @@ impl H3Client {
                 session::PreparedAdapter::route(self),
                 lease.connection().driver.0.is_finished(),
                 session::Handoff::HttpAdmission,
-            )?;
-            let hello_sent = send(&mut upload, &hello).await;
+            ) {
+                Ok(()) => send(&mut upload, &hello).await,
+                Err(error) => Err(error),
+            };
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
             split_http::check_tunnel_status(upload_response.status())?;
             if upload
@@ -880,7 +882,7 @@ impl H3Client {
                 .send_request(headers.request(None)?)
                 .await
                 .map_err(&mut admission_error)?;
-            session::validate_handoff(
+            let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
                 &lease,
@@ -888,8 +890,10 @@ impl H3Client {
                 session::PreparedAdapter::route(self),
                 lease.connection().driver.0.is_finished(),
                 session::Handoff::HttpAdmission,
-            )?;
-            let hello_sent = send(&mut stream, &hello).await;
+            ) {
+                Ok(()) => send(&mut stream, &hello).await,
+                Err(error) => Err(error),
+            };
             let response = stream.recv_response().await.map_err(&mut admission_error)?;
             let (tx, rx) = stream.split();
             (response, tx, rx, hello_sent)
