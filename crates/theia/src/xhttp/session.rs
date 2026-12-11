@@ -24,6 +24,26 @@ use tokio::{
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The verified carrier owns its background HTTP driver. Dropping the
+/// last carrier lease must cancel the task, never detach it.
+pub(crate) struct Driver(tokio::task::JoinHandle<()>);
+
+impl Driver {
+    pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum CarrierKind {
     H2,
