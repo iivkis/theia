@@ -7,7 +7,7 @@ use super::{
     ack_tx::History,
     endpoint::LabSession,
     frames::{self, Frame},
-    handshake::{Driver, Level},
+    handshake::{ApplicationKeys, Driver, KeyChange, Level},
     initial::crypto_frame,
     negotiation::VersionPolicy,
     packet::{self, Reader, Writer},
@@ -20,7 +20,7 @@ use super::{
 };
 use rustls::{
     pki_types::ServerName,
-    quic::{KeyChange, Keys, Secrets},
+    quic::Keys,
     ClientConfig, ServerConfig,
 };
 use std::{
@@ -370,7 +370,7 @@ struct Handshake {
     driver: Driver,
     epochs: [Option<Epoch>; 2],
     application_schedule: Scheduler,
-    application: Option<(Keys, Secrets)>,
+    application: Option<ApplicationKeys>,
     budget: PathBudget,
     server: bool,
     version: Version,
@@ -409,14 +409,14 @@ impl Handshake {
                     .map_err(Error::Schedule)?;
             }
             match flight.keys {
-                Some(KeyChange::Handshake { keys }) if self.epochs[1].is_none() => {
+                Some(KeyChange::Handshake(keys)) if self.epochs[1].is_none() => {
                     self.epochs[1] = Some(Epoch::with_schedule(
                         keys,
                         self.application_schedule.fork_space(),
                     ))
                 }
-                Some(KeyChange::OneRtt { keys, next }) if self.application.is_none() => {
-                    self.application = Some((keys, next))
+                Some(KeyChange::Application(keys)) if self.application.is_none() => {
+                    self.application = Some(keys)
                 }
                 Some(_) => return Err(Error::Protocol),
                 None => {}
@@ -1445,7 +1445,7 @@ async fn establish_inner(
     };
     // Key discard releases the Initial and (server) Handshake flight.
     handshake.epochs = [None, None];
-    let (keys, secrets) = handshake.application.take().ok_or(Error::Protocol)?;
+    let protection = handshake.application.take().ok_or(Error::Protocol)?;
     LabSession::after_handshake(
         socket,
         peer,
@@ -1453,8 +1453,7 @@ async fn establish_inner(
         local,
         &handshake.remote,
         super::endpoint::Established {
-            keys,
-            secrets,
+            protection,
             idle_timeout,
             binding,
             peer_leaf,
