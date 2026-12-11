@@ -232,10 +232,13 @@ jobs:
             for role in server client; do
               graph="$role-$target-dependencies.txt"
               cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
-              if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
+              if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
                 echo "::error::Excluded dependency in $role $target graph"
                 exit 1
               fi
+              for dep in btls btls-sys tokio-btls; do
+                grep -q "^$dep v" "$graph"
+              done
               if [ "$role" = server ]; then
                 if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
                   echo "::error::Client dependency in server $target graph"
