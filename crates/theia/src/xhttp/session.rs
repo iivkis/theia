@@ -167,8 +167,21 @@ pub(crate) trait FrameWriter: Send {
         &'a mut self,
         frame: &'a Frame,
     ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a;
+    fn send_checked<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
+        crate::relay_liveness::checked_future(self.send(frame), check)
+    }
     /// Write FIN and finish the HTTP request body, preserving end semantics.
     fn finish(&mut self) -> impl Future<Output = Result<(), ClientError>> + Send;
+    fn finish_checked<'a>(
+        &'a mut self,
+        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
+    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
+        crate::relay_liveness::checked_future(self.finish(), check)
+    }
     /// Never append a FIN to an interrupted frame. H3 drops its request.
     fn abort(&mut self) {}
 }
@@ -440,7 +453,7 @@ pub(crate) async fn relay_udp(
                 .map_err(|_| ClientError::Protocol)?;
             first_send.attempt()?;
             writing.store(true, Ordering::Relaxed);
-            writer.send(&frame).await?;
+            writer.send_checked(&frame, || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
             writing.store(false, Ordering::Relaxed);
             traffic.upload(size);
             activity.touch();
@@ -488,7 +501,7 @@ pub(crate) async fn relay_udp(
         if let Some(flow) = flow {
             flow.check_live(PacketAction::Redirect)?;
         }
-        writer.finish().await?;
+        writer.finish_checked(|| flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
         if !peer_finished {
             timeout(crate::relay_liveness::CLOSE_TIMEOUT, &mut receive_loop)
                 .await
@@ -566,13 +579,13 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Some(flow) = flow {
                     flow.check_live(PacketAction::Redirect)?;
                 }
-                writer.finish().await?;
+                writer.finish_checked(|| flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
                 activity.half_closed();
                 let _ = upload_done.send(());
                 return Ok::<(), ClientError>(());
             }
             first_send.attempt()?;
-            writer.send(&frame).await?;
+            writer.send_checked(&frame, || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
             record_data(size);
             traffic.upload(size);
             activity.data(size);
