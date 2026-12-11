@@ -170,17 +170,17 @@ pub(crate) trait FrameWriter: Send {
     fn send_checked<'a>(
         &'a mut self,
         frame: &'a Frame,
-        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
-        crate::relay_liveness::checked_future(self.send(frame), check)
+        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
+        Box::pin(crate::relay_liveness::checked_future(self.send(frame), check))
     }
     /// Write FIN and finish the HTTP request body, preserving end semantics.
     fn finish(&mut self) -> impl Future<Output = Result<(), ClientError>> + Send;
     fn finish_checked<'a>(
         &'a mut self,
-        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
-        crate::relay_liveness::checked_future(self.finish(), check)
+        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
+        Box::pin(crate::relay_liveness::checked_future(self.finish(), check))
     }
     /// Never append a FIN to an interrupted frame. H3 drops its request.
     fn abort(&mut self) {}
@@ -454,7 +454,7 @@ pub(crate) async fn relay_udp(
             first_send.attempt()?;
             writing.store(true, Ordering::Relaxed);
             writer
-                .send_checked(&frame, || {
+                .send_checked(&frame, &|| {
                     flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
                 })
                 .await?;
@@ -506,7 +506,7 @@ pub(crate) async fn relay_udp(
                 flow.check_live(PacketAction::Redirect)?;
             }
             writer
-                .finish_checked(|| {
+                .finish_checked(&|| {
                     flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
                 })
                 .await?;
@@ -594,7 +594,7 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                     flow.check_live(PacketAction::Redirect)?;
                 }
                 writer
-                    .finish_checked(|| {
+                    .finish_checked(&|| {
                         flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
                     })
                     .await?;
@@ -604,7 +604,7 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
             }
             first_send.attempt()?;
             writer
-                .send_checked(&frame, || {
+                .send_checked(&frame, &|| {
                     flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
                 })
                 .await?;
