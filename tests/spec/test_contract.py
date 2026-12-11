@@ -707,8 +707,9 @@ class SpecContractTests(unittest.TestCase):
         writer = read(prefix + "xhttp/h2_write.rs")
         self.assertIn("impl Drop for PendingFrame", writer)
         self.assertIn("send_reset(h2::Reason::CANCEL)", writer)
-        self.assertLess(writer.index("poll_capacity"), writer.rindex("check()?"))
-        self.assertLess(writer.rindex("check()?"), writer.index(".send_data("))
+        fragment_check = writer.index("check()?", writer.index("poll_capacity"))
+        self.assertLess(fragment_check, writer.index(".send_data("))
+        self.assertLess(writer.index(".send_data("), writer.rindex("check()?"))
         for adapter in ("client", "server"):
             source = read(prefix + adapter + ".rs")
             self.assertIn("xhttp::h2_write::send(", source)
