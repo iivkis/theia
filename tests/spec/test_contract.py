@@ -484,8 +484,8 @@ class SpecContractTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"first_delivery\s*\.attempt\(\)", relay)), 2)
         self.assertIn("pending_tcp_write_rechecks_before_polling_writer_again", flow)
         self.assertIn("native_io_requires_exact_tuple_action_and_payload_commitment", flow)
-        self.assertIn("self.flow.check_native_io(", standalone)
-        self.assertIn("self.flow.check_native_delivery(", standalone)
+        self.assertIn("self.flow.check_native_io(", re.sub(r"\s+", "", standalone))
+        self.assertIn("self.flow.check_native_delivery(", re.sub(r"\s+", "", standalone))
         tcp = read(prefix + "routing/client_state.rs")
         self.assertIn("super::flow::write_once_checked(", tcp)
         self.assertIn("super::flow::poll_io_checked(", tcp)
@@ -627,7 +627,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("context.dial_open(", compact)
         self.assertIn("context.open_current(permit,phase)", compact)
         guard = "context.guard_payload(permit,"
-        opened = "outgoing.send(&Frame::OpenOk)"
+        opened = "outgoing.send_checked(&Frame::OpenOk,"
         self.assertIn(guard, compact)
         self.assertIn(opened, compact)
         self.assertLess(compact.index(guard), compact.index(opened))
@@ -701,6 +701,27 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("Duration::from_secs(300)", server_session)
         self.assertIn("h2_request_trailers_after_fin_reset_the_stream",
                       read("crates/theia/tests/server_h2.rs"))
+
+    def test_shared_xhttp_credit_and_pair_cancellation_contract(self):
+        prefix = "crates/theia/src/"
+        writer = read(prefix + "xhttp/h2_write.rs")
+        self.assertIn("impl Drop for PendingFrame", writer)
+        self.assertIn("send_reset(h2::Reason::CANCEL)", writer)
+        fragment_check = writer.index("check()?", writer.index("poll_capacity"))
+        self.assertLess(fragment_check, writer.index(".send_data("))
+        self.assertLess(writer.index(".send_data("), writer.rindex("check()?"))
+        for adapter in ("client", "server"):
+            source = read(prefix + adapter + ".rs")
+            self.assertIn("xhttp::h2_write::send(", source)
+        for adapter in ("server", "h3_server"):
+            source = re.sub(r"\s+", "", read(prefix + adapter + ".rs"))
+            self.assertIn("await_generation_drain(&mutdrain)=>None,", source)
+            self.assertIn("result=pair.join(id,leg,", source)
+        for role in ("session", "server_session"):
+            source = read(prefix + "xhttp/" + role + ".rs")
+            self.assertIn("relay_liveness::checked_future(", source)
+        self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
+                      read(prefix + "relay_liveness.rs"))
 
     def test_shared_xhttp_checked_io_and_terminal_udp_contract(self):
         prefix = "crates/theia/src/"

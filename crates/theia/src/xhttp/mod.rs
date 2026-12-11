@@ -5,3 +5,6 @@ pub(crate) mod server_session;
 pub(crate) mod session;
 #[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod slots;
+
+#[cfg(any(feature = "client-runtime", feature = "server-runtime"))]
+pub(crate) mod h2_write;

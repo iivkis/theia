@@ -950,6 +950,39 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_h3_send_discards_bridge_bytes_without_fin_or_recv_teardown() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        let mut send = SendSide::new(shared.clone(), 0);
+        let mut recv = RecvSide::new(shared.clone(), 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        send.put(Bytes::from_static(b"pending frame")).unwrap();
+        assert!(quic::SendStream::poll_ready(&mut send, &mut cx).is_pending());
+        drop(send);
+        {
+            let mut state = shared.lock().unwrap();
+            let stream = state.streams.get_mut(&0).unwrap();
+            assert!(stream.outgoing.is_none());
+            assert_eq!(stream.reset, Some(CANCEL));
+            assert!(!stream.finish && !stream.fin_queued);
+            assert!(stream.send_dropped && !stream.recv_dropped);
+            stream.incoming = Some(Bytes::from_static(b"response"));
+        }
+        assert!(matches!(
+            quic::RecvStream::poll_data(&mut recv, &mut cx),
+            Poll::Ready(Ok(Some(bytes))) if bytes == Bytes::from_static(b"response")
+        ));
+        drop(recv);
+        let state = shared.lock().unwrap();
+        let stream = state.streams.get(&0).unwrap();
+        assert_eq!(stream.stop, Some(CANCEL));
+        assert!(stream.recv_dropped);
+    }
+
+    #[test]
     fn peer_stop_preserves_completed_handoff_and_rejects_interrupted_write() {
         for handed_off in [false, true] {
             let shared = Arc::new(Bridge {

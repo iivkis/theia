@@ -1229,26 +1229,9 @@ async fn send_frame(
     frame: &Frame,
     end: bool,
 ) -> Result<(), ClientError> {
-    let mut bytes = Bytes::from(protocol::encode(frame).map_err(|_| ClientError::Protocol)?);
-    while !bytes.is_empty() {
-        outgoing.reserve_capacity(bytes.len());
-        let capacity = if outgoing.capacity() == 0 {
-            std::future::poll_fn(|cx| outgoing.poll_capacity(cx))
-                .await
-                .ok_or(ClientError::Http2)?
-                .map_err(|_| ClientError::Http2)?
-        } else {
-            outgoing.capacity()
-        };
-        if capacity == 0 {
-            continue;
-        }
-        let part = bytes.split_to(capacity.min(bytes.len()));
-        outgoing
-            .send_data(part, end && bytes.is_empty())
-            .map_err(|_| ClientError::Http2)?;
-    }
-    Ok(())
+    crate::xhttp::h2_write::send(
+        outgoing, frame, end, || Ok(()), ClientError::Protocol, ClientError::Http2,
+    ).await
 }
 
 impl FrameWriter for h2::SendStream<Bytes> {
@@ -1261,6 +1244,23 @@ impl FrameWriter for h2::SendStream<Bytes> {
         timeout(IO_TIMEOUT, send_frame(self, &Frame::Fin, true))
             .await
             .map_err(|_| ClientError::Timeout)?
+    }
+    async fn send_checked<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
+    ) -> Result<(), ClientError> {
+        timeout(IO_TIMEOUT, crate::xhttp::h2_write::send(
+            self, frame, false, check, ClientError::Protocol, ClientError::Http2,
+        )).await.map_err(|_| ClientError::Timeout)?
+    }
+    async fn finish_checked<'a>(
+        &'a mut self,
+        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
+    ) -> Result<(), ClientError> {
+        timeout(IO_TIMEOUT, crate::xhttp::h2_write::send(
+            self, &Frame::Fin, true, check, ClientError::Protocol, ClientError::Http2,
+        )).await.map_err(|_| ClientError::Timeout)?
     }
     fn abort(&mut self) {
         self.send_reset(h2::Reason::CANCEL);

@@ -1545,9 +1545,13 @@ async fn handle_split_request(
     let Some(id) = crate::split_http::pair_id(&request) else {
         return reject(&mut respond, StatusCode::BAD_REQUEST).await;
     };
-    let Some(((upload, mut up), (mut download, mut down))) =
-        pair.join(id, leg, (request, respond)).await
-    else {
+    let mut drain = phase.clone();
+    let paired = tokio::select! {
+        biased;
+        _ = await_generation_drain(&mut drain) => None,
+        result = pair.join(id, leg, (request, respond)) => result,
+    };
+    let Some(((upload, mut up), (mut download, mut down))) = paired else {
         return Ok(());
     };
     let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
@@ -1558,16 +1562,18 @@ async fn handle_split_request(
         }
     };
     // GET has no request body or trailers; never dial until its EOF is proven.
-    let empty = timeout(HANDSHAKE_TIMEOUT, async {
+    let empty = tokio::select! {
+        biased;
+        _ = await_generation_drain(&mut drain) => return Ok(()),
+        result = timeout(HANDSHAKE_TIMEOUT, async {
         download.body_mut().data().await.is_none()
             && download
                 .body_mut()
                 .trailers()
                 .await
                 .is_ok_and(|value| value.is_none())
-    })
-    .await
-    .unwrap_or(false);
+    }) => result.unwrap_or(false),
+    };
     if !empty {
         let _ = reject(&mut up, StatusCode::BAD_REQUEST).await;
         return reject(&mut down, StatusCode::BAD_REQUEST).await;
@@ -1669,25 +1675,9 @@ async fn send_frame(
     outgoing: &mut h2::SendStream<Bytes>,
     frame: &Frame,
 ) -> Result<(), ServerError> {
-    let mut bytes = Bytes::from(protocol::encode(frame).map_err(|_| ServerError::Protocol)?);
-    while !bytes.is_empty() {
-        outgoing.reserve_capacity(bytes.len());
-        let capacity = if outgoing.capacity() == 0 {
-            std::future::poll_fn(|cx| outgoing.poll_capacity(cx))
-                .await
-                .ok_or(ServerError::Http2)?
-                .map_err(|_| ServerError::Http2)?
-        } else {
-            outgoing.capacity()
-        };
-        if capacity == 0 {
-            continue;
-        }
-        outgoing
-            .send_data(bytes.split_to(capacity.min(bytes.len())), false)
-            .map_err(|_| ServerError::Http2)?;
-    }
-    Ok(())
+    crate::xhttp::h2_write::send(
+        outgoing, frame, false, || Ok(()), ServerError::Protocol, ServerError::Http2,
+    ).await
 }
 
 #[derive(Default)]
@@ -1746,6 +1736,15 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
         timeout(FRAME_IDLE_TIMEOUT, send_frame(self.0, frame))
             .await
             .map_err(|_| ServerError::TimedOut)?
+    }
+    async fn send_checked<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+        check: impl Fn() -> Result<(), ServerError> + Send + Sync + 'a,
+    ) -> Result<(), ServerError> {
+        timeout(FRAME_IDLE_TIMEOUT, crate::xhttp::h2_write::send(
+            self.0, frame, false, check, ServerError::Protocol, ServerError::Http2,
+        )).await.map_err(|_| ServerError::TimedOut)?
     }
     async fn reset(&mut self) -> ServerError {
         let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
