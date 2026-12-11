@@ -17,6 +17,24 @@ use tokio::{
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Reauthorize carrier operations before every resumed poll and before
+/// reporting success. The carrier owns cancellation of unfinished bytes.
+pub(crate) async fn checked_future<T, E>(
+    operation: impl Future<Output = Result<T, E>>,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<T, E> {
+    tokio::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        match operation.as_mut().poll(cx) {
+            std::task::Poll::Ready(Ok(value)) => std::task::Poll::Ready(check().map(|()| value)),
+            other => other,
+        }
+    }).await
+}
+
 /// Check authorization every time the I/O operation is polled, not just
 /// before its first await. Shared by both XHTTP roles and direct relay.
 pub(crate) async fn poll_io_checked<T, E>(
@@ -150,6 +168,25 @@ pub(crate) async fn receive_tail<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn carrier_credit_resume_cannot_poll_after_revocation() {
+        use std::{cell::Cell, task::{Context, Poll, Waker}};
+        let allowed = Cell::new(true);
+        let polls = Cell::new(0);
+        let operation = std::future::poll_fn(|_| {
+            polls.set(polls.get() + 1);
+            Poll::Pending::<Result<(), &str>>
+        });
+        let mut guarded = Box::pin(checked_future(operation, || {
+            if allowed.get() { Ok(()) } else { Err("revoked") }
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(guarded.as_mut().poll(&mut cx), Poll::Pending);
+        allowed.set(false);
+        assert_eq!(guarded.as_mut().poll(&mut cx), Poll::Ready(Err("revoked")));
+        assert_eq!(polls.get(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn terminal_eof_rejects_trailing_frames_and_missing_http_end() {
