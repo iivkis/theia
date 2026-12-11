@@ -68,7 +68,7 @@ impl fmt::Display for ClientError {
         // Never display credential, request headers, endpoint or target values.
         match self {
             Self::Configuration => f.write_str("invalid client configuration"),
-            Self::Io => f.write_str("client TCP operation failed"),
+            Self::Io => f.write_str("client network operation failed"),
             Self::TcpControllerUnavailable => f.write_str("TCP BBR/CUBIC controller unavailable"),
             Self::Tls => f.write_str("TLS identity or ALPN verification failed"),
             Self::Http2 => f.write_str("HTTP/2 transport failed"),
@@ -102,6 +102,8 @@ pub(crate) fn error_kind(error: &ClientError) -> &'static str {
         ClientError::SystemProxy => "system_proxy",
         ClientError::Rejected(_) => "http_rejected",
         ClientError::Protocol => "protocol",
+        ClientError::Open(ErrorCode::PolicyDenied) => "policy_denied",
+        ClientError::Open(ErrorCode::ResourceLimit) => "resource_limit",
         ClientError::Open(_) => "open_rejected",
         ClientError::Timeout => "timeout",
     }
@@ -201,6 +203,16 @@ mod tests {
             client.to_string(),
             "TLS identity or ALPN verification failed"
         );
+    }
+
+    #[test]
+    fn client_and_server_policy_denial_share_sanitized_category() {
+        let denial = ClientError::Open(ErrorCode::PolicyDenied);
+        assert_eq!(error_kind(&denial), server_error_kind(ServerError::PolicyDenied));
+        assert_eq!(error_kind(&ClientError::Open(ErrorCode::ResourceLimit)), "resource_limit");
+        assert_eq!(error_kind(&ClientError::Open(ErrorCode::DialFailed)), "open_rejected");
+        assert_eq!(ClientError::Io.to_string(), "client network operation failed");
+        assert_eq!(endpoint_unavailable(denial), None);
     }
 
     #[test]
