@@ -58,6 +58,42 @@ class BoringSSLBundleTests(unittest.TestCase):
             run.assert_called_once_with(("cargo", "metadata"), cwd=bssl.ROOT,
                                         encoding="utf-8", errors="strict")
 
+    def test_identity_accepts_vendored_pin_and_rejects_other_sources(self):
+        vendor = self.root / "vendor/btls-sys"
+        vendor.mkdir(parents=True)
+        revision = self.expected["source_revision"]
+        (vendor / "BORINGSSL_REVISION").write_text(revision + "\n")
+        lock = self.root / "Cargo.lock"
+        path_package = '[[package]]\nname = "btls-sys"\nversion = "0.5.6"\n'
+        lock.write_text(path_package)
+        package = {"name": "btls-sys", "version": "0.5.6", "source": None,
+                   "manifest_path": str(vendor / "Cargo.toml"), "id": self.package_id}
+        metadata = {"packages": [package], "resolve": {"nodes": [
+            {"id": self.package_id, "features": ["default"]}]}}
+        sha = self.expected["sha"]
+        compiler = f"host: {bssl.TARGET}"
+        gitlink = f"160000 commit {revision}\tvendor/btls-sys/deps/boringssl"
+
+        def identity(link=gitlink):
+            with patch.object(bssl, "command", side_effect=[
+                    sha, compiler, link, json.dumps(metadata)]):
+                return bssl.identity(sha)
+
+        observed, local_id = identity()
+        self.assertEqual(observed["source_revision"], revision)
+        self.assertEqual(observed["package"], "btls-sys@0.5.6")
+        self.assertEqual(local_id, self.package_id)
+        self.assertNotIn("package_id", observed)
+        with self.assertRaises(ValueError):
+            identity("wrong gitlink")
+        package["manifest_path"] = str(self.root / "other/Cargo.toml")
+        with self.assertRaises(ValueError):
+            identity()
+        package["manifest_path"] = str(vendor / "Cargo.toml")
+        lock.write_text(path_package + 'source = "registry+other"\n')
+        with self.assertRaises(ValueError):
+            identity()
+
     def test_exact_native_bundle_round_trip(self):
         bundle = self.stage()
         bssl.verify(bundle, self.expected)
