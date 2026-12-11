@@ -114,8 +114,7 @@ class CoverageTuiTests(unittest.TestCase):
             with tui.lightweight_tui_debug_info(root, windows_tui=True):
                 config = tomllib.loads((root / ".cargo/config.toml").read_text())
                 expected = {name: {"debug": 0} for name in (
-                    "theia", "rustls", "tokio-rustls", "rustls-platform-verifier",
-                    "quinn-proto", "quinn", "h3-quinn",
+                    "theia", "rustls", "tokio-rustls",
                 )}
                 self.assertEqual(config, {"profile": {
                     "dev": {"package": expected}, "test": {"package": expected},
@@ -200,8 +199,7 @@ class CoverageTuiTests(unittest.TestCase):
             before = path.read_bytes()
             parsed = tomllib.loads(before.decode("ascii"))
             self.assertEqual(set(parsed["profile"]["test"]["package"]), {
-                "theia", "rustls", "tokio-rustls", "rustls-platform-verifier",
-                "quinn-proto", "quinn", "h3-quinn",
+                "theia", "rustls", "tokio-rustls",
             })
             self.assertTrue(all(v == {"debug": 0}
                                 for v in parsed["profile"]["test"]["package"].values()))

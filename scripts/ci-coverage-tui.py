@@ -85,8 +85,7 @@ def invoke(env, command=COMMAND, root=None):
 # coverage shards, including the trusted dependency-cache producer.
 # Other dependency profiles, checks, optimization and release stay intact.
 WINDOWS_TUI_REBUILT_DEPS = (
-    "rustls", "tokio-rustls", "rustls-platform-verifier",
-    "quinn-proto", "quinn", "h3-quinn",
+    "rustls", "tokio-rustls",
 )
 
 

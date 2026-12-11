@@ -389,7 +389,7 @@ contains(rustls_plan, "if: runner.os == 'Windows'", "id: coverage-rustls-plan",
 contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'",
          "actions/cache/restore@v4", "id: coverage-rustls",
          "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
-         "windows-instrumented-rustls-v2-llvm-cov-0.9.1-",
+         "windows-instrumented-rustls-v3-llvm-cov-0.9.1-",
          "${{ matrix.shard == 3 && '-tui-test-v2' || '' }}",
          "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
          "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")

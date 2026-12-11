@@ -20,25 +20,9 @@ name = "tokio-rustls"
 version = "1.0.0"
 dependencies = ["rustls"]
 [[package]]
-name = "rustls-platform-verifier"
-version = "1.0.0"
-dependencies = ["rustls"]
-[[package]]
-name = "quinn-proto"
-version = "1.0.0"
-dependencies = ["rustls"]
-[[package]]
-name = "quinn"
-version = "1.0.0"
-dependencies = ["quinn-proto"]
-[[package]]
-name = "h3-quinn"
-version = "1.0.0"
-dependencies = ["quinn"]
-[[package]]
 name = "theia"
 version = "1.0.0"
-dependencies = ["h3-quinn", "tokio-rustls", "rustls-platform-verifier"]
+dependencies = ["tokio-rustls"]
 """
 HASH = "0123456789abcdef"
 
@@ -57,7 +41,7 @@ class RustlsCacheTests(unittest.TestCase):
 
     def test_exact_reverse_closure(self):
         self.assertEqual(cache.reverse_family(LOCK), set(cache.FAMILY) | cache.WORKSPACE)
-        changed = LOCK + '\n[[package]]\nname = "new-dependent"\nversion = "1.0.0"\ndependencies = ["quinn"]\n'
+        changed = LOCK + '\n[[package]]\nname = "new-dependent"\nversion = "1.0.0"\ndependencies = ["tokio-rustls"]\n'
         self.assertIn("new-dependent", cache.reverse_family(changed))
 
     def test_allowlist_and_purge_leave_unrelated_artifacts(self):
@@ -65,7 +49,7 @@ class RustlsCacheTests(unittest.TestCase):
             root = Path(directory).resolve()
             removed = [
                 cache.TARGET / ".fingerprint" / f"rustls-{HASH}",
-                cache.TARGET / "build" / f"quinn-proto-{HASH}",
+                cache.TARGET / "build" / f"tokio-rustls-{HASH}",
                 cache.TARGET / "deps" / f"librustls-{HASH}.rlib",
                 cache.TARGET / "deps" / f"tokio_rustls-{HASH}.d",
             ]
@@ -240,7 +224,7 @@ class RustlsCacheTests(unittest.TestCase):
             root = Path(directory).resolve()
             self.checkout(root)
             with (root / "Cargo.lock").open("a", encoding="utf-8") as lock:
-                lock.write('\n[[package]]\nname = "new-dependent"\nversion = "1.0.0"\ndependencies = ["quinn"]\n')
+                lock.write('\n[[package]]\nname = "new-dependent"\nversion = "1.0.0"\ndependencies = ["tokio-rustls"]\n')
             artifact = root / cache.TARGET / "deps" / f"librustls-{HASH}.rlib"
             artifact.parent.mkdir(parents=True)
             artifact.write_bytes(b"keep")

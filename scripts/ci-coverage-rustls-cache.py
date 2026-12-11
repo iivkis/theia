@@ -11,8 +11,7 @@ import tomllib
 
 VENDOR = Path("vendor/rustls")
 TARGET = Path("target/llvm-cov-target/debug")
-FAMILY = ("rustls", "tokio-rustls", "rustls-platform-verifier",
-          "quinn-proto", "quinn", "h3-quinn")
+FAMILY = ("rustls", "tokio-rustls")
 WORKSPACE = {"theia"}
 # Cargo hashes are exactly 16 lowercase hex digits. In particular,
 # rustls-* must not match rustls-webpki or rustls-pki-types.
