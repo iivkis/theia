@@ -746,7 +746,7 @@ async fn https(
     digest: [u8; 32],
     allow_dpi: bool,
     action: Action,
-    tls: Arc<rustls::RootCertStore>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     let (name, _) = target;
     let started = Instant::now();
@@ -816,10 +816,10 @@ async fn https(
 async fn application_head(
     local: TcpStream,
     name: &str,
-    tls: Arc<rustls::RootCertStore>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<u16, ClientError> {
     use crate::net::boringssl;
-    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone().into()), boringssl::Profile::Application)?;
+    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone()), boringssl::Profile::Application)?;
     let ssl = boringssl::client_ssl(&connector, name)?;
     let mut stream = boringssl::connect(ssl, local).await.map_err(|_| ClientError::Tls)?;
     stream
@@ -939,7 +939,7 @@ async fn proxy_https(
     address: &str,
     socks: bool,
     name: &str,
-    tls: Arc<rustls::RootCertStore>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, u128), ClientError> {
     let started = Instant::now();
     check_proxy(instance, digest).await?;
@@ -1033,7 +1033,7 @@ async fn udp_https(
     digest: [u8; 32],
     automatic: bool,
     action: Action,
-    tls: Arc<rustls::RootCertStore>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     use crate::quic_core::{dial, h3_adapter, handshake_udp, wire::Version};
     let (name, port) = target;
@@ -1105,7 +1105,7 @@ async fn udp_https(
             }).await
         };
         let app = async {
-            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone().into()))?;
+            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone()))?;
             let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, config, Version::V1)).await.map_err(|error| {
                 #[cfg(test)]
                 eprintln!("diagnostic loopback handshake: {error:?}");
@@ -1200,7 +1200,7 @@ pub(super) async fn transport_fixture(
     assert!(egress::diagnostic_target(carrier, cache, name, [0; 32])
         .await
         .is_err());
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let tls = Arc::new(roots.clone());
     let server_tls = Arc::new(
@@ -1566,7 +1566,7 @@ mod tests {
     async fn head_fixture(reply: Vec<u8>, name: &str) -> Result<u16, ClientError> {
         let cert = rcgen::generate_simple_self_signed(vec!["diagnostic.example".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
         let tls = Arc::new(roots);
         let server = Arc::new(

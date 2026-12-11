@@ -33,7 +33,7 @@ const CONCURRENCY: usize = 4;
 pub(crate) struct RunContext<'a> {
     pub active: &'a super::authority::Active,
     pub epoch: u64,
-    pub roots: &'a rustls::RootCertStore,
+    pub roots: &'a crate::pki::TrustRoots,
     pub cancel: &'a AtomicBool,
     pub ready: &'a (dyn Fn() -> bool + Sync),
     pub permits: Option<&'a crate::net::probe::PriorityBudget>,
@@ -1142,7 +1142,7 @@ pub(crate) fn apply_udp_observation(
 async fn optional_row(
     state: &State<'_>,
     host: Option<&String>,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
 ) -> Vec<CellResult> {
     match host {
         Some(host) => row(state, host, roots).await,
@@ -1150,7 +1150,7 @@ async fn optional_row(
     }
 }
 
-async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Vec<CellResult> {
+async fn row(state: &State<'_>, host: &str, roots: &crate::pki::TrustRoots) -> Vec<CellResult> {
     let endpoint = &state.plan.endpoints[host];
     let stun_allowed = state.active.document().anti_dpi.consent.direct_dpi_stun;
     let columns = columns()

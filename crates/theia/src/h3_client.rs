@@ -9,7 +9,8 @@ use crate::{
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
 use http::{header, HeaderValue, Request, Uri};
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls_pki_types::ServerName;
+use crate::pki::TrustRoots;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -50,7 +51,7 @@ impl H3Client {
         remote: SocketAddr,
         name: &str,
         token: &str,
-        roots: RootCertStore,
+        roots: impl Into<TrustRoots>,
     ) -> Result<Self, ClientError> {
         Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots.into()))
     }
@@ -1371,9 +1372,9 @@ mod probe_tests {
         )
         .unwrap();
         let remote = server.local_addr().unwrap();
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(der.clone()).unwrap();
-        let mut wrong_roots = RootCertStore::empty();
+        let mut wrong_roots = TrustRoots::empty();
         wrong_roots.add(other.cert.der().clone()).unwrap();
         let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
         let pin = CertificatePin::from_der(der.as_ref());

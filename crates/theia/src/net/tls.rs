@@ -91,8 +91,8 @@ pub(crate) fn application_probe(roots: RootCertStore) -> Result<ClientConfig, ru
     Ok(config)
 }
 
-pub(crate) fn native_roots() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
+pub(crate) fn native_roots() -> crate::pki::TrustRoots {
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     roots
 }

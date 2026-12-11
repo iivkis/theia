@@ -114,7 +114,7 @@ pub(crate) fn handshake_failure(error: &std::io::Error) -> Failure {
 pub(crate) async fn https_application(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     name: &str,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     verified: &AtomicBool,
 ) -> Result<u16, Failure> {
@@ -122,7 +122,7 @@ pub(crate) async fn https_application(
         return Err(Failure::Denied);
     }
     let connector = verified_tls::connector(
-        name, &crate::own_tls::Trust::Roots(roots.clone().into()), verified_tls::Profile::ApplicationHttp11,
+        name, &crate::own_tls::Trust::Roots(roots.clone()), verified_tls::Profile::ApplicationHttp11,
     ).map_err(|_| Failure::Tls)?;
     let ssl = verified_tls::client_ssl(&connector, name).map_err(|_| Failure::Tls)?;
     let mut stream = verified_tls::connect(ssl, GuardedIo::new(stream, live))
@@ -155,7 +155,7 @@ pub(crate) async fn https(
     peer: SocketAddr,
     scope: network_scope::Scope,
     strategy: Option<Strategy>,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> Observation {
@@ -408,14 +408,14 @@ pub(crate) async fn captured_h3_application(
     peer: SocketAddr,
     name: &str,
     version: crate::quic_core::wire::Version,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     on_verified: impl FnOnce(Option<Duration>) -> Result<(), Failure>,
 ) -> Result<Option<u16>, Failure> {
     if !live() {
         return Err(Failure::Denied);
     }
-    let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone().into()))
+    let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
         .map_err(|_| Failure::Tls)?;
     let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
         socket,
@@ -444,7 +444,7 @@ pub(crate) async fn quic_https(
     scope: network_scope::Scope,
     version: crate::quic_core::wire::Version,
     modify: bool,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> UdpObservation {
@@ -459,7 +459,7 @@ pub(crate) async fn quic_https(
         if !scoped() {
             return Err(Failure::Denied);
         }
-        let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone().into()))
+        let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
             .map_err(|_| Failure::Tls)?;
         let (remote, _admission) = udp_socket(peer, scope).await?;
         // Failure of the private probe transport is local setup, not
@@ -667,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn direct_and_transformed_flights_reach_a_verified_fixture() {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let provider = Arc::new(rustls::crypto::ring::default_provider());

@@ -9,7 +9,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http::{Method, Request};
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use crate::net::boringssl::{self, Profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -345,8 +345,8 @@ impl Drop for Driver {
 
 /// One complete PKI-verified TLS 1.3/X25519 + H2 request, not just ALPN.
 /// No arbitrary path, redirect, authentication or application payload.
-async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots.into()), Profile::ReferenceH2).ok()?;
+async fn h2_head(target: &Target, roots: TrustRoots) -> Option<u16> {
+    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2).ok()?;
     let ssl = boringssl::client_ssl(&connector, &target.server_name).ok()?;
     let tcp = crate::routing::carrier_socket::connect_plain_tcp(target.address)
         .await
@@ -373,8 +373,8 @@ async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
 
 /// Separate H3 application witness over the existing strict QUIC verifier.
 /// A QUIC handshake alone cannot produce a successful observation.
-async fn h3_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots.into())).ok()?;
+async fn h3_head(target: &Target, roots: TrustRoots) -> Option<u16> {
+    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
     let (_, session) = dial::connect_config(
         target.address,
         tls,
@@ -446,7 +446,7 @@ pub(crate) struct SearchObservation {
 
 async fn check_target_measured(
     target: &Target,
-    roots: &RootCertStore,
+    roots: &TrustRoots,
     own: &HashSet<IpAddr>,
 ) -> SearchObservation {
     let mut rounds = [Evidence::default(); 2];
@@ -489,7 +489,7 @@ async fn check_target_measured(
     }
 }
 
-async fn check_target(target: &Target, roots: &RootCertStore, own: &HashSet<IpAddr>) -> Evidence {
+async fn check_target(target: &Target, roots: &TrustRoots, own: &HashSet<IpAddr>) -> Evidence {
     check_target_measured(target, roots, own).await.evidence
 }
 
@@ -1353,7 +1353,7 @@ mod tests {
     async fn application_fixture(
         h2_status: u16,
         h3_status: u16,
-    ) -> (Target, RootCertStore, Driver, Driver) {
+    ) -> (Target, TrustRoots, Driver, Driver) {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use tokio::net::TcpListener;
@@ -1362,7 +1362,7 @@ mod tests {
         let signed = generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
         let cert = signed.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -1476,7 +1476,7 @@ mod tests {
         let (target, _, _tcp, _udp) = application_fixture(200, 200).await;
         let other =
             rcgen::generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
-        let mut wrong = RootCertStore::empty();
+        let mut wrong = TrustRoots::empty();
         wrong.add(other.cert.der().clone()).unwrap();
         let (h2, h3) = tokio::join!(
             timeout(ATTEMPT, h2_head(&target, wrong.clone())),

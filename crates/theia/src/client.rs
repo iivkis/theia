@@ -6,7 +6,8 @@ use crate::xhttp::frame_reader::FrameQueue;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{header, HeaderValue, Request};
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls_pki_types::ServerName;
+use crate::pki::TrustRoots;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -86,7 +87,7 @@ impl H2Client {
         endpoint: &str,
         name: &str,
         token: &str,
-        roots: RootCertStore,
+        roots: impl Into<TrustRoots>,
     ) -> Result<Self, ClientError> {
         Self::new_with_trust(endpoint, name, token, &crate::own_tls::Trust::Roots(roots.into()))
     }

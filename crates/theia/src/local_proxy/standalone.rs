@@ -55,7 +55,7 @@ fn denied() -> ClientError {
 struct Runtime {
     active: RwLock<Arc<Active>>,
     epoch: u64,
-    roots: rustls::RootCertStore,
+    roots: crate::pki::TrustRoots,
     resolver_slots: crate::net::probe::PriorityBudget,
     flows: Arc<FlowTable>,
     // TUN evidence is never read from the System Proxy cache.
