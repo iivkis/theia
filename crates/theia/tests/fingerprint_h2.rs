@@ -1,12 +1,12 @@
 //! M3.4a: observe the real production H2 client on a TCP socket, not an
-//! engine-only rustls fixture. This is a negative browser-profile control,
+//! engine-only TLS fixture. This is a negative browser-profile control,
 //! not a claim that the application impersonates Chrome.
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+#[path = "support/client_hello.rs"]
 mod client_hello;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use client_hello::{parse_tls_records, ClientHelloSummary, ParseError};
-use rustls::RootCertStore;
+use theia::pki::TrustRoots as RootCertStore;
 use std::time::Duration;
 use theia::{client::H2Client, protocol::Address};
 use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
@@ -83,7 +83,7 @@ async fn live_theia_h2_clienthello_is_not_yet_a_browser_profile() {
     assert_eq!(observed.alpn, vec![b"h2".to_vec()]);
     assert!(!observed.quic_transport_parameters_present);
     // This is an intentionally failing release gate: the current default
-    // rustls configuration does not offer the named browser-like profile.
+    // TLS configuration does not offer the named browser-like profile.
     assert!(!observed.has_grease_extension());
     assert!(!observed.has_alps());
     eprintln!(

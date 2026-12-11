@@ -1,6 +1,7 @@
 //! Real H2 client against the production H2 listener.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use theia::{
@@ -24,8 +25,8 @@ const TOKEN: [u8; 32] = [0x42; 32];
 // QUIC owns its actual UDP socket from the start. Keep each rejected endpoint
 // alive until selection completes so an unavailable TCP port cannot recur.
 async fn shared_quic_listener(
-    der: rustls::pki_types::CertificateDer<'static>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
+    der: rustls_pki_types::CertificateDer<'static>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
 ) -> (TcpListener, theia::h3_server::OwnTlsEndpoint) {
     let mut rejected = Vec::new();
     let mut last_error = None;
@@ -1262,7 +1263,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         // inbound grants so a forbidden H3 request would succeed over H2.
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.clone_key().into())).unwrap();
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved

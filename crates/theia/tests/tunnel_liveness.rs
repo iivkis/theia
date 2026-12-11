@@ -4,7 +4,8 @@
 //! The complete matrix has a 55s deadline. Virtual-time unit tests cover >300s
 //! of relay progress separately; that is not a real 300s network soak.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use theia::{

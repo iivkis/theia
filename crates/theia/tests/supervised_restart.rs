@@ -7,7 +7,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use rustls::RootCertStore;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{
     fs,

@@ -33,7 +33,8 @@ use h2_wire::{inspect, Observation, MAX_CAPTURE_BYTES};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
 };
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use std::{
     io,
     pin::Pin,

@@ -28,7 +28,8 @@ const TOKEN: [u8; 32] = [0x42; 32];
 struct Fixture {
     h2: SocketAddr,
     h3: SocketAddr,
-    roots: RootCertStore,
+    roots: theia::pki::TrustRoots,
+    reference_roots: RootCertStore,
     pin: CertificatePin,
     other_pin: CertificatePin,
     stream_up: bool,
@@ -49,11 +50,14 @@ impl Fixture {
         let key = cert.key_pair.serialize_der();
         let pin = CertificatePin::from_der(der.as_ref());
         let other_pin = CertificatePin::from_der(other.cert.der().as_ref());
-        let mut roots = RootCertStore::empty();
+        let mut roots = theia::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
         // Both leaf identities have valid chain and SAN with these roots;
         // the pin alone distinguishes the two trusted certificates.
         roots.add(other.cert.der().clone()).unwrap();
+        let mut reference_roots = RootCertStore::empty();
+        reference_roots.add(der.clone()).unwrap();
+        reference_roots.add(other.cert.der().clone()).unwrap();
         let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
@@ -138,6 +142,7 @@ impl Fixture {
             h2,
             h3,
             roots,
+            reference_roots,
             pin,
             other_pin,
             stream_up: mode == SecurityMode::PinnedCertStreamUpV1,
@@ -633,7 +638,7 @@ async fn h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_root_certificates(fixture.roots.clone())
+        .with_root_certificates(fixture.reference_roots.clone())
         .with_no_client_auth();
         config.alpn_protocols = vec![b"h2".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));

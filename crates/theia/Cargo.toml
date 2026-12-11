@@ -54,7 +54,6 @@ bytes = "=1.10.1"
 h2 = "=0.4.19"
 h3 = "=0.0.8"
 http = "=1.3.1"
-rustls = { version = "=0.23.46", features = ["ring"] }
 rustls-pemfile = "=2.2.0"
 rustls-pki-types = "=1.16.0"
 webpki = { package = "rustls-webpki", version = "=0.103.17", features = ["ring", "std"] }
@@ -68,11 +67,13 @@ zeroize = "=1.9.2"
 rcgen = "=0.13.2"
 time = "=0.3.55"
 tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
-tokio-rustls = "=0.26.6"
 # Shared bounded L3 TCP/UDP termination, no physical socket backend.
 smoltcp = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [dev-dependencies]
+# Temporary independent test peers; not reachable from either runtime graph.
+rustls = { version = "=0.23.46", features = ["ring"] }
+tokio-rustls = "=0.26.6"
 # Deterministic liveness deadlines; no new package or production feature.
 tokio = { version = "=1.52.1", features = ["test-util"] }
 

@@ -1,8 +1,11 @@
 //! Shared verified TLS configuration primitives. Identity and trust anchors
 //! are chosen by callers, never inferred from the peer or mixed between modes.
 use super::error::ServerError;
+#[cfg(test)]
 use rustls::{ClientConfig, ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
+#[cfg(test)]
+use std::sync::Arc;
 
 pub(crate) const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
@@ -15,18 +18,21 @@ pub(crate) fn pem_data(
         .map_err(|_| ServerError::Config)
 }
 
+#[cfg(test)]
 pub(crate) fn client_tls13_builder(
 ) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error> {
     ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
 }
 
+#[cfg(test)]
 pub(crate) fn server_tls13_builder(
 ) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
     ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
 }
 
+#[cfg(test)]
 fn nonempty(roots: &RootCertStore) -> Result<(), rustls::Error> {
     if roots.is_empty() {
         return Err(rustls::Error::General("empty explicit trust store".into()));
@@ -34,6 +40,7 @@ fn nonempty(roots: &RootCertStore) -> Result<(), rustls::Error> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn configure_client(config: &mut ClientConfig, alpn: &[u8]) {
     config.alpn_protocols = vec![alpn.to_vec()];
     config.enable_early_data = false;
@@ -41,11 +48,13 @@ pub(crate) fn configure_client(config: &mut ClientConfig, alpn: &[u8]) {
 
 /// For enrolled identity, pinned anchors and probes that need a fresh
 /// certificate witness: no cached session can stand in for verification.
+#[cfg(test)]
 pub(crate) fn require_full_handshake(config: &mut ClientConfig) {
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
 }
 
+#[cfg(test)]
 pub(crate) fn roots_tls13(
     roots: RootCertStore,
     alpn: &[u8],
@@ -60,6 +69,7 @@ pub(crate) fn roots_tls13(
 
 /// Explicit external HTTPS reference witness. Keep X25519 restriction
 /// separate from the production carrier and ordinary application TLS.
+#[cfg(test)]
 pub(crate) fn reference_h2(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
     nonempty(&roots)?;
     let mut provider = rustls::crypto::ring::default_provider();
@@ -80,6 +90,7 @@ pub(crate) fn reference_h2(roots: RootCertStore) -> Result<ClientConfig, rustls:
 
 /// Ordinary authenticated application TLS probes retain the previously
 /// supported TLS versions and do not inherit an XHTTP ALPN.
+#[cfg(test)]
 pub(crate) fn application_probe(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
     nonempty(&roots)?;
     let mut config =
@@ -125,6 +136,7 @@ mod tests {
 
 // Temporary conversion at the old public/fixture TLS boundary. The trust
 // store itself is independent of the legacy TLS engine.
+#[cfg(test)]
 impl From<RootCertStore> for crate::pki::TrustRoots {
     fn from(roots: RootCertStore) -> Self {
         Self::from_anchors(roots.roots)

@@ -1,7 +1,8 @@
 //! Real native CI H3 server regression, using a raw verified H3 client fixture.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use theia::{

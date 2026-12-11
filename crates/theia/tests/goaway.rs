@@ -5,7 +5,8 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{Request, Response};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use theia::{
     client::{ClientError, H2Client},

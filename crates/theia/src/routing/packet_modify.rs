@@ -470,10 +470,9 @@ pub fn quic_initial_datagrams(data: &[u8], expected_name: &str) -> Option<Vec<Ve
 /// Other Initial layouts, Retry and coalesced packets fail closed here.
 pub(crate) fn quic_initial_crypto_split(data: &[u8], expected_name: &str) -> Option<Vec<u8>> {
     use crate::{
-        quic_core::{initial::crypto_frame, packet::Reader, wire::varint},
+        quic_core::{initial::crypto_frame, key_material, packet::Reader, wire::{varint, Version}},
         reality_quic_wire::{self as wire, Flight, Inspection, Kind},
     };
-    use rustls::{crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256, quic, Side};
     if !(wire::MIN_INITIAL..=wire::MAX_DATAGRAM).contains(&data.len()) {
         return None;
     }
@@ -493,14 +492,13 @@ pub(crate) fn quic_initial_crypto_split(data: &[u8], expected_name: &str) -> Opt
     if !super::dpi::packet_quic_hello(&hello, &name) {
         return None;
     }
-    let suite = TLS13_AES_128_GCM_SHA256.tls13()?.quic_suite()?;
     let version = match long.version {
-        wire::V1 => quic::Version::V1,
-        wire::V2 => quic::Version::V2,
+        wire::V1 => Version::V1,
+        wire::V2 => Version::V2,
         _ => return None,
     };
     let pn_offset = long.packet_number_offset();
-    let mut reader = Reader::new(suite.keys(long.dcid, Side::Client, version).local);
+    let mut reader = Reader::new(key_material::initial_pair(version, long.dcid, false).ok()?.local);
     let opened = reader.open(data, pn_offset).ok()?;
     // Only one complete CRYPTO frame plus padding. In particular do not
     // rewrite ACKs, connection-close, Retry or unknown frame semantics.
@@ -535,7 +533,7 @@ pub(crate) fn quic_initial_crypto_split(data: &[u8], expected_name: &str) -> Opt
     if payload == opened.payload {
         return None;
     }
-    let keys = suite.keys(long.dcid, Side::Client, version).local;
+    let keys = key_material::initial_pair(version, long.dcid, false).ok()?.local;
     let mut out = opened.header;
     let tag = keys
         .packet

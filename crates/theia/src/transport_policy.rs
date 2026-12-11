@@ -1,5 +1,6 @@
 //! Single versioned production resource and TLS contract for native H2/H3.
 //! This is a Theia security policy, not a browser fingerprint or parity claim.
+#[cfg(test)]
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
     ClientConfig, RootCertStore, ServerConfig,
@@ -31,6 +32,7 @@ impl Carrier {
         negotiated == Some(self.alpn())
     }
 
+    #[cfg(test)]
     pub(crate) fn accepts_tls(
         self,
         version: Option<rustls::ProtocolVersion>,
@@ -39,10 +41,12 @@ impl Carrier {
         version == Some(rustls::ProtocolVersion::TLSv1_3) && self.accepts_alpn(negotiated)
     }
 
+    #[cfg(test)]
     pub(crate) fn configure_client(self, config: &mut ClientConfig) {
         crate::net::tls::configure_client(config, self.alpn());
     }
 
+    #[cfg(test)]
     pub(crate) fn configure_server(self, config: &mut ServerConfig) {
         config.alpn_protocols = vec![self.alpn().to_vec()];
         config.max_early_data_size = 0;
@@ -50,10 +54,12 @@ impl Carrier {
 
     /// PKI is always supplied explicitly. Identity-specific admission and
     /// resumption restrictions are applied separately by the identity layer.
+    #[cfg(test)]
     pub(crate) fn client_tls(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
         crate::net::tls::roots_tls13(roots, self.alpn())
     }
 
+    #[cfg(test)]
     pub(crate) fn server_tls(
         self,
         certificates: Vec<CertificateDer<'static>>,

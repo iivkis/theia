@@ -4,7 +4,7 @@
 //! establish browser PKI parity; production Theia still verifies PKI.
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+#[path = "support/client_hello.rs"]
 mod client_hello;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;

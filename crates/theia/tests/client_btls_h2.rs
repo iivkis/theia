@@ -39,7 +39,12 @@ fn token() -> String {
 
 /// Test CA and leaf have distinct subjects: otherwise BoringSSL may treat
 /// the leaf as a self-signed certificate despite an explicit trusted root.
-fn tls_fixture(alpn: &[u8]) -> (TlsAcceptor, String) {
+enum FixtureAcceptor {
+    Native(theia::server::TlsAcceptor),
+    Reference(TlsAcceptor),
+}
+
+fn tls_fixture(alpn: &[u8]) -> (FixtureAcceptor, String) {
     let mut ca_params = CertificateParams::new(vec!["test-root.invalid".into()]).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -58,6 +63,15 @@ fn tls_fixture(alpn: &[u8]) -> (TlsAcceptor, String) {
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
 
+    if alpn == b"h2" {
+        return (
+            FixtureAcceptor::Native(theia::server::TlsAcceptor::from_der(
+                &[leaf.der().clone(), ca.der().clone()],
+                &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            ).unwrap()),
+            ca.pem(),
+        );
+    }
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -70,7 +84,7 @@ fn tls_fixture(alpn: &[u8]) -> (TlsAcceptor, String) {
     )
     .unwrap();
     config.alpn_protocols = vec![alpn.to_vec()];
-    (TlsAcceptor::from(Arc::new(config)), ca.pem())
+    (FixtureAcceptor::Reference(TlsAcceptor::from(Arc::new(config))), ca.pem())
 }
 
 async fn production_listener(allow_private: bool, alpn: &[u8]) -> (String, String, ServerTask) {
@@ -102,7 +116,17 @@ async fn production_listener(allow_private: bool, alpn: &[u8]) -> (String, Strin
     let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let task = tokio::spawn(serve(listener, acceptor, context));
+    let task = tokio::spawn(async move {
+        match acceptor {
+            FixtureAcceptor::Native(acceptor) => serve(listener, acceptor, context).await,
+            FixtureAcceptor::Reference(acceptor) => {
+                let (socket, _) = listener.accept().await.map_err(|_| theia::server::ServerError::Io)?;
+                // Deliberately incompatible ALPN peer: no SmartTheia application.
+                let _ = acceptor.accept(socket).await;
+                Ok(())
+            }
+        }
+    });
     (endpoint, pem, task)
 }
 

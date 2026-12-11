@@ -79,9 +79,6 @@ impl Branch {
         }
     }
 
-    fn alpn(self) -> &'static [u8] {
-        self.carrier().alpn()
-    }
 }
 
 fn valid_scope(scope: &Scope) -> bool {
