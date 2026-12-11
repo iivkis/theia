@@ -1669,25 +1669,9 @@ async fn send_frame(
     outgoing: &mut h2::SendStream<Bytes>,
     frame: &Frame,
 ) -> Result<(), ServerError> {
-    let mut bytes = Bytes::from(protocol::encode(frame).map_err(|_| ServerError::Protocol)?);
-    while !bytes.is_empty() {
-        outgoing.reserve_capacity(bytes.len());
-        let capacity = if outgoing.capacity() == 0 {
-            std::future::poll_fn(|cx| outgoing.poll_capacity(cx))
-                .await
-                .ok_or(ServerError::Http2)?
-                .map_err(|_| ServerError::Http2)?
-        } else {
-            outgoing.capacity()
-        };
-        if capacity == 0 {
-            continue;
-        }
-        outgoing
-            .send_data(bytes.split_to(capacity.min(bytes.len())), false)
-            .map_err(|_| ServerError::Http2)?;
-    }
-    Ok(())
+    crate::xhttp::h2_write::send(
+        outgoing, frame, false, || Ok(()), ServerError::Protocol, ServerError::Http2,
+    ).await
 }
 
 #[derive(Default)]
@@ -1746,6 +1730,15 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
         timeout(FRAME_IDLE_TIMEOUT, send_frame(self.0, frame))
             .await
             .map_err(|_| ServerError::TimedOut)?
+    }
+    async fn send_checked<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+        check: impl Fn() -> Result<(), ServerError> + Send + Sync + 'a,
+    ) -> Result<(), ServerError> {
+        timeout(FRAME_IDLE_TIMEOUT, crate::xhttp::h2_write::send(
+            self.0, frame, false, check, ServerError::Protocol, ServerError::Http2,
+        )).await.map_err(|_| ServerError::TimedOut)?
     }
     async fn reset(&mut self) -> ServerError {
         let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
