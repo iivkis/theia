@@ -470,11 +470,31 @@ pub struct NativeConnection {
 
 /// Server generation owns this guard even after H3 consumes the connection.
 /// Cancellation of a generation cannot leave a detached UDP session alive.
-pub(crate) struct DriverGuard(tokio::task::AbortHandle);
+pub(crate) struct DriverGuard {
+    task: tokio::task::AbortHandle,
+    weak: Weak<Bridge>,
+}
 
 impl Drop for DriverGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        // Publish terminal state before aborting: pending frontends must not
+        // hand out a prepared open or queue more bytes during cancellation.
+        fail(&self.weak, internal());
+        self.task.abort();
+    }
+}
+
+// Owned by the task from before its first poll. Cancellation, normal return
+// and unexpected unwind all release the frontend queues and wake waiters.
+// The watch sender closes only after the terminal state has been published.
+struct DriverExit {
+    weak: Weak<Bridge>,
+    _done: watch::Sender<()>,
+}
+
+impl Drop for DriverExit {
+    fn drop(&mut self) {
+        fail(&self.weak, internal());
     }
 }
 
@@ -492,9 +512,13 @@ impl NativeConnection {
         });
         let (done, closed) = watch::channel(());
         let weak = Arc::downgrade(&shared);
+        let exit = DriverExit {
+            weak: weak.clone(),
+            _done: done,
+        };
         let driver = tokio::spawn(async move {
             drive(session, weak, ready).await;
-            drop(done);
+            drop(exit);
         })
         .abort_handle();
         Ok((
@@ -508,7 +532,10 @@ impl NativeConnection {
     }
 
     pub(crate) fn driver_guard(&self) -> DriverGuard {
-        DriverGuard(self.driver.clone())
+        DriverGuard {
+            task: self.driver.clone(),
+            weak: Arc::downgrade(&self.opener.shared),
+        }
     }
 
     pub(crate) fn closed_signal(&self) -> watch::Receiver<()> {
@@ -960,6 +987,82 @@ impl quic::SendStreamUnframed<Bytes> for Bidi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn driver_abort_wakes_waiters_and_releases_frontend_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for guarded in [false, true] {
+            let shared = Arc::new(Bridge {
+                state: Mutex::new(State::default()),
+                ready: Arc::new(Notify::new()),
+            });
+            let counter = Arc::new(Counter::default());
+            let waker = Waker::from(counter.clone());
+            let mut cx = Context::from_waker(&waker);
+            {
+                let mut state = shared.lock().unwrap();
+                state.streams.insert(0, StreamState::new(true, true));
+                state.accept_uni.push_back(3);
+                state.uni_waker = Some(waker.clone());
+                state.bidi_waker = Some(waker.clone());
+            }
+            let mut opener = Opener::new(shared.clone());
+            let mut send = SendSide::new(shared.clone(), 0);
+            let mut recv = RecvSide::new(shared.clone(), 0);
+            send.put(Bytes::from_static(b"pending")).unwrap();
+            assert!(quic::SendStream::poll_ready(&mut send, &mut cx).is_pending());
+            assert!(quic::RecvStream::poll_data(&mut recv, &mut cx).is_pending());
+            assert!(opener.open(&mut cx, true).is_pending());
+
+            let weak = Arc::downgrade(&shared);
+            let (done, mut closed) = watch::channel(());
+            let exit = DriverExit {
+                weak: weak.clone(),
+                _done: done,
+            };
+            let task = tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(exit);
+            });
+            if guarded {
+                drop(DriverGuard {
+                    task: task.abort_handle(),
+                    weak,
+                });
+                assert!(shared.lock().unwrap().error.is_some());
+            } else {
+                task.abort();
+            }
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(closed.changed().await.is_err());
+            assert!(counter.0.load(Ordering::Relaxed) >= 4);
+            assert!(matches!(opener.open(&mut cx, true), Poll::Ready(Err(_))));
+            assert!(matches!(
+                quic::SendStream::poll_ready(&mut send, &mut cx),
+                Poll::Ready(Err(_))
+            ));
+            assert!(matches!(
+                quic::RecvStream::poll_data(&mut recv, &mut cx),
+                Poll::Ready(Err(_))
+            ));
+            let state = shared.lock().unwrap();
+            assert!(state.error.is_some());
+            assert!(state.open.is_empty());
+            assert!(state.streams.is_empty());
+            assert!(state.accept_uni.is_empty());
+            assert!(state.accept_bidi.is_empty());
+        }
+    }
 
     #[test]
     fn connection_close_is_committed_before_critical_stream_destructors() {
