@@ -50,6 +50,7 @@ where
         pending.stream.send_data(part, end && bytes.is_empty())
             .map_err(|_| transport_error)?;
     }
+    check()?;
     pending.incomplete = false;
     Ok(())
 }
