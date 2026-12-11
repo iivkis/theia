@@ -9,6 +9,8 @@ pub(crate) fn full_handshake(builder: &mut SslContextBuilder) -> Result<(), btls
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_session_cache_mode(SslSessionCacheMode::OFF);
     builder.set_options(SslOptions::NO_TICKET);
+    // SAFETY: the builder exclusively owns this live SSL_CTX.
+    unsafe { btls_sys::SSL_CTX_set_early_data_enabled(builder.as_ptr(), 0) };
     Ok(())
 }
 
@@ -62,8 +64,9 @@ pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientErro
             return Err(ClientError::Tls);
         }
         // SAFETY: non-null CRYPTO_BUFFER is borrowed from the live stack.
-        let length = unsafe { ffi::CRYPTO_BUFFER_len(buffer) };
-        let data = unsafe { ffi::CRYPTO_BUFFER_data(buffer) };
+        let (length, data) = unsafe {
+            (ffi::CRYPTO_BUFFER_len(buffer), ffi::CRYPTO_BUFFER_data(buffer))
+        };
         total = total.checked_add(length).ok_or(ClientError::Tls)?;
         if data.is_null() || length == 0 || total > MAX_BYTES {
             return Err(ClientError::Tls);
