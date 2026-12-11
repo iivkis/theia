@@ -501,6 +501,7 @@ impl AdmissionHeaders<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_udp(
     kind: CarrierKind,
+    operation: u64,
     state: &Session,
     writer: &mut impl FrameWriter,
     reader: &mut impl FrameReader,
@@ -508,11 +509,13 @@ pub(crate) async fn relay_udp(
     mut upload: mpsc::Receiver<Vec<u8>>,
     download: mpsc::Sender<Vec<u8>>,
     flow: Option<&FlowLease>,
+    record_data: impl Fn(usize) + Sync,
 ) -> Result<(), ClientError> {
     if !state.udp() {
         return Err(ClientError::Protocol);
     }
     let traffic = crate::traffic::enter_udp(crate::Role::Client, kind.h3(), false);
+    kind.event(Level::Debug, "udp_relay_begin", &[("op", Value::Count(operation))]);
     let mut tx_state = state.clone();
     let mut rx_state = state.clone();
     let activity = crate::udp_relay::Activity::new();
@@ -533,6 +536,7 @@ pub(crate) async fn relay_udp(
                 })
                 .await?;
             writing.store(false, Ordering::Relaxed);
+            record_data(size);
             traffic.upload(size);
             activity.touch();
         }
@@ -550,6 +554,9 @@ pub(crate) async fn relay_udp(
                     Frame::Datagram(data) => {
                         delivery.attempt()?;
                         let size = data.len();
+                        // The carrier received these bytes even if local queue
+                        // pressure drops the datagram. Rotation is not a delivery counter.
+                        record_data(size);
                         if crate::udp_relay::deliver(&download, || data)? {
                             traffic.download(size);
                             activity.touch();
@@ -572,8 +579,10 @@ pub(crate) async fn relay_udp(
             () = activity.expire() => (Ok(()), false),
         };
         if writing.load(Ordering::Relaxed) || result.is_err() {
+            let error = result.err().unwrap_or(ClientError::Timeout);
             writer.abort();
-            return result.and(Err(ClientError::Timeout));
+            kind.event(Level::Warn, "udp_relay_failed", &[("op", Value::Count(operation)), ("reason", Value::Label(error_kind(&error)))]);
+            return Err(error);
         }
         async {
             if let Some(flow) = flow {
@@ -606,8 +615,12 @@ pub(crate) async fn relay_udp(
         }
         Err(error) => Err(error),
     };
-    if close.is_err() {
-        writer.abort();
+    match &close {
+        Err(error) => {
+            writer.abort();
+            kind.event(Level::Warn, "udp_relay_failed", &[("op", Value::Count(operation)), ("reason", Value::Label(error_kind(error)))]);
+        }
+        Ok(()) => kind.event(Level::Debug, "udp_relay_completed", &[("op", Value::Count(operation))]),
     }
     close
 }
@@ -928,13 +941,15 @@ mod tests {
                     let (result, ()) = tokio::join!(
                         relay_udp(
                             kind,
+                            1,
                             &state,
                             &mut writer,
                             &mut reader,
                             None,
                             rx,
                             download,
-                            None
+                            None,
+                            |_| {}
                         ),
                         exchange,
                     );
@@ -971,13 +986,15 @@ mod tests {
             let (result, ()) = tokio::join!(
                 relay_udp(
                     kind,
+                    1,
                     &state,
                     &mut writer,
                     &mut reader,
                     Some(vec![1]),
                     rx,
                     download,
-                    None
+                    None,
+                    |_| panic!("partial handoff must not count as complete")
                 ),
                 async move {
                     observed.await.unwrap();
