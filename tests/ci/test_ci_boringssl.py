@@ -29,15 +29,16 @@ class BoringSSLBundleTests(unittest.TestCase):
         self.header.parent.mkdir(parents=True)
         self.header.write_text("/* fixture header */")
         self.expected = {
-            "schema": 1, "sha": "a" * 40, "target": bssl.TARGET,
+            "schema": 2, "sha": "a" * 40, "target": bssl.TARGET,
             "rustc": "fixture compiler", "lock_sha256": "b" * 64,
-            "package_id": "registry+https://github.com/rust-lang/crates.io-index#btls-sys@0.5.6",
-            "crate_checksum": "c" * 64, "features": ["default"],
+            "package": "btls-sys@0.5.6",
+            "source_revision": "c" * 40, "features": ["default"],
         }
+        self.package_id = "path+file:///fixture/vendor/btls-sys#0.5.6"
         self.events = [
-            {"reason": "compiler-artifact", "package_id": self.expected["package_id"],
+            {"reason": "compiler-artifact", "package_id": self.package_id,
              "target": {"kind": ["lib"]}, "features": ["default"]},
-            {"reason": "build-script-executed", "package_id": self.expected["package_id"],
+            {"reason": "build-script-executed", "package_id": self.package_id,
              "out_dir": str(self.out), "linked_paths": ["native=" + str(self.lib)]},
             {"reason": "build-finished", "success": True},
         ]
@@ -48,7 +49,7 @@ class BoringSSLBundleTests(unittest.TestCase):
                                   (self.events if events is None else events)),
                         encoding="utf-8")
         bundle = self.root / name
-        bssl.stage(path, bundle, self.expected)
+        bssl.stage(path, bundle, self.expected, self.package_id)
         return bundle
 
     def test_cargo_command_uses_strict_utf8_not_windows_ansi(self):
@@ -67,8 +68,8 @@ class BoringSSLBundleTests(unittest.TestCase):
 
     def test_stale_features_source_and_compiler_are_rejected(self):
         bundle = self.stage()
-        for field in ("sha", "target", "rustc", "lock_sha256", "package_id",
-                      "crate_checksum", "features"):
+        for field in ("sha", "target", "rustc", "lock_sha256", "package",
+                      "source_revision", "features"):
             wrong = {**self.expected, field: "different"}
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bssl.verify(bundle, wrong)
