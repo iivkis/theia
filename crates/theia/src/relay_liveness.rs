@@ -33,6 +33,28 @@ pub(crate) async fn poll_io_checked<T, E>(
     .await
 }
 
+/// A complete payload may require several short writes. Every resumed
+/// poll and every remaining slice is checked against the same authority.
+pub(crate) async fn write_all_checked<E>(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut bytes: &[u8],
+    mut check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<(), E> {
+    while !bytes.is_empty() {
+        let n = poll_io_checked(
+            |cx| std::pin::Pin::new(&mut *output).poll_write(cx, bytes),
+            &mut check,
+            &io_error,
+        ).await?;
+        if n == 0 {
+            return Err(io_error(std::io::ErrorKind::WriteZero.into()));
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
 /// Validate a complete terminal HTTP body. Decoder and trailers validation
 /// belong to the carrier reader; any additional protocol frame is invalid.
 pub(crate) async fn terminal_eof<T, E>(
@@ -128,6 +150,14 @@ pub(crate) async fn receive_tail<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_eof_rejects_trailing_frames_and_missing_http_end() {
+        assert_eq!(terminal_eof(async { Ok::<Option<u8>, _>(None) }, "timeout", "trailing").await, Ok(()));
+        assert_eq!(terminal_eof(async { Ok(Some(1u8)) }, "timeout", "trailing").await, Err("trailing"));
+        assert_eq!(terminal_eof(async { Err::<Option<u8>, _>("decoder") }, "timeout", "trailing").await, Err("decoder"));
+        assert_eq!(terminal_eof(std::future::pending::<Result<Option<u8>, &str>>(), "timeout", "trailing").await, Err("timeout"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn forwarded_bytes_extend_shared_idle_but_empty_frames_do_not() {
