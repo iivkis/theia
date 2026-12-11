@@ -1030,18 +1030,6 @@ pub async fn connect_versions_scoped_with_congestion(
 }
 
 /// Keep the same observation across version negotiation and the caller's deadline.
-pub(crate) async fn connect_versions_observed(
-    local: SocketAddr,
-    peer: SocketAddr,
-    versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
-    scope: super::scope::NetworkScope,
-    observation: &super::dial::Observation,
-) -> Result<(Version, LabSession), Error> {
-    connect_config_observed(local, peer, versions, Config::Client { tls, name }, scope, observation).await
-}
-
 pub(crate) async fn connect_config_observed(
     local: SocketAddr,
     peer: SocketAddr,
@@ -1053,6 +1041,7 @@ pub(crate) async fn connect_config_observed(
     connect_scoped(local, peer, versions, config, scope, (Congestion::Bbr, Some(observation))).await
 }
 
+#[cfg(any(feature = "client-runtime", test))]
 pub(crate) async fn connect_config_scoped(
     local: SocketAddr,
     peer: SocketAddr,
