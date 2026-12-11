@@ -723,6 +723,33 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
                       read(prefix + "relay_liveness.rs"))
 
+    def test_quic_terminal_queue_and_connection_retirement_contract(self):
+        prefix = "crates/theia/src/"
+        endpoint = read(prefix + "quic_core/endpoint.rs")
+        start = endpoint.index("pub fn reset_stream(")
+        end = endpoint.index("pub fn stop_sending(", start)
+        reset = endpoint[start:end]
+        self.assertNotIn("scheduler.can_queue()", reset)
+        self.assertLess(reset.index("scheduler.cancel_stream(id)"),
+                        reset.index("scheduler.enqueue_terminal(frame)"))
+        self.assertIn("receive.needs_stop(id)", endpoint)
+        retire = endpoint[endpoint.index("pub(crate) fn retire_stream("):]
+        self.assertLess(retire.index("scheduler.cancel_receive_stream(id)"),
+                        retire.index("receive.retire(id)"))
+        scheduler = read(prefix + "quic_core/scheduler.rs")
+        self.assertIn("TERMINAL_RESERVE", scheduler)
+        self.assertIn("terminal_controls_can_cancel_full_data_queue_without_new_credit", scheduler)
+        self.assertIn("retiring_receive_half_cancels_only_its_obsolete_controls", scheduler)
+        self.assertIn("stop_is_idempotent_and_does_not_grant_credit_before_final_size",
+                      read(prefix + "quic_core/flow.rs"))
+        bridge = read(prefix + "quic_core/h3_adapter.rs")
+        self.assertIn("completed_open_cannot_escape_after_connection_close", bridge)
+        self.assertIn("explicit_abort_can_reset_fin_queued_while_normal_drop_preserves_fin", bridge)
+        self.assertIn("concurrent_retirement_during_reservation_releases_active_count",
+                      read(prefix + "connection_pool.rs"))
+        self.assertIn("self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)",
+                      read(prefix + "h3_client.rs"))
+
     def test_shared_xhttp_checked_io_and_terminal_udp_contract(self):
         prefix = "crates/theia/src/"
         client = read(prefix + "xhttp/session.rs")
