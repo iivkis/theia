@@ -17,6 +17,36 @@ use tokio::{
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Check authorization every time the I/O operation is polled, not just
+/// before its first await. Shared by both XHTTP roles and direct relay.
+pub(crate) async fn poll_io_checked<T, E>(
+    mut operation: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
+    mut check: impl FnMut() -> Result<(), E>,
+    io_error: impl Fn(std::io::Error) -> E,
+) -> Result<T, E> {
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        operation(cx).map(|result| result.map_err(&io_error))
+    })
+    .await
+}
+
+/// Validate a complete terminal HTTP body. Decoder and trailers validation
+/// belong to the carrier reader; any additional protocol frame is invalid.
+pub(crate) async fn terminal_eof<T, E>(
+    next: impl Future<Output = Result<Option<T>, E>>,
+    timeout_error: E,
+    trailing_error: E,
+) -> Result<(), E> {
+    match timeout(CLOSE_TIMEOUT, next).await.map_err(|_| timeout_error)?? {
+        None => Ok(()),
+        Some(_) => Err(trailing_error),
+    }
+}
+
+
 pub(crate) struct Activity {
     last: Mutex<Instant>,
     half_closes: AtomicU8,
