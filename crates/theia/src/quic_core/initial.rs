@@ -3,7 +3,12 @@
 //! proof. Initial secrets are public; no application data is allowed here.
 use super::wire::{encode_varint, Version};
 use super::key_material::{self, CodecKeys};
-use rustls::Side;
+/// The QUIC Initial key direction belongs to the transport, not TLS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Client,
+    Server,
+}
 
 pub const MIN_DATAGRAM: usize = 1200;
 pub const MAX_DATAGRAM: usize = 65527;

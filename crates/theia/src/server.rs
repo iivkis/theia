@@ -1797,18 +1797,19 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
 pub(crate) use crate::net::tls::pem_data;
 
 fn check_certificate_name(
-    leaf: &rustls::pki_types::CertificateDer<'_>,
+    leaf: &rustls_pki_types::CertificateDer<'_>,
     name: &str,
 ) -> Result<(), ServerError> {
-    let name = rustls::pki_types::ServerName::try_from(name.to_owned())
+    let name = rustls_pki_types::ServerName::try_from(name.to_owned())
         .map_err(|_| ServerError::Config)?;
-    let cert = rustls::server::ParsedCertificate::try_from(leaf).map_err(|_| ServerError::Tls)?;
-    rustls::client::verify_server_name(&cert, &name).map_err(|_| ServerError::Tls)
+    let cert = webpki::EndEntityCert::try_from(leaf).map_err(|_| ServerError::Tls)?;
+    cert.verify_is_valid_for_subject_name(&name)
+        .map_err(|_| ServerError::Tls)
 }
 
 struct TlsMaterial {
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
+    certs: Vec<rustls_pki_types::CertificateDer<'static>>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     identity: crate::reload_preflight::IdentityHash,
 }
@@ -1986,8 +1987,8 @@ pub fn tls_fingerprint_file(path: &Path) -> Result<[u8; 32], ServerError> {
 }
 
 fn tls_acceptor(
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
+    certs: Vec<rustls_pki_types::CertificateDer<'static>>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
 ) -> Result<H2Acceptor, ServerError> {
     crate::h2_btls::Server::from_der(&certs, &key).map(H2Acceptor::Btls)
 }
@@ -4506,7 +4507,7 @@ mod hardening_tests {
         let context = Arc::new(context);
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = signed.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5293,6 +5294,9 @@ mod hardening_tests {
         let cert = rcgen::generate_simple_self_signed(vec!["theia.example".into()]).unwrap();
         assert!(check_certificate_name(cert.cert.der(), "theia.example").is_ok());
         assert!(check_certificate_name(cert.cert.der(), "other.example").is_err());
+        let malformed = rustls_pki_types::CertificateDer::from(vec![0]);
+        assert!(check_certificate_name(&malformed, "theia.example").is_err());
+        assert!(check_certificate_name(cert.cert.der(), "bad name").is_err());
     }
 
     /// Required native CI fixture: Python/OpenSSL+h2 and aioquic are

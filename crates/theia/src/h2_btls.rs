@@ -96,15 +96,15 @@ pub(crate) struct Server {
 #[cfg(feature = "server-runtime")]
 impl Server {
     pub(crate) fn from_der(
-        chain: &[rustls::pki_types::CertificateDer<'_>],
-        private: &rustls::pki_types::PrivateKeyDer<'_>,
+        chain: &[rustls_pki_types::CertificateDer<'_>],
+        private: &rustls_pki_types::PrivateKeyDer<'_>,
     ) -> Result<Self, crate::net::error::ServerError> {
         Self::for_carrier(chain, private, Carrier::H2)
     }
 
     pub(crate) fn for_carrier(
-        chain: &[rustls::pki_types::CertificateDer<'_>],
-        private: &rustls::pki_types::PrivateKeyDer<'_>,
+        chain: &[rustls_pki_types::CertificateDer<'_>],
+        private: &rustls_pki_types::PrivateKeyDer<'_>,
         carrier: Carrier,
     ) -> Result<Self, crate::net::error::ServerError> {
         use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod}, x509::X509};
@@ -161,7 +161,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let private: rustls::pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let private: rustls_pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
         let server = Server::from_der(std::slice::from_ref(&der), &private).unwrap();
         let wrong_key = PrivatePkcs8KeyDer::from(other.key_pair.serialize_der()).into();
         assert!(Server::from_der(std::slice::from_ref(&der), &wrong_key).is_err());
@@ -202,7 +202,7 @@ mod tests {
     async fn boringssl_and_independent_rustls_peer_agree_on_exporter_and_exact_alpn() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let private: rustls::pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let private: rustls_pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
         let mut reference_server = crate::transport_policy::Carrier::H2

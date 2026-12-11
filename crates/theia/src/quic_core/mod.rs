@@ -50,7 +50,7 @@ mod mutation_tests {
         spaces::Space,
         wire::{self, Version},
     };
-    use rustls::Side;
+    use crate::quic_core::initial::Side;
 
     fn exercise(bytes: &[u8], ingress: &mut Ingress, tick: u64) {
         for space in [Space::Initial, Space::Handshake, Space::Application] {

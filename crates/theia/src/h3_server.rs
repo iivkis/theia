@@ -46,8 +46,8 @@ impl OwnTlsConfig {
     }
 
     pub(crate) fn new(
-        certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-        key: rustls::pki_types::PrivateKeyDer<'static>,
+        certificates: Vec<rustls_pki_types::CertificateDer<'static>>,
+        key: rustls_pki_types::PrivateKeyDer<'static>,
     ) -> Result<Self, crate::quic_transport::QuicError> {
         let factory = crate::h2_btls::Server::for_carrier(
             &certificates, &key, crate::transport_policy::Carrier::H3,
@@ -218,7 +218,7 @@ mod endpoint_tests {
     #[tokio::test]
     async fn concrete_own_tls_uses_native_and_prebinds_once() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let config = OwnTlsConfig::new(vec![cert.cert.der().clone()], key.into()).unwrap();
         let endpoint =
             OwnTlsEndpoint::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
