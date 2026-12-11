@@ -447,7 +447,9 @@ pub(crate) async fn relay_udp(
         }
         Ok::<(), ClientError>(())
     };
-    let receive_loop = async {
+    let close = {
+        let receive_loop = async {
+        let mut delivery = FirstSend::new(flow, PacketAction::Redirect);
         loop {
             let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
             rx_state
@@ -455,9 +457,7 @@ pub(crate) async fn relay_udp(
                 .map_err(|_| ClientError::Protocol)?;
             match frame {
                 Frame::Datagram(data) => {
-                    if let Some(flow) = flow {
-                        flow.commit(PacketAction::Redirect)?;
-                    }
+                    delivery.attempt()?;
                     let size = data.len();
                     if crate::udp_relay::deliver(&download, || data)? {
                         traffic.download(size);
@@ -465,9 +465,7 @@ pub(crate) async fn relay_udp(
                     }
                 }
                 Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Fin => return crate::relay_liveness::terminal_eof(
-                    reader.next(), ClientError::Timeout, ClientError::Protocol,
-                ).await,
+                Frame::Fin => return Ok::<(), ClientError>(()),
                 Frame::Abort(code) => return Err(ClientError::Open(code)),
                 _ => return Err(ClientError::Protocol),
             }
@@ -486,7 +484,7 @@ pub(crate) async fn relay_udp(
         writer.abort();
         return result.and(Err(ClientError::Timeout));
     }
-    let close = async {
+    async {
         if let Some(flow) = flow {
             flow.check_live(PacketAction::Redirect)?;
         }
@@ -497,7 +495,16 @@ pub(crate) async fn relay_udp(
                 .map_err(|_| ClientError::Timeout)??;
         }
         Ok(())
-    }.await;
+    }.await
+    };
+    // On peer-initiated close, send our FIN before waiting for HTTP EOF.
+    // The server may be waiting for our request body to end.
+    let close = match close {
+        Ok(()) => crate::relay_liveness::terminal_eof(
+            reader.next(), ClientError::Timeout, ClientError::Protocol,
+        ).await,
+        Err(error) => Err(error),
+    };
     if close.is_err() {
         writer.abort();
     }
