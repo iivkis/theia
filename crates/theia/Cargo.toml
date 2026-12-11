@@ -28,15 +28,15 @@ client-runtime = [
     "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform",
     "windows-sys/Win32_System_Services",
 ]
-experimental-btls-h2 = ["dep:btls", "dep:tokio-btls"]
+experimental-btls-h2 = []
 # Post-MVP isolated platform experiments, never needed for System Proxy.
 native-ingress-lab = ["client-runtime"]
 # Explicit laboratory build; requires system libbpf development/runtime files.
 linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
-btls = { version = "=0.5.6", optional = true }
-tokio-btls = { version = "=0.5.6", optional = true }
+btls = "=0.5.6"
+tokio-btls = "=0.5.6"
 serde = { version = "=1.0.228", features = ["derive"] }
 regex = "=1.13.2"
 flate2 = "=1.1.9"
