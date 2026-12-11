@@ -674,7 +674,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     // Theia builds the exact reviewed source/patch pair. An arbitrary native
     // library or header directory could silently omit the custom ABI.
-    if config.env.path.is_some() || config.env.source_path.is_some()
+    // Only the trusted Windows CI Clippy lane may consume the same-run
+    // bundle after scripts/ci-boringssl.py verifies its provenance and digests.
+    // This is a build-environment contract, not a runtime trust mechanism.
+    println!("cargo:rerun-if-env-changed=THEIA_CI_BORINGSSL_BUNDLE");
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
+    let verified_ci_bundle = config.target == "x86_64-pc-windows-msvc"
+        && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("THEIA_CI_BORINGSSL_BUNDLE").as_deref() == Ok("verified")
+        && config.env.path.as_ref().is_some_and(|path| path.join("manifest.json").is_file());
+    if (config.env.path.is_some() && !verified_ci_bundle)
+        || config.env.source_path.is_some()
         || config.env.include_path.is_some() || config.env.assume_patched
         || config.features.fips {
         return Err("Theia requires its pinned, patched BoringSSL source".into());
