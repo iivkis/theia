@@ -13,12 +13,11 @@ use rustls::{pki_types::ServerName, RootCertStore};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    task::JoinHandle,
     time::timeout,
 };
 
 use crate::xhttp::session::{
-    self, CarrierKind, FrameReader, FrameWriter, OpenAdapter, IO_TIMEOUT, OPEN_TIMEOUT,
+    self, CarrierKind, Driver, FrameReader, FrameWriter, OpenAdapter, IO_TIMEOUT, OPEN_TIMEOUT,
 };
 type Tx = RequestStream<h3_adapter::SendSide, Bytes>;
 type Rx = RequestStream<h3_adapter::RecvSide, Bytes>;
@@ -353,7 +352,7 @@ impl H3Client {
                 .acquire(
                     route,
                     reusable,
-                    |connection| !connection.driver.0.is_finished(),
+                    |connection| !connection.driver.is_finished(),
                     self.connect_verified(diagnostics::next_id()),
                 )
                 .await?;
@@ -696,7 +695,7 @@ impl H3Client {
         self.pool
             .warm(
                 route,
-                |connection| !connection.driver.0.is_finished(),
+                |connection| !connection.driver.is_finished(),
                 self.connect_verified(crate::diagnostics::next_id()),
                 || route.is_some() && crate::network_scope::observe(self.remote) == route,
             )
@@ -724,10 +723,10 @@ impl H3Client {
         // h3 closes the connection when the final SendRequest is dropped.
         // Keep a sender alive with the owned driver throughout relay.
         let keep_sender = sender.clone();
-        let driver = Driver(tokio::spawn(async move {
+        let driver = Driver::spawn(async move {
             let _keep_sender = keep_sender;
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        }));
+        });
         Ok(H3Connection {
             sender: std::sync::Mutex::new(sender),
             driver,
@@ -771,13 +770,13 @@ impl H3Client {
                 return Err(ClientError::Configuration);
             }
             self.pool
-                .try_existing(route, |connection| !connection.driver.0.is_finished())?
+                .try_existing(route, |connection| !connection.driver.is_finished())?
         } else {
             self.pool
                 .acquire(
                     route,
                     reusable,
-                    |connection| !connection.driver.0.is_finished(),
+                    |connection| !connection.driver.is_finished(),
                     self.connect_verified(operation),
                 )
                 .await?
@@ -788,7 +787,7 @@ impl H3Client {
             &lease,
             route,
             session::PreparedAdapter::route(self),
-            lease.connection().driver.0.is_finished(),
+            lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
         // Only a protocol-level graceful refusal during HTTP admission can
@@ -836,7 +835,7 @@ impl H3Client {
                 &lease,
                 route,
                 session::PreparedAdapter::route(self),
-                lease.connection().driver.0.is_finished(),
+                lease.connection().driver.is_finished(),
                 session::Handoff::HttpAdmission,
             )?;
             let mut upload = sender
@@ -849,7 +848,7 @@ impl H3Client {
                 &lease,
                 route,
                 session::PreparedAdapter::route(self),
-                lease.connection().driver.0.is_finished(),
+                lease.connection().driver.is_finished(),
                 session::Handoff::HttpAdmission,
             ) {
                 Ok(()) => send(&mut upload, &hello).await,
@@ -888,7 +887,7 @@ impl H3Client {
                 &lease,
                 route,
                 session::PreparedAdapter::route(self),
-                lease.connection().driver.0.is_finished(),
+                lease.connection().driver.is_finished(),
                 session::Handoff::HttpAdmission,
             ) {
                 Ok(()) => send(&mut stream, &hello).await,
@@ -960,7 +959,7 @@ impl H3Client {
             &lease,
             route,
             session::PreparedAdapter::route(self),
-            lease.connection().driver.0.is_finished(),
+            lease.connection().driver.is_finished(),
             session::Handoff::Open,
         )?;
         lease.begin_open()?;
@@ -1041,7 +1040,7 @@ impl session::PreparedAdapter for H3Client {
 
     fn usable(prepared: &Self::Prepared) -> bool {
         prepared.lease.accepting_new_streams()
-            && !prepared.lease.connection().driver.0.is_finished()
+            && !prepared.lease.connection().driver.is_finished()
     }
 
     async fn prepare<'a>(
@@ -1085,14 +1084,6 @@ impl Drop for H3Connection {
             h3::error::Code::H3_NO_ERROR,
             b"",
         );
-    }
-}
-
-struct Driver(JoinHandle<()>);
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 

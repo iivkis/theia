@@ -645,6 +645,25 @@ async fn copy_scoped_tcp(
         })
 }
 
+// Proxy CONNECT, absolute-form HTTP and native TUN share exactly the
+// same Pass commitment, bidirectional I/O checks and payload counters.
+// The ingress adapter still owns its response/receipt and outer deadline.
+async fn copy_pass_tcp<L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    local: L,
+    origin: TcpStream,
+    runtime: &Runtime,
+    flow: &FlowLease,
+    live: &(dyn Fn() -> bool + Sync),
+) -> Result<(), ClientError> {
+    let mut local = GuardedIo::new(local, live)
+        .with_flow(flow, PacketAction::Pass)
+        .counted(&runtime.control.downloaded);
+    let mut origin = GuardedIo::new(origin, live)
+        .with_flow(flow, PacketAction::Pass)
+        .counted(&runtime.control.uploaded);
+    copy_scoped_tcp(&mut local, &mut origin).await
+}
+
 #[cfg(target_arch = "x86_64")]
 async fn copy_native_tcp(
     local: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
@@ -745,15 +764,15 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 PacketAction::Pass,
                 None,
             )?;
-            let mut local = GuardedIo::new(stream, &live)
-                .with_flow(&flow, PacketAction::Pass)
-                .counted(&runtime.control.downloaded);
-            let mut origin = GuardedIo::new(origin, &live)
-                .with_flow(&flow, PacketAction::Pass)
-                .counted(&runtime.control.uploaded);
-            let result = flow
-                .guard(copy_native_tcp(&mut local, &mut origin, &live))
-                .await;
+            let result = flow.guard(async {
+                tokio::select! {
+                    biased;
+                    _ = revoked(&live) => Err(denied()),
+                    result = timeout(Duration::from_secs(60),
+                        copy_pass_tcp(stream, origin, &runtime, &flow, &live)) =>
+                        result.map_err(|_| ClientError::Timeout)?,
+                }
+            }).await;
             life.drained = result.is_ok();
             result
         }
@@ -1063,11 +1082,6 @@ async fn handle(
     if !live() {
         return Err(denied());
     }
-    // Both directions are guarded. In particular a server-first protocol
-    // cannot deliver payload following a policy or DNS-pin revocation.
-    let mut origin = GuardedIo::new(origin, &live)
-        .with_flow(&flow, PacketAction::Pass)
-        .counted(&runtime.control.uploaded);
     let operation = async {
         if let Some(request) = plain {
             // Share the existing single-request absolute-form HTTP adapter.
@@ -1075,10 +1089,7 @@ async fn handle(
                 socket,
                 request: request.into(),
             };
-            let mut local = GuardedIo::new(local, &live)
-                .with_flow(&flow, PacketAction::Pass)
-                .counted(&runtime.control.downloaded);
-            copy_scoped_tcp(&mut local, &mut origin).await?;
+            copy_pass_tcp(local, origin, &runtime, &flow, &live).await?;
         } else {
             if !live() {
                 return Err(denied());
@@ -1088,10 +1099,7 @@ async fn handle(
                 _ = revoked(&live) => return Err(denied()),
                 result = ingress::success(&mut socket, is_http) => result?,
             }
-            let mut local = GuardedIo::new(socket, &live)
-                .with_flow(&flow, PacketAction::Pass)
-                .counted(&runtime.control.downloaded);
-            copy_scoped_tcp(&mut local, &mut origin).await?;
+            copy_pass_tcp(socket, origin, &runtime, &flow, &live).await?;
         }
         Ok(())
     };

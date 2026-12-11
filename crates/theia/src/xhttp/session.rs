@@ -24,6 +24,26 @@ use tokio::{
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The verified carrier owns its background HTTP driver. Dropping the
+/// last carrier lease must cancel the task, never detach it.
+pub(crate) struct Driver(tokio::task::JoinHandle<()>);
+
+impl Driver {
+    pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum CarrierKind {
     H2,
@@ -1075,6 +1095,24 @@ mod tests {
             *stage = outcome;
             result
         }
+    }
+
+    #[tokio::test]
+    async fn common_http_driver_drop_cancels_owned_task() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (lifetime_tx, lifetime_rx) = tokio::sync::oneshot::channel::<()>();
+        let driver = Driver::spawn(async move {
+            let _lifetime = lifetime_tx;
+            entered_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        entered_rx.await.unwrap();
+        assert!(!driver.is_finished());
+        drop(driver);
+        assert!(tokio::time::timeout(Duration::from_secs(2), lifetime_rx)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[tokio::test]

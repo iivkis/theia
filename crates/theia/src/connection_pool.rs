@@ -412,7 +412,17 @@ impl<C: Send + Sync + 'static> Pool<C> {
             _profile_permit: profile_permit,
         });
         if reusable && route.is_some() {
-            self.entries.lock().await.push(entry.clone());
+            {
+                let mut entries = self.entries.lock().await;
+                // Lock acquisition is an await boundary after the handshake.
+                // Recheck before publishing into the reusable pool, not just
+                // before creating the Entry. Both permits remain RAII-owned.
+                if !alive(&entry.connection) || !entry.accepting_new_streams() {
+                    entry.retire();
+                    return Err(ClientError::Io);
+                }
+                entries.push(entry.clone());
+            }
             // No traffic is necessary to clean up an idle expired carrier.
             // Keep only weak references across the timer; dropping the
             // profile or evicting a connection cannot extend its lifetime.
@@ -722,6 +732,43 @@ mod tests {
             pool.profile.available_permits(),
             MAX_PROFILE_CONNECTIONS - 1
         );
+    }
+
+    #[tokio::test]
+    async fn carrier_retired_while_waiting_to_publish_is_not_cached() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        let alive = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let acquire = pool.acquire(
+            route,
+            true,
+            |c: &Arc<AtomicBool>| c.load(Ordering::Acquire),
+            async {
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                Ok(alive.clone())
+            },
+        );
+        tokio::pin!(acquire);
+        tokio::select! {
+            _ = &mut acquire => panic!("unexpected completed dial"),
+            result = entered_rx => result.unwrap(),
+        }
+        // Hold the publication lock when the verified transport returns.
+        let entries = pool.entries.lock().await;
+        release_tx.send(()).unwrap();
+        assert!(std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            Poll::Ready(acquire.as_mut().poll(cx).is_pending())
+        }).await);
+        alive.store(false, Ordering::Release);
+        drop(entries);
+        assert!(matches!(acquire.await, Err(ClientError::Io)));
+        assert!(pool.entries.lock().await.is_empty());
+        assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(pool.profile.available_permits(), MAX_PROFILE_CONNECTIONS);
     }
 
     #[tokio::test]

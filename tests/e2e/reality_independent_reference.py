@@ -11,7 +11,8 @@ import sys
 import h2.config
 import h2.connection
 import h2.events
-from aioquic.asyncio import QuicConnectionProtocol, connect, serve
+from aioquic.asyncio import QuicConnectionProtocol, connect
+from aioquic.asyncio.server import QuicServer
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
@@ -175,24 +176,29 @@ async def main(directory, relay_port):
     ctx.load_cert_chain(str(cert), str(key))
     cfg = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
     cfg.load_cert_chain(str(cert), str(key))
-    # TCP and UDP have separate ephemeral port pools/reservations, notably
-    # Windows excluded UDP ranges. Keep TCP bound while acquiring UDP, and
-    # retry only bind conflicts before publishing the shared fixture port.
+    # Allocate from the UDP ephemeral pool first. Windows may exclude
+    # large contiguous UDP ranges even though TCP bind succeeds there.
+    # Retain the actual bound datagram endpoint; no close/rebind gap.
+    # Only pre-publication TCP bind conflicts may retry.
+    loop = asyncio.get_running_loop()
     for attempt in range(32):
-        h2_listener = await asyncio.start_server(
-            lambda r, w: h2_server(r, w, seen), "127.0.0.1", 0, ssl=ctx)
-        port = h2_listener.sockets[0].getsockname()[1]
+        transport, h3_listener = await loop.create_datagram_endpoint(
+            lambda: QuicServer(
+                configuration=cfg, retry=True,
+                create_protocol=lambda *a, **kw: ReferenceH3(*a, seen=seen, **kw)),
+            local_addr=("127.0.0.1", 0))
+        port = transport.get_extra_info("sockname")[1]
         try:
-            h3_listener = await serve(
-                "127.0.0.1", port, configuration=cfg, retry=True,
-                create_protocol=lambda *a, **kw: ReferenceH3(*a, seen=seen, **kw))
+            h2_listener = await asyncio.start_server(
+                lambda r, w: h2_server(r, w, seen), "127.0.0.1", port, ssl=ctx)
         except BaseException as error:
-            h2_listener.close()
-            await h2_listener.wait_closed()
+            h3_listener.close()
             if (attempt == 31 or not isinstance(error, OSError)
                     or (error.errno != errno.EADDRINUSE
                         and getattr(error, "winerror", None) not in (10013, 10048))):
                 raise
+            # Give the event loop a turn to release the closed endpoint.
+            await asyncio.sleep(0)
         else:
             break
     try:
