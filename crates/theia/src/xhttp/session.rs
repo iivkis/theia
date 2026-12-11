@@ -715,6 +715,111 @@ mod tests {
         }
     }
 
+    struct CloseReader(mpsc::Receiver<Frame>);
+
+    impl FrameReader for CloseReader {
+        async fn next(&mut self) -> Result<Option<Frame>, ClientError> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    struct CloseWriter {
+        finished: Option<tokio::sync::oneshot::Sender<()>>,
+        blocked: Option<tokio::sync::oneshot::Sender<()>>,
+        aborted: bool,
+    }
+
+    impl FrameWriter for CloseWriter {
+        async fn send<'a>(&'a mut self, _frame: &'a Frame) -> Result<(), ClientError> {
+            self.blocked.take().expect("unexpected payload").send(()).unwrap();
+            std::future::pending().await
+        }
+
+        async fn finish(&mut self) -> Result<(), ClientError> {
+            self.finished.take().expect("duplicate FIN").send(()).unwrap();
+            Ok(())
+        }
+
+        fn abort(&mut self) {
+            self.aborted = true;
+        }
+    }
+
+    fn udp_state() -> Session {
+        let (mut state, _) = begin_hello().unwrap();
+        state.apply(Direction::Receive, &Frame::HelloAck {
+            version: protocol::VERSION, accepted_capabilities: 0,
+        }).unwrap();
+        state.apply(Direction::Send, &Frame::OpenUdp {
+            address: crate::protocol::Address::V4([127, 0, 0, 1]),
+            port: 53,
+        }).unwrap();
+        state.apply(Direction::Receive, &Frame::OpenOk).unwrap();
+        state
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames() {
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for peer_first in [false, true] {
+                for trailing in [false, true] {
+                    let state = udp_state();
+                    let (upload, rx) = mpsc::channel(1);
+                    let _upload = if peer_first { Some(upload) } else { None };
+                    let (download, _down) = mpsc::channel(1);
+                    let (peer, frames) = mpsc::channel(2);
+                    let mut reader = CloseReader(frames);
+                    let (finished, observed) = tokio::sync::oneshot::channel();
+                    let mut writer = CloseWriter { finished: Some(finished), blocked: None, aborted: false };
+                    let exchange = async move {
+                        if peer_first {
+                            peer.send(Frame::Fin).await.unwrap();
+                        }
+                        observed.await.unwrap();
+                        if !peer_first {
+                            peer.send(Frame::Fin).await.unwrap();
+                        }
+                        if trailing {
+                            peer.send(Frame::Datagram(vec![1])).await.unwrap();
+                        }
+                        // Dropping the sender is the carrier's validated EOF.
+                    };
+                    let (result, ()) = tokio::join!(
+                        relay_udp(kind, &state, &mut writer, &mut reader, None, rx, download, None),
+                        exchange,
+                    );
+                    assert_eq!(result, if trailing { Err(ClientError::Protocol) } else { Ok(()) });
+                    assert_eq!(writer.aborted, trailing);
+                    assert!(writer.finished.is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_peer_fin_cancels_partial_frame_without_appending_fin() {
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            let state = udp_state();
+            let (_upload, rx) = mpsc::channel(1);
+            let (download, _down) = mpsc::channel(1);
+            let (peer, frames) = mpsc::channel(1);
+            let mut reader = CloseReader(frames);
+            let (finished, _observed_fin) = tokio::sync::oneshot::channel();
+            let (blocked, observed) = tokio::sync::oneshot::channel();
+            let mut writer = CloseWriter { finished: Some(finished), blocked: Some(blocked), aborted: false };
+            let (result, ()) = tokio::join!(
+                relay_udp(kind, &state, &mut writer, &mut reader, Some(vec![1]), rx, download, None),
+                async move {
+                    observed.await.unwrap();
+                    peer.send(Frame::Fin).await.unwrap();
+                },
+            );
+            assert_eq!(result, Err(ClientError::Timeout));
+            assert!(writer.aborted);
+            assert!(writer.finished.is_some());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shared_client_handshake_never_opens_before_ack_or_retries_denial() {
         let open = Frame::OpenTcp {
