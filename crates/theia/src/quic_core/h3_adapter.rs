@@ -758,7 +758,12 @@ impl SendSide {
         if let Some(code) = s.peer_reset {
             return Err(terminated(code));
         }
-        if n > SLOT_LIMIT || n > buf.remaining() || s.outgoing.is_some() || s.finish || s.reset.is_some() {
+        if n > SLOT_LIMIT
+            || n > buf.remaining()
+            || s.outgoing.is_some()
+            || s.finish
+            || s.reset.is_some()
+        {
             return Err(invalid());
         }
         if n != 0 {
@@ -1401,7 +1406,13 @@ mod tests {
             ));
             // Publish terminal state between readiness and the final handoff.
             match terminal {
-                0 => shared.lock().unwrap().streams.get_mut(&0).unwrap().peer_stopped(CANCEL),
+                0 => shared
+                    .lock()
+                    .unwrap()
+                    .streams
+                    .get_mut(&0)
+                    .unwrap()
+                    .peer_stopped(CANCEL),
                 1 => quic::SendStream::reset(&mut send, CANCEL),
                 _ => Opener::new(shared.clone()).close_inner(Code::H3_NO_ERROR),
             }

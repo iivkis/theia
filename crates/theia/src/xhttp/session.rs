@@ -1091,14 +1091,23 @@ mod tests {
                         .unwrap();
                     live.admitted();
                     let prepared = pool.try_existing(route, |_| true).unwrap();
-                    assert!(validate_handoff(kind, 1, &prepared, route, route, false, handoff).is_ok());
+                    assert!(
+                        validate_handoff(kind, 1, &prepared, route, route, false, handoff).is_ok()
+                    );
                     if failure == 0 {
                         live.retire();
                     }
                     let observed = if failure == 1 { None } else { route };
                     assert!(validate_handoff(
-                        kind, 1, &prepared, route, observed, failure == 2, handoff,
-                    ).is_err());
+                        kind,
+                        1,
+                        &prepared,
+                        route,
+                        observed,
+                        failure == 2,
+                        handoff,
+                    )
+                    .is_err());
                     assert!(!live.accepting_new_streams());
                     drop(prepared);
                     assert_eq!(*live.connection(), 7);
