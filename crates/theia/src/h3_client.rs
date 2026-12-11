@@ -1129,8 +1129,10 @@ impl H3Tunnel {
             decoder: &mut self.decoder,
             stream: &mut self.rx,
         };
+        let lease = &self._lease;
         session::relay_udp(
             CarrierKind::H3,
+            self.operation,
             &self.state,
             &mut self.tx,
             &mut reader,
@@ -1138,6 +1140,7 @@ impl H3Tunnel {
             upload,
             download,
             flow,
+            |bytes| lease.record_data(bytes),
         )
         .await
     }
