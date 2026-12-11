@@ -78,7 +78,6 @@ impl Branch {
             Self::H3 => crate::transport_policy::Carrier::H3,
         }
     }
-
 }
 
 fn valid_scope(scope: &Scope) -> bool {
@@ -95,7 +94,7 @@ fn issuer_name(scope: &Scope, branch: Branch) -> Result<String, Error> {
     hash.update([0]);
     hash.update(scope.endpoint.as_bytes());
     hash.update([0]);
-    hash.update(branch.alpn());
+    hash.update(branch.carrier().alpn());
     Ok(format!(
         "{CA_NAME_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(hash.finalize())
