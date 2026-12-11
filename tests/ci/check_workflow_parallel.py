@@ -261,6 +261,10 @@ contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows' && matrix.lane == 'native'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+# Both native role graphs now require the shared BoringSSL engine, while
+# Quinn remains an independent test reference only.
+contains(access_build, "for dep in btls btls-sys tokio-btls; do",
+         "if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' \"$graph\"; then")
 # Exact lane inventory: no optional or extra artifact-producing jobs.
 matrix_rows = re.findall(
     r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", access_build)
