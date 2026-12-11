@@ -1,4 +1,5 @@
 //! HTTP carrier-independent SmartTheia session lifecycle.
+pub(crate) mod frame_reader;
 #[cfg(feature = "server-runtime")]
 pub(crate) mod server_session;
 #[cfg(any(feature = "client-runtime", test))]

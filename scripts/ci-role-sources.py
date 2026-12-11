@@ -33,11 +33,11 @@ FORBIDDEN = {
 
 REQUIRED = {
     "server": {"lib.rs", "server.rs", "h3_server.rs", "routing.rs", "udp_relay.rs",
-               "xhttp/mod.rs", "xhttp/server_session.rs",
+               "xhttp/mod.rs", "xhttp/frame_reader.rs", "xhttp/server_session.rs",
                "reality_bootstrap/server.rs", "reality_config/server.rs",
                "tui_editor/server.rs", "tui_runtime.rs", "tui_server_process.rs"},
     "client": {"lib.rs", "client.rs", "h3_client.rs", "routing.rs", "local_proxy.rs",
-               "xhttp/mod.rs", "xhttp/session.rs", "xhttp/slots.rs",
+               "xhttp/mod.rs", "xhttp/frame_reader.rs", "xhttp/session.rs", "xhttp/slots.rs",
                "routing/dpi.rs", "routing/tun_stack.rs", "udp_relay/client_relay.rs",
                "reality_bootstrap/client.rs", "reality_config/client.rs", "tui_editor/client.rs"},
 }

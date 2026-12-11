@@ -2,14 +2,14 @@
 //! Reuses H2's inbound context, admission, authorization, quota and DNS ACL.
 use crate::{
     diagnostics::{self, Value},
-    protocol::{self, Decoder, Frame},
+    protocol::{self, Frame},
+    xhttp::frame_reader::FrameQueue,
     server::{self, GenerationPhase, ServerContext, ServerError},
 };
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use h3::{error::Code, quic, server::RequestStream};
 use http::{Request, Response, StatusCode};
 use std::{
-    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -818,8 +818,7 @@ async fn respond<S: CarrierStream>(
 
 #[derive(Default)]
 struct Incoming {
-    decoder: Decoder,
-    ready: VecDeque<Frame>,
+    frames: FrameQueue,
 }
 
 impl Incoming {
@@ -828,13 +827,12 @@ impl Incoming {
         stream: &mut RequestStream<S, Bytes>,
     ) -> Result<Option<Frame>, ServerError> {
         loop {
-            if let Some(frame) = self.ready.pop_front() {
+            if let Some(frame) = self.frames.pop() {
                 return Ok(Some(frame));
             }
             let data = stream.recv_data().await.map_err(|_| ServerError::Io)?;
-            let Some(mut data) = data else {
-                self.decoder.finish().map_err(|_| ServerError::Protocol)?;
-                // SmartTheia has no HTTP trailers.
+            let Some(data) = data else {
+                self.frames.finish().map_err(|_| ServerError::Protocol)?;
                 let trailers = timeout(CLOSE_TIMEOUT, stream.recv_trailers())
                     .await
                     .map_err(|_| ServerError::TimedOut)?
@@ -844,17 +842,7 @@ impl Incoming {
                 }
                 return Ok(None);
             };
-            // Bound the application decoder feed even if a transport buffer
-            // contains a large number of coalesced frames.
-            while data.has_remaining() {
-                let n = data.remaining().min(4096);
-                let bytes = data.copy_to_bytes(n);
-                self.ready.extend(
-                    self.decoder
-                        .feed(&bytes)
-                        .map_err(|_| ServerError::Protocol)?,
-                );
-            }
+            self.frames.feed_buf(data).map_err(|_| ServerError::Protocol)?;
         }
     }
 }
