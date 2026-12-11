@@ -759,10 +759,13 @@ mod tests {
         // Hold the publication lock when the verified transport returns.
         let entries = pool.entries.lock().await;
         release_tx.send(()).unwrap();
-        assert!(std::future::poll_fn(|cx| {
-            use std::{future::Future, task::Poll};
-            Poll::Ready(acquire.as_mut().poll(cx).is_pending())
-        }).await);
+        assert!(
+            std::future::poll_fn(|cx| {
+                use std::{future::Future, task::Poll};
+                Poll::Ready(acquire.as_mut().poll(cx).is_pending())
+            })
+            .await
+        );
         alive.store(false, Ordering::Release);
         drop(entries);
         assert!(matches!(acquire.await, Err(ClientError::Io)));

@@ -764,15 +764,17 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 PacketAction::Pass,
                 None,
             )?;
-            let result = flow.guard(async {
-                tokio::select! {
-                    biased;
-                    _ = revoked(&live) => Err(denied()),
-                    result = timeout(Duration::from_secs(60),
-                        copy_pass_tcp(stream, origin, &runtime, &flow, &live)) =>
-                        result.map_err(|_| ClientError::Timeout)?,
-                }
-            }).await;
+            let result = flow
+                .guard(async {
+                    tokio::select! {
+                        biased;
+                        _ = revoked(&live) => Err(denied()),
+                        result = timeout(Duration::from_secs(60),
+                            copy_pass_tcp(stream, origin, &runtime, &flow, &live)) =>
+                            result.map_err(|_| ClientError::Timeout)?,
+                    }
+                })
+                .await;
             life.drained = result.is_ok();
             result
         }

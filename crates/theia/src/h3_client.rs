@@ -1039,8 +1039,7 @@ impl session::PreparedAdapter for H3Client {
     }
 
     fn usable(prepared: &Self::Prepared) -> bool {
-        prepared.lease.accepting_new_streams()
-            && !prepared.lease.connection().driver.is_finished()
+        prepared.lease.accepting_new_streams() && !prepared.lease.connection().driver.is_finished()
     }
 
     async fn prepare<'a>(
