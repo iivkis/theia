@@ -10,7 +10,7 @@ use std::{
 };
 
 const MAX_STREAMS: u64 = 64;
-const MAX_RECEIVE_DIRECTIONS: u64 = 72;
+pub(super) const MAX_RECEIVE_DIRECTIONS: u64 = 72;
 const MAX_STREAM_COUNT: u64 = 1 << 60;
 const RECENT_CLOSED: usize = 64;
 const MAX_TOTAL_WINDOW: usize = 18 * 1024 * 1024;
@@ -288,6 +288,17 @@ impl ReceiveFlow {
         self.check_id(id)
     }
 
+    /// STOP_SENDING is issued at most once for an active receive direction.
+    /// Closed directions and terminal RESET/FIN do not need another STOP.
+    pub(crate) fn needs_stop(&self, id: u64) -> Result<bool, Error> {
+        self.check_id(id)?;
+        if self.is_closed(id) {
+            return Ok(false);
+        }
+        let stream = self.streams.get(&id).ok_or(Error::StreamId)?;
+        Ok(stream.needs_stop())
+    }
+
     pub(crate) fn abandon(&mut self, id: u64) -> Result<(), Error> {
         self.streams.get_mut(&id).ok_or(Error::StreamId)?.abandon();
         Ok(())
@@ -353,6 +364,10 @@ impl ReceiveFlow {
             .saturating_add(growth)
             .min(MAX_VARINT);
         Ok((n, self.max_data, limit))
+    }
+
+    pub(crate) fn can_retire(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(ReceiveBuffer::terminal)
     }
 
     /// Return cumulative peer stream credit and connection credit only once,
@@ -491,6 +506,23 @@ mod tests {
         assert_eq!(f.extend_connection_limit(8), Err(Error::Limit));
         assert!(ReceiveFlow::new(false, 64, 1, 16, 16, 8).is_err());
     }
+    #[test]
+    fn stop_is_idempotent_and_does_not_grant_credit_before_final_size() {
+        let mut f = ReceiveFlow::new(true, 1, 1, 16, 16, 16).unwrap();
+        assert_eq!(f.needs_stop(2), Err(Error::StreamId));
+        f.insert(2, 0, b"abc", false).unwrap();
+        assert_eq!(f.needs_stop(2), Ok(true));
+        f.abandon(2).unwrap();
+        assert_eq!(f.needs_stop(2), Ok(false));
+        assert_eq!(f.retire(2), None);
+        f.reset(2, 7, 42).unwrap();
+        assert_eq!(f.needs_stop(2), Ok(false));
+        assert_eq!(f.retire(2), Some((Some(2), Some(23))));
+        assert_eq!(f.needs_stop(2), Ok(false));
+        assert_eq!(f.retire(2), None);
+        assert_eq!(f.used(), 7);
+    }
+
     #[test]
     fn retirement_grants_credit_once_and_preserves_final_size() {
         let mut f = ReceiveFlow::new(true, 1, 1, 16, 16, 16).unwrap();

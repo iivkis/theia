@@ -1251,11 +1251,12 @@ impl FrameWriter for h2::SendStream<Bytes> {
             .await
             .map_err(|_| ClientError::Timeout)?
     }
-    async fn send_checked<'a>(
+    fn send_checked<'a>(
         &'a mut self,
         frame: &'a Frame,
-        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
-    ) -> Result<(), ClientError> {
+        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>> {
+        Box::pin(async move {
         timeout(
             IO_TIMEOUT,
             crate::xhttp::h2_write::send(
@@ -1269,11 +1270,13 @@ impl FrameWriter for h2::SendStream<Bytes> {
         )
         .await
         .map_err(|_| ClientError::Timeout)?
+        })
     }
-    async fn finish_checked<'a>(
+    fn finish_checked<'a>(
         &'a mut self,
-        check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
-    ) -> Result<(), ClientError> {
+        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>> {
+        Box::pin(async move {
         timeout(
             IO_TIMEOUT,
             crate::xhttp::h2_write::send(
@@ -1287,6 +1290,7 @@ impl FrameWriter for h2::SendStream<Bytes> {
         )
         .await
         .map_err(|_| ClientError::Timeout)?
+        })
     }
     fn abort(&mut self) {
         self.send_reset(h2::Reason::CANCEL);

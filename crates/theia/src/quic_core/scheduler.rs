@@ -15,6 +15,11 @@ use std::{
 };
 
 const MAX_FRAMES: usize = 128;
+// One outstanding terminal control per active send/receive direction.
+// Ordinary traffic cannot consume these slots, and retired directions
+// cancel obsolete receive controls before granting more stream credit.
+const TERMINAL_RESERVE: usize = super::send_flow::MAX_ACTIVE_SEND_DIRECTIONS
+    + super::flow::MAX_RECEIVE_DIRECTIONS as usize;
 // Count encoded bytes conservatively at their maximum per frame.
 const APPLICATION_FRAMES: usize = crate::transport_policy::QUIC_SEND_WINDOW_BYTES as usize / 1100;
 const MAX_ALIASES: usize = 4096;
@@ -277,7 +282,23 @@ impl Scheduler {
     }
 
     pub fn enqueue(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        if !self.can_queue() || bytes.is_empty() || bytes.len() > 1100 {
+        self.enqueue_bounded(bytes, self.frame_limit)
+    }
+
+    pub(crate) fn enqueue_terminal(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+        use super::{frames::{decode, Frame}, spaces::Space};
+        if !matches!(
+            decode(&bytes, Space::Application).as_deref(),
+            Ok([Frame::ResetStream { .. } | Frame::StopSending { .. }])
+        ) {
+            return Err(Error::Limit);
+        }
+        self.enqueue_bounded(bytes, self.frame_limit + TERMINAL_RESERVE)
+    }
+
+    fn enqueue_bounded(&mut self, bytes: Vec<u8>, limit: usize) -> Result<(), Error> {
+        if self.frames.len() >= limit || self.next_id == u64::MAX
+            || bytes.is_empty() || bytes.len() > 1100 {
             return Err(Error::Limit);
         }
         let id = self.next_id;
@@ -313,10 +334,21 @@ impl Scheduler {
             frames::{decode, Frame},
             spaces::Space,
         };
-        self.frames.retain(|_, pending| {
-            !matches!(decode(&pending.bytes, Space::Application).as_deref(),
-                Ok([Frame::Stream { id, .. }]) if *id == stream)
-        });
+        self.cancel_frames(|bytes| matches!(decode(bytes, Space::Application).as_deref(),
+            Ok([Frame::Stream { id, .. }]) if *id == stream));
+    }
+
+    /// The receive half has a final size and will never accept data again.
+    /// STOP_SENDING and MAX_STREAM_DATA for this direction are obsolete;
+    /// do not keep retransmitting them or confuse them with send RESET.
+    pub(crate) fn cancel_receive_stream(&mut self, stream: u64) {
+        use super::{frames::{decode, Frame}, spaces::Space};
+        self.cancel_frames(|bytes| matches!(decode(bytes, Space::Application).as_deref(),
+            Ok([Frame::StopSending { id, .. } | Frame::MaxStreamData { id, .. }]) if *id == stream));
+    }
+
+    fn cancel_frames(&mut self, mut cancelled: impl FnMut(&[u8]) -> bool) {
+        self.frames.retain(|_, pending| !cancelled(&pending.bytes));
         self.aliases.retain(|_, ids| {
             ids.retain(|id| self.frames.contains_key(id));
             !ids.is_empty()
@@ -1556,6 +1588,51 @@ mod tests {
             .unwrap();
         assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
         assert_eq!(s.pending(), 0);
+    }
+
+    #[test]
+    fn terminal_controls_can_cancel_full_data_queue_without_new_credit() {
+        let mut s = Scheduler::default();
+        for _ in 0..MAX_FRAMES {
+            s.enqueue(vec![0x0a, 2, 1, 42]).unwrap();
+        }
+        assert!(!s.can_queue());
+        // RESET for a different stream must still fit, even before any
+        // STREAM data has been removed.
+        s.enqueue_terminal(vec![4, 6, 7, 0]).unwrap();
+        assert_eq!(s.pending(), MAX_FRAMES + 1);
+        assert!(s.enqueue(vec![1]).is_err());
+        assert!(s.enqueue_terminal(vec![1]).is_err());
+        s.cancel_stream(2);
+        s.enqueue_terminal(vec![4, 2, 7, 1]).unwrap();
+        assert_eq!(s.pending(), 2);
+        assert!(s.stream_pending(2) && s.stream_pending(6));
+        assert!(s.frames.values().all(|f| f.bytes[0] == 4));
+    }
+
+    #[test]
+    fn retiring_receive_half_cancels_only_its_obsolete_controls() {
+        let mut s = Scheduler::default();
+        for frame in [
+            vec![5, 0, 7],
+            vec![0x11, 0, 16],
+            vec![4, 0, 7, 0],
+            vec![0x0a, 0, 1, 42],
+            vec![5, 4, 7],
+            vec![0x10, 32],
+        ] {
+            s.enqueue(frame).unwrap();
+        }
+        s.cancel_receive_stream(0);
+        let remaining: Vec<_> = s.frames.values().map(|f| f.bytes.clone()).collect();
+        assert_eq!(remaining, [
+            vec![4, 0, 7, 0],
+            vec![0x0a, 0, 1, 42],
+            vec![5, 4, 7],
+            vec![0x10, 32],
+        ]);
+        assert_eq!(s.queue.len(), 4);
+        assert!(s.stream_pending(0));
     }
 
     #[test]

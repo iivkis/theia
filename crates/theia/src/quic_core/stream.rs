@@ -136,16 +136,23 @@ impl ReceiveBuffer {
 
     /// Terminal metadata remains available to validate late duplicates, but
     /// the reassembly allocation and unread reset credit can be released.
+    pub(crate) fn needs_stop(&self) -> bool {
+        !self.abandoned && self.reset_code.is_none() && !self.finished()
+    }
+
     pub(crate) fn abandon(&mut self) {
         self.abandoned = true;
         self.bytes = VecDeque::new();
     }
 
-    pub(crate) fn release_terminal(&mut self) -> Option<u64> {
-        let terminal = self.finished()
+    pub(crate) fn terminal(&self) -> bool {
+        self.finished()
             || self.reset_code.is_some()
-            || (self.abandoned && self.final_size.is_some());
-        if !terminal {
+            || (self.abandoned && self.final_size.is_some())
+    }
+
+    pub(crate) fn release_terminal(&mut self) -> Option<u64> {
+        if !self.terminal() {
             return None;
         }
         let released = self.highest.saturating_sub(self.read_offset);

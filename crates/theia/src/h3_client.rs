@@ -1185,6 +1185,10 @@ impl FrameWriter for Tx {
             .map_err(|_| ClientError::Timeout)?
             .map_err(|_| ClientError::Http3)
     }
+
+    fn abort(&mut self) {
+        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    }
 }
 
 struct H3FrameReader<'a> {

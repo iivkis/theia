@@ -236,6 +236,14 @@ impl<C: Send + Sync + 'static> Pool<C> {
             // of a pair ID is possible even after cancellation or expiry.
             let id = entry.next_id.fetch_add(1, Ordering::AcqRel) as u32;
             entry.active.fetch_add(1, Ordering::AcqRel);
+            // Retirement is also published outside the entries mutex by
+            // existing leases. Recheck after reservation; burn the ID but
+            // release the provisional active count if admission lost the race.
+            if !alive(&entry.connection) || entry.retired.load(Ordering::Acquire) {
+                entry.retire();
+                entry.active.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
             return Some(Lease {
                 entry: entry.clone(),
                 id,
@@ -616,6 +624,28 @@ mod tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::task::yield_now().await;
         assert!(pool.entries.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_retirement_during_reservation_releases_active_count() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        let mut first = pool.acquire(route, true, |_| true, async { Ok(()) })
+            .await.unwrap();
+        first.admitted();
+        let checks = std::cell::Cell::new(0);
+        let mut entries = pool.entries.lock().await;
+        assert!(Pool::reuse(&mut entries, first.entry.route, true, &|_| {
+            let n = checks.get() + 1;
+            checks.set(n);
+            // Retire between the inventory pass and final admission.
+            if n == 2 { first.retire(); }
+            true
+        }).is_none());
+        assert_eq!(checks.get(), 2);
+        assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
+        assert!(!first.accepting_new_streams());
+        assert_eq!(first.entry.next_id.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]
