@@ -81,6 +81,9 @@ class RoleSourcesTests(unittest.TestCase):
                               ("client", ("xhttp/server_session.rs",))):
             source = self.dep_text(role)
             self.assertIn("xhttp/mod.rs", role_sources.verify_sources(source, role))
+            self.assertIn("xhttp/frame_reader.rs", role_sources.verify_sources(source, role))
+            with self.assertRaises(ValueError):
+                role_sources.verify_sources(source.replace("crates/theia/src/xhttp/frame_reader.rs", ""), role)
             for path in foreign:
                 with self.subTest(role=role, path=path), self.assertRaises(ValueError):
                     role_sources.verify_sources(source + " src/" + path, role)

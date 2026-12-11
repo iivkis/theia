@@ -185,9 +185,9 @@ jobs:
     # Keep logical job names stable for exact artifact/gate contracts;
     # pin the Linux execution image to the supported LTS used by native build.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
-    # Only the existing trusted Windows dependency-cache producer can
+    # Trusted Windows dependency-cache producers (shared and TUI) may
     # complete a cold recovery. All reports and the 300s gate remain required.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 5 }}
     env:
       CARGO_INCREMENTAL: "0"
       PYTHONIOENCODING: "utf-8"
@@ -236,7 +236,9 @@ jobs:
           save-if: ${{ matrix.shard == 1 }}
       # rust-cache excludes path dependencies inside the checkout. Restore
       # the six-crate reverse family as a separate exact-content cache, never
-      # a restore-prefix match or workspace/test artifact.
+      # a restore-prefix match or workspace/test artifact. Keep the TUI
+      # cargo test variant separate from the shared nextest/lib producer:
+      # exact cache hits must not substitute a different build-unit family.
       - name: Plan exact vendored rustls dependency cache
         if: runner.os == 'Windows'
         id: coverage-rustls-plan
@@ -247,7 +249,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.coverage-rustls-plan.outputs.paths }}
-          key: windows-instrumented-rustls-v2-llvm-cov-0.9.1-${{ runner.arch }}-${{ needs.specification.outputs.rust_commit }}-${{ steps.coverage-rustls-plan.outputs.source_digest }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py') }}
+          key: windows-instrumented-rustls-v2-llvm-cov-0.9.1-${{ runner.arch }}-${{ needs.specification.outputs.rust_commit }}-${{ steps.coverage-rustls-plan.outputs.source_digest }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py') }}${{ matrix.shard == 3 && '-tui-test-v1' || '' }}
       - name: Discard non-exact rustls family cache restore
         if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
         run: python scripts/ci-coverage-rustls-cache.py discard
@@ -286,11 +288,11 @@ jobs:
       - name: Purge any restored profile counters before instrumenting this SHA
         run: cargo llvm-cov clean --profraw-only
       - name: Instrument all native unit and binary tests
-        if: matrix.shard == 1
         env:
           # Compare the trusted cache producer with the critical TUI consumer.
           # Cargo explains dirty fingerprints without changing coverage flags.
           CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
+        if: matrix.shard == 1
         run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast
       - name: Instrument real disposable Windows WinINet lifecycle
         if: runner.os == 'Windows' && matrix.shard == 1
@@ -364,10 +366,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Stage validated instrumented rustls dependency bundle
-        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
+        if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
         run: python scripts/ci-coverage-rustls-cache.py stage
       - name: Save exact instrumented rustls family from trusted coverage producer
-        if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
+        if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.coverage-rustls-plan.outputs.paths }}

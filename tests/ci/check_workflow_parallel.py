@@ -184,11 +184,11 @@ require("cache-mode: write" not in extended and "continue-on-error" not in workf
         "no advisory acceptance or extended cache write")
 contains(workflow, "cache-mode: read", "cancel-in-progress: false",
          "ci-main-merge-${{ github.event.pull_request.merge_commit_sha || github.run_id }}")
-# Only existing Windows cache producers get a cold recovery budget.
+# Only trusted Windows cache producers get a cold recovery budget.
 # The separate mandatory wall-clock gate still rejects over-300s attempts.
 contains(job("windows-smoke"), "timeout-minutes: ${{ matrix.shard == 1 && 15 || 5 }}")
 contains(job("coverage-native"),
-         "timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 1 && 15 || 5 }}")
+         "timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 5 }}")
 writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks"}
 for name in mandatory - {"specification"}:
     payload = job(name)
@@ -364,7 +364,8 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "--shard ${{ matrix.shard }} --shards 5", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
 # The extra dependency family cache must be exact, dependency-only and
-# written by the existing successful Windows shard 1, not a new job.
+# written only by successful Windows shards 1 (shared) and 3 (TUI),
+# with separate exact keys and no new job.
 rustls_plan = required_step(cov, "Plan exact vendored rustls dependency cache")
 rustls_restore = required_step(cov, "Restore exact instrumented rustls dependency family")
 rustls_discard = required_step(cov, "Discard non-exact rustls family cache restore")
@@ -377,6 +378,7 @@ contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-pl
          "actions/cache/restore@v4", "id: coverage-rustls",
          "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
          "windows-instrumented-rustls-v2-llvm-cov-0.9.1-",
+         "${{ matrix.shard == 3 && '-tui-test-v1' || '' }}",
          "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
          "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
 require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
@@ -386,9 +388,9 @@ contains(rustls_activate, "if: runner.os == 'Windows' && steps.coverage-rustls.o
          "CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}",
          "CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}",
          "python scripts/ci-coverage-rustls-cache.py activate")
-contains(rustls_stage, "if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
+contains(rustls_stage, "if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
          "python scripts/ci-coverage-rustls-cache.py stage")
-contains(rustls_save, "if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
+contains(rustls_save, "if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
          "actions/cache/save@v4", "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
          "key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}")
 require(cov.index("uses: Swatinem/rust-cache@v2") <
