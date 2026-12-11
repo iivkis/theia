@@ -759,9 +759,9 @@ impl H2Client {
             H2Tls::Btls { client, .. } => {
                 let tls = client.connect(socket).await?;
                 let binding = if let Some(pin) = self.certificate_pin {
-                    let leaf = tls.ssl().peer_certificate().ok_or(ClientError::Tls)?;
-                    pin.verify(&leaf.to_der().map_err(|_| ClientError::Tls)?)?;
-                    Some(crate::h2_btls::exporter(tls.ssl())?)
+                    let chain = crate::net::boringssl::peer_certificates(tls.ssl())?;
+                    pin.verify(chain.first().ok_or(ClientError::Tls)?)?;
+                    Some(crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2)?)
                 } else {
                     None
                 };
