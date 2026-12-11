@@ -2,14 +2,15 @@
 use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
-    protocol::{self, Address, Decoder, Frame, Session},
+    protocol::{self, Address, Frame, Session},
+    xhttp::frame_reader::FrameQueue,
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
 };
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use h3::{client::RequestStream, quic};
 use http::{header, HeaderValue, Request, Uri};
 use rustls::{pki_types::ServerName, RootCertStore};
-use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     task::JoinHandle,
@@ -1201,15 +1202,13 @@ impl FrameReader for H3FrameReader<'_> {
     }
 
     fn hello_silent(&self) -> bool {
-        !self.decoder.eof && self.decoder.decoder.pending_len() == 0
+        self.decoder.frames.hello_silent()
     }
 }
 
 #[derive(Default)]
 struct Incoming {
-    decoder: Decoder,
-    ready: VecDeque<Frame>,
-    eof: bool,
+    frames: FrameQueue,
 }
 
 impl Incoming {
@@ -1218,13 +1217,12 @@ impl Incoming {
         stream: &mut RequestStream<S, Bytes>,
     ) -> Result<Option<Frame>, ClientError> {
         loop {
-            if let Some(frame) = self.ready.pop_front() {
+            if let Some(frame) = self.frames.pop() {
                 return Ok(Some(frame));
             }
             let data = stream.recv_data().await.map_err(|_| ClientError::Http3)?;
-            let Some(mut data) = data else {
-                self.eof = true;
-                self.decoder.finish().map_err(|_| ClientError::Protocol)?;
+            let Some(data) = data else {
+                self.frames.finish().map_err(|_| ClientError::Protocol)?;
                 let trailers = timeout(IO_TIMEOUT, stream.recv_trailers())
                     .await
                     .map_err(|_| ClientError::Timeout)?
@@ -1234,15 +1232,7 @@ impl Incoming {
                 }
                 return Ok(None);
             };
-            while data.has_remaining() {
-                let n = data.remaining().min(4096);
-                let bytes = data.copy_to_bytes(n);
-                self.ready.extend(
-                    self.decoder
-                        .feed(&bytes)
-                        .map_err(|_| ClientError::Protocol)?,
-                );
-            }
+            self.frames.feed_buf(data).map_err(|_| ClientError::Protocol)?;
         }
     }
 }

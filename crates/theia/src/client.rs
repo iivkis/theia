@@ -1,12 +1,13 @@
 //! Authenticated H2 client transport used by the local proxy listeners.
 //! Trust anchors are supplied by the caller; this API never disables PKI.
 use crate::diagnostics::{self, Value};
-use crate::protocol::{Address, Decoder, Frame, Session};
+use crate::protocol::{Address, Frame, Session};
+use crate::xhttp::frame_reader::FrameQueue;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{header, HeaderValue, Request};
 use rustls::{pki_types::ServerName, RootCertStore};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     task::JoinHandle,
@@ -1309,47 +1310,19 @@ impl FrameReader for H2FrameReader<'_> {
     }
 
     fn hello_silent(&self) -> bool {
-        !self.decoder.eof && self.decoder.decoder.pending_len() == 0
+        self.decoder.frames.hello_silent()
     }
 }
 
 #[derive(Default)]
 struct IncomingFrames {
-    decoder: Decoder,
-    ready: VecDeque<Frame>,
-    eof: bool,
+    frames: FrameQueue,
 }
 
 impl IncomingFrames {
     async fn next(&mut self, incoming: &mut h2::RecvStream) -> Result<Option<Frame>, ClientError> {
-        loop {
-            if let Some(frame) = self.ready.pop_front() {
-                return Ok(Some(frame));
-            }
-            let chunk = incoming.data().await;
-            let Some(chunk) = chunk else {
-                self.eof = true;
-                self.decoder.finish().map_err(|_| ClientError::Protocol)?;
-                if incoming
-                    .trailers()
-                    .await
-                    .map_err(|_| ClientError::Http2)?
-                    .is_some()
-                {
-                    return Err(ClientError::Protocol);
-                }
-                return Ok(None);
-            };
-            let chunk = chunk.map_err(|_| ClientError::Http2)?;
-            self.ready.extend(
-                self.decoder
-                    .feed(&chunk)
-                    .map_err(|_| ClientError::Protocol)?,
-            );
-            incoming
-                .flow_control()
-                .release_capacity(chunk.len())
-                .map_err(|_| ClientError::Http2)?;
-        }
+        self.frames
+            .next_h2(incoming, ClientError::Protocol, ClientError::Http2)
+            .await
     }
 }

@@ -4,14 +4,15 @@ use crate::{
     config::{self, Config, Inbound, ServerDocument, ServerPolicy, User},
     diagnostics::{self, Value},
     live_auth::{AuthCell, LiveAuthorization},
-    protocol::{Address, Decoder, ErrorCode, Frame},
+    protocol::{Address, ErrorCode, Frame},
+    xhttp::frame_reader::FrameQueue,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io::BufReader,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -19,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+#[cfg(test)]
+use std::collections::VecDeque;
 #[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
@@ -1688,44 +1691,16 @@ async fn send_frame(
 
 #[derive(Default)]
 struct IncomingFrames {
-    decoder: Decoder,
-    ready: VecDeque<Frame>,
+    frames: FrameQueue,
 }
 
 impl IncomingFrames {
     async fn next(&mut self, incoming: &mut h2::RecvStream) -> Result<Option<Frame>, ServerError> {
-        loop {
-            if let Some(frame) = self.ready.pop_front() {
-                return Ok(Some(frame));
-            }
-            let block = incoming.data().await;
-            let Some(block) = block else {
-                self.decoder.finish().map_err(|_| ServerError::Protocol)?;
-                if incoming
-                    .trailers()
-                    .await
-                    .map_err(|_| ServerError::Http2)?
-                    .is_some()
-                {
-                    return Err(ServerError::Protocol);
-                }
-                return Ok(None);
-            };
-            let block = block.map_err(|_| ServerError::Http2)?;
-            let size = block.len();
-            let frames = self
-                .decoder
-                .feed(&block)
-                .map_err(|_| ServerError::Protocol)?;
-            self.ready.extend(frames);
-            incoming
-                .flow_control()
-                .release_capacity(size)
-                .map_err(|_| ServerError::Http2)?;
-        }
+        self.frames
+            .next_h2(incoming, ServerError::Protocol, ServerError::Http2)
+            .await
     }
 }
-
 struct H2Reader<'a> {
     decoder: IncomingFrames,
     stream: &'a mut h2::RecvStream,
