@@ -1743,11 +1743,12 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
             .await
             .map_err(|_| ServerError::TimedOut)?
     }
-    async fn send_checked<'a>(
+    fn send_checked<'a>(
         &'a mut self,
         frame: &'a Frame,
-        check: impl Fn() -> Result<(), ServerError> + Send + Sync + 'a,
-    ) -> Result<(), ServerError> {
+        check: &'a (dyn Fn() -> Result<(), ServerError> + Sync),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ServerError>> + Send + 'a>> {
+        Box::pin(async move {
         timeout(
             FRAME_IDLE_TIMEOUT,
             crate::xhttp::h2_write::send(
@@ -1761,6 +1762,7 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
         )
         .await
         .map_err(|_| ServerError::TimedOut)?
+        })
     }
     async fn reset(&mut self) -> ServerError {
         let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;
