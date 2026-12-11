@@ -163,11 +163,12 @@ impl State {
         self.accept_bidi.clear();
         self.accept_uni.clear();
         for stream in self.streams.values_mut() {
-            stream.incoming = None;
-            stream.outgoing = None;
             wake(&mut stream.send_waker, wakes);
             wake(&mut stream.recv_waker, wakes);
         }
+        // Every frontend operation observes error before lookup. Once the
+        // connection is terminal there is no stream ownership to preserve.
+        self.streams.clear();
     }
 
     fn discover(&mut self, session: &LabSession, wakes: &mut Vec<Waker>) {
@@ -572,11 +573,14 @@ impl Opener {
 
     fn open(&mut self, cx: &mut Context<'_>, bidi: bool) -> Poll<Result<u64, SE>> {
         let slot = if bidi { &mut self.bidi } else { &mut self.uni };
+        // A completed oneshot is not a license to hand out a stream after
+        // connection close. Serialize the handoff with close publication.
+        let mut state = self.shared.lock().expect("bridge mutex");
+        if let Some(e) = &state.error {
+            *slot = None;
+            return Poll::Ready(Err(connection(e.clone())));
+        }
         if slot.is_none() {
-            let mut state = self.shared.lock().expect("bridge mutex");
-            if let Some(e) = &state.error {
-                return Poll::Ready(Err(connection(e.clone())));
-            }
             if state.open.len() >= OPEN_LIMIT {
                 return Poll::Ready(Err(invalid()));
             }
@@ -687,10 +691,12 @@ impl SendSide {
         Ok(())
     }
 
-    fn cancel(&self, code: u64) {
+    fn cancel(&self, code: u64, preserve_fin: bool) {
         let mut state = self.shared.lock().expect("bridge mutex");
         if let Some(s) = state.streams.get_mut(&self.id) {
-            if !s.fin_queued && !s.reset_sent && s.reset.is_none() {
+            // Normal drop preserves a completed FIN. Explicit abort may
+            // discard even FIN-queued data not yet acknowledged.
+            if !(preserve_fin && s.fin_queued) && !s.reset_sent && s.reset.is_none() {
                 s.reset = Some(code);
                 s.outgoing = None;
                 self.shared.ready.notify_one();
@@ -700,7 +706,7 @@ impl SendSide {
 }
 impl Drop for SendSide {
     fn drop(&mut self) {
-        self.cancel(CANCEL);
+        self.cancel(CANCEL, true);
         if let Some(s) = self
             .shared
             .lock()
@@ -773,7 +779,7 @@ impl quic::SendStream<Bytes> for SendSide {
     }
 
     fn reset(&mut self, code: u64) {
-        self.cancel(code);
+        self.cancel(code, false);
     }
     fn send_id(&self) -> StreamId {
         StreamId::try_from(self.id).expect("native stream ID")
@@ -947,6 +953,50 @@ mod tests {
         // A later destructor must never replace a previously committed close.
         opener.close_inner(Code::H3_INTERNAL_ERROR);
         assert!(shared.lock().unwrap().close.is_none());
+    }
+
+    #[test]
+    fn completed_open_cannot_escape_after_connection_close() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let mut opener = Opener::new(shared.clone());
+        let (reply, result) = oneshot::channel();
+        reply.send(Ok(0)).unwrap();
+        opener.bidi = Some(result);
+        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        opener.close_inner(Code::H3_NO_ERROR);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(opener.open(&mut cx, true), Poll::Ready(Err(_))));
+        assert!(opener.bidi.is_none());
+        let state = shared.lock().unwrap();
+        assert!(state.streams.is_empty());
+        assert!(state.open.is_empty());
+    }
+
+    #[test]
+    fn explicit_abort_can_reset_fin_queued_while_normal_drop_preserves_fin() {
+        for explicit in [false, true] {
+            let shared = Arc::new(Bridge {
+                state: Mutex::new(State::default()),
+                ready: Arc::new(Notify::new()),
+            });
+            let mut stream = StreamState::new(true, true);
+            stream.finish = true;
+            stream.fin_queued = true;
+            shared.lock().unwrap().streams.insert(0, stream);
+            let mut send = SendSide::new(shared.clone(), 0);
+            if explicit {
+                quic::SendStream::reset(&mut send, CANCEL);
+            }
+            drop(send);
+            let state = shared.lock().unwrap();
+            let stream = state.streams.get(&0).unwrap();
+            assert_eq!(stream.reset, explicit.then_some(CANCEL));
+            assert!(stream.fin_queued && stream.send_dropped);
+            assert!(!stream.recv_dropped);
+        }
     }
 
     #[test]
