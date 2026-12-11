@@ -258,12 +258,12 @@ impl Bridge {
             .map_err(|_| ())
     }
 
-    pub(crate) fn peer_leaf(&self) -> Option<rustls::pki_types::CertificateDer<'static>> {
+    pub(crate) fn peer_leaf(&self) -> Option<Vec<u8>> {
         if !self.authenticated() {
             return None;
         }
         crate::net::boringssl::peer_certificates(&self.ssl).ok()?
-            .into_iter().next().map(rustls::pki_types::CertificateDer::from)
+            .into_iter().next()
     }
 
     pub(crate) fn params(&self) -> Result<Vec<u8>, ()> {
