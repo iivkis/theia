@@ -199,7 +199,10 @@ for name in mandatory - {"specification"}:
     require(("    cache-mode: write" in payload) == (name in writers), "cache permission drift")
     if name in writers:
         contains(payload, "if: " + dev_merge, "cache-workspace-crates: false", "cache-bin: false")
-        if name != "native-checks":
+        if name == "coverage-native":
+            contains(payload, "save-if: ${{ matrix.shard == 1 || (runner.os == 'Windows' && matrix.shard == 3) }}",
+                     "key: native-coverage-dependencies-v2${{ runner.os == 'Windows' && matrix.shard == 3 && '-tui-test-v2' || '' }}")
+        elif name != "native-checks":
             contains(payload, "save-if: ${{ matrix.shard == 1 }}")
     if name in {"rust-tests", "windows-smoke", "native-checks", "access-key-build", "coverage-native"}:
         contains(payload, "CI_RUST_RELEASE: "+ "${{ needs.specification.outputs.rust_release }}",
@@ -382,7 +385,7 @@ contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-pl
          "actions/cache/restore@v4", "id: coverage-rustls",
          "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
          "windows-instrumented-rustls-v2-llvm-cov-0.9.1-",
-         "${{ matrix.shard == 3 && '-tui-test-v1' || '' }}",
+         "${{ matrix.shard == 3 && '-tui-test-v2' || '' }}",
          "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
          "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
 require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
