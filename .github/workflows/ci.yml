@@ -287,12 +287,17 @@ jobs:
         run: cargo llvm-cov clean --profraw-only
       - name: Instrument all native unit and binary tests
         if: matrix.shard == 1
+        env:
+          # Compare the trusted cache producer with the critical TUI consumer.
+          # Cargo explains dirty fingerprints without changing coverage flags.
+          CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
         run: cargo llvm-cov nextest --workspace --lib --bins --all-features --locked --no-report --no-fail-fast
       - name: Instrument real disposable Windows WinINet lifecycle
         if: runner.os == 'Windows' && matrix.shard == 1
         shell: pwsh
         env:
           THEIA_WINDOWS_PROXY_E2E_ALLOWED: "yes"
+          CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: |
           cargo llvm-cov test --workspace --all-features --locked --no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact --nocapture 2>&1 | Tee-Object -Variable result
           if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override \.\.\. ok') { throw 'Instrumented real WinINet CAS and recovery failed or did not execute' }
@@ -305,6 +310,10 @@ jobs:
       - name: Instrument real dual-mode TUI and startup replay guard
         if: matrix.shard == 3
         shell: pwsh
+        env:
+          # Exact-cache hits still rebuilt rustls in native CI. Capture Cargo's
+          # own dirty reasons before changing cache contents or fingerprints.
+          CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
         run: |
           # Resolve the actual locked test target offline first. A proven
           # pre-build cache miss permits online resolution; never retry tests.
