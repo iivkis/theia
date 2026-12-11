@@ -51,6 +51,24 @@ class CoverageTuiTests(unittest.TestCase):
                 self.assertIn("TUI coverage compile/setup elapsed:", output.getvalue())
                 self.assertIn("TUI coverage execution elapsed:", output.getvalue())
 
+    def test_verbose_compile_commands_are_not_tui_harness_launch(self):
+        for line in (
+            r"Running `C:\tools\cargo.exe test --test tui_real_terminal -- compiled_dual_mode_tui_invitation_import_apply_and_rollback`",
+            r"Running `C:\tools\rustc.exe --crate-name tui_real_terminal crates\theia\tests\tui_real_terminal.rs --test`",
+            r"Running `D:\target\debug\build\rustls\out\build_script_build`",
+        ):
+            self.assertIsNone(tui.TUI_TEST_START.search(line), line)
+        for line in (
+            r"Running `D:\target\debug\build\theia\out\tui_real_terminal-c6c245219f668ec8.exe compiled_dual_mode_tui_invitation_import_apply_and_rollback --ignored --exact --nocapture`",
+            "Running `/target/debug/deps/tui_real_terminal-c6c245219f668ec8 compiled_dual_mode_tui_invitation_import_apply_and_rollback --ignored --exact`",
+        ):
+            with self.subTest(line=line), redirect_stdout(io.StringIO()) as output:
+                status, evidence = tui.invoke(dict(os.environ),
+                                              (sys.executable, "-c", f"print({line!r})"))
+                self.assertEqual(status, 0)
+                self.assertIn(line, evidence)
+                self.assertIn("TUI coverage compile/setup elapsed:", output.getvalue())
+
     def test_exact_target_uses_offline_cache(self):
         execute = Mock(return_value=(0, OK))
         tui.run({"RUNNER_OS": "Windows"}, execute)
