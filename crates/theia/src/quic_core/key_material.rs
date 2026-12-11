@@ -161,6 +161,29 @@ pub struct DirectionalKeys {
     pub(crate) packet: PacketKey,
 }
 
+/// Header protection operates only on the first byte and the encoded PN.
+/// In particular, unmasking a short PN must not modify ciphertext bytes.
+pub(crate) fn header_mask(
+    key: &aead::quic::HeaderProtectionKey,
+    sample: &[u8],
+    first: &mut u8,
+    pn: &mut [u8],
+    decrypt: bool,
+) -> Result<(), Error> {
+    let mask = key.new_mask(sample).map_err(|_| Error)?;
+    let bits = if *first & 0x80 != 0 { 0x0f } else { 0x1f };
+    let unmasked = *first ^ (mask[0] & bits);
+    let len = usize::from((if decrypt { unmasked } else { *first }) & 3) + 1;
+    if pn.len() < len || pn.len() > 4 {
+        return Err(Error);
+    }
+    *first = unmasked;
+    for (byte, value) in pn[..len].iter_mut().zip(&mask[1..]) {
+        *byte ^= value;
+    }
+    Ok(())
+}
+
 pub struct PacketKey {
     key: aead::LessSafeKey,
     iv: Zeroizing<[u8; 12]>,
