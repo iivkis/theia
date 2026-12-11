@@ -973,6 +973,15 @@ impl H3Client {
             },
             &mut tx,
             open,
+            &|| session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.is_finished(),
+                session::Handoff::Open,
+            ),
         )
         .await?;
         lease.admitted();
