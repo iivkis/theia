@@ -217,19 +217,9 @@ async fn relay_tcp<R: Reader, W: Writer>(
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
                     );
-                    timeout(FRAME_IDLE_TIMEOUT, async {
-                        let mut remaining = data.as_slice();
-                        while !remaining.is_empty() {
-                            let n = crate::relay_liveness::poll_io_checked(
-                                |cx| std::pin::Pin::new(&mut write).poll_write(cx, remaining),
-                                || context.check_payload(permit),
-                                |_| ServerError::Io,
-                            ).await?;
-                            if n == 0 { return Err(ServerError::Io); }
-                            remaining = &remaining[n..];
-                        }
-                        Ok::<(), ServerError>(())
-                    })
+                    timeout(FRAME_IDLE_TIMEOUT, crate::relay_liveness::write_all_checked(
+                        &mut write, &data, || context.check_payload(permit), |_| ServerError::Io,
+                    ))
                     .await
                     .map_err(|_| ServerError::TimedOut)??;
                     traffic.upload(data.len());
