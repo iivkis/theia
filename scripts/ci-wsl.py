@@ -63,7 +63,8 @@ def provision(registration=registered_version, execute=subprocess.run, clock=tim
                     limit, allowed)
 
     version = registration()
-    if version is None:
+    fresh_install = version is None
+    if fresh_install:
         # Use the installed WSL CLI and online distro source, not Store UI.
         # Do not retry an installation that may have partially registered.
         call("default-version", ["--set-default-version", "2"], 10)
@@ -77,7 +78,10 @@ def provision(registration=registered_version, execute=subprocess.run, clock=tim
 
     # Start directly as root, with stdin closed, never interactively create
     # an account. No other distribution is modified or unregistered.
-    kernel = output(guest("kernel", ["uname", "-s"], 20))
+    # A fresh distribution must initialize its filesystem and boot the VM.
+    # The observed first boot exceeded 20s; allow more time within the same
+    # absolute provisioning deadline. Never retry a timed-out launch.
+    kernel = output(guest("kernel", ["uname", "-s"], 45 if fresh_install else 20))
     version = registration()
     release = output(guest("kernel-release", ["uname", "-r"]))
     if version != 2 or kernel != "Linux" or "wsl2" not in release.lower():
