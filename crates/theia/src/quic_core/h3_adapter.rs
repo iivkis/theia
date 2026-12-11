@@ -147,10 +147,9 @@ fn notify(wakes: Vec<Waker>) {
 
 impl State {
     fn fail(&mut self, error: CE, wakes: &mut Vec<Waker>) {
-        if self.error.is_some() {
-            return;
-        }
-        self.error = Some(error.clone());
+        // Preserve the first terminal outcome while making cleanup
+        // idempotent, including recovery from a poisoned driver lock.
+        let error = self.error.get_or_insert(error).clone();
         #[cfg(test)]
         if let Some((_, reply)) = self.rebind.take() {
             let _ = reply.send(Err(NativeError::Scope));
@@ -339,7 +338,14 @@ fn progress(
 fn fail(weak: &Weak<Bridge>, error: CE) {
     if let Some(shared) = weak.upgrade() {
         let mut wakes = Vec::new();
-        shared.lock().expect("bridge mutex").fail(error, &mut wakes);
+        {
+            // Terminal cleanup never resumes a possibly inconsistent
+            // protocol state. Clear poison only after retiring all frontend
+            // state so subsequent operations observe the terminal error.
+            let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.fail(error, &mut wakes);
+            shared.state.clear_poison();
+        }
         notify(wakes);
     }
 }
@@ -1062,6 +1068,30 @@ mod tests {
             assert!(state.accept_uni.is_empty());
             assert!(state.accept_bidi.is_empty());
         }
+    }
+
+    #[test]
+    fn terminal_cleanup_recovers_poison_without_overwriting_first_error() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = shared.lock().unwrap();
+            state.error = Some(CE::ApplicationClose { error_code: 0x100 });
+            state.streams.insert(0, StreamState::new(true, true));
+            panic!("fixture: driver unwound during terminal publication");
+        }));
+        assert!(result.is_err());
+        assert!(shared.state.is_poisoned());
+
+        fail(&Arc::downgrade(&shared), internal());
+        let state = shared.lock().unwrap();
+        assert!(matches!(
+            state.error,
+            Some(CE::ApplicationClose { error_code: 0x100 })
+        ));
+        assert!(state.streams.is_empty());
     }
 
     #[test]
