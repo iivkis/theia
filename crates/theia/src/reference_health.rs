@@ -1379,10 +1379,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         udp_socket.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
-        let tls = crate::transport_policy::Carrier::H3
-            .server_tls(vec![cert], key.into()).unwrap();
-        let mut tls = tls;
-        tls.send_tls13_tickets = 0;
+        let tls = crate::quic_core::handshake_udp::Config::server(&[cert], &key.into()).unwrap();
         let mut endpoint = crate::quic_core::listener::Listener::new(
             tokio::net::UdpSocket::from_std(udp_socket).unwrap(), 4,
         ).unwrap();
@@ -1408,7 +1405,7 @@ mod tests {
         }));
         let udp = Driver(tokio::spawn(async move {
             let incoming = endpoint.accept().await.unwrap();
-            let Ok(session) = crate::quic_core::handshake_udp::accept(incoming, Arc::new(tls)).await else {
+            let Ok(session) = crate::quic_core::handshake_udp::accept(incoming, tls).await else {
                 return;
             };
             let (connection, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();

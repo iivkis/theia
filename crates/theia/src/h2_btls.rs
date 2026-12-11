@@ -4,7 +4,7 @@
 //! No fallback to a weaker verifier or to another TLS engine on failure.
 use crate::{net::boringssl, transport_policy::Carrier};
 use std::pin::Pin;
-#[cfg(feature = "server-runtime")]
+#[cfg(any(feature = "server-runtime", test))]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 
@@ -103,14 +103,14 @@ mod client {
 #[cfg(any(feature = "client-runtime", test))]
 pub(crate) use client::Client;
 
-#[cfg(feature = "server-runtime")]
+#[cfg(any(feature = "server-runtime", test))]
 #[derive(Clone)]
 pub(crate) struct Server {
     acceptor: btls::ssl::SslAcceptor,
     carrier: Carrier,
 }
 
-#[cfg(feature = "server-runtime")]
+#[cfg(any(feature = "server-runtime", test))]
 impl Server {
     pub(crate) fn from_der(
         chain: &[rustls_pki_types::CertificateDer<'_>],

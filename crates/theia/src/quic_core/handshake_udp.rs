@@ -16,12 +16,7 @@ use super::{
     recovery::PathBudget,
     scheduler::Scheduler,
     spaces::Space,
-    tls,
     wire::{encode_varint, varint, Version},
-};
-use rustls::{
-    pki_types::ServerName,
-    ClientConfig, ServerConfig,
 };
 use std::{
     io,
@@ -45,7 +40,7 @@ pub enum Error {
     Timeout,
     VersionNegotiation(Version),
     Io(io::Error),
-    Tls(rustls::Error),
+    Tls(()),
     Driver(super::handshake::Error),
     Packet(packet::Error),
     Schedule(super::scheduler::Error),
@@ -63,12 +58,7 @@ pub enum Congestion {
 
 #[derive(Clone)]
 pub enum Config {
-    Client {
-        tls: Arc<ClientConfig>,
-        name: ServerName<'static>,
-    },
-    Server(Arc<ServerConfig>),
-    /// A fresh SSL per connection/version attempt. Never fallback to Rustls.
+    /// A fresh verified SSL per connection/version attempt.
     Boring {
         server: bool,
         factory: Arc<dyn Fn() -> Result<btls::ssl::Ssl, ()> + Send + Sync>,
@@ -76,8 +66,28 @@ pub enum Config {
 }
 
 impl Config {
+    /// Explicit DNS identity and provider-independent trust anchors.
+    pub fn client(name: &str, roots: crate::pki::TrustRoots) -> Result<Self, Error> {
+        crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots(roots))
+            .map_err(|_| Error::Tls(()))
+    }
+
+    #[cfg(any(feature = "server-runtime", test))]
+    pub fn server(
+        certificates: &[rustls_pki_types::CertificateDer<'_>],
+        key: &rustls_pki_types::PrivateKeyDer<'_>,
+    ) -> Result<Self, Error> {
+        let acceptor = crate::h2_btls::Server::for_carrier(
+            certificates, key, crate::transport_policy::Carrier::H3,
+        ).map_err(|_| Error::Tls(()))?;
+        Ok(Self::Boring {
+            server: true,
+            factory: Arc::new(move || acceptor.ssl().map_err(|_| ())),
+        })
+    }
+
     fn is_server(&self) -> bool {
-        matches!(self, Self::Server(_) | Self::Boring { server: true, .. })
+        matches!(self, Self::Boring { server: true, .. })
     }
 }
 
@@ -958,9 +968,11 @@ pub async fn connect(
     socket: UdpSocket,
     peer: SocketAddr,
     version: Version,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
 ) -> Result<LabSession, Error> {
+    if config.is_server() {
+        return Err(Error::Scope);
+    }
     let local = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     let original = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     establish(
@@ -969,7 +981,7 @@ pub async fn connect(
         version,
         local,
         original,
-        Config::Client { tls, name },
+        config,
     )
     .await
 }
@@ -981,15 +993,13 @@ pub async fn connect_versions(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
 ) -> Result<(Version, LabSession), Error> {
     connect_versions_scoped(
         local,
         peer,
         versions,
-        tls,
-        name,
+        config,
         super::scope::NetworkScope::loopback(),
     )
     .await
@@ -1000,16 +1010,14 @@ pub async fn connect_versions_scoped(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
 ) -> Result<(Version, LabSession), Error> {
     connect_versions_scoped_with_congestion(
         local,
         peer,
         versions,
-        tls,
-        name,
+        config,
         scope,
         Congestion::Bbr,
     )
@@ -1020,12 +1028,11 @@ pub async fn connect_versions_scoped_with_congestion(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
     congestion: Congestion,
 ) -> Result<(Version, LabSession), Error> {
-    connect_scoped(local, peer, versions, Config::Client { tls, name }, scope, (congestion, None)).await
+    connect_scoped(local, peer, versions, config, scope, (congestion, None)).await
 }
 
 /// Keep the same observation across version negotiation and the caller's deadline.
@@ -1205,16 +1212,16 @@ async fn connect_exact_diagnostic(
 
 /// The candidate is created exclusively after the listener validates Retry.
 /// TLS and CID parameters must still authenticate before returning a session.
-pub async fn accept(candidate: Candidate, tls: Arc<ServerConfig>) -> Result<LabSession, Error> {
-    accept_with_congestion(candidate, tls, Congestion::Bbr).await
+pub async fn accept(candidate: Candidate, config: Config) -> Result<LabSession, Error> {
+    accept_with_congestion(candidate, config, Congestion::Bbr).await
 }
 
 pub async fn accept_with_congestion(
     candidate: Candidate,
-    tls: Arc<ServerConfig>,
+    config: Config,
     congestion: Congestion,
 ) -> Result<LabSession, Error> {
-    accept_config(candidate, Config::Server(tls), congestion).await
+    accept_config(candidate, config, congestion).await
 }
 
 pub(crate) async fn accept_config(
@@ -1312,17 +1319,8 @@ async fn establish_inner(
         initial_reset,
     )?;
     let driver = match config {
-        Config::Client { tls: config, name } => {
-            Driver::new(tls::client(config, version, name, parameters).map_err(Error::Tls)?)
-        }
-        Config::Server(config) => {
-            if config.send_tls13_tickets != 0 {
-                return Err(Error::Protocol);
-            }
-            Driver::new(tls::server(config, version, parameters).map_err(Error::Tls)?)
-        }
         Config::Boring { server, factory } => {
-            let ssl = factory().map_err(|_| Error::Driver(super::handshake::Error::BoringTls))?;
+            let ssl = factory().map_err(|_| Error::Tls(()))?;
             Driver::new_boring(ssl, server, version, &parameters).map_err(Error::Driver)?
         }
     };

@@ -760,55 +760,6 @@ mod tests {
 
     #[cfg(feature = "server-runtime")]
     #[tokio::test]
-    async fn boringssl_reality_native_quic_accepts_rustls_client_v1_and_v2() {
-        use crate::quic_core::{handshake_udp, listener::Listener, wire::Version};
-        use std::{sync::Arc, time::Duration};
-        use tokio::{net::UdpSocket, time::timeout};
-        let identity = crate::identity_tls::Identity::generate(scope()).unwrap();
-        let name = "ref.example.org";
-        let now = crate::reference_health::unix_now().unwrap();
-        let secret = Arc::new(Secret::new([4; 32]).unwrap());
-        let input = || HandshakeAdmission {
-            scope: scope(),
-            public: identity.public_key(),
-            reference: name.to_owned(),
-            branch: Branch::H3,
-            not_before: now - 60,
-            not_after: now + 60,
-            secret: secret.clone(),
-        };
-        let guard = Arc::new(ReplayGuard::new(16, now - 1000).unwrap());
-        let server = crate::identity_tls::checked_boring_server(&identity, input(), guard).unwrap();
-        for version in [Version::V1, Version::V2] {
-            let mut client = crate::identity_tls::client_tls(
-                &scope(), identity.public_key(), Branch::H3,
-            ).unwrap();
-            client.client_hello_random = Some(Arc::new(input()));
-            let cache = server.clone();
-            let config = handshake_udp::Config::Boring {
-                server: true,
-                factory: Arc::new(move || cache.certificate_at(time::OffsetDateTime::now_utc())
-                    .map_err(|_| ())?.ssl().map_err(|_| ())),
-            };
-            let mut listener = Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
-            let addr = listener.local_addr();
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let (client, server) = timeout(Duration::from_secs(15), async {
-                tokio::join!(
-                    handshake_udp::connect(socket, addr, version, Arc::new(client), name.try_into().unwrap()),
-                    async { handshake_udp::accept_config(
-                        listener.accept().await.unwrap(), config, handshake_udp::Congestion::Bbr,
-                    ).await },
-                )
-            }).await.unwrap();
-            let mut client = client.unwrap();
-            let mut server = server.unwrap();
-            assert_eq!(&client.take_channel_binding().unwrap()[..], &server.take_channel_binding().unwrap()[..]);
-        }
-    }
-
-    #[cfg(feature = "server-runtime")]
-    #[tokio::test]
     async fn native_boringssl_reality_h2_requires_admission_and_agrees_on_exporter() {
         use std::{sync::Arc, time::Duration};
         use tokio::{net::{TcpListener, TcpStream}, time::timeout};

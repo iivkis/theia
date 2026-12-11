@@ -18,7 +18,6 @@ pub mod ingress;
 pub mod initial;
 pub mod key_material;
 pub mod key_update;
-mod rustls_key_adapter;
 pub mod lifecycle;
 pub mod listener;
 pub mod loss;
@@ -33,7 +32,8 @@ pub mod scope;
 pub mod send_flow;
 pub mod spaces;
 pub mod stream;
-pub mod tls;
+#[cfg(test)]
+mod tls;
 pub mod wire;
 
 #[cfg(test)]

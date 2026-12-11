@@ -38,11 +38,8 @@ pub(crate) struct OwnTlsConfig {
 }
 
 impl OwnTlsConfig {
-    pub(crate) fn from_native(mut native: rustls::ServerConfig) -> Self {
-        native.send_tls13_tickets = 0;
-        Self {
-            native: crate::quic_core::handshake_udp::Config::Server(Arc::new(native)),
-        }
+    pub(crate) fn from_native(native: crate::quic_core::handshake_udp::Config) -> Self {
+        Self { native }
     }
 
     pub(crate) fn new(
@@ -266,7 +263,7 @@ pub async fn run_native_lab(
 pub async fn serve_native_pinned<F>(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -284,7 +281,7 @@ where
 /// backend selector; callers must opt in and perform independent acceptance.
 pub async fn serve_native_external<F>(
     socket: tokio::net::UdpSocket,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -300,7 +297,7 @@ where
 async fn serve_native_scoped<F>(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -308,7 +305,7 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     use crate::quic_core::{handshake_udp, listener::Listener, negotiation::VersionPolicy};
-    if !context.allows_native_lab() || tls.send_tls13_tickets != 0 || tls.max_early_data_size != 0 {
+    if !context.allows_native_lab() {
         return Err(ServerError::Io);
     }
     let mut listener = Listener::with_scope(socket, 128, VersionPolicy::both(), scope)

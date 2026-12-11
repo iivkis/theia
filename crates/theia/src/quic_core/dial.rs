@@ -6,13 +6,11 @@ use super::{
     endpoint::LabSession, handshake_udp, negotiation::VersionPolicy, scope::NetworkScope,
     wire::Version,
 };
-use rustls::{pki_types::ServerName, ClientConfig};
 use std::{
     io,
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
     },
     time::{Duration, Instant},
 };
@@ -83,23 +81,6 @@ pub(crate) fn bind_source(
         return Err(Error::Configuration);
     }
     Ok(bind)
-}
-
-/// An exact address, DNS name, TLS config and explicit version. Full TLS,
-/// transport parameters and HANDSHAKE_DONE must authenticate before return.
-/// The outer deadline also covers local socket setup and confirmation.
-pub(crate) async fn connect(
-    peer: SocketAddr,
-    name: ServerName<'static>,
-    tls: Arc<ClientConfig>,
-    local: Option<SocketAddr>,
-    versions: VersionPolicy,
-    deadline: Duration,
-) -> Result<(Version, LabSession), Error> {
-    if !matches!(&name, ServerName::DnsName(_)) {
-        return Err(Error::Configuration);
-    }
-    connect_config(peer, handshake_udp::Config::Client { tls, name }, local, versions, deadline).await
 }
 
 pub(crate) async fn connect_config(
@@ -254,16 +235,13 @@ mod tests {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = peer.local_addr().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let tls = crate::transport_policy::Carrier::H3
-            .client_tls(roots)
-            .unwrap();
+        let tls = handshake_udp::Config::client("localhost", roots).unwrap();
         let (result, ()) = tokio::join!(
-            connect(
+            connect_config(
                 address,
-                ServerName::try_from("localhost").unwrap(),
-                Arc::new(tls),
+                tls,
                 None,
                 VersionPolicy::exact(Version::V1),
                 Duration::from_millis(300)

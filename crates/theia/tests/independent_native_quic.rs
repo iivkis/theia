@@ -4,17 +4,14 @@
 mod private_pem;
 
 use bytes::{Buf, Bytes};
-use rustls::{
-    pki_types::{PrivatePkcs8KeyDer, ServerName},
-    ClientConfig, RootCertStore, ServerConfig,
-};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{
     fs,
     future::poll_fn,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Arc,
     time::Duration,
 };
 use theia::quic_core::{
@@ -58,7 +55,7 @@ async fn wait_success(child: &mut Fixture) {
 async fn native_client(
     addr: SocketAddr,
     version: Version,
-    tls: Arc<ClientConfig>,
+    roots: TrustRoots,
     name: &str,
 ) -> Result<theia::quic_core::endpoint::LabSession, handshake_udp::Error> {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -66,8 +63,7 @@ async fn native_client(
         socket,
         addr,
         version,
-        tls,
-        ServerName::try_from(name.to_owned()).unwrap(),
+        handshake_udp::Config::client(name, roots)?,
     )
     .await
 }
@@ -133,38 +129,18 @@ async fn native_response(session: theia::quic_core::endpoint::LabSession) {
     let _ = server.accept().await;
 }
 
-fn configs(path: &Path) -> (Arc<ClientConfig>, Arc<ClientConfig>, Arc<ServerConfig>) {
+fn configs(path: &Path) -> (TrustRoots, TrustRoots, handshake_udp::Config) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     fs::write(path.join("cert.pem"), cert.cert.pem()).unwrap();
     private_pem::write_new_key(&path.join("key.pem"), cert.key_pair.serialize_pem());
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let client = |roots| {
-        let mut cfg = ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"h3".to_vec()];
-        Arc::new(cfg)
-    };
-    let mut server = ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-    server.alpn_protocols = vec![b"h3".to_vec()];
-    server.send_tls13_tickets = 0;
-    (
-        client(roots),
-        client(RootCertStore::empty()),
-        Arc::new(server),
-    )
+    let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut wrong = TrustRoots::empty();
+    wrong.add(unrelated.cert.der().clone()).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+    let server = handshake_udp::Config::server(&[cert.cert.der().clone()], &key).unwrap();
+    (roots, wrong, server)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

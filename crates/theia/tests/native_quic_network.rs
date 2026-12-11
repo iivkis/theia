@@ -3,13 +3,12 @@
 
 use bytes::{Buf, Bytes};
 use h3::quic;
-use rustls::{pki_types::ServerName, ClientConfig, RootCertStore, ServerConfig};
+use theia::pki::TrustRoots;
 use std::{
     fs::File,
     future::poll_fn,
     io::BufReader,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use theia::quic_core::{
@@ -46,32 +45,19 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"))
 }
 
-fn certificates(path: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+fn certificates(path: &str) -> Vec<rustls_pki_types::CertificateDer<'static>> {
     rustls_pemfile::certs(&mut BufReader::new(File::open(path).unwrap()))
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
 }
 
-fn roots() -> RootCertStore {
-    let mut store = RootCertStore::empty();
+fn roots() -> TrustRoots {
+    let mut store = TrustRoots::empty();
     for cert in certificates(&env("THEIA_BENCH_CA")) {
         store.add(cert).unwrap();
     }
     assert!(!store.is_empty());
     store
-}
-
-fn native_tls(roots: RootCertStore) -> Arc<ClientConfig> {
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    config.enable_early_data = false;
-    config.resumption = rustls::client::Resumption::disabled();
-    Arc::new(config)
 }
 
 async fn echo<C>(connection: C, limit: usize)
@@ -164,15 +150,7 @@ async fn server(backend: &str, bind: SocketAddr, peer: IpAddr, count: usize, siz
     ))
     .unwrap()
     .unwrap();
-    let mut tls =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.send_tls13_tickets = 0;
+    let tls = handshake_udp::Config::server(&certs, &key).unwrap();
     let (version, congestion) = native_backend(backend);
     let scope = NetworkScope::pinned([bind.ip(); 2], [peer; 2]).unwrap();
     let mut listener = Listener::with_scope(
@@ -183,7 +161,6 @@ async fn server(backend: &str, bind: SocketAddr, peer: IpAddr, count: usize, siz
     )
     .unwrap();
     println!("BENCH_READY");
-    let tls = Arc::new(tls);
     for _ in 0..count {
         let session = handshake_udp::accept_with_congestion(
             listener.accept().await.unwrap(),
@@ -211,8 +188,7 @@ async fn client(backend: &str, bind: SocketAddr, peer: SocketAddr, count: usize,
                 bind,
                 peer,
                 VersionPolicy::exact(version),
-                native_tls(roots.clone()),
-                ServerName::try_from(name.clone()).unwrap(),
+                handshake_udp::Config::client(&name, roots.clone()).unwrap(),
                 scope,
                 congestion,
             )

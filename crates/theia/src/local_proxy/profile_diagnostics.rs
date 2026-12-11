@@ -1299,11 +1299,10 @@ pub(super) async fn transport_fixture(
             .unwrap()
             .find(|addr| addr.ip().is_loopback())
             .unwrap();
-        let mut tls = crate::transport_policy::Carrier::H3.server_tls(
-            vec![cert.cert.der().clone()],
-            rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        let tls = crate::quic_core::handshake_udp::Config::server(
+            &[cert.cert.der().clone()],
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
         ).unwrap();
-        tls.send_tls13_tickets = 0;
         let mut endpoint = crate::quic_core::listener::Listener::new(
             tokio::net::UdpSocket::bind(bind).await.unwrap(), 4,
         ).unwrap();
@@ -1311,7 +1310,7 @@ pub(super) async fn transport_fixture(
         let (done, mut completed) = oneshot::channel::<()>();
         let origin = async {
             let session = crate::quic_core::handshake_udp::accept(
-                endpoint.accept().await.unwrap(), Arc::new(tls),
+                endpoint.accept().await.unwrap(), tls,
             ).await.unwrap();
             let (conn, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut driver = h3::server::builder()

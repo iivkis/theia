@@ -185,15 +185,10 @@ impl LabSession {
             early_application,
             post_handshake,
         } = established;
-        let protection = match protection {
-            ApplicationKeys::Legacy { keys, next } => Protection::Rotating {
-                reader: Box::new(key_update::Receiver::new(keys.remote, next.clone())),
-                writer: key_update::Sender::new(keys.local, next),
-            },
-            ApplicationKeys::Native { local, remote } => Protection::Rotating {
-                reader: Box::new(key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?),
-                writer: key_update::Sender::from_traffic_secret(local).map_err(Error::Packet)?,
-            },
+        let ApplicationKeys { local, remote } = protection;
+        let protection = Protection::Rotating {
+            reader: Box::new(key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?),
+            writer: key_update::Sender::from_traffic_secret(local).map_err(Error::Packet)?,
         };
         let mut session = Self::connect_inner(
             socket, peer, server, local_cid, remote_cid, protection, server,
@@ -1394,7 +1389,7 @@ impl LabSession {
                 Frame::Crypto { offset, data } if !self.server => {
                     // Independent TLS 1.3 peers may send NewSessionTicket
                     // in 1-RTT, even though we never resume. Feed only the
-                    // authenticated, bounded CRYPTO stream to rustls.
+                    // authenticated, bounded CRYPTO stream to BoringSSL.
                     // Fixed-key fixtures and server-side peers cannot use
                     // this path; unexpected TLS output is a protocol error.
                     let driver = self.post_handshake.as_mut().ok_or(Error::Protocol)?;

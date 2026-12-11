@@ -6,32 +6,20 @@ use super::{
     packet::{Error, Opened, ReplayWindow},
     wire::decode_number,
 };
-use rustls::quic::Secrets;
 use std::time::Instant;
 
 const MAX_PACKET: usize = 65527;
 
-// A direction owns its schedule. Rustls is retained solely for old
-// handshake callers; BoringSSL supplies an already extracted traffic secret.
-enum Schedule {
-    Legacy { secrets: Secrets, local: bool },
-    Native(TrafficSecret),
-}
+// Each direction owns its transport traffic secret. Header protection is
+// unchanged by key updates.
+struct Schedule(TrafficSecret);
 
 impl Schedule {
     fn advance(&mut self) -> Result<Box<dyn PacketProtection>, Error> {
-        match self {
-            Self::Legacy { secrets, local } => {
-                let keys = secrets.next_packet_keys();
-                Ok(super::rustls_key_adapter::packet(if *local { keys.local } else { keys.remote }))
-            }
-            Self::Native(current) => {
-                let next = current.next_secret().map_err(|_| Error::Crypto)?;
-                let key = next.packet_key().map_err(|_| Error::Crypto)?;
-                *current = next;
-                Ok(Box::new(key))
-            }
-        }
+        let next = self.0.next_secret().map_err(|_| Error::Crypto)?;
+        let key = next.packet_key().map_err(|_| Error::Crypto)?;
+        self.0 = next;
+        Ok(Box::new(key))
     }
 }
 
@@ -46,14 +34,10 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(keys: impl Into<CodecKeys>, secrets: Secrets) -> Self {
-        Self::with_schedule(keys.into(), Schedule::Legacy { secrets, local: true })
-    }
-
     /// The caller must pass the local 1-RTT secret, never a peer read secret.
     pub fn from_traffic_secret(secret: TrafficSecret) -> Result<Self, Error> {
         let keys = secret.keys().map_err(|_| Error::Crypto)?.into();
-        Ok(Self::with_schedule(keys, Schedule::Native(secret)))
+        Ok(Self::with_schedule(keys, Schedule(secret)))
     }
 
     fn with_schedule(keys: CodecKeys, secrets: Schedule) -> Self {
@@ -164,16 +148,11 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn new(keys: impl Into<CodecKeys>, mut secrets: Secrets) -> Self {
-        let next = super::rustls_key_adapter::packet(secrets.next_packet_keys().remote);
-        Self::with_schedule(keys.into(), next, Schedule::Legacy { secrets, local: false })
-    }
-
     /// The caller must pass the remote 1-RTT secret. Prepare the next
     /// generation without discarding the original header protection key.
     pub fn from_traffic_secret(secret: TrafficSecret) -> Result<Self, Error> {
         let keys = secret.keys().map_err(|_| Error::Crypto)?.into();
-        let mut schedule = Schedule::Native(secret);
+        let mut schedule = Schedule(secret);
         let next = schedule.advance()?;
         Ok(Self::with_schedule(keys, next, schedule))
     }

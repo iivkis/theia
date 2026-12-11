@@ -7,7 +7,6 @@ use super::{
     wire::Version,
 };
 use crate::net::boringssl_quic::{Bridge, Event, Level as BoringLevel};
-use rustls::quic::{self, Connection};
 
 const MAX_CRYPTO: usize = 256 * 1024;
 
@@ -23,25 +22,19 @@ pub enum Error {
     Level,
     Limit,
     Receive(ReceiveError),
-    Tls(rustls::Error),
     BoringTls,
     Failed,
 }
 
 /// Ownership transfers exactly once after the corresponding TLS level.
-pub enum ApplicationKeys {
-    Legacy { keys: quic::Keys, next: quic::Secrets },
-    Native { local: TrafficSecret, remote: TrafficSecret },
+pub struct ApplicationKeys {
+    pub(crate) local: TrafficSecret,
+    pub(crate) remote: TrafficSecret,
 }
 
 pub enum KeyChange {
     Handshake(KeyPair),
     Application(ApplicationKeys),
-}
-
-enum Engine {
-    Legacy(Box<Connection>),
-    Boring(Box<Boring>),
 }
 
 struct Boring {
@@ -117,7 +110,7 @@ impl Boring {
                 }))
             }).transpose()?,
             Level::Handshake => self.take_pair(Level::Application)?.map(|(local, remote)| {
-                KeyChange::Application(ApplicationKeys::Native { local, remote })
+                KeyChange::Application(ApplicationKeys { local, remote })
             }),
             Level::Application => None,
         };
@@ -134,7 +127,7 @@ pub struct Flight {
 }
 
 pub struct Driver {
-    tls: Engine,
+    tls: Box<Boring>,
     level: Level,
     receive: [ReceiveBuffer; 3],
     sent: [u64; 3],
@@ -142,16 +135,9 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn new(tls: Connection) -> Self {
-        Self::with_engine(Engine::Legacy(Box::new(tls)))
-    }
-
     pub(crate) fn new_boring(ssl: btls::ssl::Ssl, server: bool, version: Version, params: &[u8]) -> Result<Self, Error> {
-        Ok(Self::with_engine(Engine::Boring(Box::new(Boring::new(ssl, server, version, params)?))))
-    }
-
-    fn with_engine(tls: Engine) -> Self {
-        Self {
+        let tls = Box::new(Boring::new(ssl, server, version, params)?);
+        Ok(Self {
             tls,
             level: Level::Initial,
             receive: std::array::from_fn(|_| {
@@ -159,7 +145,7 @@ impl Driver {
             }),
             sent: [0; 3],
             failed: false,
-        }
+        })
     }
 
     pub(crate) fn consumed_handshake(&self) -> u64 {
@@ -167,18 +153,12 @@ impl Driver {
     }
 
     pub fn tls_complete(&self) -> bool {
-        !self.failed && match &self.tls {
-            Engine::Legacy(tls) => !tls.is_handshaking(),
-            Engine::Boring(tls) => tls.bridge.authenticated(),
-        }
+        !self.failed && self.tls.bridge.authenticated()
     }
 
     pub fn peer_parameters(&self) -> Option<&[u8]> {
         if self.tls_complete() {
-            match &self.tls {
-                Engine::Legacy(tls) => tls.quic_transport_parameters(),
-                Engine::Boring(tls) => tls.params.as_deref(),
-            }
+            self.tls.params.as_deref()
         } else {
             None
         }
@@ -188,36 +168,19 @@ impl Driver {
         if !self.tls_complete() {
             return None;
         }
-        match &self.tls {
-            Engine::Legacy(tls) => tls.peer_certificates()?.first().map(|cert| cert.as_ref().to_vec()),
-            Engine::Boring(tls) => tls.bridge.peer_leaf(),
-        }
+        self.tls.bridge.peer_leaf()
     }
 
     pub(crate) fn channel_binding(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, Error> {
         if !self.tls_complete() {
             return Err(Error::Failed);
         }
-        let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        match &self.tls {
-            Engine::Legacy(tls) => {
-                tls.export_keying_material(
-                    &mut key[..],
-                    crate::channel_binding::LABEL,
-                    Some(crate::channel_binding::H3),
-                ).map_err(Error::Tls)?;
-                Ok(key)
-            }
-            Engine::Boring(tls) => tls.bridge.exporter().map_err(|_| Error::BoringTls),
-        }
+        self.tls.bridge.exporter().map_err(|_| Error::BoringTls)
     }
 
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         if self.tls_complete() {
-            match &self.tls {
-                Engine::Legacy(tls) => tls.alpn_protocol(),
-                Engine::Boring(_) => Some(b"h3"),
-            }
+            Some(b"h3")
         } else {
             None
         }
@@ -253,14 +216,11 @@ impl Driver {
             if (level as usize) < self.level as usize && level == Level::Initial {
                 return Err(Error::Level);
             }
-            match &mut self.tls {
-                Engine::Legacy(tls) => tls.read_hs(&scratch[..n]).map_err(Error::Tls)?,
-                Engine::Boring(tls) => tls.bridge.receive(match level {
-                    Level::Initial => BoringLevel::Initial,
-                    Level::Handshake => BoringLevel::Handshake,
-                    Level::Application => BoringLevel::Application,
-                }, &scratch[..n]).map_err(|_| Error::BoringTls)?,
-            }
+            self.tls.bridge.receive(match level {
+                Level::Initial => BoringLevel::Initial,
+                Level::Handshake => BoringLevel::Handshake,
+                Level::Application => BoringLevel::Application,
+            }, &scratch[..n]).map_err(|_| Error::BoringTls)?;
         }
     }
 
@@ -277,17 +237,7 @@ impl Driver {
 
     fn output_inner(&mut self) -> Result<Option<Flight>, Error> {
         let level = self.level;
-        let (data, keys) = match &mut self.tls {
-            Engine::Legacy(tls) => {
-                let mut data = Vec::new();
-                let keys = tls.write_hs(&mut data).map(|keys| match keys {
-                    quic::KeyChange::Handshake { keys } => KeyChange::Handshake(keys.into()),
-                    quic::KeyChange::OneRtt { keys, next } => KeyChange::Application(ApplicationKeys::Legacy { keys, next }),
-                });
-                (data, keys)
-            }
-            Engine::Boring(tls) => tls.output(level)?,
-        };
+        let (data, keys) = self.tls.output(level)?;
         let offset = self.sent[level as usize];
         let end = offset.checked_add(data.len() as u64).ok_or(Error::Limit)?;
         if end > MAX_CRYPTO as u64 {

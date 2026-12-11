@@ -336,6 +336,15 @@ impl Identity {
         Ok((cert.der().clone(), key.into()))
     }
 
+    #[cfg(any(feature = "server-runtime", test))]
+    pub(crate) fn boring_server(&self, name: &str, branch: Branch) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+        let cache = RenewingLeaf::with_builder(self, name, branch, |identity, name, branch, now| {
+            let (certificate, private) = identity.leaf(name, branch, now)?;
+            crate::h2_btls::Server::for_carrier(&[certificate], &private, branch.carrier()).map_err(|_| Error::Tls)
+        })?;
+        Ok(Arc::new(cache))
+    }
+
     pub fn server_tls(&self, name: &str, branch: Branch) -> Result<ServerConfig, Error> {
         let resolver = Arc::new(RenewingLeaf::new(self, name, branch)?);
         let mut config = crate::net::tls::server_tls13_builder()
@@ -557,6 +566,17 @@ pub(crate) fn checked_server_tls_for_reference(
     Ok(tls)
 }
 
+#[cfg(any(feature = "server-runtime", test))]
+pub(crate) fn boring_quic_server(
+    cache: Arc<RenewingLeaf<crate::h2_btls::Server>>,
+) -> crate::quic_core::handshake_udp::Config {
+    crate::quic_core::handshake_udp::Config::Boring {
+        server: true,
+        factory: Arc::new(move || cache.certificate_at(OffsetDateTime::now_utc())
+            .map_err(|_| ())?.ssl().map_err(|_| ())),
+    }
+}
+
 /// Server-side BoringSSL REALITY. The dispatcher has its own replay window;
 /// this callback checks the actual ClientHello seen by TLS against the
 /// separate handshake window. No outbound ClientHello mutation is involved.
@@ -757,9 +777,10 @@ mod tests {
         let name = "edge.example.org";
         for version in [Version::V1, Version::V2] {
             for (key, valid) in [(identity.public_key(), true), (wrong.public_key(), false)] {
-                let mut sc = identity.server_tls(name, Branch::H3).unwrap();
-                sc.send_tls13_tickets = 0;
-                let cc = client_tls(&scope(), key, Branch::H3).unwrap();
+                let cache = identity.boring_server(name, Branch::H3).unwrap();
+                let sc = boring_quic_server(cache);
+                let trust = boring_trust(&scope(), key, Branch::H3).unwrap();
+                let cc = crate::net::boringssl::quic_client(name, &trust).unwrap();
                 let mut listener =
                     Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
                 let addr = listener.local_addr();
@@ -770,11 +791,10 @@ mod tests {
                             socket,
                             addr,
                             version,
-                            Arc::new(cc),
-                            ServerName::try_from(name).unwrap()
+                            cc
                         ),
                         async {
-                            handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc))
+                            handshake_udp::accept(listener.accept().await.unwrap(), sc)
                                 .await
                         },
                     )

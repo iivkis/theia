@@ -198,23 +198,14 @@ fn production_h3_client_rejects_invalid_configuration() {
     ));
 }
 
-fn native_tls_fixture() -> (Arc<rustls::ServerConfig>, RootCertStore) {
+fn native_tls_fixture() -> (theia::quic_core::handshake_udp::Config, RootCertStore) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
-    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![der.clone()], key.into())
-    .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.send_tls13_tickets = 0;
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+    let tls = theia::quic_core::handshake_udp::Config::server(std::slice::from_ref(&der), &key).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
-    (Arc::new(tls), roots)
+    (tls, roots)
 }
 
 async fn native_fixture(private: bool) -> (SocketAddr, JoinHandle<()>, RootCertStore) {
