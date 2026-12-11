@@ -103,6 +103,17 @@ impl StreamState {
         }
     }
 
+    fn peer_receive_reset(&mut self, code: u64) {
+        // A completed FIN or local receive cancellation remains terminal.
+        // Otherwise do not deliver a bridge-buffered partial response after
+        // the driver has observed RESET_STREAM.
+        if !self.eof && self.stop.is_none() {
+            self.incoming = None;
+            self.recv_reset = Some(code);
+            self.eof = true;
+        }
+    }
+
     fn peer_stopped(&mut self, code: u64) {
         if self.reset.is_none() {
             self.peer_reset = Some(code);
@@ -302,6 +313,9 @@ fn progress(
                         Err(e) => return Err(e),
                     }
                 }
+            } else if let Some(code) = session.recv_reset_code(id) {
+                s.peer_receive_reset(code);
+                wake(&mut s.recv_waker, wakes);
             } else if s.incoming.is_none() {
                 let mut data = [0; send_flow::MAX_CHUNK];
                 match session.read_replenish(id, &mut data) {
@@ -315,8 +329,7 @@ fn progress(
                         }
                     }
                     Err(NativeError::Receive(flow::Error::Receive(ReceiveError::Reset(code)))) => {
-                        s.recv_reset = Some(code);
-                        s.eof = true;
+                        s.peer_receive_reset(code);
                         wake(&mut s.recv_waker, wakes);
                     }
                     Err(e) if blocked(&e) => {}
@@ -1420,6 +1433,37 @@ mod tests {
             let n = payload.len();
             assert!(send.put_buf(&mut payload, n).is_err());
             assert_eq!(payload, Bytes::from_static(b"uncommitted"));
+        }
+    }
+
+    #[test]
+    fn peer_receive_reset_revokes_buffered_partial_response_only() {
+        for complete in [false, true] {
+            let shared = Arc::new(Bridge {
+                state: Mutex::new(State::default()),
+                ready: Arc::new(Notify::new()),
+            });
+            let mut stream = StreamState::new(true, true);
+            stream.eof = complete;
+            stream.incoming = Some(Bytes::from_static(b"response"));
+            stream.peer_receive_reset(CANCEL);
+            shared.lock().unwrap().streams.insert(0, stream);
+            let mut recv = RecvSide::new(shared.clone(), 0);
+            let mut send = SendSide::new(shared.clone(), 0);
+            let mut cx = Context::from_waker(Waker::noop());
+            if complete {
+                assert!(matches!(
+                    quic::RecvStream::poll_data(&mut recv, &mut cx),
+                    Poll::Ready(Ok(Some(bytes))) if bytes == Bytes::from_static(b"response")
+                ));
+            } else {
+                assert!(matches!(
+                    quic::RecvStream::poll_data(&mut recv, &mut cx),
+                    Poll::Ready(Err(SE::StreamTerminated { error_code: CANCEL }))
+                ));
+                assert!(shared.lock().unwrap().streams[&0].incoming.is_none());
+            }
+            send.put(Bytes::from_static(b"independent upload")).unwrap();
         }
     }
 
