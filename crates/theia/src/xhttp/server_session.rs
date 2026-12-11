@@ -24,9 +24,9 @@ pub(crate) trait Writer: Send {
     fn send_checked<'a>(
         &'a mut self,
         frame: &'a Frame,
-        check: impl Fn() -> Result<(), ServerError> + Send + Sync + 'a,
-    ) -> impl Future<Output = Result<(), ServerError>> + Send + 'a {
-        crate::relay_liveness::checked_future(self.send(frame), check)
+        check: &'a (dyn Fn() -> Result<(), ServerError> + Sync),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServerError>> + Send + 'a>> {
+        Box::pin(crate::relay_liveness::checked_future(self.send(frame), check))
     }
     /// H2 exposes a separate response reset notification; H3 reports
     /// cancellation through its request stream I/O.
@@ -167,7 +167,7 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
             }
             context.check_payload(permit)?;
             outgoing
-                .send_checked(&Frame::OpenOk, || context.check_payload(permit))
+                .send_checked(&Frame::OpenOk, &|| context.check_payload(permit))
                 .await?;
             event::<W>(
                 Level::Debug,
@@ -314,7 +314,7 @@ async fn relay_tcp<R: Reader, W: Writer>(
                 .map_err(|_| ServerError::Protocol)?;
             context.check_payload(permit)?;
             outgoing
-                .send_checked(&frame, || context.check_payload(permit))
+                .send_checked(&frame, &|| context.check_payload(permit))
                 .await?;
             if size == 0 {
                 activity.half_closed();
@@ -395,7 +395,7 @@ async fn relay_udp<R: Reader, W: Writer>(
             writing.store(true, std::sync::atomic::Ordering::Relaxed);
             context.check_payload(permit)?;
             outgoing
-                .send_checked(&frame, || context.check_payload(permit))
+                .send_checked(&frame, &|| context.check_payload(permit))
                 .await?;
             writing.store(false, std::sync::atomic::Ordering::Relaxed);
             traffic.download(n);
@@ -428,7 +428,7 @@ async fn relay_udp<R: Reader, W: Writer>(
         .map_err(|_| ServerError::Protocol)?;
     context.check_payload(permit)?;
     outgoing
-        .send_checked(&frame, || context.check_payload(permit))
+        .send_checked(&frame, &|| context.check_payload(permit))
         .await?;
     if !peer_finished {
         // Idle close is initiated by the server. Drain only the already
