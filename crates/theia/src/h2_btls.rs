@@ -2,40 +2,11 @@
 //! Own-TLS uses the existing complete WebPKI authority during the TLS engine
 //! migration. The handshake, CertificateVerify and Finished are BoringSSL's.
 //! No fallback to a weaker verifier or to another TLS engine on failure.
-use btls::ssl::{SslContextBuilder, SslOptions, SslRef, SslSessionCacheMode, SslVersion};
+use crate::{net::boringssl, transport_policy::Carrier};
 use std::pin::Pin;
 #[cfg(feature = "server-runtime")]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
-
-fn full_handshake(builder: &mut SslContextBuilder) -> Result<(), btls::error::ErrorStack> {
-    builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
-    builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
-    builder.set_session_cache_mode(SslSessionCacheMode::OFF);
-    builder.set_options(SslOptions::NO_TICKET);
-    Ok(())
-}
-
-pub(crate) fn verified(ssl: &SslRef) -> bool {
-    ssl.is_init_finished()
-        && !ssl.session_reused()
-        && ssl.version2() == Some(SslVersion::TLS1_3)
-        && crate::transport_policy::Carrier::H2.accepts_alpn(ssl.selected_alpn_protocol())
-}
-
-pub(crate) fn exporter(ssl: &SslRef) -> Result<crate::channel_binding::Key, crate::net::error::ClientError> {
-    use crate::net::error::ClientError;
-    if !verified(ssl) {
-        return Err(ClientError::Tls);
-    }
-    let mut key = zeroize::Zeroizing::new([0; 32]);
-    ssl.export_keying_material(
-        &mut key[..],
-        crate::channel_binding::LABEL_TEXT,
-        Some(crate::channel_binding::H2),
-    ).map_err(|_| ClientError::Tls)?;
-    Ok(key)
-}
 
 #[cfg(any(feature = "client-runtime", test))]
 mod client {
@@ -56,7 +27,7 @@ mod client {
 
     fn builder() -> Result<SslConnectorBuilder, ClientError> {
         let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
-        full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
+        boringssl::full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
         builder.set_verify(SslVerifyMode::PEER);
         Ok(builder)
     }
@@ -74,14 +45,9 @@ mod client {
             builder.set_alpn_protos(b"\x02h2").map_err(|_| ClientError::Tls)?;
             builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
                 let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
-                let chain = ssl.peer_cert_chain().ok_or_else(refused)?;
-                if chain.is_empty() || chain.len() > 32 {
-                    return Err(refused());
-                }
-                // On the client side BoringSSL's peer chain includes the leaf.
-                let certs = chain.iter().map(|cert| {
-                    cert.to_der().map(CertificateDer::from).map_err(|_| refused())
-                }).collect::<Result<Vec<_>, _>>()?;
+                let certs = boringssl::peer_certificates(ssl)
+                    .map_err(|_| refused())?
+                    .into_iter().map(CertificateDer::from).collect::<Vec<_>>();
                 let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
                 verifier.verify_server_cert(
                     leaf, intermediates, &expected,
@@ -122,7 +88,7 @@ mod client {
         pub(crate) async fn connect(&self, socket: TcpStream) -> Result<Pin<Box<SslStream<TcpStream>>>, ClientError> {
             let mut stream = Box::pin(SslStream::new(self.ssl()?, socket).map_err(|_| ClientError::Tls)?);
             stream.as_mut().connect().await.map_err(|_| ClientError::Tls)?;
-            if !verified(stream.ssl()) {
+            if !boringssl::verified(stream.ssl(), Carrier::H2) {
                 return Err(ClientError::Tls);
             }
             Ok(stream)
@@ -147,7 +113,7 @@ impl Server {
         use crate::net::error::ServerError;
         let (leaf, intermediates) = chain.split_first().ok_or(ServerError::Tls)?;
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(|_| ServerError::Tls)?;
-        full_handshake(&mut builder).map_err(|_| ServerError::Tls)?;
+        boringssl::full_handshake(&mut builder).map_err(|_| ServerError::Tls)?;
         let cert = X509::from_der(leaf.as_ref()).map_err(|_| ServerError::Tls)?;
         builder.set_certificate(&cert).map_err(|_| ServerError::Tls)?;
         for cert in intermediates {
@@ -168,7 +134,7 @@ impl Server {
         let ssl = btls::ssl::Ssl::new(self.0.context()).map_err(|_| ServerError::Tls)?;
         let mut stream = Box::pin(SslStream::new(ssl, socket).map_err(|_| ServerError::Tls)?);
         stream.as_mut().accept().await.map_err(|_| ServerError::Tls)?;
-        if !verified(stream.ssl()) {
+        if !boringssl::verified(stream.ssl(), Carrier::H2) {
             return Err(ServerError::Tls);
         }
         Ok(stream)
@@ -189,7 +155,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let private = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let private: rustls::pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
         let server = Server::from_der(&[der.clone()], &private).unwrap();
         let wrong_key = PrivatePkcs8KeyDer::from(other.key_pair.serialize_der()).into();
         assert!(Server::from_der(&[der.clone()], &wrong_key).is_err());
@@ -217,8 +183,9 @@ mod tests {
             if accepted {
                 let client = client.unwrap();
                 let server = server_result.unwrap();
-                assert!(verified(client.ssl()) && verified(server.ssl()));
-                assert_eq!(&exporter(client.ssl()).unwrap()[..], &exporter(server.ssl()).unwrap()[..]);
+                assert!(boringssl::verified(client.ssl(), Carrier::H2) && boringssl::verified(server.ssl(), Carrier::H2));
+                assert_eq!(boringssl::peer_certificates(client.ssl()).unwrap()[0], der.as_ref());
+                assert_eq!(&boringssl::exporter(client.ssl(), Carrier::H2).unwrap()[..], &boringssl::exporter(server.ssl(), Carrier::H2).unwrap()[..]);
             } else {
                 assert!(matches!(client, Err(ClientError::Tls)));
             }
@@ -229,7 +196,7 @@ mod tests {
     async fn boringssl_and_independent_rustls_peer_agree_on_exporter_and_exact_alpn() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let private = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let private: rustls::pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
         let mut reference_server = crate::transport_policy::Carrier::H2
@@ -252,7 +219,7 @@ mod tests {
                 let reference_key = reference.get_ref().1.export_keying_material(
                     [0; 32], crate::channel_binding::LABEL, Some(crate::channel_binding::H2)
                 ).unwrap();
-                assert_eq!(&exporter(client.ssl()).unwrap()[..], &reference_key);
+                assert_eq!(&boringssl::exporter(client.ssl(), Carrier::H2).unwrap()[..], &reference_key);
             } else {
                 assert!(matches!(client, Err(ClientError::Tls)));
             }
@@ -273,6 +240,6 @@ mod tests {
         let reference_key = reference.get_ref().1.export_keying_material(
             [0; 32], crate::channel_binding::LABEL, Some(crate::channel_binding::H2)
         ).unwrap();
-        assert_eq!(&exporter(server.ssl()).unwrap()[..], &reference_key);
+        assert_eq!(&boringssl::exporter(server.ssl(), Carrier::H2).unwrap()[..], &reference_key);
     }
 }
