@@ -155,6 +155,11 @@ struct Cleanup<'a, T>(&'a Cache<T>);
 impl<T> Drop for Cleanup<'_, T> {
     fn drop(&mut self) {
         self.0.clear();
+        // A cancelled generation-scoped worker must not leave a queued
+        // pre-admission request to be replayed by a subsequent worker.
+        if let Ok(mut demand) = self.0.demand.lock() {
+            demand.take();
+        }
     }
 }
 
@@ -271,6 +276,27 @@ mod tests {
         assert_eq!(prepared.load(Ordering::SeqCst), 2);
         worker.abort();
         let _ = worker.await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_cancellation_drops_pending_demand_and_inflight_prepare() {
+        let cache = Cache::<u32>::default();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        cache.request([1; 32]);
+        let mut worker = Box::pin(cache.maintain(|digest| {
+            assert_eq!(digest, [1; 32]);
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            std::future::pending::<Result<(Scope, bool, u32), ClientError>>()
+        }));
+        tokio::select! {
+            result = &mut worker => panic!("unexpected completion: {result:?}"),
+            result = observed => result.unwrap(),
+        }
+        cache.request([2; 32]);
+        drop(worker);
+        assert!(cache.demand.lock().unwrap().is_none());
+        assert!(!cache.occupied().unwrap());
     }
 
     #[tokio::test]
