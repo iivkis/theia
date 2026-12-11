@@ -10,13 +10,12 @@ use rustls::{pki_types::ServerName, RootCertStore};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    task::JoinHandle,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
 
 use crate::xhttp::session::{
-    self, CarrierKind, FrameReader, FrameWriter, OpenAdapter, IO_TIMEOUT, OPEN_TIMEOUT,
+    self, CarrierKind, Driver, FrameReader, FrameWriter, OpenAdapter, IO_TIMEOUT, OPEN_TIMEOUT,
 };
 
 // Preserve the public client error API; the implementation is transport-neutral.
@@ -361,7 +360,7 @@ impl H2Client {
                 .acquire(
                     route,
                     reusable,
-                    |connection| !connection.driver.0.is_finished(),
+                    |connection| !connection.driver.is_finished(),
                     self.connect_verified(diagnostics::next_id()),
                 )
                 .await?;
@@ -684,7 +683,7 @@ impl H2Client {
         self.pool
             .warm(
                 route,
-                |connection| !connection.driver.0.is_finished(),
+                |connection| !connection.driver.is_finished(),
                 self.connect_verified(diagnostics::next_id()),
                 || {
                     route.is_some()
@@ -820,13 +819,13 @@ impl H2Client {
                 return Err(ClientError::Configuration);
             }
             self.pool
-                .try_existing(route, |connection| !connection.driver.0.is_finished())?
+                .try_existing(route, |connection| !connection.driver.is_finished())?
         } else {
             self.pool
                 .acquire(
                     route,
                     reusable,
-                    |connection| !connection.driver.0.is_finished(),
+                    |connection| !connection.driver.is_finished(),
                     self.connect_verified(operation),
                 )
                 .await?
@@ -837,7 +836,7 @@ impl H2Client {
             &lease,
             route,
             session::PreparedAdapter::route(self),
-            lease.connection().driver.0.is_finished(),
+            lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
         // Only a protocol-level graceful refusal during HTTP admission can
@@ -867,7 +866,7 @@ impl H2Client {
             &lease,
             route,
             session::PreparedAdapter::route(self),
-            lease.connection().driver.0.is_finished(),
+            lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
         let headers = session::AdmissionHeaders {
@@ -895,7 +894,7 @@ impl H2Client {
                 &lease,
                 route,
                 session::PreparedAdapter::route(self),
-                lease.connection().driver.0.is_finished(),
+                lease.connection().driver.is_finished(),
                 session::Handoff::HttpAdmission,
             )?;
             let (upload, mut tx) = sender
@@ -992,7 +991,7 @@ impl H2Client {
             &lease,
             route,
             session::PreparedAdapter::route(self),
-            lease.connection().driver.0.is_finished(),
+            lease.connection().driver.is_finished(),
             session::Handoff::Open,
         )?;
         lease.begin_open()?;
@@ -1047,10 +1046,10 @@ where
         .handshake(tls)
         .await
         .map_err(|_| ClientError::Http2)?;
-    let driver = Driver(tokio::spawn(async move {
+    let driver = Driver::spawn(async move {
         let _carrier = carrier_lease;
         let _ = connection.await;
-    }));
+    });
     Ok((sender, driver))
 }
 
@@ -1091,7 +1090,7 @@ impl session::PreparedAdapter for H2Client {
 
     fn usable(prepared: &Self::Prepared) -> bool {
         prepared.lease.accepting_new_streams()
-            && !prepared.lease.connection().driver.0.is_finished()
+            && !prepared.lease.connection().driver.is_finished()
     }
 
     async fn prepare<'a>(
@@ -1120,14 +1119,6 @@ struct H2Connection {
     sender: std::sync::Mutex<h2::client::SendRequest<Bytes>>,
     driver: Driver,
     binding: Option<crate::channel_binding::Key>,
-}
-
-struct Driver(JoinHandle<()>);
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 // A prepared stream has a validated HELLO_ACK but is not a Tunnel.
