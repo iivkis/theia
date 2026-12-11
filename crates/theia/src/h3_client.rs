@@ -785,6 +785,12 @@ impl H3Client {
         // A network transition during a queued/dialing admission invalidates
         // reuse before any HTTP headers or bearer are sent.
         if route.is_some() && crate::network_scope::observe(self.remote) != route {
+            crate::diag!(
+                Warn,
+                "client.h3",
+                "scope_changed_before_http_admission",
+                "op" = Value::Count(operation)
+            );
             lease.retire();
             return Err(ClientError::Io);
         }
@@ -924,6 +930,12 @@ impl H3Client {
         let mut lease = prepared.lease;
         let route = prepared.route;
         if route.is_some() && crate::network_scope::observe(self.remote) != route {
+            crate::diag!(
+                Warn,
+                "client.h3",
+                "scope_changed_before_open",
+                "op" = Value::Count(operation)
+            );
             lease.retire();
             return Err(ClientError::Io);
         }

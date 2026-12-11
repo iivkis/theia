@@ -381,6 +381,11 @@ pub(crate) async fn open_prepared<A: PreparedAdapter>(
         }
     };
     if !A::usable(&prepared) {
+        A::KIND.event(
+            Level::Warn,
+            "prepared_carrier_unusable",
+            &[("op", Value::Count(operation))],
+        );
         return Err(ClientError::Io);
     }
     // OPEN is irreversible. Only successful OPEN can request another slot.

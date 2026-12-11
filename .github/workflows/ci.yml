@@ -168,6 +168,202 @@ jobs:
           echo "tested_sha=$FORMATTED_SHA" >> "$GITHUB_OUTPUT"
           printf 'Merged SHA: %s\nTested source SHA: %s\n' "$MERGED_SHA" "$FORMATTED_SHA" >> "$GITHUB_STEP_SUMMARY"
 
+  access-key-build:
+    name: ${{ matrix.job_name }}
+    needs: specification
+    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Submit the Windows producer first: both cross-host E2E and
+        # Clippy depend on its exact-attempt artifacts. Matrix order is
+        # only a scheduling hint; all independent lanes remain mandatory.
+        include:
+          - os: windows-latest
+            lane: native
+            job_name: Access-key native build (windows-latest)
+          - os: ubuntu-24.04
+            lane: native
+            job_name: Access-key native build (ubuntu-24.04)
+          - os: windows-latest
+            lane: server-profile
+            job_name: Isolated Windows server (windows-latest)
+          - os: windows-latest
+            lane: client-profile
+            job_name: Isolated Windows client (windows-latest)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    env:
+      THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.specification.outputs.tested_sha }}
+          persist-credentials: false
+      - name: Select exact verified native Rust toolchain
+        env:
+          CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
+          CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
+        run: python scripts/ci-rust-toolchain.py prepare
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-default-deps-v4
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: false
+      - name: Verify native product graph has no Quinn packages
+        if: matrix.lane == 'native'
+        shell: bash
+        run: |
+          cargo tree --locked -p theia -e normal,build --all-features --prefix none > normal-dependencies.txt
+          if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' normal-dependencies.txt; then
+            echo "::error::Quinn leaked into product dependencies"
+            exit 1
+          fi
+      - name: Verify isolated dependency profiles on Linux and Windows
+        if: matrix.lane == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            for role in server client; do
+              graph="$role-$target-dependencies.txt"
+              cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
+              if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
+                echo "::error::Excluded dependency in $role $target graph"
+                exit 1
+              fi
+              if [ "$role" = server ]; then
+                if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
+                  echo "::error::Client dependency in server $target graph"
+                  exit 1
+                fi
+              else
+                for dep in png quircs smoltcp; do
+                  grep -q "^$dep v" "$graph"
+                done
+              fi
+            done
+          done
+      - name: Build genuine Linux server for Windows cross-OS access-key E2E
+        if: runner.os == 'Linux'
+        run: cargo build --workspace --locked --bin theia-server
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: access-key-linux-server-a${{ github.run_attempt }}
+          path: target/debug/theia-server
+          if-no-files-found: error
+          retention-days: 1
+      - name: Stage Windows E2E binaries from Cargo JSON artifact paths
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Cargo may use target/debug/build/<crate>/<hash>/out instead of
+          # target/debug/deps. Compiler-artifact JSON is the authoritative path.
+          # Suppress only workspace-package debug tables on this E2E build.
+          # Dependency profiles, exact source and native test execution stay intact.
+          $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
+          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+            Tee-Object -FilePath $eventFile |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
+          $tests = @($testEvents | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'access_key_cross_host' -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one compiled native access-key test harness' }
+          # Integration-test compilation normally builds the executable too.
+          # Reuse only a real non-harness bin from this exact Cargo invocation.
+          $bins = @($testEvents | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
+              $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
+          })
+          if ($bins.Count -eq 0) {
+            $binEvents = @(cargo build --workspace --locked --bin theia-client --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+              ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native Windows client' }
+            $bins = @($binEvents | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
+                $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
+            })
+          }
+          if ($bins.Count -ne 1) { throw 'Expected exactly one compiled Windows client executable' }
+          if (!(Test-Path $tests[0].executable -PathType Leaf)) { throw 'Missing compiled access-key test harness' }
+          if (!(Test-Path $bins[0].executable -PathType Leaf)) { throw 'Missing compiled Windows client' }
+          Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'access_key_cross_host.exe')
+          Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia-client.exe')
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        with:
+          name: access-key-windows-compiled-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/access_key_cross_host.exe
+            ${{ runner.temp }}/theia-client.exe
+          if-no-files-found: error
+          retention-days: 1
+      - name: Stage exact native BoringSSL libraries and patched headers for Clippy
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        shell: pwsh
+        run: |
+          python scripts/ci-boringssl.py stage --events "$env:RUNNER_TEMP/access-key-cargo-events.jsonl" --bundle "$env:RUNNER_TEMP/theia-boringssl" --sha "${{ needs.specification.outputs.tested_sha }}"
+          if ($LASTEXITCODE -ne 0) { throw 'BoringSSL bundle staging failed' }
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        with:
+          name: access-key-windows-boringssl-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/theia-boringssl
+          if-no-files-found: error
+          retention-days: 1
+      - name: Real elevated TUN installer and repair lifecycle (mandatory)
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        shell: powershell
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe"
+      # Type-check both roles on each native OS, checking the compiler's exact
+      # source list. No test or coverage exclusions.
+      - name: Compile-check isolated Linux profiles
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for role in server client; do
+            events="role-check-${role}.jsonl"
+            if ! cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json > "$events"; then
+              cat "$events"
+              exit 1
+            fi
+            python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
+          done
+      - name: Compile-check isolated Windows client profile
+        if: runner.os == 'Windows' && matrix.lane == 'client-profile'
+        shell: pwsh
+        run: |
+          $events = "role-check-client.jsonl"
+          cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > $events
+          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated client compilation failed' }
+          python scripts/ci-role-sources.py --role client --target-os windows --events $events
+          if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
+      - name: Compile-check isolated Windows server profile
+        if: runner.os == 'Windows' && matrix.lane == 'server-profile'
+        shell: pwsh
+        run: |
+          $events = "role-check-server.jsonl"
+          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
+          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
+          python scripts/ci-role-sources.py --role server --target-os windows --events $events
+          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
+      - name: Upload sanitized trace logs on CI failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic-traces-access-key-build-${{ matrix.os }}-${{ matrix.lane }}
+          path: ${{ env.THEIA_TRACE_DIR }}/*.log*
+          if-no-files-found: ignore
+          retention-days: 3
+
   coverage-native:
     name: Coverage instrumented (${{ matrix.os }}, shard ${{ matrix.shard }}/5)
     needs: specification
@@ -191,6 +387,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       PYTHONIOENCODING: "utf-8"
+      THEIA_TRACE_DIR: ${{ github.workspace }}/theia-coverage-traces
       # Preserve the measured warm dependency-cache profile. A global
       # debug=0 switch forced every Windows lane to rebuild dependencies.
       # The scoped Windows package overrides below remain unchanged.
@@ -393,196 +590,11 @@ jobs:
             coverage-segments.json
           if-no-files-found: warn
           retention-days: 3
-
-  access-key-build:
-    name: ${{ matrix.job_name }}
-    needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        # Preserve early native producers and give the independent Windows
-        # server profile its own parallel lane in this mandatory matrix.
-        include:
-          - os: ubuntu-24.04
-            lane: native
-            job_name: Access-key native build (ubuntu-24.04)
-          - os: windows-latest
-            lane: native
-            job_name: Access-key native build (windows-latest)
-          - os: windows-latest
-            lane: server-profile
-            job_name: Isolated Windows server (windows-latest)
-          - os: windows-latest
-            lane: client-profile
-            job_name: Isolated Windows client (windows-latest)
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-    env:
-      THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - name: Select exact verified native Rust toolchain
-        env:
-          CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
-          CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
-        run: python scripts/ci-rust-toolchain.py prepare
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: native-default-deps-v4
-          cache-workspace-crates: false
-          cache-bin: false
-          save-if: false
-      - name: Verify native product graph has no Quinn packages
-        if: matrix.lane == 'native'
-        shell: bash
-        run: |
-          cargo tree --locked -p theia -e normal,build --all-features --prefix none > normal-dependencies.txt
-          if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' normal-dependencies.txt; then
-            echo "::error::Quinn leaked into product dependencies"
-            exit 1
-          fi
-      - name: Verify isolated dependency profiles on Linux and Windows
-        if: matrix.lane == 'native'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            for role in server client; do
-              graph="$role-$target-dependencies.txt"
-              cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
-              if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
-                echo "::error::Excluded dependency in $role $target graph"
-                exit 1
-              fi
-              if [ "$role" = server ]; then
-                if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
-                  echo "::error::Client dependency in server $target graph"
-                  exit 1
-                fi
-              else
-                for dep in png quircs smoltcp; do
-                  grep -q "^$dep v" "$graph"
-                done
-              fi
-            done
-          done
-      - name: Build genuine Linux server for Windows cross-OS access-key E2E
-        if: runner.os == 'Linux'
-        run: cargo build --workspace --locked --bin theia-server
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux'
-        with:
-          name: access-key-linux-server-a${{ github.run_attempt }}
-          path: target/debug/theia-server
-          if-no-files-found: error
-          retention-days: 1
-      - name: Stage Windows E2E binaries from Cargo JSON artifact paths
-        if: runner.os == 'Windows' && matrix.lane == 'native'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # Cargo may use target/debug/build/<crate>/<hash>/out instead of
-          # target/debug/deps. Compiler-artifact JSON is the authoritative path.
-          $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
-          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --no-run --message-format=json |
-            Tee-Object -FilePath $eventFile |
-            ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
-          $tests = @($testEvents | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'access_key_cross_host' -and $_.executable
-          })
-          if ($tests.Count -ne 1) { throw 'Expected exactly one compiled native access-key test harness' }
-          # Integration-test compilation normally builds the executable too.
-          # Reuse only a real non-harness bin from this exact Cargo invocation.
-          $bins = @($testEvents | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
-              $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
-          })
-          if ($bins.Count -eq 0) {
-            $binEvents = @(cargo build --workspace --locked --bin theia-client --message-format=json |
-              ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native Windows client' }
-            $bins = @($binEvents | Where-Object {
-              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia-client' -and
-                $_.target.kind -contains 'bin' -and $_.profile.test -eq $false -and $_.executable
-            })
-          }
-          if ($bins.Count -ne 1) { throw 'Expected exactly one compiled Windows client executable' }
-          if (!(Test-Path $tests[0].executable -PathType Leaf)) { throw 'Missing compiled access-key test harness' }
-          if (!(Test-Path $bins[0].executable -PathType Leaf)) { throw 'Missing compiled Windows client' }
-          Copy-Item $tests[0].executable (Join-Path $env:RUNNER_TEMP 'access_key_cross_host.exe')
-          Copy-Item $bins[0].executable (Join-Path $env:RUNNER_TEMP 'theia-client.exe')
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows' && matrix.lane == 'native'
-        with:
-          name: access-key-windows-compiled-a${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/access_key_cross_host.exe
-            ${{ runner.temp }}/theia-client.exe
-          if-no-files-found: error
-          retention-days: 1
-      - name: Stage exact native BoringSSL libraries and patched headers for Clippy
-        if: runner.os == 'Windows' && matrix.lane == 'native'
-        shell: pwsh
-        run: |
-          python scripts/ci-boringssl.py stage --events "$env:RUNNER_TEMP/access-key-cargo-events.jsonl" --bundle "$env:RUNNER_TEMP/theia-boringssl" --sha "${{ needs.specification.outputs.tested_sha }}"
-          if ($LASTEXITCODE -ne 0) { throw 'BoringSSL bundle staging failed' }
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows' && matrix.lane == 'native'
-        with:
-          name: access-key-windows-boringssl-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/theia-boringssl
-          if-no-files-found: error
-          retention-days: 1
-      - name: Real elevated TUN installer and repair lifecycle (mandatory)
-        if: runner.os == 'Windows' && matrix.lane == 'native'
-        shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe"
-      # Type-check both roles on each native OS, checking the compiler's exact
-      # source list. No test or coverage exclusions.
-      - name: Compile-check isolated Linux profiles
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for role in server client; do
-            events="role-check-${role}.jsonl"
-            if ! cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json > "$events"; then
-              cat "$events"
-              exit 1
-            fi
-            python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
-          done
-      - name: Compile-check isolated Windows client profile
-        if: runner.os == 'Windows' && matrix.lane == 'client-profile'
-        shell: pwsh
-        run: |
-          $events = "role-check-client.jsonl"
-          cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > $events
-          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated client compilation failed' }
-          python scripts/ci-role-sources.py --role client --target-os windows --events $events
-          if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
-      - name: Compile-check isolated Windows server profile
-        if: runner.os == 'Windows' && matrix.lane == 'server-profile'
-        shell: pwsh
-        run: |
-          $events = "role-check-server.jsonl"
-          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
-          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
-          python scripts/ci-role-sources.py --role server --target-os windows --events $events
-          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
-      - name: Upload sanitized trace logs on CI failure
+      - name: Preserve sanitized native traces on coverage failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostic-traces-access-key-build-${{ matrix.os }}-${{ matrix.lane }}
+          name: diagnostic-traces-coverage-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}
           path: ${{ env.THEIA_TRACE_DIR }}/*.log*
           if-no-files-found: ignore
           retention-days: 3
