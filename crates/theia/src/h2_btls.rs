@@ -156,9 +156,9 @@ mod tests {
         let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let private: rustls::pki_types::PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
-        let server = Server::from_der(&[der.clone()], &private).unwrap();
+        let server = Server::from_der(std::slice::from_ref(&der), &private).unwrap();
         let wrong_key = PrivatePkcs8KeyDer::from(other.key_pair.serialize_der()).into();
-        assert!(Server::from_der(&[der.clone()], &wrong_key).is_err());
+        assert!(Server::from_der(std::slice::from_ref(&der), &wrong_key).is_err());
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
         let anchor = Anchor::from_bytes(Sha256::digest(der.as_ref()).into());
