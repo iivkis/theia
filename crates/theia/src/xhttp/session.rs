@@ -453,7 +453,11 @@ pub(crate) async fn relay_udp(
                 .map_err(|_| ClientError::Protocol)?;
             first_send.attempt()?;
             writing.store(true, Ordering::Relaxed);
-            writer.send_checked(&frame, || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
+            writer
+                .send_checked(&frame, || {
+                    flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
+                })
+                .await?;
             writing.store(false, Ordering::Relaxed);
             traffic.upload(size);
             activity.touch();
@@ -462,60 +466,70 @@ pub(crate) async fn relay_udp(
     };
     let close = {
         let receive_loop = async {
-        let mut delivery = FirstSend::new(flow, PacketAction::Redirect);
-        loop {
-            let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
-            rx_state
-                .apply(Direction::Receive, &frame)
-                .map_err(|_| ClientError::Protocol)?;
-            match frame {
-                Frame::Datagram(data) => {
-                    delivery.attempt()?;
-                    let size = data.len();
-                    if crate::udp_relay::deliver(&download, || data)? {
-                        traffic.download(size);
-                        activity.touch();
+            let mut delivery = FirstSend::new(flow, PacketAction::Redirect);
+            loop {
+                let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
+                rx_state
+                    .apply(Direction::Receive, &frame)
+                    .map_err(|_| ClientError::Protocol)?;
+                match frame {
+                    Frame::Datagram(data) => {
+                        delivery.attempt()?;
+                        let size = data.len();
+                        if crate::udp_relay::deliver(&download, || data)? {
+                            traffic.download(size);
+                            activity.touch();
+                        }
                     }
+                    Frame::Padding(_) => tokio::task::yield_now().await,
+                    Frame::Fin => return Ok::<(), ClientError>(()),
+                    Frame::Abort(code) => return Err(ClientError::Open(code)),
+                    _ => return Err(ClientError::Protocol),
                 }
-                Frame::Padding(_) => tokio::task::yield_now().await,
-                Frame::Fin => return Ok::<(), ClientError>(()),
-                Frame::Abort(code) => return Err(ClientError::Open(code)),
-                _ => return Err(ClientError::Protocol),
             }
+        };
+        // Retain the same reader future across local FIN. Dropping a pending
+        // receive could lose partial carrier/decoder progress. Do not append
+        // FIN to a cancelled, possibly partial frame write.
+        tokio::pin!(receive_loop);
+        let (result, peer_finished) = tokio::select! {
+            result = send_loop => (result, false),
+            result = &mut receive_loop => (result, true),
+            () = activity.expire() => (Ok(()), false),
+        };
+        if writing.load(Ordering::Relaxed) || result.is_err() {
+            writer.abort();
+            return result.and(Err(ClientError::Timeout));
         }
-    };
-    // Retain the same reader future across local FIN. Dropping a pending
-    // receive could lose partial carrier/decoder progress. Do not append
-    // FIN to a cancelled, possibly partial frame write.
-    tokio::pin!(receive_loop);
-    let (result, peer_finished) = tokio::select! {
-        result = send_loop => (result, false),
-        result = &mut receive_loop => (result, true),
-        () = activity.expire() => (Ok(()), false),
-    };
-    if writing.load(Ordering::Relaxed) || result.is_err() {
-        writer.abort();
-        return result.and(Err(ClientError::Timeout));
-    }
-    async {
-        if let Some(flow) = flow {
-            flow.check_live(PacketAction::Redirect)?;
+        async {
+            if let Some(flow) = flow {
+                flow.check_live(PacketAction::Redirect)?;
+            }
+            writer
+                .finish_checked(|| {
+                    flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
+                })
+                .await?;
+            if !peer_finished {
+                timeout(crate::relay_liveness::CLOSE_TIMEOUT, &mut receive_loop)
+                    .await
+                    .map_err(|_| ClientError::Timeout)??;
+            }
+            Ok(())
         }
-        writer.finish_checked(|| flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
-        if !peer_finished {
-            timeout(crate::relay_liveness::CLOSE_TIMEOUT, &mut receive_loop)
-                .await
-                .map_err(|_| ClientError::Timeout)??;
-        }
-        Ok(())
-    }.await
+        .await
     };
     // On peer-initiated close, send our FIN before waiting for HTTP EOF.
     // The server may be waiting for our request body to end.
     let close = match close {
-        Ok(()) => crate::relay_liveness::terminal_eof(
-            reader.next(), ClientError::Timeout, ClientError::Protocol,
-        ).await,
+        Ok(()) => {
+            crate::relay_liveness::terminal_eof(
+                reader.next(),
+                ClientError::Timeout,
+                ClientError::Protocol,
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     if close.is_err() {
@@ -579,13 +593,21 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Some(flow) = flow {
                     flow.check_live(PacketAction::Redirect)?;
                 }
-                writer.finish_checked(|| flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
+                writer
+                    .finish_checked(|| {
+                        flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
+                    })
+                    .await?;
                 activity.half_closed();
                 let _ = upload_done.send(());
                 return Ok::<(), ClientError>(());
             }
             first_send.attempt()?;
-            writer.send_checked(&frame, || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))).await?;
+            writer
+                .send_checked(&frame, || {
+                    flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect))
+                })
+                .await?;
             record_data(size);
             traffic.upload(size);
             activity.data(size);
@@ -609,9 +631,15 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                             ("bytes", Value::Count(data.len() as u64)),
                         ],
                     );
-                    timeout(IO_TIMEOUT, crate::relay_liveness::write_all_checked(
-                        &mut write, &data, || delivery.attempt(), |_| ClientError::Io,
-                    ))
+                    timeout(
+                        IO_TIMEOUT,
+                        crate::relay_liveness::write_all_checked(
+                            &mut write,
+                            &data,
+                            || delivery.attempt(),
+                            |_| ClientError::Io,
+                        ),
+                    )
                     .await
                     .map_err(|_| ClientError::Timeout)??;
                     record_data(data.len());
@@ -624,11 +652,14 @@ pub(crate) async fn relay_tcp<S: AsyncRead + AsyncWrite + Unpin>(
                         "download_fin",
                         &[("op", Value::Count(operation))],
                     );
-                    timeout(IO_TIMEOUT, crate::relay_liveness::poll_io_checked(
-                        |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
-                        || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect)),
-                        |_| ClientError::Io,
-                    ))
+                    timeout(
+                        IO_TIMEOUT,
+                        crate::relay_liveness::poll_io_checked(
+                            |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
+                            || flow.map_or(Ok(()), |flow| flow.check_live(PacketAction::Redirect)),
+                            |_| ClientError::Io,
+                        ),
+                    )
                     .await
                     .map_err(|_| ClientError::Timeout)??;
                     activity.half_closed();
@@ -744,12 +775,20 @@ mod tests {
 
     impl FrameWriter for CloseWriter {
         async fn send<'a>(&'a mut self, _frame: &'a Frame) -> Result<(), ClientError> {
-            self.blocked.take().expect("unexpected payload").send(()).unwrap();
+            self.blocked
+                .take()
+                .expect("unexpected payload")
+                .send(())
+                .unwrap();
             std::future::pending().await
         }
 
         async fn finish(&mut self) -> Result<(), ClientError> {
-            self.finished.take().expect("duplicate FIN").send(()).unwrap();
+            self.finished
+                .take()
+                .expect("duplicate FIN")
+                .send(())
+                .unwrap();
             Ok(())
         }
 
@@ -760,13 +799,24 @@ mod tests {
 
     fn udp_state() -> Session {
         let (mut state, _) = begin_hello().unwrap();
-        state.apply(Direction::Receive, &Frame::HelloAck {
-            version: protocol::VERSION, accepted_capabilities: 0,
-        }).unwrap();
-        state.apply(Direction::Send, &Frame::OpenUdp {
-            address: crate::protocol::Address::V4([127, 0, 0, 1]),
-            port: 53,
-        }).unwrap();
+        state
+            .apply(
+                Direction::Receive,
+                &Frame::HelloAck {
+                    version: protocol::VERSION,
+                    accepted_capabilities: 0,
+                },
+            )
+            .unwrap();
+        state
+            .apply(
+                Direction::Send,
+                &Frame::OpenUdp {
+                    address: crate::protocol::Address::V4([127, 0, 0, 1]),
+                    port: 53,
+                },
+            )
+            .unwrap();
         state.apply(Direction::Receive, &Frame::OpenOk).unwrap();
         state
     }
@@ -783,7 +833,11 @@ mod tests {
                     let (peer, frames) = mpsc::channel(2);
                     let mut reader = CloseReader(frames);
                     let (finished, observed) = tokio::sync::oneshot::channel();
-                    let mut writer = CloseWriter { finished: Some(finished), blocked: None, aborted: false };
+                    let mut writer = CloseWriter {
+                        finished: Some(finished),
+                        blocked: None,
+                        aborted: false,
+                    };
                     let exchange = async move {
                         if peer_first {
                             peer.send(Frame::Fin).await.unwrap();
@@ -798,10 +852,26 @@ mod tests {
                         // Dropping the sender is the carrier's validated EOF.
                     };
                     let (result, ()) = tokio::join!(
-                        relay_udp(kind, &state, &mut writer, &mut reader, None, rx, download, None),
+                        relay_udp(
+                            kind,
+                            &state,
+                            &mut writer,
+                            &mut reader,
+                            None,
+                            rx,
+                            download,
+                            None
+                        ),
                         exchange,
                     );
-                    assert_eq!(result, if trailing { Err(ClientError::Protocol) } else { Ok(()) });
+                    assert_eq!(
+                        result,
+                        if trailing {
+                            Err(ClientError::Protocol)
+                        } else {
+                            Ok(())
+                        }
+                    );
                     assert_eq!(writer.aborted, trailing);
                     assert!(writer.finished.is_none());
                 }
@@ -819,9 +889,22 @@ mod tests {
             let mut reader = CloseReader(frames);
             let (finished, _observed_fin) = tokio::sync::oneshot::channel();
             let (blocked, observed) = tokio::sync::oneshot::channel();
-            let mut writer = CloseWriter { finished: Some(finished), blocked: Some(blocked), aborted: false };
+            let mut writer = CloseWriter {
+                finished: Some(finished),
+                blocked: Some(blocked),
+                aborted: false,
+            };
             let (result, ()) = tokio::join!(
-                relay_udp(kind, &state, &mut writer, &mut reader, Some(vec![1]), rx, download, None),
+                relay_udp(
+                    kind,
+                    &state,
+                    &mut writer,
+                    &mut reader,
+                    Some(vec![1]),
+                    rx,
+                    download,
+                    None
+                ),
                 async move {
                     observed.await.unwrap();
                     peer.send(Frame::Fin).await.unwrap();

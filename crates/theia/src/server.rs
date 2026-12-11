@@ -1676,8 +1676,14 @@ async fn send_frame(
     frame: &Frame,
 ) -> Result<(), ServerError> {
     crate::xhttp::h2_write::send(
-        outgoing, frame, false, || Ok(()), ServerError::Protocol, ServerError::Http2,
-    ).await
+        outgoing,
+        frame,
+        false,
+        || Ok(()),
+        ServerError::Protocol,
+        ServerError::Http2,
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -1742,9 +1748,19 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
         frame: &'a Frame,
         check: impl Fn() -> Result<(), ServerError> + Send + Sync + 'a,
     ) -> Result<(), ServerError> {
-        timeout(FRAME_IDLE_TIMEOUT, crate::xhttp::h2_write::send(
-            self.0, frame, false, check, ServerError::Protocol, ServerError::Http2,
-        )).await.map_err(|_| ServerError::TimedOut)?
+        timeout(
+            FRAME_IDLE_TIMEOUT,
+            crate::xhttp::h2_write::send(
+                self.0,
+                frame,
+                false,
+                check,
+                ServerError::Protocol,
+                ServerError::Http2,
+            ),
+        )
+        .await
+        .map_err(|_| ServerError::TimedOut)?
     }
     async fn reset(&mut self) -> ServerError {
         let _ = std::future::poll_fn(|cx| self.0.poll_reset(cx)).await;

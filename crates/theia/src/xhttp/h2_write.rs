@@ -1,7 +1,7 @@
 //! Shared H2 frame emission. An interrupted frame is never resumed by
 //! another operation or followed by a protocol FIN/ABORT.
-use bytes::Bytes;
 use crate::protocol::{self, Frame};
+use bytes::Bytes;
 
 struct PendingFrame<'a> {
     stream: &'a mut h2::SendStream<Bytes>,
@@ -28,7 +28,10 @@ where
     E: Copy,
 {
     let mut bytes = Bytes::from(protocol::encode(frame).map_err(|_| protocol_error)?);
-    let mut pending = PendingFrame { stream, incomplete: true };
+    let mut pending = PendingFrame {
+        stream,
+        incomplete: true,
+    };
     while !bytes.is_empty() {
         check()?;
         pending.stream.reserve_capacity(bytes.len());
@@ -47,7 +50,9 @@ where
             continue;
         }
         let part = bytes.split_to(capacity.min(bytes.len()));
-        pending.stream.send_data(part, end && bytes.is_empty())
+        pending
+            .stream
+            .send_data(part, end && bytes.is_empty())
             .map_err(|_| transport_error)?;
     }
     check()?;

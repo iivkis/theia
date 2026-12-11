@@ -955,7 +955,11 @@ mod tests {
             state: Mutex::new(State::default()),
             ready: Arc::new(Notify::new()),
         });
-        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        shared
+            .lock()
+            .unwrap()
+            .streams
+            .insert(0, StreamState::new(true, true));
         let mut send = SendSide::new(shared.clone(), 0);
         let mut recv = RecvSide::new(shared.clone(), 0);
         let mut cx = Context::from_waker(Waker::noop());

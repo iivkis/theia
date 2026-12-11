@@ -32,7 +32,8 @@ pub(crate) async fn checked_future<T, E>(
             std::task::Poll::Ready(Ok(value)) => std::task::Poll::Ready(check().map(|()| value)),
             other => other,
         }
-    }).await
+    })
+    .await
 }
 
 /// Check authorization every time the I/O operation is polled, not just
@@ -64,7 +65,8 @@ pub(crate) async fn write_all_checked<E>(
             |cx| std::pin::Pin::new(&mut *output).poll_write(cx, bytes),
             &mut check,
             &io_error,
-        ).await?;
+        )
+        .await?;
         if n == 0 {
             return Err(io_error(std::io::ErrorKind::WriteZero.into()));
         }
@@ -80,12 +82,14 @@ pub(crate) async fn terminal_eof<T, E>(
     timeout_error: E,
     trailing_error: E,
 ) -> Result<(), E> {
-    match timeout(CLOSE_TIMEOUT, next).await.map_err(|_| timeout_error)?? {
+    match timeout(CLOSE_TIMEOUT, next)
+        .await
+        .map_err(|_| timeout_error)??
+    {
         None => Ok(()),
         Some(_) => Err(trailing_error),
     }
 }
-
 
 pub(crate) struct Activity {
     last: Mutex<Instant>,
@@ -171,7 +175,10 @@ mod tests {
 
     #[tokio::test]
     async fn carrier_credit_resume_cannot_poll_after_revocation() {
-        use std::{cell::Cell, task::{Context, Poll, Waker}};
+        use std::{
+            cell::Cell,
+            task::{Context, Poll, Waker},
+        };
         let allowed = Cell::new(true);
         let polls = Cell::new(0);
         let operation = std::future::poll_fn(|_| {
@@ -179,7 +186,11 @@ mod tests {
             Poll::Pending::<Result<(), &str>>
         });
         let mut guarded = Box::pin(checked_future(operation, || {
-            if allowed.get() { Ok(()) } else { Err("revoked") }
+            if allowed.get() {
+                Ok(())
+            } else {
+                Err("revoked")
+            }
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(guarded.as_mut().poll(&mut cx), Poll::Pending);
@@ -190,10 +201,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn terminal_eof_rejects_trailing_frames_and_missing_http_end() {
-        assert_eq!(terminal_eof(async { Ok::<Option<u8>, _>(None) }, "timeout", "trailing").await, Ok(()));
-        assert_eq!(terminal_eof(async { Ok(Some(1u8)) }, "timeout", "trailing").await, Err("trailing"));
-        assert_eq!(terminal_eof(async { Err::<Option<u8>, _>("decoder") }, "timeout", "trailing").await, Err("decoder"));
-        assert_eq!(terminal_eof(std::future::pending::<Result<Option<u8>, &str>>(), "timeout", "trailing").await, Err("timeout"));
+        assert_eq!(
+            terminal_eof(async { Ok::<Option<u8>, _>(None) }, "timeout", "trailing").await,
+            Ok(())
+        );
+        assert_eq!(
+            terminal_eof(async { Ok(Some(1u8)) }, "timeout", "trailing").await,
+            Err("trailing")
+        );
+        assert_eq!(
+            terminal_eof(
+                async { Err::<Option<u8>, _>("decoder") },
+                "timeout",
+                "trailing"
+            )
+            .await,
+            Err("decoder")
+        );
+        assert_eq!(
+            terminal_eof(
+                std::future::pending::<Result<Option<u8>, &str>>(),
+                "timeout",
+                "trailing"
+            )
+            .await,
+            Err("timeout")
+        );
     }
 
     #[tokio::test(start_paused = true)]

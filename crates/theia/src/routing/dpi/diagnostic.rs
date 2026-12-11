@@ -507,7 +507,13 @@ pub(crate) async fn quic_https(
             })
             .await
         };
-        let check = || if scoped() { Ok(()) } else { Err(Failure::Denied) };
+        let check = || {
+            if scoped() {
+                Ok(())
+            } else {
+                Err(Failure::Denied)
+            }
+        };
         let forward = async {
             let mut first = true;
             let mut outgoing = vec![0; crate::protocol::MAX_DATAGRAM + 1];

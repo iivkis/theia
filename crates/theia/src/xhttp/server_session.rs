@@ -166,7 +166,9 @@ pub(crate) async fn handle_frames<R: Reader, W: Writer>(
                 return Err(ServerError::PolicyDenied);
             }
             context.check_payload(permit)?;
-            outgoing.send_checked(&Frame::OpenOk, || context.check_payload(permit)).await?;
+            outgoing
+                .send_checked(&Frame::OpenOk, || context.check_payload(permit))
+                .await?;
             event::<W>(
                 Level::Debug,
                 "open_ok_sent",
@@ -224,9 +226,15 @@ async fn relay_tcp<R: Reader, W: Writer>(
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
                     );
-                    timeout(FRAME_IDLE_TIMEOUT, crate::relay_liveness::write_all_checked(
-                        &mut write, &data, || context.check_payload(permit), |_| ServerError::Io,
-                    ))
+                    timeout(
+                        FRAME_IDLE_TIMEOUT,
+                        crate::relay_liveness::write_all_checked(
+                            &mut write,
+                            &data,
+                            || context.check_payload(permit),
+                            |_| ServerError::Io,
+                        ),
+                    )
                     .await
                     .map_err(|_| ServerError::TimedOut)??;
                     traffic.upload(data.len());
@@ -234,11 +242,14 @@ async fn relay_tcp<R: Reader, W: Writer>(
                 }
                 Frame::Fin => {
                     event!(W, Debug, "upload_fin", "session" = Value::Count(session_id));
-                    timeout(FRAME_IDLE_TIMEOUT, crate::relay_liveness::poll_io_checked(
-                        |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
-                        || context.check_payload(permit),
-                        |_| ServerError::Io,
-                    ))
+                    timeout(
+                        FRAME_IDLE_TIMEOUT,
+                        crate::relay_liveness::poll_io_checked(
+                            |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
+                            || context.check_payload(permit),
+                            |_| ServerError::Io,
+                        ),
+                    )
                     .await
                     .map_err(|_| ServerError::TimedOut)??;
                     activity.half_closed();
@@ -302,7 +313,9 @@ async fn relay_tcp<R: Reader, W: Writer>(
                 .apply(Direction::Send, &frame)
                 .map_err(|_| ServerError::Protocol)?;
             context.check_payload(permit)?;
-            outgoing.send_checked(&frame, || context.check_payload(permit)).await?;
+            outgoing
+                .send_checked(&frame, || context.check_payload(permit))
+                .await?;
             if size == 0 {
                 activity.half_closed();
                 let _ = download_done.send(());
@@ -347,10 +360,13 @@ async fn relay_udp<R: Reader, W: Writer>(
             match frame {
                 Frame::Datagram(data) => {
                     crate::udp_relay::send_checked(
-                        &socket, &data, None,
+                        &socket,
+                        &data,
+                        None,
                         || context.check_payload(permit),
                         |_| ServerError::Io,
-                    ).await?;
+                    )
+                    .await?;
                     traffic.upload(data.len());
                     activity.touch();
                 }
@@ -378,7 +394,9 @@ async fn relay_udp<R: Reader, W: Writer>(
                 .map_err(|_| ServerError::Protocol)?;
             writing.store(true, std::sync::atomic::Ordering::Relaxed);
             context.check_payload(permit)?;
-            outgoing.send_checked(&frame, || context.check_payload(permit)).await?;
+            outgoing
+                .send_checked(&frame, || context.check_payload(permit))
+                .await?;
             writing.store(false, std::sync::atomic::Ordering::Relaxed);
             traffic.download(n);
             activity.touch();
@@ -398,15 +416,20 @@ async fn relay_udp<R: Reader, W: Writer>(
     result?;
     if peer_finished {
         crate::relay_liveness::terminal_eof(
-            incoming.next(), ServerError::TimedOut, ServerError::Protocol,
-        ).await?;
+            incoming.next(),
+            ServerError::TimedOut,
+            ServerError::Protocol,
+        )
+        .await?;
     }
     let frame = Frame::Fin;
     tx_state
         .apply(Direction::Send, &frame)
         .map_err(|_| ServerError::Protocol)?;
     context.check_payload(permit)?;
-    outgoing.send_checked(&frame, || context.check_payload(permit)).await?;
+    outgoing
+        .send_checked(&frame, || context.check_payload(permit))
+        .await?;
     if !peer_finished {
         // Idle close is initiated by the server. Drain only the already
         // in-flight request body, never emit additional origin datagrams.
@@ -414,7 +437,8 @@ async fn relay_udp<R: Reader, W: Writer>(
         timeout(crate::relay_liveness::CLOSE_TIMEOUT, async {
             loop {
                 let frame = incoming.next().await?.ok_or(ServerError::Protocol)?;
-                rx_state.apply(Direction::Receive, &frame)
+                rx_state
+                    .apply(Direction::Receive, &frame)
                     .map_err(|_| ServerError::Protocol)?;
                 match frame {
                     Frame::Fin => break,
@@ -423,9 +447,14 @@ async fn relay_udp<R: Reader, W: Writer>(
                 }
             }
             crate::relay_liveness::terminal_eof(
-                incoming.next(), ServerError::TimedOut, ServerError::Protocol,
-            ).await
-        }).await.map_err(|_| ServerError::TimedOut)??;
+                incoming.next(),
+                ServerError::TimedOut,
+                ServerError::Protocol,
+            )
+            .await
+        })
+        .await
+        .map_err(|_| ServerError::TimedOut)??;
     }
     Ok(())
 }

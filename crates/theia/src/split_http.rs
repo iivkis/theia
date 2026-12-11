@@ -495,7 +495,14 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_pair_transfer_releases_both_legs_and_burns_id() {
-        use std::{future::Future, sync::{Arc, atomic::{AtomicUsize, Ordering}}, task::{Context, Waker}};
+        use std::{
+            future::Future,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+            task::{Context, Waker},
+        };
         struct LegResource(Arc<AtomicUsize>);
         impl Drop for LegResource {
             fn drop(&mut self) {
@@ -507,11 +514,17 @@ mod tests {
         let mut waiting = Box::pin(pair.join(1, Leg::Upload, LegResource(dropped.clone())));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        assert!(pair.join(1, Leg::Download, LegResource(dropped.clone())).await.is_none());
+        assert!(pair
+            .join(1, Leg::Download, LegResource(dropped.clone()))
+            .await
+            .is_none());
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         drop(waiting);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
-        assert!(pair.join(1, Leg::Upload, LegResource(dropped.clone())).await.is_none());
+        assert!(pair
+            .join(1, Leg::Upload, LegResource(dropped.clone()))
+            .await
+            .is_none());
         assert_eq!(dropped.load(Ordering::SeqCst), 3);
     }
 

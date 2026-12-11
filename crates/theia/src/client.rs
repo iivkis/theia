@@ -1230,8 +1230,14 @@ async fn send_frame(
     end: bool,
 ) -> Result<(), ClientError> {
     crate::xhttp::h2_write::send(
-        outgoing, frame, end, || Ok(()), ClientError::Protocol, ClientError::Http2,
-    ).await
+        outgoing,
+        frame,
+        end,
+        || Ok(()),
+        ClientError::Protocol,
+        ClientError::Http2,
+    )
+    .await
 }
 
 impl FrameWriter for h2::SendStream<Bytes> {
@@ -1250,17 +1256,37 @@ impl FrameWriter for h2::SendStream<Bytes> {
         frame: &'a Frame,
         check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
     ) -> Result<(), ClientError> {
-        timeout(IO_TIMEOUT, crate::xhttp::h2_write::send(
-            self, frame, false, check, ClientError::Protocol, ClientError::Http2,
-        )).await.map_err(|_| ClientError::Timeout)?
+        timeout(
+            IO_TIMEOUT,
+            crate::xhttp::h2_write::send(
+                self,
+                frame,
+                false,
+                check,
+                ClientError::Protocol,
+                ClientError::Http2,
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
     }
     async fn finish_checked<'a>(
         &'a mut self,
         check: impl Fn() -> Result<(), ClientError> + Send + Sync + 'a,
     ) -> Result<(), ClientError> {
-        timeout(IO_TIMEOUT, crate::xhttp::h2_write::send(
-            self, &Frame::Fin, true, check, ClientError::Protocol, ClientError::Http2,
-        )).await.map_err(|_| ClientError::Timeout)?
+        timeout(
+            IO_TIMEOUT,
+            crate::xhttp::h2_write::send(
+                self,
+                &Frame::Fin,
+                true,
+                check,
+                ClientError::Protocol,
+                ClientError::Http2,
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)?
     }
     fn abort(&mut self) {
         self.send_reset(h2::Reason::CANCEL);
