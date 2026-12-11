@@ -746,7 +746,10 @@ impl SendSide {
         Self { shared, id }
     }
 
-    fn put(&mut self, bytes: Bytes) -> Result<(), SE> {
+    // The caller's Buf is consumed only while the bridge accepts the write.
+    // STOP_SENDING, RESET or close can arrive after poll_ready but before
+    // this handoff. A failed handoff must leave the unframed caller's cursor intact.
+    fn put_buf(&mut self, buf: &mut impl Buf, n: usize) -> Result<(), SE> {
         let mut state = self.shared.lock().expect("bridge mutex");
         if let Some(error) = &state.error {
             return Err(connection(error.clone()));
@@ -755,14 +758,20 @@ impl SendSide {
         if let Some(code) = s.peer_reset {
             return Err(terminated(code));
         }
-        if bytes.len() > SLOT_LIMIT || s.outgoing.is_some() || s.finish || s.reset.is_some() {
+        if n > SLOT_LIMIT || n > buf.remaining() || s.outgoing.is_some() || s.finish || s.reset.is_some() {
             return Err(invalid());
         }
-        if !bytes.is_empty() {
-            s.outgoing = Some(bytes);
+        if n != 0 {
+            s.outgoing = Some(buf.copy_to_bytes(n));
             self.shared.ready.notify_one();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn put(&mut self, mut bytes: Bytes) -> Result<(), SE> {
+        let n = bytes.len();
+        self.put_buf(&mut bytes, n)
     }
 
     fn cancel(&self, code: u64, preserve_fin: bool) {
@@ -826,7 +835,7 @@ impl quic::SendStream<Bytes> for SendSide {
         if n > SLOT_LIMIT {
             return Err(invalid());
         }
-        self.put(data.copy_to_bytes(n))
+        self.put_buf(&mut data, n)
     }
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SE>> {
@@ -867,7 +876,7 @@ impl quic::SendStreamUnframed<Bytes> for SendSide {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {
                 let n = buf.remaining().min(send_flow::MAX_CHUNK);
-                Poll::Ready(self.put(buf.copy_to_bytes(n)).map(|_| n))
+                Poll::Ready(self.put_buf(buf, n).map(|_| n))
             }
         }
     }
@@ -884,9 +893,14 @@ impl RecvSide {
     fn stop(&self, code: u64) {
         let mut state = self.shared.lock().expect("bridge mutex");
         if let Some(s) = state.streams.get_mut(&self.id) {
+            // A final chunk may already be buffered with eof=true. Stop
+            // revokes delivery of that chunk as well, but a completed receive
+            // half must not generate a redundant STOP_SENDING.
+            let discarded = s.incoming.take().is_some();
             if !s.eof && s.stop.is_none() {
                 s.stop = Some(code);
-                s.incoming = None;
+                self.shared.ready.notify_one();
+            } else if discarded {
                 self.shared.ready.notify_one();
             }
         }
@@ -1365,6 +1379,63 @@ mod tests {
         let stream = state.streams.get(&0).unwrap();
         assert_eq!(stream.stop, Some(CANCEL));
         assert!(stream.recv_dropped);
+    }
+
+    #[test]
+    fn rejected_unframed_handoff_preserves_caller_cursor() {
+        for terminal in 0..3 {
+            let shared = Arc::new(Bridge {
+                state: Mutex::new(State::default()),
+                ready: Arc::new(Notify::new()),
+            });
+            shared
+                .lock()
+                .unwrap()
+                .streams
+                .insert(0, StreamState::new(true, true));
+            let mut send = SendSide::new(shared.clone(), 0);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                quic::SendStream::poll_ready(&mut send, &mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            // Publish terminal state between readiness and the final handoff.
+            match terminal {
+                0 => shared.lock().unwrap().streams.get_mut(&0).unwrap().peer_stopped(CANCEL),
+                1 => quic::SendStream::reset(&mut send, CANCEL),
+                _ => Opener::new(shared.clone()).close_inner(Code::H3_NO_ERROR),
+            }
+            let mut payload = Bytes::from_static(b"uncommitted");
+            let n = payload.len();
+            assert!(send.put_buf(&mut payload, n).is_err());
+            assert_eq!(payload, Bytes::from_static(b"uncommitted"));
+        }
+    }
+
+    #[test]
+    fn explicit_receive_stop_discards_buffered_final_chunk_without_resetting_send() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let mut stream = StreamState::new(true, true);
+        stream.eof = true;
+        stream.incoming = Some(Bytes::from_static(b"final"));
+        shared.lock().unwrap().streams.insert(0, stream);
+        let mut recv = RecvSide::new(shared.clone(), 0);
+        let mut send = SendSide::new(shared.clone(), 0);
+        quic::RecvStream::stop_sending(&mut recv, CANCEL);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            quic::RecvStream::poll_data(&mut recv, &mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        send.put(Bytes::from_static(b"independent send")).unwrap();
+        let state = shared.lock().unwrap();
+        let stream = state.streams.get(&0).unwrap();
+        assert!(stream.incoming.is_none());
+        assert!(stream.stop.is_none());
+        assert!(stream.reset.is_none());
     }
 
     #[test]
