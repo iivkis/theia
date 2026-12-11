@@ -2,11 +2,11 @@
 //! ACKs, handshake confirmation and the old-key retirement deadline.
 //! Used by the isolated loopback endpoint; not a production key lifecycle.
 use super::{
-    key_material::TrafficSecret,
+    key_material::{CodecKeys, HeaderProtection, PacketProtection, TrafficSecret},
     packet::{Error, Opened, ReplayWindow},
     wire::decode_number,
 };
-use rustls::quic::{DirectionalKeys, HeaderProtectionKey, PacketKey, Secrets};
+use rustls::quic::Secrets;
 use std::time::Instant;
 
 const MAX_PACKET: usize = 65527;
@@ -19,11 +19,11 @@ enum Schedule {
 }
 
 impl Schedule {
-    fn advance(&mut self) -> Result<Box<dyn PacketKey>, Error> {
+    fn advance(&mut self) -> Result<Box<dyn PacketProtection>, Error> {
         match self {
             Self::Legacy { secrets, local } => {
                 let keys = secrets.next_packet_keys();
-                Ok(if *local { keys.local } else { keys.remote })
+                Ok(super::rustls_key_adapter::packet(if *local { keys.local } else { keys.remote }))
             }
             Self::Native(current) => {
                 let next = current.next_secret().map_err(|_| Error::Crypto)?;
@@ -36,7 +36,7 @@ impl Schedule {
 }
 
 pub struct Sender {
-    keys: DirectionalKeys,
+    keys: CodecKeys,
     secrets: Schedule,
     next: u64,
     first: u64,
@@ -46,8 +46,8 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn new(keys: DirectionalKeys, secrets: Secrets) -> Self {
-        Self::with_schedule(keys, Schedule::Legacy { secrets, local: true })
+    pub fn new(keys: impl Into<CodecKeys>, secrets: Secrets) -> Self {
+        Self::with_schedule(keys.into(), Schedule::Legacy { secrets, local: true })
     }
 
     /// The caller must pass the local 1-RTT secret, never a peer read secret.
@@ -56,7 +56,7 @@ impl Sender {
         Ok(Self::with_schedule(keys, Schedule::Native(secret)))
     }
 
-    fn with_schedule(keys: DirectionalKeys, secrets: Schedule) -> Self {
+    fn with_schedule(keys: CodecKeys, secrets: Schedule) -> Self {
         Self {
             keys,
             secrets,
@@ -146,14 +146,14 @@ impl Sender {
 }
 
 struct Previous {
-    key: Box<dyn PacketKey>,
+    key: Box<dyn PacketProtection>,
     expires: Instant,
 }
 
 pub struct Receiver {
-    header: Box<dyn HeaderProtectionKey>,
-    current: Box<dyn PacketKey>,
-    next: Box<dyn PacketKey>,
+    header: Box<dyn HeaderProtection>,
+    current: Box<dyn PacketProtection>,
+    next: Box<dyn PacketProtection>,
     secrets: Schedule,
     previous: Option<Previous>,
     phase: bool,
@@ -164,9 +164,9 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    pub fn new(keys: DirectionalKeys, mut secrets: Secrets) -> Self {
-        let next = secrets.next_packet_keys().remote;
-        Self::with_schedule(keys, next, Schedule::Legacy { secrets, local: false })
+    pub fn new(keys: impl Into<CodecKeys>, mut secrets: Secrets) -> Self {
+        let next = super::rustls_key_adapter::packet(secrets.next_packet_keys().remote);
+        Self::with_schedule(keys.into(), next, Schedule::Legacy { secrets, local: false })
     }
 
     /// The caller must pass the remote 1-RTT secret. Prepare the next
@@ -178,7 +178,7 @@ impl Receiver {
         Ok(Self::with_schedule(keys, next, schedule))
     }
 
-    fn with_schedule(keys: DirectionalKeys, next: Box<dyn PacketKey>, secrets: Schedule) -> Self {
+    fn with_schedule(keys: CodecKeys, next: Box<dyn PacketProtection>, secrets: Schedule) -> Self {
         Self {
             header: keys.header,
             current: keys.packet,

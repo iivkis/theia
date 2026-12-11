@@ -1,8 +1,8 @@
-//! Packet protection using rustls keys. Each Reader/Writer belongs to
+//! Packet protection using transport-owned keys. Each Reader/Writer belongs to
 //! exactly one packet-number space and key generation. This codec is not
 //! an endpoint; CID/version routing, key updates and TLS admission are external.
 use super::wire::{decode_number, MAX_VARINT};
-use rustls::quic::DirectionalKeys;
+use super::key_material::CodecKeys;
 
 const MAX_PACKET: usize = 65527;
 
@@ -70,13 +70,14 @@ pub struct Opened {
 }
 
 pub struct Reader {
-    keys: DirectionalKeys,
+    keys: CodecKeys,
     replay: ReplayWindow,
     failures: u64,
 }
 
 impl Reader {
-    pub fn new(keys: DirectionalKeys) -> Self {
+    pub fn new(keys: impl Into<CodecKeys>) -> Self {
+        let keys = keys.into();
         Self {
             keys,
             replay: ReplayWindow::default(),
@@ -154,16 +155,17 @@ impl Reader {
 /// The supplied header must already contain a correct packet length, where
 /// applicable, and a 4-byte packet-number field at its end.
 pub struct Writer {
-    keys: DirectionalKeys,
+    keys: CodecKeys,
     next: u64,
 }
 
 impl Writer {
-    pub fn new(keys: DirectionalKeys) -> Self {
+    pub fn new(keys: impl Into<CodecKeys>) -> Self {
+        let keys = keys.into();
         Self { keys, next: 0 }
     }
 
-    pub(crate) fn with_next(keys: DirectionalKeys, next: u64) -> Self {
+    pub(crate) fn with_next(keys: CodecKeys, next: u64) -> Self {
         Self { keys, next }
     }
 

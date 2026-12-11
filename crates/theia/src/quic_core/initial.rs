@@ -2,7 +2,8 @@
 //! This is a bounded packet codec, not a network endpoint or TLS identity
 //! proof. Initial secrets are public; no application data is allowed here.
 use super::wire::{encode_varint, Version};
-use rustls::{quic, Side};
+use super::key_material::{self, CodecKeys};
+use rustls::Side;
 
 pub const MIN_DATAGRAM: usize = 1200;
 pub const MAX_DATAGRAM: usize = 65527;
@@ -47,7 +48,7 @@ pub fn crypto_frame(offset: u64, data: &[u8]) -> Result<Vec<u8>, PacketError> {
 pub struct Writer {
     version: Version,
     server: bool,
-    keys: quic::DirectionalKeys,
+    keys: CodecKeys,
     next: u64,
 }
 
@@ -57,7 +58,7 @@ impl Writer {
             return Err(PacketError::InvalidCid);
         }
         let server = matches!(side, Side::Server);
-        let keys = super::rustls_key_adapter::initial_pair(version, initial_dcid, server)
+        let keys = key_material::initial_pair(version, initial_dcid, server)
             .map_err(|_| PacketError::Crypto)?.local;
         Ok(Self {
             version,

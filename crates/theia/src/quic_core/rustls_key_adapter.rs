@@ -1,51 +1,51 @@
-//! Temporary adapter to the old packet codec ABI. No TLS handshake or key
-//! derivation is performed by Rustls here. Delete when the codec and key
-//! update owner have moved to native key types.
-use super::key_material::{self, DirectionalKeys, PacketKey};
-use super::wire::Version;
-use ring::aead;
-use rustls::{quic, Error};
+//! Transitional incoming legacy TLS key adapter. The native BoringSSL
+//! handshake and Initial packet paths never instantiate these wrappers.
+use super::key_material::{CodecKeys, Error, HeaderProtection, KeyPair, PacketProtection};
+use rustls::quic;
 
-struct Header(aead::quic::HeaderProtectionKey);
-impl quic::HeaderProtectionKey for Header {
+struct Header(Box<dyn quic::HeaderProtectionKey>);
+
+impl HeaderProtection for Header {
     fn encrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error> {
-        key_material::header_mask(&self.0, sample, first, pn, false).map_err(|_| Error::EncryptError)
+        self.0.encrypt_in_place(sample, first, pn).map_err(|_| Error)
     }
 
     fn decrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error> {
-        key_material::header_mask(&self.0, sample, first, pn, true).map_err(|_| Error::DecryptError)
+        self.0.decrypt_in_place(sample, first, pn).map_err(|_| Error)
     }
 
-    fn sample_len(&self) -> usize {
-        self.0.algorithm().sample_len()
-    }
+    fn sample_len(&self) -> usize { self.0.sample_len() }
 }
 
-impl quic::PacketKey for PacketKey {
-    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<quic::Tag, Error> {
-        self.seal(pn, header, payload).map(|tag| quic::Tag::from(tag.as_ref()))
-            .map_err(|_| Error::EncryptError)
+struct Packet(Box<dyn quic::PacketKey>);
+
+impl PacketProtection for Packet {
+    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<[u8; 16], Error> {
+        self.0.encrypt_in_place(pn, header, payload).map_err(|_| Error)?
+            .as_ref().try_into().map_err(|_| Error)
     }
 
     fn decrypt_in_place<'a>(&self, pn: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error> {
-        self.open(pn, header, payload).map_err(|_| Error::DecryptError)
+        self.0.decrypt_in_place(pn, header, payload).map_err(|_| Error)
     }
 
-    fn tag_len(&self) -> usize { 16 }
+    fn confidentiality_limit(&self) -> u64 { self.0.confidentiality_limit() }
 
-    fn confidentiality_limit(&self) -> u64 { PacketKey::confidentiality_limit(self) }
-
-    fn integrity_limit(&self) -> u64 { PacketKey::integrity_limit(self) }
+    fn integrity_limit(&self) -> u64 { self.0.integrity_limit() }
 }
 
-impl From<DirectionalKeys> for quic::DirectionalKeys {
-    fn from(keys: DirectionalKeys) -> Self {
-        Self { header: Box::new(Header(keys.header)), packet: Box::new(keys.packet) }
+pub(super) fn packet(key: Box<dyn quic::PacketKey>) -> Box<dyn PacketProtection> {
+    Box::new(Packet(key))
+}
+
+impl From<quic::DirectionalKeys> for CodecKeys {
+    fn from(keys: quic::DirectionalKeys) -> Self {
+        Self { header: Box::new(Header(keys.header)), packet: packet(keys.packet) }
     }
 }
 
-pub(super) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<quic::Keys, key_material::Error> {
-    let local = key_material::initial(version, dcid, server)?.keys()?.into();
-    let remote = key_material::initial(version, dcid, !server)?.keys()?.into();
-    Ok(quic::Keys { local, remote })
+impl From<quic::Keys> for KeyPair {
+    fn from(keys: quic::Keys) -> Self {
+        Self { local: keys.local.into(), remote: keys.remote.into() }
+    }
 }

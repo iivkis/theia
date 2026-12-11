@@ -2,7 +2,7 @@
 //! corresponding packet protection keys before it is passed here.
 //! No UDP I/O, CID validation, admission or H3 is implemented by this driver.
 use super::{
-    key_material::{Suite, TrafficSecret},
+    key_material::{KeyPair, Suite, TrafficSecret},
     stream::{ReceiveBuffer, ReceiveError},
     wire::Version,
 };
@@ -35,7 +35,7 @@ pub enum ApplicationKeys {
 }
 
 pub enum KeyChange {
-    Handshake(quic::Keys),
+    Handshake(KeyPair),
     Application(ApplicationKeys),
 }
 
@@ -111,7 +111,7 @@ impl Boring {
         let data = std::mem::take(&mut self.crypto[level as usize]);
         let keys = match level {
             Level::Initial => self.take_pair(Level::Handshake)?.map(|(local, remote)| {
-                Ok::<_, Error>(KeyChange::Handshake(quic::Keys {
+                Ok::<_, Error>(KeyChange::Handshake(KeyPair {
                     local: local.keys().map_err(|_| Error::BoringTls)?.into(),
                     remote: remote.keys().map_err(|_| Error::BoringTls)?.into(),
                 }))
@@ -281,7 +281,7 @@ impl Driver {
             Engine::Legacy(tls) => {
                 let mut data = Vec::new();
                 let keys = tls.write_hs(&mut data).map(|keys| match keys {
-                    quic::KeyChange::Handshake { keys } => KeyChange::Handshake(keys),
+                    quic::KeyChange::Handshake { keys } => KeyChange::Handshake(keys.into()),
                     quic::KeyChange::OneRtt { keys, next } => KeyChange::Application(ApplicationKeys::Legacy { keys, next }),
                 });
                 (data, keys)

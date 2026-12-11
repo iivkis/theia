@@ -156,9 +156,75 @@ pub fn initial(version: Version, dcid: &[u8], server: bool) -> Result<TrafficSec
     Ok(TrafficSecret { suite: Suite::Aes128, version, bytes })
 }
 
+/// Transport-owned packet codec ABI. TLS providers transfer their key
+/// objects at the handshake boundary; native paths never depend on their
+/// packet traits.
+pub trait PacketProtection: Send + Sync {
+    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<[u8; 16], Error>;
+    fn decrypt_in_place<'a>(&self, pn: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error>;
+    fn confidentiality_limit(&self) -> u64;
+    fn integrity_limit(&self) -> u64;
+    fn tag_len(&self) -> usize { 16 }
+}
+
+pub trait HeaderProtection: Send + Sync {
+    fn encrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error>;
+    fn decrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error>;
+    fn sample_len(&self) -> usize;
+}
+
+pub struct CodecKeys {
+    pub(crate) header: Box<dyn HeaderProtection>,
+    pub(crate) packet: Box<dyn PacketProtection>,
+}
+
+pub struct KeyPair {
+    pub(crate) local: CodecKeys,
+    pub(crate) remote: CodecKeys,
+}
+
+pub(super) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<KeyPair, Error> {
+    Ok(KeyPair {
+        local: initial(version, dcid, server)?.keys()?.into(),
+        remote: initial(version, dcid, !server)?.keys()?.into(),
+    })
+}
+
 pub struct DirectionalKeys {
     pub(crate) header: aead::quic::HeaderProtectionKey,
     pub(crate) packet: PacketKey,
+}
+
+impl From<DirectionalKeys> for CodecKeys {
+    fn from(keys: DirectionalKeys) -> Self {
+        Self { header: Box::new(keys.header), packet: Box::new(keys.packet) }
+    }
+}
+
+impl HeaderProtection for aead::quic::HeaderProtectionKey {
+    fn encrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error> {
+        header_mask(self, sample, first, pn, false)
+    }
+
+    fn decrypt_in_place(&self, sample: &[u8], first: &mut u8, pn: &mut [u8]) -> Result<(), Error> {
+        header_mask(self, sample, first, pn, true)
+    }
+
+    fn sample_len(&self) -> usize { self.algorithm().sample_len() }
+}
+
+impl PacketProtection for PacketKey {
+    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<[u8; 16], Error> {
+        self.seal(pn, header, payload)?.as_ref().try_into().map_err(|_| Error)
+    }
+
+    fn decrypt_in_place<'a>(&self, pn: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        self.open(pn, header, payload)
+    }
+
+    fn confidentiality_limit(&self) -> u64 { PacketKey::confidentiality_limit(self) }
+
+    fn integrity_limit(&self) -> u64 { PacketKey::integrity_limit(self) }
 }
 
 /// Header protection operates only on the first byte and the encoded PN.

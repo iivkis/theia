@@ -18,7 +18,7 @@ use super::{
     lifecycle::{Idle, Shutdown, ShutdownPhase},
     path::{ConnectionId, Paths, PeerIds},
 };
-use rustls::quic::Keys;
+use super::key_material::KeyPair;
 use super::handshake::ApplicationKeys;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -144,8 +144,9 @@ impl LabSession {
         server: bool,
         local_cid: [u8; CID_LEN],
         remote_cid: [u8; CID_LEN],
-        keys: Keys,
+        keys: impl Into<KeyPair>,
     ) -> Result<Self, Error> {
+        let keys = keys.into();
         Self::connect_inner(
             socket.into(),
             peer,

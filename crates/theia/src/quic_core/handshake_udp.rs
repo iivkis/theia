@@ -8,6 +8,7 @@ use super::{
     endpoint::LabSession,
     frames::{self, Frame},
     handshake::{ApplicationKeys, Driver, KeyChange, Level},
+    key_material::{self, KeyPair},
     initial::crypto_frame,
     negotiation::VersionPolicy,
     packet::{self, Reader, Writer},
@@ -20,7 +21,6 @@ use super::{
 };
 use rustls::{
     pki_types::ServerName,
-    quic::Keys,
     ClientConfig, ServerConfig,
 };
 use std::{
@@ -91,11 +91,11 @@ struct Epoch {
 
 impl Epoch {
     #[cfg(test)]
-    fn new(keys: Keys) -> Self {
+    fn new(keys: KeyPair) -> Self {
         Self::with_schedule(keys, Scheduler::default())
     }
 
-    fn with_schedule(keys: Keys, schedule: Scheduler) -> Self {
+    fn with_schedule(keys: KeyPair, schedule: Scheduler) -> Self {
         Self {
             reader: Reader::new(keys.remote),
             writer: Writer::new(keys.local),
@@ -1260,8 +1260,8 @@ pub(crate) async fn accept_config(
     .await
 }
 
-fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<Keys, Error> {
-    super::rustls_key_adapter::initial_pair(version, destination, server)
+fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<KeyPair, Error> {
+    key_material::initial_pair(version, destination, server)
         .map_err(|_| Error::Protocol)
 }
 
