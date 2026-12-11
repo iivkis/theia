@@ -145,11 +145,14 @@ impl ReceiveBuffer {
         self.bytes = VecDeque::new();
     }
 
-    pub(crate) fn release_terminal(&mut self) -> Option<u64> {
-        let terminal = self.finished()
+    pub(crate) fn terminal(&self) -> bool {
+        self.finished()
             || self.reset_code.is_some()
-            || (self.abandoned && self.final_size.is_some());
-        if !terminal {
+            || (self.abandoned && self.final_size.is_some())
+    }
+
+    pub(crate) fn release_terminal(&mut self) -> Option<u64> {
+        if !self.terminal() {
             return None;
         }
         let released = self.highest.saturating_sub(self.read_offset);
