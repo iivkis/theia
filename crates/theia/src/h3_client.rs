@@ -6,7 +6,7 @@ use crate::{
     xhttp::frame_reader::FrameQueue,
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
 use http::{header, HeaderValue, Request, Uri};
 use rustls::{pki_types::ServerName, RootCertStore};
