@@ -612,7 +612,12 @@ impl Opener {
         }
         if slot.is_none() {
             if state.open.len() >= OPEN_LIMIT {
-                return Poll::Ready(Err(invalid()));
+                // A cancelled caller must not monopolize bounded open
+                // slots until the driver next runs. No stream ID exists yet.
+                state.open.retain(|request| !request.result.is_closed());
+                if state.open.len() >= OPEN_LIMIT {
+                    return Poll::Ready(Err(invalid()));
+                }
             }
             let (result, rx) = oneshot::channel();
             state.open.push_back(OpenRequest { bidi, result });
@@ -983,6 +988,26 @@ mod tests {
         // A later destructor must never replace a previously committed close.
         opener.close_inner(Code::H3_INTERNAL_ERROR);
         assert!(shared.lock().unwrap().close.is_none());
+    }
+
+    #[test]
+    fn cancelled_open_churn_keeps_queue_bounded_without_allocating_streams() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..OPEN_LIMIT * 4 {
+            let mut opener = Opener::new(shared.clone());
+            assert!(opener.open(&mut cx, true).is_pending());
+            drop(opener);
+            let state = shared.lock().unwrap();
+            assert!(state.open.len() <= OPEN_LIMIT);
+            assert!(state.streams.is_empty());
+        }
+        let mut live = Opener::new(shared.clone());
+        assert!(live.open(&mut cx, true).is_pending());
+        assert_eq!(shared.lock().unwrap().open.iter().filter(|r| !r.result.is_closed()).count(), 1);
     }
 
     #[test]
