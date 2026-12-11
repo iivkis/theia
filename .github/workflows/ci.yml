@@ -513,9 +513,11 @@ jobs:
         if: matrix.shard == 3
         shell: pwsh
         env:
-          # Exact-cache hits still rebuilt rustls in native CI. Capture Cargo's
-          # own dirty reasons before changing cache contents or fingerprints.
+          # Exact-cache hits still rebuild rustls. The info trace alone did
+          # not expose dirty reasons. Cargo's verbose status includes them;
+          # this is a per-step setting after cache restore, not a build flag.
           CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
+          CARGO_TERM_VERBOSE: ${{ runner.os == 'Windows' && 'true' || 'false' }}
         run: |
           # Resolve the actual locked test target offline first. A proven
           # pre-build cache miss permits online resolution; never retry tests.
