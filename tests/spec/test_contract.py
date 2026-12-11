@@ -723,6 +723,29 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
                       read(prefix + "relay_liveness.rs"))
 
+    def test_quic_packet_cancel_and_cumulative_credit_contract(self):
+        prefix = "crates/theia/src/quic_core/"
+        endpoint = read(prefix + "endpoint.rs")
+        self.assertIn("gate.poll_send(", endpoint)
+        self.assertIn("gate.ready().notified()", endpoint)
+        self.assertIn("cancellation_wakes_pending_packet_without_socket_readiness", endpoint)
+        compact = re.sub(r"\s+", "", endpoint)
+        self.assertIn("self.scheduler.burn_unsent(number,now)", compact)
+        self.assertLess(compact.index("guarded_packet_send(self.socket.send_marked("),
+                        compact.index("self.scheduler.burn_unsent(number,now)",
+                                      compact.index("guarded_packet_send(self.socket.send_marked(")))
+        bridge = read(prefix + "h3_adapter.rs")
+        self.assertIn("impl PacketGate for DriverPacketGate", bridge)
+        self.assertIn("selected_packet_gate_never_polls_socket_after_published_reset", bridge)
+        self.assertIn("cancelled_open_churn_keeps_queue_bounded_without_allocating_streams", bridge)
+        scheduler = read(prefix + "scheduler.rs")
+        self.assertIn("cancelled_batch_aliases_and_pto_never_resurrect_stream_data", scheduler)
+        self.assertIn("cancelled_selected_packet_burns_number_without_touching_ready_set_or_flight", scheduler)
+        self.assertIn("cancelled_stream_churn_never_refunds_cumulative_send_credit",
+                      read(prefix + "send_flow.rs"))
+        self.assertIn("partially_consumed_reset_replenishes_connection_credit_exactly_once",
+                      read(prefix + "flow.rs"))
+
     def test_quic_terminal_queue_and_connection_retirement_contract(self):
         prefix = "crates/theia/src/"
         endpoint = read(prefix + "quic_core/endpoint.rs")
