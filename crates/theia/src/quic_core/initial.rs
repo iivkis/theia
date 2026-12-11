@@ -1,8 +1,8 @@
-//! Protected Initial packet writer for QUIC v1/v2 using rustls' RFC keys.
+//! Protected Initial packet writer for QUIC v1/v2 using transport-owned RFC keys.
 //! This is a bounded packet codec, not a network endpoint or TLS identity
 //! proof. Initial secrets are public; no application data is allowed here.
 use super::wire::{encode_varint, Version};
-use rustls::{crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256, quic, Side};
+use rustls::{quic, Side};
 
 pub const MIN_DATAGRAM: usize = 1200;
 pub const MAX_DATAGRAM: usize = 65527;
@@ -56,16 +56,9 @@ impl Writer {
         if !(8..=20).contains(&initial_dcid.len()) {
             return Err(PacketError::InvalidCid);
         }
-        let suite = TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|s| s.quic_suite())
-            .ok_or(PacketError::Crypto)?;
-        let version_tls = match version {
-            Version::V1 => quic::Version::V1,
-            Version::V2 => quic::Version::V2,
-        };
         let server = matches!(side, Side::Server);
-        let keys = suite.keys(initial_dcid, side, version_tls).local;
+        let keys = super::rustls_key_adapter::initial_pair(version, initial_dcid, server)
+            .map_err(|_| PacketError::Crypto)?.local;
         Ok(Self {
             version,
             server,
