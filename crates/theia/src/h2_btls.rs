@@ -23,6 +23,7 @@ mod client {
         connector: SslConnector,
         name: String,
         browser_extensions: bool,
+        carrier: Carrier,
     }
 
     fn builder() -> Result<SslConnectorBuilder, ClientError> {
@@ -34,6 +35,10 @@ mod client {
 
     impl Client {
         pub(crate) fn from_trust(name: &str, trust: &Trust) -> Result<Self, ClientError> {
+            Self::for_carrier(name, trust, Carrier::H2)
+        }
+
+        pub(crate) fn for_carrier(name: &str, trust: &Trust, carrier: Carrier) -> Result<Self, ClientError> {
             let expected = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
             let verifier = trust.verifier().map_err(|_| ClientError::Tls)?;
             let mut builder = builder()?;
@@ -42,7 +47,9 @@ mod client {
             builder.set_verify_cert_store(
                 X509StoreBuilder::new().map_err(|_| ClientError::Tls)?.build()
             ).map_err(|_| ClientError::Tls)?;
-            builder.set_alpn_protos(b"\x02h2").map_err(|_| ClientError::Tls)?;
+            let protocol = carrier.alpn();
+            let alpn = [2, protocol[0], protocol[1]];
+            builder.set_alpn_protos(&alpn).map_err(|_| ClientError::Tls)?;
             builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
                 let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
                 let certs = boringssl::peer_certificates(ssl)
@@ -55,7 +62,7 @@ mod client {
                 ).map_err(|_| refused())?;
                 Ok(())
             });
-            Ok(Self { connector: builder.build(), name: name.to_owned(), browser_extensions: false })
+            Ok(Self { connector: builder.build(), name: name.to_owned(), browser_extensions: false, carrier })
         }
 
         // Separate explicit measured browser-profile fixture; never a
@@ -70,12 +77,12 @@ mod client {
             builder.set_grease_enabled(true);
             builder.set_permute_extensions(true);
             builder.set_alpn_protos(b"\x02h2\x08http/1.1").map_err(|_| ClientError::Configuration)?;
-            let client = Self { connector: builder.build(), name: name.to_owned(), browser_extensions: true };
+            let client = Self { connector: builder.build(), name: name.to_owned(), browser_extensions: true, carrier: Carrier::H2 };
             client.ssl()?;
             Ok(client)
         }
 
-        fn ssl(&self) -> Result<btls::ssl::Ssl, ClientError> {
+        pub(crate) fn ssl(&self) -> Result<btls::ssl::Ssl, ClientError> {
             let mut config = self.connector.configure().map_err(|_| ClientError::Tls)?;
             config.set_verify_hostname(true);
             if self.browser_extensions {
@@ -88,7 +95,7 @@ mod client {
         pub(crate) async fn connect(&self, socket: TcpStream) -> Result<Pin<Box<SslStream<TcpStream>>>, ClientError> {
             let mut stream = Box::pin(SslStream::new(self.ssl()?, socket).map_err(|_| ClientError::Tls)?);
             stream.as_mut().connect().await.map_err(|_| ClientError::Tls)?;
-            if !boringssl::verified(stream.ssl(), Carrier::H2) {
+            if !boringssl::verified(stream.ssl(), self.carrier) {
                 return Err(ClientError::Tls);
             }
             Ok(stream)
@@ -101,13 +108,24 @@ pub(crate) use client::Client;
 
 #[cfg(feature = "server-runtime")]
 #[derive(Clone)]
-pub(crate) struct Server(btls::ssl::SslAcceptor);
+pub(crate) struct Server {
+    acceptor: btls::ssl::SslAcceptor,
+    carrier: Carrier,
+}
 
 #[cfg(feature = "server-runtime")]
 impl Server {
     pub(crate) fn from_der(
         chain: &[rustls::pki_types::CertificateDer<'_>],
         private: &rustls::pki_types::PrivateKeyDer<'_>,
+    ) -> Result<Self, crate::net::error::ServerError> {
+        Self::for_carrier(chain, private, Carrier::H2)
+    }
+
+    pub(crate) fn for_carrier(
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+        private: &rustls::pki_types::PrivateKeyDer<'_>,
+        carrier: Carrier,
     ) -> Result<Self, crate::net::error::ServerError> {
         use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod}, x509::X509};
         use crate::net::error::ServerError;
@@ -123,18 +141,26 @@ impl Server {
         let key = PKey::private_key_from_der(private.secret_der()).map_err(|_| ServerError::Tls)?;
         builder.set_private_key(&key).map_err(|_| ServerError::Tls)?;
         builder.check_private_key().map_err(|_| ServerError::Tls)?;
-        builder.set_alpn_select_callback(|_, offered| select_next_proto(b"\x02h2", offered).ok_or(AlpnError::ALERT_FATAL));
-        Ok(Self(builder.build()))
+        let alpn: &'static [u8] = match carrier {
+            Carrier::H2 => b"\x02h2",
+            Carrier::H3 => b"\x02h3",
+        };
+        builder.set_alpn_select_callback(move |_, offered| select_next_proto(alpn, offered).ok_or(AlpnError::ALERT_FATAL));
+        Ok(Self { acceptor: builder.build(), carrier })
+    }
+
+    pub(crate) fn ssl(&self) -> Result<btls::ssl::Ssl, crate::net::error::ServerError> {
+        btls::ssl::Ssl::new(self.acceptor.context()).map_err(|_| crate::net::error::ServerError::Tls)
     }
 
     pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self, socket: S,
     ) -> Result<Pin<Box<SslStream<S>>>, crate::net::error::ServerError> {
         use crate::net::error::ServerError;
-        let ssl = btls::ssl::Ssl::new(self.0.context()).map_err(|_| ServerError::Tls)?;
+        let ssl = self.ssl()?;
         let mut stream = Box::pin(SslStream::new(ssl, socket).map_err(|_| ServerError::Tls)?);
         stream.as_mut().accept().await.map_err(|_| ServerError::Tls)?;
-        if !boringssl::verified(stream.ssl(), Carrier::H2) {
+        if !boringssl::verified(stream.ssl(), self.carrier) {
             return Err(ServerError::Tls);
         }
         Ok(stream)
