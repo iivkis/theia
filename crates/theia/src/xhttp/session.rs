@@ -1098,6 +1098,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn common_http_driver_drop_cancels_owned_task() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (lifetime_tx, lifetime_rx) = tokio::sync::oneshot::channel::<()>();
+        let driver = Driver::spawn(async move {
+            let _lifetime = lifetime_tx;
+            entered_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        entered_rx.await.unwrap();
+        assert!(!driver.is_finished());
+        drop(driver);
+        assert!(tokio::time::timeout(Duration::from_secs(2), lifetime_rx)
+            .await
+            .unwrap()
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn common_handoff_rejects_retirement_scope_change_and_dead_driver() {
         use crate::connection_pool::Pool;
         for kind in [CarrierKind::H2, CarrierKind::H3] {
