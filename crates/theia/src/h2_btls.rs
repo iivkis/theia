@@ -1,81 +1,175 @@
-//! BoringSSL H2 TLS1.3 backend for opt-in native Windows/Linux profile.
-//! The ordinary default profile still uses rustls. Explicit named
-//! `browser-h2-btls-v1` selects this strict CA/SNI/ALPN backend with GREASE
-//! and ALPS, plus a bounded H2 SETTINGS shape; it is not byte-exact Chrome,
-//! JA3/JA4 impersonation or QUIC/H3 (ADR-0057).
-use crate::client::ClientError;
-use btls::{
-    ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},
-    x509::{store::X509StoreBuilder, X509},
-};
+//! Native BoringSSL H2 handshake boundary for both product roles.
+//! Own-TLS uses the existing complete WebPKI authority during the TLS engine
+//! migration. The handshake, CertificateVerify and Finished are BoringSSL's.
+//! No fallback to a weaker verifier or to another TLS engine on failure.
+use btls::ssl::{SslContextBuilder, SslOptions, SslRef, SslSessionCacheMode, SslVersion};
 use std::pin::Pin;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 
-/// Restrict this experiment to one explicitly trusted CA PEM certificate.
-/// No system trust override, insecure verifier, or unverified ALPN fallback.
-fn tls_config(trusted_ca_pem: &[u8]) -> Result<btls::ssl::ConnectConfiguration, ClientError> {
-    let certificate = X509::from_pem(trusted_ca_pem).map_err(|_| ClientError::Configuration)?;
-    let mut roots = X509StoreBuilder::new().map_err(|_| ClientError::Configuration)?;
-    roots
-        .add_cert(certificate)
-        .map_err(|_| ClientError::Configuration)?;
-
-    let mut builder =
-        SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Configuration)?;
-    builder
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| ClientError::Configuration)?;
-    builder
-        .set_max_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| ClientError::Configuration)?;
-    builder.set_verify(SslVerifyMode::PEER);
-    builder
-        .set_verify_cert_store(roots.build())
-        .map_err(|_| ClientError::Configuration)?;
-    builder.set_grease_enabled(true);
-    builder.set_permute_extensions(true);
-    builder
-        .set_alpn_protos(b"\x02h2\x08http/1.1")
-        .map_err(|_| ClientError::Configuration)?;
-
-    let mut config = builder
-        .build()
-        .configure()
-        .map_err(|_| ClientError::Configuration)?;
-    config.set_verify_hostname(true);
-    config
-        .add_application_settings(b"h2")
-        .map_err(|_| ClientError::Configuration)?;
-    config.set_alps_use_new_codepoint(true);
-    Ok(config)
+fn full_handshake(builder: &mut SslContextBuilder) -> Result<(), btls::error::ErrorStack> {
+    builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+    builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
+    builder.set_session_cache_mode(SslSessionCacheMode::OFF);
+    builder.set_options(SslOptions::NO_TICKET);
+    Ok(())
 }
 
-/// Fail early on missing/invalid trust material, before any TCP connection.
-pub(crate) fn validate_ca(trusted_ca_pem: &[u8]) -> Result<(), ClientError> {
-    tls_config(trusted_ca_pem).map(|_| ())
+pub(crate) fn verified(ssl: &SslRef) -> bool {
+    ssl.is_init_finished()
+        && !ssl.session_reused()
+        && ssl.version2() == Some(SslVersion::TLS1_3)
+        && crate::transport_policy::Carrier::H2.accepts_alpn(ssl.selected_alpn_protocol())
 }
 
-/// On success the returned stream has completed strict X.509 chain, hostname,
-/// TLS1.3 and negotiated ALPN h2 verification. No request body or credentials
-/// can be sent before this returns successfully.
-pub(crate) async fn connect(
-    socket: TcpStream,
-    server_name: &str,
-    trusted_ca_pem: &[u8],
-) -> Result<Pin<Box<SslStream<TcpStream>>>, ClientError> {
-    let config = tls_config(trusted_ca_pem)?;
-    let ssl = config.into_ssl(server_name).map_err(|_| ClientError::Tls)?;
-    let mut stream = Box::pin(SslStream::new(ssl, socket).map_err(|_| ClientError::Tls)?);
-    stream
-        .as_mut()
-        .connect()
-        .await
-        .map_err(|_| ClientError::Tls)?;
-    if stream.ssl().version2() != Some(SslVersion::TLS1_3)
-        || stream.ssl().selected_alpn_protocol() != Some(b"h2".as_slice())
-    {
+pub(crate) fn exporter(ssl: &SslRef) -> Result<crate::channel_binding::Key, crate::net::error::ClientError> {
+    use crate::net::error::ClientError;
+    if !verified(ssl) {
         return Err(ClientError::Tls);
     }
-    Ok(stream)
+    let mut key = zeroize::Zeroizing::new([0; 32]);
+    ssl.export_keying_material(
+        &mut key[..],
+        crate::channel_binding::LABEL_TEXT,
+        Some(crate::channel_binding::H2),
+    ).map_err(|_| ClientError::Tls)?;
+    Ok(key)
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+mod client {
+    use super::*;
+    use crate::{net::error::ClientError, own_tls::Trust};
+    use btls::{
+        ssl::{SslAlert, SslConnector, SslConnectorBuilder, SslMethod, SslVerifyError, SslVerifyMode},
+        x509::store::X509StoreBuilder,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use tokio::net::TcpStream;
+
+    pub(crate) struct Client {
+        connector: SslConnector,
+        name: String,
+        browser_extensions: bool,
+    }
+
+    fn builder() -> Result<SslConnectorBuilder, ClientError> {
+        let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
+        full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
+        builder.set_verify(SslVerifyMode::PEER);
+        Ok(builder)
+    }
+
+    impl Client {
+        pub(crate) fn from_trust(name: &str, trust: &Trust) -> Result<Self, ClientError> {
+            let expected = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
+            let verifier = trust.verifier().map_err(|_| ClientError::Tls)?;
+            let mut builder = builder()?;
+            // No implicit system trust. The exact configured authority is the
+            // only certificate acceptance predicate in this transitional adapter.
+            builder.set_verify_cert_store(
+                X509StoreBuilder::new().map_err(|_| ClientError::Tls)?.build()
+            ).map_err(|_| ClientError::Tls)?;
+            builder.set_alpn_protos(b"\x02h2").map_err(|_| ClientError::Tls)?;
+            builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+                let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
+                let chain = ssl.peer_cert_chain().ok_or_else(refused)?;
+                if chain.is_empty() || chain.len() > 32 {
+                    return Err(refused());
+                }
+                // On the client side BoringSSL's peer chain includes the leaf.
+                let certs = chain.iter().map(|cert| {
+                    cert.to_der().map(CertificateDer::from).map_err(|_| refused())
+                }).collect::<Result<Vec<_>, _>>()?;
+                let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
+                verifier.verify_server_cert(
+                    leaf, intermediates, &expected,
+                    ssl.ocsp_status().unwrap_or_default(), UnixTime::now(),
+                ).map_err(|_| refused())?;
+                Ok(())
+            });
+            Ok(Self { connector: builder.build(), name: name.to_owned(), browser_extensions: false })
+        }
+
+        // Separate explicit measured browser-profile fixture; never a
+        // fallback from a rejected Own-TLS or REALITY connection.
+        #[cfg(feature = "experimental-btls-h2")]
+        pub(crate) fn from_pem(name: &str, pem: &[u8]) -> Result<Self, ClientError> {
+            let certificate = btls::x509::X509::from_pem(pem).map_err(|_| ClientError::Configuration)?;
+            let mut roots = X509StoreBuilder::new().map_err(|_| ClientError::Configuration)?;
+            roots.add_cert(certificate).map_err(|_| ClientError::Configuration)?;
+            let mut builder = builder()?;
+            builder.set_verify_cert_store(roots.build()).map_err(|_| ClientError::Configuration)?;
+            builder.set_grease_enabled(true);
+            builder.set_permute_extensions(true);
+            builder.set_alpn_protos(b"\x02h2\x08http/1.1").map_err(|_| ClientError::Configuration)?;
+            let client = Self { connector: builder.build(), name: name.to_owned(), browser_extensions: true };
+            client.ssl()?;
+            Ok(client)
+        }
+
+        fn ssl(&self) -> Result<btls::ssl::Ssl, ClientError> {
+            let mut config = self.connector.configure().map_err(|_| ClientError::Tls)?;
+            config.set_verify_hostname(true);
+            if self.browser_extensions {
+                config.add_application_settings(b"h2").map_err(|_| ClientError::Tls)?;
+                config.set_alps_use_new_codepoint(true);
+            }
+            config.into_ssl(&self.name).map_err(|_| ClientError::Tls)
+        }
+
+        pub(crate) async fn connect(&self, socket: TcpStream) -> Result<Pin<Box<SslStream<TcpStream>>>, ClientError> {
+            let mut stream = Box::pin(SslStream::new(self.ssl()?, socket).map_err(|_| ClientError::Tls)?);
+            stream.as_mut().connect().await.map_err(|_| ClientError::Tls)?;
+            if !verified(stream.ssl()) {
+                return Err(ClientError::Tls);
+            }
+            Ok(stream)
+        }
+    }
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) use client::Client;
+
+#[cfg(feature = "server-runtime")]
+#[derive(Clone)]
+pub(crate) struct Server(btls::ssl::SslAcceptor);
+
+#[cfg(feature = "server-runtime")]
+impl Server {
+    pub(crate) fn from_der(
+        chain: &[rustls::pki_types::CertificateDer<'_>],
+        private: &rustls::pki_types::PrivateKeyDer<'_>,
+    ) -> Result<Self, crate::net::error::ServerError> {
+        use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod}, x509::X509};
+        use crate::net::error::ServerError;
+        let (leaf, intermediates) = chain.split_first().ok_or(ServerError::Tls)?;
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(|_| ServerError::Tls)?;
+        full_handshake(&mut builder).map_err(|_| ServerError::Tls)?;
+        let cert = X509::from_der(leaf.as_ref()).map_err(|_| ServerError::Tls)?;
+        builder.set_certificate(&cert).map_err(|_| ServerError::Tls)?;
+        for cert in intermediates {
+            builder.add_extra_chain_cert(X509::from_der(cert.as_ref()).map_err(|_| ServerError::Tls)?)
+                .map_err(|_| ServerError::Tls)?;
+        }
+        let key = PKey::private_key_from_der(private.secret_der()).map_err(|_| ServerError::Tls)?;
+        builder.set_private_key(&key).map_err(|_| ServerError::Tls)?;
+        builder.check_private_key().map_err(|_| ServerError::Tls)?;
+        builder.set_alpn_select_callback(|_, offered| select_next_proto(b"\x02h2", offered).ok_or(AlpnError::ALERT_FATAL));
+        Ok(Self(builder.build()))
+    }
+
+    pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+        &self, socket: S,
+    ) -> Result<Pin<Box<SslStream<S>>>, crate::net::error::ServerError> {
+        use crate::net::error::ServerError;
+        let ssl = btls::ssl::Ssl::new(self.0.context()).map_err(|_| ServerError::Tls)?;
+        let mut stream = Box::pin(SslStream::new(ssl, socket).map_err(|_| ServerError::Tls)?);
+        stream.as_mut().accept().await.map_err(|_| ServerError::Tls)?;
+        if !verified(stream.ssl()) {
+            return Err(ServerError::Tls);
+        }
+        Ok(stream)
+    }
 }
