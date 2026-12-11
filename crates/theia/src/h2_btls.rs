@@ -4,6 +4,7 @@
 //! No fallback to a weaker verifier or to another TLS engine on failure.
 use btls::ssl::{SslContextBuilder, SslOptions, SslRef, SslSessionCacheMode, SslVersion};
 use std::pin::Pin;
+#[cfg(feature = "server-runtime")]
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 
