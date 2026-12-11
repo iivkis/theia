@@ -82,7 +82,7 @@ pub(crate) trait PacketGate: Sync {
     fn ready(&self) -> &tokio::sync::Notify;
 }
 
-async fn guarded_packet_send(
+pub(super) async fn guarded_packet_send(
     send: impl std::future::Future<Output = MarkedSend>,
     gate: Option<&dyn PacketGate>,
 ) -> Option<MarkedSend> {
