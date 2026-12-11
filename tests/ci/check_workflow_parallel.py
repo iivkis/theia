@@ -262,7 +262,7 @@ contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows' && matrix.lane == 'native'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
 # Both native role graphs now require the shared BoringSSL engine, while
-# Quinn must be absent from every dependency graph, including tests.
+# Retired QUIC and TLS engines must be absent from every dependency graph.
 contains(access_build, "cargo tree --locked -p theia -e normal,build,dev --all-features --target all",
          "for dep in btls btls-sys tokio-btls; do",
          "if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' \"$graph\"; then")
@@ -315,7 +315,7 @@ contains(required_step(access_build, "Real elevated TUN installer and repair lif
 for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
              "Stage exact native BoringSSL libraries and patched headers for Clippy"):
     contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
-for name in ("Verify full native graph has no Quinn packages",
+for name in ("Verify full native graph has no retired QUIC or TLS engines",
              "Verify isolated dependency profiles on Linux and Windows"):
     contains(required_step(access_build, name), "if: matrix.lane == 'native'")
 require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
