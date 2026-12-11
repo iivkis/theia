@@ -134,8 +134,16 @@ impl<C> Lease<C> {
     pub(crate) fn admitted(&mut self) {
         self.admitted = true;
     }
-    pub(crate) fn begin_open(&mut self) {
+    pub(crate) fn begin_open(&mut self) -> Result<(), ClientError> {
+        // A prepared lease is not an OPEN commitment. Revalidate at the
+        // final handoff, after any caller-side scope check. A retirement
+        // published before this check cannot authorize a new target.
+        if !self.entry.accepting_new_streams() {
+            self.entry.retire();
+            return Err(ClientError::Io);
+        }
         self.admitted = false;
+        Ok(())
     }
     pub(crate) fn shares_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.entry, &other.entry)
@@ -657,7 +665,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deadline_or_volume_change_during_reservation_releases_active_count() {
+    async fn expired_entry_or_volume_crossing_during_reservation_releases_active_count() {
         for volume in [false, true] {
             let pool = Pool::default();
             let route = Some("127.0.0.1:0".parse().unwrap());
@@ -690,6 +698,27 @@ mod tests {
             assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
             assert!(!first.accepting_new_streams());
         }
+    }
+
+    #[tokio::test]
+    async fn retired_prepared_lease_cannot_begin_open_or_cut_admitted_tunnel() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        let mut active = pool
+            .acquire(route, true, |_| true, async { Ok(7u32) })
+            .await
+            .unwrap();
+        active.admitted();
+        let mut prepared = pool.try_existing(route, |_| true).unwrap();
+        assert!(prepared.accepting_new_streams());
+        assert!(active.shares_connection(&prepared));
+        active.retire();
+        assert_eq!(prepared.begin_open(), Err(ClientError::Io));
+        drop(prepared);
+        assert_eq!(active.entry.active.load(Ordering::Acquire), 1);
+        assert_eq!(*active.connection(), 7);
+        assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS - 1);
+        assert_eq!(pool.profile.available_permits(), MAX_PROFILE_CONNECTIONS - 1);
     }
 
     #[tokio::test]

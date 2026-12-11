@@ -986,6 +986,13 @@ impl H2Client {
             lease.retire();
             return Err(ClientError::Io);
         }
+        // Rotation/GOAWAY may be published after the initial prepared
+        // slot check. Recheck at the final target handoff.
+        if lease.connection().driver.0.is_finished() {
+            lease.retire();
+            return Err(ClientError::Http2);
+        }
+        lease.begin_open()?;
         session::finish_open(
             CarrierKind::H2,
             operation,
@@ -1082,10 +1089,6 @@ impl session::PreparedAdapter for H2Client {
     fn usable(prepared: &Self::Prepared) -> bool {
         prepared.lease.accepting_new_streams()
             && !prepared.lease.connection().driver.0.is_finished()
-    }
-
-    fn begin_open(prepared: &mut Self::Prepared) {
-        prepared.lease.begin_open();
     }
 
     async fn prepare<'a>(
