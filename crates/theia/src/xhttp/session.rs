@@ -117,7 +117,7 @@ pub(crate) fn validate_handoff<C>(
 /// do not discard an explicit denial via a post-success check here.
 pub(crate) async fn admission_wait<T, E>(
     operation: impl Future<Output = Result<T, E>>,
-    check: impl Fn() -> Result<(), ClientError>,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
     mut map_error: impl FnMut(E) -> ClientError,
 ) -> Result<T, ClientError> {
     tokio::pin!(operation);
@@ -1167,6 +1167,37 @@ mod tests {
             assert_eq!(writer.0, vec![open.clone()]);
             assert!(!state.tunnel_open());
         }
+    }
+
+    #[tokio::test]
+    async fn admission_wait_checks_before_resuming_and_keeps_remote_error() {
+        let live = AtomicBool::new(true);
+        let polls = std::cell::Cell::new(0);
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let pending = async {
+            polls.set(polls.get() + 1);
+            entered.send(()).unwrap();
+            std::future::pending::<Result<(), ()>>().await
+        };
+        let check = || if live.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(ClientError::Io)
+        };
+        {
+            let waiting = admission_wait(pending, &check, |_| ClientError::Http3);
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("admission unexpectedly completed"),
+                result = observed => result.unwrap(),
+            }
+            live.store(false, Ordering::Release);
+            assert_eq!(waiting.await, Err(ClientError::Io));
+        }
+        assert_eq!(polls.get(), 1);
+        live.store(true, Ordering::Release);
+        let result = admission_wait(async { Err::<(), _>(403) }, &check, ClientError::Rejected).await;
+        assert_eq!(result, Err(ClientError::Rejected(403)));
     }
 
     #[tokio::test]
