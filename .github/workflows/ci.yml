@@ -213,7 +213,7 @@ jobs:
           cache-workspace-crates: false
           cache-bin: false
           save-if: false
-      - name: Verify full native graph has no Quinn packages
+      - name: Verify full native graph has no retired QUIC or TLS engines
         if: matrix.lane == 'native'
         shell: bash
         run: |
@@ -764,6 +764,7 @@ jobs:
         if: matrix.check == 'windows-clippy'
         env:
           BORING_BSSL_PATH: ${{ runner.temp }}/theia-boringssl
+          THEIA_CI_BORINGSSL_BUNDLE: verified
         run: cargo clippy --workspace --all-targets --features experimental-btls-h2 --locked -- -D warnings
 
 
