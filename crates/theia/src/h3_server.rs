@@ -3,8 +3,8 @@
 use crate::{
     diagnostics::{self, Value},
     protocol::{self, Frame},
-    xhttp::frame_reader::FrameQueue,
     server::{self, GenerationPhase, ServerContext, ServerError},
+    xhttp::frame_reader::FrameQueue,
 };
 use bytes::Bytes;
 use h3::{error::Code, quic, server::RequestStream};
@@ -842,7 +842,9 @@ impl Incoming {
                 }
                 return Ok(None);
             };
-            self.frames.feed_buf(data).map_err(|_| ServerError::Protocol)?;
+            self.frames
+                .feed_buf(data)
+                .map_err(|_| ServerError::Protocol)?;
         }
     }
 }

@@ -3,8 +3,8 @@ use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
     protocol::{self, Address, Frame, Session},
-    xhttp::frame_reader::FrameQueue,
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
+    xhttp::frame_reader::FrameQueue,
 };
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
@@ -1232,7 +1232,9 @@ impl Incoming {
                 }
                 return Ok(None);
             };
-            self.frames.feed_buf(data).map_err(|_| ClientError::Protocol)?;
+            self.frames
+                .feed_buf(data)
+                .map_err(|_| ClientError::Protocol)?;
         }
     }
 }

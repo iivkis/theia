@@ -56,7 +56,12 @@ impl FrameQueue {
             }
             let Some(chunk) = incoming.data().await else {
                 self.finish().map_err(|_| protocol_error)?;
-                if incoming.trailers().await.map_err(|_| transport_error)?.is_some() {
+                if incoming
+                    .trailers()
+                    .await
+                    .map_err(|_| transport_error)?
+                    .is_some()
+                {
                     return Err(protocol_error);
                 }
                 return Ok(None);

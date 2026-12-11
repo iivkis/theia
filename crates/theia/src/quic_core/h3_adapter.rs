@@ -342,7 +342,9 @@ fn fail(weak: &Weak<Bridge>, error: CE) {
             // Terminal cleanup never resumes a possibly inconsistent
             // protocol state. Clear poison only after retiring all frontend
             // state so subsequent operations observe the terminal error.
-            let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.fail(error, &mut wakes);
             shared.state.clear_poison();
         }

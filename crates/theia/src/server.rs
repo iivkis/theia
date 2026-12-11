@@ -11,6 +11,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::{
     collections::{HashMap, HashSet},
     io::BufReader,
@@ -20,8 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-#[cfg(test)]
-use std::collections::VecDeque;
 #[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
