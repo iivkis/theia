@@ -232,6 +232,7 @@ contains(checks, "check: windows-clippy", "if: matrix.check == 'windows-clippy'"
          "id: clippy-cache", "shared-key: native-clippy-deps-v2",
          "name: access-key-windows-boringssl", "scripts/ci-boringssl.py verify",
          'BORING_BSSL_PATH: ${{ runner.temp }}/theia-boringssl',
+         "THEIA_CI_BORINGSSL_BUNDLE: verified",
          "if: steps.clippy-cache.outputs.cache-hit != 'true'",
          "shared-key: native-default-deps-v4", "save-if: false")
 require(checks.count("save-if: true") == 1, "only trusted Windows Clippy writes its dependency cache")
