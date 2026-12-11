@@ -1118,6 +1118,14 @@ pub async fn serve(
     acceptor: TlsAcceptor,
     context: Arc<ServerContext>,
 ) -> Result<(), ServerError> {
+    serve_owned(listener, acceptor.into(), context).await
+}
+
+async fn serve_owned(
+    listener: TcpListener,
+    acceptor: H2Acceptor,
+    context: Arc<ServerContext>,
+) -> Result<(), ServerError> {
     let (_owner, phase) = watch::channel(GenerationPhase::Active);
     serve_generation(listener, acceptor, context, phase).await
 }
@@ -3749,7 +3757,7 @@ async fn run_reality_document_inner(
     for item in ready {
         match item {
             Ready::Plain(listener, acceptor, endpoint, context) => {
-                tasks.spawn(serve(listener, acceptor, context.clone()));
+                tasks.spawn(serve_owned(listener, acceptor, context.clone()));
                 tasks.spawn(endpoint.serve(context));
             }
             Ready::Reality(tcp, quic, silent, manager, live_generation) => {
@@ -3920,7 +3928,7 @@ async fn run_document_with_config(
 
     let mut tasks = JoinSet::new();
     for (listener, acceptor, endpoint, context) in prepared {
-        tasks.spawn(serve(listener, acceptor, context.clone()));
+        tasks.spawn(serve_owned(listener, acceptor, context.clone()));
         tasks.spawn(endpoint.serve(context));
     }
     #[cfg(target_os = "linux")]
