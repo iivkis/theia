@@ -79,7 +79,7 @@ impl State {
         if level == Level::Initial || bytes.len() != length || self.events.len() >= MAX_EVENTS {
             return false;
         }
-        let installed = &mut self.secrets[level as usize][usize::from(write)];
+        let installed = &mut self.secrets[level as usize][if write { 1 } else { 0 }];
         if *installed {
             return false;
         }
@@ -238,8 +238,28 @@ impl Bridge {
         Ok(state.events.pop_front())
     }
 
+    fn authenticated(&self) -> bool {
+        !self.failed
+            && crate::net::boringssl::verified(&self.ssl, crate::transport_policy::Carrier::H3)
+            && index().and_then(|i| self.ssl.ex_data(i)).is_some_and(|state| {
+                state.lock().is_ok_and(|state| {
+                    !state.failed
+                        && state.secrets[Level::Handshake as usize] == [true; 2]
+                        && state.secrets[Level::Application as usize] == [true; 2]
+                })
+            })
+    }
+
+    fn exporter(&self) -> Result<crate::channel_binding::Key, ()> {
+        if !self.authenticated() {
+            return Err(());
+        }
+        crate::net::boringssl::exporter(&self.ssl, crate::transport_policy::Carrier::H3)
+            .map_err(|_| ())
+    }
+
     fn params(&self) -> Result<Vec<u8>, ()> {
-        if self.failed || !crate::net::boringssl::verified(&self.ssl, crate::transport_policy::Carrier::H3) {
+        if !self.authenticated() {
             return Err(());
         }
         let mut ptr = std::ptr::null();
@@ -336,15 +356,13 @@ fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
     assert_eq!(ck.len(), 4);
     assert_eq!(sk.len(), 4);
     for (level, write, suite, bytes) in ck {
-        assert!(sk.iter().any(|(l, w, s, b)| *l == level && *w != write && *s == suite && &b[..] == &bytes[..]));
+        assert!(sk.iter().any(|(l, w, s, b)| *l == level && *w != write && *s == suite && b.as_slice() == bytes.as_slice()));
     }
-    assert_eq!(&boringssl::exporter(&client.ssl, Carrier::H3).unwrap()[..],
-               &boringssl::exporter(&server.ssl, Carrier::H3).unwrap()[..]);
+    assert_eq!(&client.exporter().unwrap()[..], &server.exporter().unwrap()[..]);
 }
 
 #[test]
 fn boringssl_quic_refuses_wrong_name_root_or_alpn_without_exporter() {
-    use crate::{net::boringssl, transport_policy::Carrier};
     for (name, alpn, trusted) in [
         ("wrong.invalid", b"\x02h3".as_slice(), true),
         ("localhost", b"\x02h3".as_slice(), false),
@@ -364,8 +382,8 @@ fn boringssl_quic_refuses_wrong_name_root_or_alpn_without_exporter() {
         }
         assert!(rejected);
         assert!(client.failed || server.failed);
-        assert!(boringssl::exporter(&client.ssl, Carrier::H3).is_err());
-        assert!(boringssl::exporter(&server.ssl, Carrier::H3).is_err());
+        assert!(client.exporter().is_err());
+        assert!(server.exporter().is_err());
         assert!(client.params().is_err());
         assert!(server.params().is_err());
     }
