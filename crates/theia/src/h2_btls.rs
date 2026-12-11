@@ -12,11 +12,12 @@ use tokio_btls::SslStream;
 mod client {
     use super::*;
     use crate::{net::error::ClientError, own_tls::Trust};
+    use btls::ssl::SslConnector;
+    #[cfg(feature = "experimental-btls-h2")]
     use btls::{
-        ssl::{SslAlert, SslConnector, SslConnectorBuilder, SslMethod, SslVerifyError, SslVerifyMode},
+        ssl::{SslConnectorBuilder, SslMethod, SslVerifyMode},
         x509::store::X509StoreBuilder,
     };
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use tokio::net::TcpStream;
 
     pub(crate) struct Client {
@@ -26,6 +27,7 @@ mod client {
         carrier: Carrier,
     }
 
+    #[cfg(feature = "experimental-btls-h2")]
     fn builder() -> Result<SslConnectorBuilder, ClientError> {
         let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
         boringssl::full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
@@ -39,32 +41,8 @@ mod client {
         }
 
         pub(crate) fn for_carrier(name: &str, trust: &Trust, carrier: Carrier) -> Result<Self, ClientError> {
-            let expected = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
-            if !trust.usable() {
-                return Err(ClientError::Tls);
-            }
-            let trust = trust.clone();
-            let mut builder = builder()?;
-            // No implicit system trust. The exact configured authority is the
-            // only certificate acceptance predicate in this transitional adapter.
-            builder.set_verify_cert_store(
-                X509StoreBuilder::new().map_err(|_| ClientError::Tls)?.build()
-            ).map_err(|_| ClientError::Tls)?;
-            let protocol = carrier.alpn();
-            let alpn = [2, protocol[0], protocol[1]];
-            builder.set_alpn_protos(&alpn).map_err(|_| ClientError::Tls)?;
-            builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
-                let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
-                let certs = boringssl::peer_certificates(ssl)
-                    .map_err(|_| refused())?
-                    .into_iter().map(CertificateDer::from).collect::<Vec<_>>();
-                let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
-                trust.verify_chain(
-                    leaf, intermediates, &expected, UnixTime::now(),
-                ).map_err(|_| refused())?;
-                Ok(())
-            });
-            Ok(Self { connector: builder.build(), name: name.to_owned(), browser_extensions: false, carrier })
+            let connector = boringssl::connector(name, trust, boringssl::Profile::Carrier(carrier))?;
+            Ok(Self { connector, name: name.to_owned(), browser_extensions: false, carrier })
         }
 
         // Separate explicit measured browser-profile fixture; never a

@@ -7,15 +7,15 @@
 //! ASN, provider prefix or the candidate's popularity.
 use crate::camouflage_discovery::{plausible_public_address, Observation, TlsEvidence};
 use crate::net::probe::REFERENCE_PROBES;
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls::RootCertStore;
+use rustls_pki_types::ServerName;
+use crate::net::boringssl::{self, Profile};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
 
 const MAX_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -99,7 +99,7 @@ pub struct ProbeReport {
 /// connection is closed after handshake. All errors are bounded and return
 /// no positive or partially verified evidence.
 ///
-/// CA/hostname/expiry verification is rustls' standard verifier, never
+/// CA/hostname/expiry verification uses standalone WebPKI, never
 /// insecure_skip_verify/TOFU. The supplied CA roots are a caller-owned trust
 /// decision. Ordinary TLS H2 success cannot establish any camouflage or
 /// TLS-in-TLS resistance.
@@ -125,8 +125,10 @@ pub async fn probe_tls_h2(
     }
     // REALITY requires a real TLS 1.3 X25519 witness. A successful
     // handshake using a different group is not that evidence.
-    let tls = crate::net::tls::reference_h2(roots).map_err(|_| ProbeError::TlsRejected)?;
-    let connector = TlsConnector::from(Arc::new(tls));
+    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2)
+        .map_err(|_| ProbeError::TlsRejected)?;
+    let ssl = boringssl::client_ssl(&connector, server_name.to_str().as_ref())
+        .map_err(|_| ProbeError::TlsRejected)?;
     let deadline = request.deadline.min(MAX_HANDSHAKE_DEADLINE);
     let start = Instant::now();
 
@@ -138,15 +140,12 @@ pub async fn probe_tls_h2(
         let tcp = crate::routing::carrier_socket::connect_plain_tcp(request.address)
             .await
             .map_err(|_| ProbeError::ConnectFailed)?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|_| ProbeError::TlsRejected)?;
-        let peer = tls.get_ref().1;
-        if peer.alpn_protocol() != Some(&b"h2"[..]) {
+        let tls = boringssl::connect(ssl, tcp).await.map_err(|_| ProbeError::TlsRejected)?;
+        let peer = tls.ssl();
+        if peer.selected_alpn_protocol() != Some(&b"h2"[..]) {
             return Err(ProbeError::WrongAlpn);
         }
-        if peer.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+        if peer.version2() != Some(btls::ssl::SslVersion::TLS1_3) {
             return Err(ProbeError::TlsRejected);
         }
         // The provider offers only X25519. Standard certificate, hostname,

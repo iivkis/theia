@@ -76,3 +76,109 @@ pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientErro
     }
     Ok(certificates)
 }
+
+
+/// Explicit probe/transport policy. Application TLS retains TLS 1.2/1.3;
+/// every carrier and reference witness requires a full TLS 1.3 handshake.
+#[derive(Clone, Copy)]
+pub(crate) enum Profile {
+    Carrier(Carrier),
+    ReferenceH2,
+    Http11,
+    Application,
+    ApplicationHttp11,
+}
+
+impl Profile {
+    fn alpn(self) -> &'static [u8] {
+        match self {
+            Self::Carrier(Carrier::H2) | Self::ReferenceH2 => b"\x02h2",
+            Self::Carrier(Carrier::H3) => b"\x02h3",
+            Self::Http11 | Self::ApplicationHttp11 => b"\x08http/1.1",
+            Self::Application => b"",
+        }
+    }
+
+    fn application(self) -> bool {
+        matches!(self, Self::Application | Self::ApplicationHttp11)
+    }
+}
+
+/// A verified connector with only the caller's trust roots, no implicit OS
+/// roots and no resumption. The direct WebPKI certificate verifier preserves
+/// the existing chain/name/time/usage policy for every BoringSSL client.
+pub(crate) fn connector(
+    name: &str,
+    trust: &crate::own_tls::Trust,
+    profile: Profile,
+) -> Result<btls::ssl::SslConnector, ClientError> {
+    use btls::ssl::{SslAlert, SslConnector, SslMethod, SslVerifyError, SslVerifyMode};
+    use btls::x509::store::X509StoreBuilder;
+    use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+    let expected = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
+    if !matches!(&expected, ServerName::DnsName(_)) || !trust.usable() {
+        return Err(ClientError::Tls);
+    }
+    let trust = trust.clone();
+    let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
+    full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
+    if profile.application() {
+        builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|_| ClientError::Tls)?;
+    }
+    if matches!(profile, Profile::ReferenceH2) {
+        builder.set_curves_list("X25519").map_err(|_| ClientError::Tls)?;
+    }
+    if !profile.alpn().is_empty() {
+        builder.set_alpn_protos(profile.alpn()).map_err(|_| ClientError::Tls)?;
+    }
+    builder.set_verify_cert_store(
+        X509StoreBuilder::new().map_err(|_| ClientError::Tls)?.build()
+    ).map_err(|_| ClientError::Tls)?;
+    builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+        let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
+        let certs = peer_certificates(ssl).map_err(|_| refused())?
+            .into_iter().map(CertificateDer::from).collect::<Vec<_>>();
+        let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
+        trust.verify_chain(leaf, intermediates, &expected, UnixTime::now())
+            .map_err(|_| refused())
+    });
+    Ok(builder.build())
+}
+
+pub(crate) fn client_ssl(connector: &btls::ssl::SslConnector, name: &str) -> Result<btls::ssl::Ssl, ClientError> {
+    let mut config = connector.configure().map_err(|_| ClientError::Tls)?;
+    config.set_verify_hostname(true);
+    config.into_ssl(name).map_err(|_| ClientError::Tls)
+}
+
+pub(crate) fn quic_client(
+    name: &str,
+    trust: &crate::own_tls::Trust,
+) -> Result<crate::quic_core::handshake_udp::Config, ClientError> {
+    let connector = connector(name, trust, Profile::Carrier(Carrier::H3))?;
+    let name = name.to_owned();
+    Ok(crate::quic_core::handshake_udp::Config::Boring {
+        server: false,
+        factory: std::sync::Arc::new(move || client_ssl(&connector, &name).map_err(|_| ())),
+    })
+}
+
+/// Handshake only. Callers must still check exact protocol/ALPN where
+/// required by their evidence contract; a missing ALPN is not inferred.
+pub(crate) async fn connect<S>(
+    ssl: btls::ssl::Ssl,
+    socket: S,
+) -> Result<std::pin::Pin<Box<tokio_btls::SslStream<S>>>, std::io::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut stream = Box::pin(tokio_btls::SslStream::new(ssl, socket)
+        .map_err(|_| std::io::Error::other("TLS setup failed"))?);
+    stream.as_mut().connect().await.map_err(|error| {
+        error.into_io_error().unwrap_or_else(|_| std::io::Error::other("TLS handshake failed"))
+    })?;
+    if !stream.ssl().is_init_finished() || stream.ssl().session_reused() {
+        return Err(std::io::Error::other("TLS full handshake required"));
+    }
+    Ok(stream)
+}

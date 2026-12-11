@@ -9,7 +9,8 @@ use crate::{
 };
 use bytes::Bytes;
 use http::{Method, Request};
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls::RootCertStore;
+use crate::net::boringssl::{self, Profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +22,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{task::JoinHandle, time::timeout};
-use tokio_rustls::TlsConnector;
 
 pub const MAX_PLAN: usize = 16 * 1024;
 const MAX_STATE: usize = 64 * 1024;
@@ -346,20 +346,16 @@ impl Drop for Driver {
 /// One complete PKI-verified TLS 1.3/X25519 + H2 request, not just ALPN.
 /// No arbitrary path, redirect, authentication or application payload.
 async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = crate::net::tls::reference_h2(roots).ok()?;
-    let name = ServerName::try_from(target.server_name.clone()).ok()?;
+    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2).ok()?;
+    let ssl = boringssl::client_ssl(&connector, &target.server_name).ok()?;
     let tcp = crate::routing::carrier_socket::connect_plain_tcp(target.address)
         .await
         .ok()?;
     if tcp.peer_addr().ok()? != target.address {
         return None;
     }
-    let tls = TlsConnector::from(Arc::new(tls))
-        .connect(name, tcp)
-        .await
-        .ok()?;
-    if tls.get_ref().1.alpn_protocol() != Some(&b"h2"[..])
-        || tls.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+    let tls = boringssl::connect(ssl, tcp).await.ok()?;
+    if !boringssl::verified(tls.ssl(), crate::transport_policy::Carrier::H2)
     {
         return None;
     }
@@ -378,14 +374,10 @@ async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
 /// Separate H3 application witness over the existing strict QUIC verifier.
 /// A QUIC handshake alone cannot produce a successful observation.
 async fn h3_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = crate::transport_policy::Carrier::H3
-        .client_tls(roots)
-        .ok()?;
-    let name = ServerName::try_from(target.server_name.clone()).ok()?;
-    let (_, session) = dial::connect(
+    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
+    let (_, session) = dial::connect_config(
         target.address,
-        name,
-        Arc::new(tls),
+        tls,
         None,
         VersionPolicy::exact(Version::V1),
         ATTEMPT,
