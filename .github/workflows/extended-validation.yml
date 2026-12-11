@@ -288,44 +288,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  btls-h2-feasibility:
-    name: BoringTLS H2 feasibility (${{ matrix.os }})
-    needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          save-if: false
-          cache-workspace-crates: false
-          workspaces: "spikes/btls-h2-feasibility -> target"
-          key: "btls-h2"
-      - name: Real BoringSSL TCP first flight and strict TLS certificate matrix
-        shell: pwsh
-        run: |
-          cargo test --manifest-path spikes/btls-h2-feasibility/Cargo.toml --locked
-          if ($LASTEXITCODE -ne 0) { throw 'BoringSSL candidate regressions failed' }
-      - name: Isolated Clippy warnings as errors
-        shell: pwsh
-        run: |
-          cargo clippy --manifest-path spikes/btls-h2-feasibility/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'BoringTLS H2 Clippy failed' }
-
   btls-h2-production-feature:
     name: BoringTLS H2 production feature (${{ matrix.os }})
     needs: specification
@@ -602,7 +564,7 @@ jobs:
         run: cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client
 
   extended-gate:
-    needs: [specification, native-performance, classifier-performance, btls-h2-feasibility, btls-h2-production-feature, browser-e2e, native-backend-build, network-kernel, release-profile]
+    needs: [specification, native-performance, classifier-performance, btls-h2-production-feature, browser-e2e, native-backend-build, network-kernel, release-profile]
     if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
     runs-on: ubuntu-latest
     steps:
@@ -613,7 +575,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ["JOB_RESULTS"])
-          expected = {"specification", "native-performance", "classifier-performance", "btls-h2-feasibility", "btls-h2-production-feature", "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
+          expected = {"specification", "native-performance", "classifier-performance", "btls-h2-production-feature", "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
           if set(results) != expected or any(value["result"] != "success" for value in results.values()):
               raise SystemExit("Extended acceptance incomplete")
           PY

@@ -55,7 +55,7 @@ class CoverageTuiTests(unittest.TestCase):
         for line in (
             r"Running `C:\tools\cargo.exe test --test tui_real_terminal -- compiled_dual_mode_tui_invitation_import_apply_and_rollback`",
             r"Running `C:\tools\rustc.exe --crate-name tui_real_terminal crates\theia\tests\tui_real_terminal.rs --test`",
-            r"Running `D:\target\debug\build\rustls\out\build_script_build`",
+            r"Running `D:\target\debug\build\btls-sys\out\build_script_build`",
         ):
             self.assertIsNone(tui.TUI_TEST_START.search(line), line)
         for line in (
@@ -114,7 +114,7 @@ class CoverageTuiTests(unittest.TestCase):
             with tui.lightweight_tui_debug_info(root, windows_tui=True):
                 config = tomllib.loads((root / ".cargo/config.toml").read_text())
                 expected = {name: {"debug": 0} for name in (
-                    "theia", "rustls", "tokio-rustls",
+                    "theia",
                 )}
                 self.assertEqual(config, {"profile": {
                     "dev": {"package": expected}, "test": {"package": expected},
@@ -199,7 +199,7 @@ class CoverageTuiTests(unittest.TestCase):
             before = path.read_bytes()
             parsed = tomllib.loads(before.decode("ascii"))
             self.assertEqual(set(parsed["profile"]["test"]["package"]), {
-                "theia", "rustls", "tokio-rustls",
+                "theia",
             })
             self.assertTrue(all(v == {"debug": 0}
                                 for v in parsed["profile"]["test"]["package"].values()))

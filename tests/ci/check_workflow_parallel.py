@@ -46,7 +46,7 @@ def expected_set(payload):
 mandatory = {"specification", "rust-tests", "windows-smoke", "native-checks", "access-key-build",
              "access-key-cross-host", "coverage-native", "coverage-gate"}
 deferred = {"native-performance",
-            "classifier-performance", "btls-h2-feasibility", "btls-h2-production-feature",
+            "classifier-performance", "btls-h2-production-feature",
             "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
 require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},

@@ -84,9 +84,7 @@ def invoke(env, command=COMMAND, root=None):
 # TUI lane on cache hits. Keep the override identical in all five Windows
 # coverage shards, including the trusted dependency-cache producer.
 # Other dependency profiles, checks, optimization and release stay intact.
-WINDOWS_TUI_REBUILT_DEPS = (
-    "rustls", "tokio-rustls",
-)
+WINDOWS_TUI_REBUILT_DEPS = ()
 
 
 def profile_bytes(windows_coverage=False):

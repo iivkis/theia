@@ -1,7 +1,7 @@
 //! Raw loopback TLS witnesses. Deliberately independent of Theia's TLS
 //! policy wrappers: exact certificate and ALPN choices are fixture inputs.
 #![allow(dead_code)]
-use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, Ssl, SslAcceptor, SslConnector, SslMethod, SslOptions, SslSessionCacheMode, SslVerifyMode, SslVersion}, x509::{store::X509StoreBuilder, X509}};
+use btls::{pkey::PKey, ssl::{AlpnError, Ssl, SslAcceptor, SslConnector, SslMethod, SslOptions, SslSessionCacheMode, SslVerifyMode, SslVersion}, x509::{store::X509StoreBuilder, X509}};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -29,9 +29,16 @@ impl Acceptor {
         b.check_private_key().unwrap();
         if let Some(group) = group { b.set_curves_list(group).unwrap(); }
         if !alpn.is_empty() {
-            let mut wire = vec![u8::try_from(alpn.len()).unwrap()];
-            wire.extend_from_slice(alpn);
-            b.set_alpn_select_callback(move |_, offered| select_next_proto(&wire, offered).ok_or(AlpnError::ALERT_FATAL));
+            let expected = alpn.to_vec();
+            b.set_alpn_select_callback(move |_, mut offered| {
+                while let Some((&len, remaining)) = offered.split_first() {
+                    let len = usize::from(len);
+                    let protocol = remaining.get(..len).ok_or(AlpnError::ALERT_FATAL)?;
+                    if protocol == expected.as_slice() { return Ok(protocol); }
+                    offered = &remaining[len..];
+                }
+                Err(AlpnError::ALERT_FATAL)
+            });
         }
         Self(b.build())
     }
