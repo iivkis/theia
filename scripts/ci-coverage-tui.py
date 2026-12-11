@@ -23,6 +23,13 @@ WINDOWS_COVERAGE_INTEGRATION = (
 )
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SUCCESS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.M)
+# cargo -v also prints Running cargo, rustc and build_script_build. Count
+# only the real TUI harness launch, not one of those compile/setup commands.
+TUI_TEST_START = re.compile(
+    r"^\s*Running (?:tests[/\\]tui_real_terminal\.rs(?:\s|$)|"
+    r"\x60[^\x60\r\n]*[/\\]tui_real_terminal-[0-9a-f]{16}(?:\.exe)?"
+    r"\"?\s+compiled_dual_mode_tui_invitation_import_apply_and_rollback(?:\s|\x60))"
+)
 CACHE_MISS = re.compile(
     r"(?m)^error: (?:no matching package named .* found|failed to download .*|"
     r"failed to get .* as a dependency of package .*)"
@@ -60,7 +67,7 @@ def invoke(env, command=COMMAND, root=None):
         size = 0
         for line in proc.stdout:
             emit_child_line(line)
-            if first_running is None and re.search(r"^\s*Running (?:unittests|tests[/\\]|`)", ANSI.sub("", line)):
+            if first_running is None and TUI_TEST_START.search(ANSI.sub("", line)):
                 first_running = time.monotonic()
                 print(f"TUI coverage compile/setup elapsed: {first_running - started:.1f}s", flush=True)
             size += len(line)
