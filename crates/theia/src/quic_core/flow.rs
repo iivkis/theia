@@ -304,6 +304,11 @@ impl ReceiveFlow {
         Ok(())
     }
 
+    /// Terminal reset evidence is independent of receive-credit queue space.
+    pub(crate) fn reset_code(&self, id: u64) -> Option<u64> {
+        self.streams.get(&id).and_then(ReceiveBuffer::reset_code)
+    }
+
     pub fn read(&mut self, id: u64, output: &mut [u8]) -> Result<usize, Error> {
         let stream = self.streams.get_mut(&id).ok_or(Error::StreamId)?;
         if let Some(code) = stream.reset_code() {
@@ -598,6 +603,7 @@ mod tests {
         f.reset(0, 10, 7).unwrap();
         assert_eq!(f.used(), 10);
         f.reset(0, 10, 8).unwrap();
+        assert_eq!(f.reset_code(0), Some(7));
         f.insert(0, 9, b"x", true).unwrap();
         assert_eq!(f.used(), 10);
         assert_eq!(

@@ -111,6 +111,24 @@ pub(crate) fn validate_handoff<C>(
     Ok(())
 }
 
+/// HTTP stream admission itself may suspend for credit or QPACK writes.
+/// Recheck before every resumed poll, preserving the actual remote error
+/// classification. After success the adapter owns the stream/HTTP status;
+/// do not discard an explicit denial via a post-success check here.
+pub(crate) async fn admission_wait<T, E>(
+    operation: impl Future<Output = Result<T, E>>,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
+    mut map_error: impl FnMut(E) -> ClientError,
+) -> Result<T, ClientError> {
+    tokio::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        operation.as_mut().poll(cx).map(|result| result.map_err(&mut map_error))
+    }).await
+}
+
 pub(crate) trait OpenAdapter: Sync {
     type Tunnel: Send;
     const KIND: CarrierKind;
@@ -340,11 +358,19 @@ pub(crate) async fn finish_open(
     reader: &mut impl FrameReader,
     writer: &mut impl FrameWriter,
     open: &Frame,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
+    check()?;
     state
         .apply(Direction::Send, open)
         .map_err(|_| ClientError::Protocol)?;
-    writer.send(open).await?;
+    // Credit waits can outlive the initial handoff check. Never resume
+    // an OPEN frame after scope/retirement invalidation; a partial write
+    // is terminal, not a reason to retry on a new carrier.
+    if let Err(error) = writer.send_checked(open, check).await {
+        writer.abort();
+        return Err(error);
+    }
     loop {
         let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
         state
@@ -501,6 +527,7 @@ impl AdmissionHeaders<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_udp(
     kind: CarrierKind,
+    operation: u64,
     state: &Session,
     writer: &mut impl FrameWriter,
     reader: &mut impl FrameReader,
@@ -508,11 +535,13 @@ pub(crate) async fn relay_udp(
     mut upload: mpsc::Receiver<Vec<u8>>,
     download: mpsc::Sender<Vec<u8>>,
     flow: Option<&FlowLease>,
+    record_data: impl Fn(usize) + Sync,
 ) -> Result<(), ClientError> {
     if !state.udp() {
         return Err(ClientError::Protocol);
     }
     let traffic = crate::traffic::enter_udp(crate::Role::Client, kind.h3(), false);
+    kind.event(Level::Debug, "udp_relay_begin", &[("op", Value::Count(operation))]);
     let mut tx_state = state.clone();
     let mut rx_state = state.clone();
     let activity = crate::udp_relay::Activity::new();
@@ -533,6 +562,7 @@ pub(crate) async fn relay_udp(
                 })
                 .await?;
             writing.store(false, Ordering::Relaxed);
+            record_data(size);
             traffic.upload(size);
             activity.touch();
         }
@@ -550,6 +580,9 @@ pub(crate) async fn relay_udp(
                     Frame::Datagram(data) => {
                         delivery.attempt()?;
                         let size = data.len();
+                        // The carrier received these bytes even if local queue
+                        // pressure drops the datagram. Rotation is not a delivery counter.
+                        record_data(size);
                         if crate::udp_relay::deliver(&download, || data)? {
                             traffic.download(size);
                             activity.touch();
@@ -572,8 +605,10 @@ pub(crate) async fn relay_udp(
             () = activity.expire() => (Ok(()), false),
         };
         if writing.load(Ordering::Relaxed) || result.is_err() {
+            let error = result.err().unwrap_or(ClientError::Timeout);
             writer.abort();
-            return result.and(Err(ClientError::Timeout));
+            kind.event(Level::Warn, "udp_relay_failed", &[("op", Value::Count(operation)), ("reason", Value::Label(error_kind(&error)))]);
+            return Err(error);
         }
         async {
             if let Some(flow) = flow {
@@ -606,8 +641,12 @@ pub(crate) async fn relay_udp(
         }
         Err(error) => Err(error),
     };
-    if close.is_err() {
-        writer.abort();
+    match &close {
+        Err(error) => {
+            writer.abort();
+            kind.event(Level::Warn, "udp_relay_failed", &[("op", Value::Count(operation)), ("reason", Value::Label(error_kind(error)))]);
+        }
+        Ok(()) => kind.event(Level::Debug, "udp_relay_completed", &[("op", Value::Count(operation))]),
     }
     close
 }
@@ -896,6 +935,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn udp_rotation_counts_completed_upload_and_received_datagram_on_queue_overload() {
+        struct MeterWriter(Option<tokio::sync::oneshot::Sender<()>>);
+        impl FrameWriter for MeterWriter {
+            async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
+                assert!(matches!(frame, Frame::Datagram(data) if data.as_slice() == [1, 2, 3]));
+                Ok(())
+            }
+            async fn finish(&mut self) -> Result<(), ClientError> {
+                self.0.take().unwrap().send(()).unwrap();
+                Ok(())
+            }
+        }
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for full in [false, true] {
+                let state = udp_state();
+                let (upload, rx) = mpsc::channel(1);
+                drop(upload);
+                let (download, mut down) = mpsc::channel(1);
+                if full {
+                    download.try_send(vec![9]).unwrap();
+                }
+                let (peer, frames) = mpsc::channel(2);
+                let mut reader = CloseReader(frames);
+                let (finished, observed) = tokio::sync::oneshot::channel();
+                let mut writer = MeterWriter(Some(finished));
+                let bytes = std::sync::atomic::AtomicUsize::new(0);
+                let (result, ()) = tokio::join!(
+                    relay_udp(
+                        kind,
+                        1,
+                        &state,
+                        &mut writer,
+                        &mut reader,
+                        Some(vec![1, 2, 3]),
+                        rx,
+                        download,
+                        None,
+                        |size| { bytes.fetch_add(size, Ordering::Relaxed); }
+                    ),
+                    async move {
+                        observed.await.unwrap();
+                        peer.send(Frame::Datagram(vec![4, 5])).await.unwrap();
+                        peer.send(Frame::Fin).await.unwrap();
+                    },
+                );
+                assert_eq!(result, Ok(()));
+                assert_eq!(bytes.load(Ordering::Relaxed), 5);
+                assert_eq!(down.try_recv().unwrap(), if full { vec![9] } else { vec![4, 5] });
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames() {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             for peer_first in [false, true] {
@@ -928,13 +1020,15 @@ mod tests {
                     let (result, ()) = tokio::join!(
                         relay_udp(
                             kind,
+                            1,
                             &state,
                             &mut writer,
                             &mut reader,
                             None,
                             rx,
                             download,
-                            None
+                            None,
+                            |_| {}
                         ),
                         exchange,
                     );
@@ -971,13 +1065,15 @@ mod tests {
             let (result, ()) = tokio::join!(
                 relay_udp(
                     kind,
+                    1,
                     &state,
                     &mut writer,
                     &mut reader,
                     Some(vec![1]),
                     rx,
                     download,
-                    None
+                    None,
+                    |_| panic!("partial handoff must not count as complete")
                 ),
                 async move {
                     observed.await.unwrap();
@@ -1030,7 +1126,7 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                    finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &|| Ok(())).await,
                     Err(ClientError::Protocol)
                 );
                 assert!(writer.0.is_empty());
@@ -1065,11 +1161,86 @@ mod tests {
             .unwrap();
             assert_eq!(stage, HelloOutcome::Acked);
             assert_eq!(
-                finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &|| Ok(())).await,
                 Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
             );
             assert_eq!(writer.0, vec![open.clone()]);
             assert!(!state.tunnel_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_wait_checks_before_resuming_and_keeps_remote_error() {
+        let live = AtomicBool::new(true);
+        let polls = std::cell::Cell::new(0);
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let pending = async {
+            polls.set(polls.get() + 1);
+            entered.send(()).unwrap();
+            std::future::pending::<Result<(), ()>>().await
+        };
+        let check = || if live.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(ClientError::Io)
+        };
+        {
+            let waiting = admission_wait(pending, &check, |_| ClientError::Http3);
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("admission unexpectedly completed"),
+                result = observed => result.unwrap(),
+            }
+            live.store(false, Ordering::Release);
+            assert_eq!(waiting.await, Err(ClientError::Io));
+        }
+        assert_eq!(polls.get(), 1);
+        live.store(true, Ordering::Release);
+        let result = admission_wait(async { Err::<(), _>(403) }, &check, ClientError::Rejected).await;
+        assert_eq!(result, Err(ClientError::Rejected(403)));
+    }
+
+    #[tokio::test]
+    async fn revoked_open_credit_wait_aborts_without_retry_or_ack_read() {
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            let (mut state, _) = begin_hello().unwrap();
+            state.apply(Direction::Receive, &Frame::HelloAck {
+                version: protocol::VERSION,
+                accepted_capabilities: 0,
+            }).unwrap();
+            let open = Frame::OpenTcp {
+                address: crate::protocol::Address::V4([127, 0, 0, 1]),
+                port: 80,
+            };
+            let (blocked, observed) = tokio::sync::oneshot::channel();
+            let mut writer = CloseWriter {
+                finished: None,
+                blocked: Some(blocked),
+                aborted: false,
+            };
+            let mut reader = HandshakeReader {
+                frames: VecDeque::from([Frame::OpenOk]),
+                silent: false,
+            };
+            let live = AtomicBool::new(true);
+            let check = || if live.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(ClientError::Io)
+            };
+            {
+                let operation = finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &check);
+                tokio::pin!(operation);
+                tokio::select! {
+                    _ = &mut operation => panic!("OPEN unexpectedly completed"),
+                    result = observed => result.unwrap(),
+                }
+                live.store(false, Ordering::Release);
+                assert_eq!(operation.await, Err(ClientError::Io));
+            }
+            assert!(writer.aborted);
+            assert!(!state.tunnel_open());
+            assert_eq!(reader.frames.len(), 1);
         }
     }
 

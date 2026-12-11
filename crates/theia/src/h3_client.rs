@@ -790,6 +790,15 @@ impl H3Client {
             lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
+        let check_admission = || session::validate_handoff(
+            CarrierKind::H3,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.is_finished(),
+            session::Handoff::HttpAdmission,
+        );
         // Only a protocol-level graceful refusal during HTTP admission can
         // retry. The lease's Drop removes the draining connection from reuse
         // while other admitted leases retain it.
@@ -824,10 +833,11 @@ impl H3Client {
         // A denied HTTP status wins over a concurrent body write failure.
         let (response, mut tx, mut rx, hello_sent) = if stream_up {
             use crate::split_http::{self, Leg};
-            let mut download = sender
-                .send_request(headers.request(Some(Leg::Download))?)
-                .await
-                .map_err(&mut admission_error)?;
+            let mut download = session::admission_wait(
+                sender.send_request(headers.request(Some(Leg::Download))?),
+                &check_admission,
+                &mut admission_error,
+            ).await?;
             download.finish().await.map_err(&mut admission_error)?;
             session::validate_handoff(
                 CarrierKind::H3,
@@ -838,10 +848,11 @@ impl H3Client {
                 lease.connection().driver.is_finished(),
                 session::Handoff::HttpAdmission,
             )?;
-            let mut upload = sender
-                .send_request(headers.request(Some(Leg::Upload))?)
-                .await
-                .map_err(&mut admission_error)?;
+            let mut upload = session::admission_wait(
+                sender.send_request(headers.request(Some(Leg::Upload))?),
+                &check_admission,
+                &mut admission_error,
+            ).await?;
             let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -877,10 +888,11 @@ impl H3Client {
             let (_, rx) = download.split();
             (response, tx, rx, hello_sent)
         } else {
-            let mut stream = sender
-                .send_request(headers.request(None)?)
-                .await
-                .map_err(&mut admission_error)?;
+            let mut stream = session::admission_wait(
+                sender.send_request(headers.request(None)?),
+                &check_admission,
+                &mut admission_error,
+            ).await?;
             let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -973,6 +985,15 @@ impl H3Client {
             },
             &mut tx,
             open,
+            &|| session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.is_finished(),
+                session::Handoff::Open,
+            ),
         )
         .await?;
         lease.admitted();
@@ -1129,8 +1150,10 @@ impl H3Tunnel {
             decoder: &mut self.decoder,
             stream: &mut self.rx,
         };
+        let lease = &self._lease;
         session::relay_udp(
             CarrierKind::H3,
+            self.operation,
             &self.state,
             &mut self.tx,
             &mut reader,
@@ -1138,6 +1161,7 @@ impl H3Tunnel {
             upload,
             download,
             flow,
+            |bytes| lease.record_data(bytes),
         )
         .await
     }

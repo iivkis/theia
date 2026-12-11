@@ -350,6 +350,10 @@ impl LabSession {
         self.send.reset_code(id)
     }
 
+    pub(crate) fn recv_reset_code(&self, id: u64) -> Option<u64> {
+        self.receive.reset_code(id)
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         self.paths.active()
     }
@@ -701,6 +705,12 @@ impl LabSession {
     pub fn read_replenish(&mut self, id: u64, bytes: &mut [u8]) -> Result<usize, Error> {
         if !self.active() {
             return Err(Error::Closed);
+        }
+        // Reporting a terminal RESET needs no MAX_DATA or MAX_STREAM_DATA.
+        if let Some(code) = self.receive.reset_code(id) {
+            return Err(Error::Receive(super::flow::Error::Receive(
+                super::stream::ReceiveError::Reset(code),
+            )));
         }
         if !self.scheduler.can_queue_n(2) {
             return Err(Error::Schedule(super::scheduler::Error::Limit));

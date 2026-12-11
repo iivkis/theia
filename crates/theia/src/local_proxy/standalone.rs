@@ -1285,7 +1285,7 @@ impl UdpDown {
         address: &Address,
         port: u16,
         data: &[u8],
-    ) -> Result<(), ClientError> {
+    ) -> Result<bool, ClientError> {
         let live = || {
             target.live(runtime)
                 && flow.check_delivery().is_ok()
@@ -1295,7 +1295,7 @@ impl UdpDown {
             return Err(denied());
         }
         if data.len() > crate::protocol::MAX_DATAGRAM {
-            return Ok(());
+            return Ok(false);
         }
         match self {
             Self::Socks {
@@ -1303,10 +1303,11 @@ impl UdpDown {
                 source,
                 packet,
             } => {
-                if udp_relay::encode_socks_into(packet, address, port, data) {
-                    send_udp(socket, packet, Some(*source), &live, None).await?;
+                if !udp_relay::encode_socks_into(packet, address, port, data) {
+                    return Ok(false);
                 }
-                Ok(())
+                send_udp(socket, packet, Some(*source), &live, None).await?;
+                Ok(true)
             }
             #[cfg(target_arch = "x86_64")]
             Self::Tun {
@@ -1338,7 +1339,7 @@ impl UdpDown {
                 tokio::select! {
                     biased;
                     _ = revoked(&live) => Err(denied()),
-                    result = timeout(REPLY_TIMEOUT, operation) => result.map_err(|_| ClientError::Timeout)?,
+                    result = timeout(REPLY_TIMEOUT, operation) => result.map_err(|_| ClientError::Timeout)?.map(|()| true),
                 }
             }
         }
@@ -1559,8 +1560,8 @@ async fn connected_udp_loop(
                 if let ConnectedUdp::Diagnostic(Some((transactions, _))) = &mut mode {
                     if !transactions.accept(&buffer[..count]) { continue; }
                 }
-                down.send(runtime, target, flow, None, address, port, &buffer[..count]).await?;
-                if production {
+                let delivered = down.send(runtime, target, flow, None, address, port, &buffer[..count]).await?;
+                if production && delivered {
                     runtime.control.downloaded.fetch_add(count as u64, Ordering::Relaxed);
                     activity.touch();
                 }
@@ -1584,7 +1585,9 @@ async fn forward_modified_udp(
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), ClientError> {
     while let Some(data) = rx.recv().await {
-        sink.send(runtime, target, flow, delivery, address, port, &data)
+        // A filtered datagram is not a successful delivery. The same
+        // sink owns the SOCKS syscall or exact TUN ring receipt.
+        let _delivered = sink.send(runtime, target, flow, delivery, address, port, &data)
             .await?;
     }
     Ok(())
