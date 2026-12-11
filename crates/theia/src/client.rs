@@ -831,22 +831,15 @@ impl H2Client {
                 )
                 .await?
         };
-        // A network transition during a queued/dialing admission invalidates
-        // reuse before any HTTP headers or bearer are sent.
-        if route.is_some()
-            && self
-                .endpoint
-                .parse()
-                .ok()
-                .and_then(crate::network_scope::observe)
-                != route
-        {
-            lease.retire();
-            return Err(ClientError::Io);
-        }
-        if !lease.accepting_new_streams() {
-            return Err(ClientError::Http2);
-        }
+        session::validate_handoff(
+            CarrierKind::H2,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.0.is_finished(),
+            session::Handoff::HttpAdmission,
+        )?;
         // Only a protocol-level graceful refusal during HTTP admission can
         // retry. The lease's Drop removes the draining connection from reuse
         // while other admitted leases retain it.
@@ -868,6 +861,15 @@ impl H2Client {
             .map_err(|_| ClientError::Http2)?
             .clone();
         let mut sender = sender.ready().await.map_err(&mut admission_error)?;
+        session::validate_handoff(
+            CarrierKind::H2,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.0.is_finished(),
+            session::Handoff::HttpAdmission,
+        )?;
         let headers = session::AdmissionHeaders {
             routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
             uri: &self.uri,
@@ -887,6 +889,15 @@ impl H2Client {
                 .send_request(headers.request(Some(Leg::Download))?, true)
                 .map_err(&mut admission_error)?;
             let mut sender = sender.ready().await.map_err(&mut admission_error)?;
+            session::validate_handoff(
+                CarrierKind::H2,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.0.is_finished(),
+                session::Handoff::HttpAdmission,
+            )?;
             let (upload, mut tx) = sender
                 .send_request(headers.request(Some(Leg::Upload))?, false)
                 .map_err(&mut admission_error)?;
@@ -975,23 +986,15 @@ impl H2Client {
         let mut state = prepared.state;
         let mut lease = prepared.lease;
         let route = prepared.route;
-        if route.is_some()
-            && self
-                .endpoint
-                .parse()
-                .ok()
-                .and_then(crate::network_scope::observe)
-                != route
-        {
-            lease.retire();
-            return Err(ClientError::Io);
-        }
-        // Rotation/GOAWAY may be published after the initial prepared
-        // slot check. Recheck at the final target handoff.
-        if lease.connection().driver.0.is_finished() {
-            lease.retire();
-            return Err(ClientError::Http2);
-        }
+        session::validate_handoff(
+            CarrierKind::H2,
+            operation,
+            &lease,
+            route,
+            session::PreparedAdapter::route(self),
+            lease.connection().driver.0.is_finished(),
+            session::Handoff::Open,
+        )?;
         lease.begin_open()?;
         session::finish_open(
             CarrierKind::H2,
