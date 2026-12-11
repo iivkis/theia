@@ -4,7 +4,7 @@ use crate::{
     config::{self, Config, Inbound, ServerDocument, ServerPolicy, User},
     diagnostics::{self, Value},
     live_auth::{AuthCell, LiveAuthorization},
-    protocol::{self, Address, Decoder, ErrorCode, Frame},
+    protocol::{Address, Decoder, ErrorCode, Frame},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
@@ -4964,7 +4964,7 @@ mod hardening_tests {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut reader = OpenReader(VecDeque::from([
             Frame::Hello {
-                version: protocol::VERSION,
+                version: crate::protocol::VERSION,
                 capabilities: 0,
             },
             Frame::OpenTcp {
