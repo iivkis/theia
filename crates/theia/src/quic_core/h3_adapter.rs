@@ -1201,6 +1201,89 @@ mod tests {
         assert!(gate.poll_send(&mut || Poll::Pending).is_pending());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_udp_send_is_suppressed_after_reset_or_connection_close() {
+        use super::super::{endpoint::guarded_packet_send, listener::SessionIo};
+
+        for close in [false, true] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = receiver.local_addr().unwrap();
+            let socket = SessionIo::from(
+                tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            );
+            let shared = Arc::new(Bridge {
+                state: Mutex::new(State::default()),
+                ready: Arc::new(Notify::new()),
+            });
+            shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+            let weak = Arc::downgrade(&shared);
+            let gate = DriverPacketGate {
+                weak: &weak,
+                ready: &shared.ready,
+            };
+            // Establish that the actual native socket and destination work.
+            let baseline = guarded_packet_send(
+                socket.send_marked(b"committed", target, false),
+                Some(&gate),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(baseline.0, 9);
+            let mut received = [0; 32];
+            let (n, _) = tokio::time::timeout(
+                Duration::from_secs(2),
+                receiver.recv_from(&mut received),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&received[..n], b"committed");
+
+            // Model a selected packet whose socket future has not yet been
+            // allowed to enter the syscall. Publish terminal state from an
+            // independent task, then release the pending future.
+            let selected = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let cancel = {
+                let shared = shared.clone();
+                let selected = selected.clone();
+                let release = release.clone();
+                tokio::spawn(async move {
+                    selected.notified().await;
+                    if close {
+                        Opener::new(shared.clone()).close_inner(Code::H3_NO_ERROR);
+                    } else {
+                        let mut send = SendSide::new(shared.clone(), 0);
+                        quic::SendStream::reset(&mut send, CANCEL);
+                    }
+                    release.notify_one();
+                })
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                guarded_packet_send(
+                    async {
+                        selected.notify_one();
+                        release.notified().await;
+                        socket.send_marked(b"cancelled", target, false).await
+                    },
+                    Some(&gate),
+                ),
+            )
+            .await
+            .unwrap();
+            cancel.await.unwrap();
+            assert!(result.is_none());
+            assert!(tokio::time::timeout(
+                Duration::from_millis(40),
+                receiver.recv_from(&mut received),
+            )
+            .await
+            .is_err());
+        }
+    }
+
     #[test]
     fn completed_open_cannot_escape_after_connection_close() {
         let shared = Arc::new(Bridge {

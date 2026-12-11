@@ -101,6 +101,12 @@ struct Entry<C> {
     _profile_permit: OwnedSemaphorePermit,
 }
 impl<C> Entry<C> {
+    fn accepting_new_streams(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+            && self.bytes.load(Ordering::Acquire) < self.byte_limit
+    }
+
     fn retire(&self) {
         if !self.retired.swap(true, Ordering::AcqRel) {
             self.wake_cleanup.notify_one();
@@ -123,15 +129,21 @@ impl<C> Lease<C> {
         self.entry.retire();
     }
     pub(crate) fn accepting_new_streams(&self) -> bool {
-        !self.entry.retired.load(Ordering::Acquire)
-            && Instant::now() < self.entry.deadline
-            && self.entry.bytes.load(Ordering::Acquire) < self.entry.byte_limit
+        self.entry.accepting_new_streams()
     }
     pub(crate) fn admitted(&mut self) {
         self.admitted = true;
     }
-    pub(crate) fn begin_open(&mut self) {
+    pub(crate) fn begin_open(&mut self) -> Result<(), ClientError> {
+        // A prepared lease is not an OPEN commitment. Revalidate at the
+        // final handoff, after any caller-side scope check. A retirement
+        // published before this check cannot authorize a new target.
+        if !self.entry.accepting_new_streams() {
+            self.entry.retire();
+            return Err(ClientError::Io);
+        }
         self.admitted = false;
+        Ok(())
     }
     pub(crate) fn shares_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.entry, &other.entry)
@@ -208,10 +220,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
         alive: &impl Fn(&C) -> bool,
     ) -> Option<Lease<C>> {
         entries.retain(|entry| {
-            let retain = !entry.retired.load(Ordering::Acquire)
-                && entry.route == route
-                && Instant::now() < entry.deadline
-                && entry.bytes.load(Ordering::Acquire) < entry.byte_limit
+            let retain = entry.route == route
+                && entry.accepting_new_streams()
                 && entry.next_id.load(Ordering::Acquire)
                     <= crate::split_http::MAX_PAIR_IDS as usize
                 && alive(&entry.connection);
@@ -225,9 +235,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         }
         for entry in entries.iter() {
             if entry.active.load(Ordering::Acquire) >= MAX_TUNNELS
-                || entry.retired.load(Ordering::Acquire)
-                || Instant::now() >= entry.deadline
-                || entry.bytes.load(Ordering::Acquire) >= entry.byte_limit
+                || !entry.accepting_new_streams()
             {
                 continue;
             }
@@ -239,7 +247,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             // Retirement is also published outside the entries mutex by
             // existing leases. Recheck after reservation; burn the ID but
             // release the provisional active count if admission lost the race.
-            if !alive(&entry.connection) || entry.retired.load(Ordering::Acquire) {
+            if !alive(&entry.connection) || !entry.accepting_new_streams() {
                 entry.retire();
                 entry.active.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -272,9 +280,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             };
             if entries.iter().any(|entry| {
                 entry.route == route
-                    && !entry.retired.load(Ordering::Acquire)
-                    && Instant::now() < entry.deadline
-                    && entry.bytes.load(Ordering::Acquire) < entry.byte_limit
+                    && entry.accepting_new_streams()
                     && alive(&entry.connection)
             }) {
                 return Ok(());
@@ -387,6 +393,11 @@ impl<C: Send + Sync + 'static> Pool<C> {
         };
         let (age, byte_limit) = self.policy.sample()?;
         let connection = create.await?;
+        // A freshly verified transport may already have terminated before
+        // handoff. Do not retain it or leak either reservation.
+        if !alive(&connection) {
+            return Err(ClientError::Io);
+        }
         let deadline = Instant::now()
             .checked_add(age)
             .ok_or(ClientError::Configuration)?;
@@ -651,6 +662,76 @@ mod tests {
         assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
         assert!(!first.accepting_new_streams());
         assert_eq!(first.entry.next_id.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_entry_or_volume_crossing_during_reservation_releases_active_count() {
+        for volume in [false, true] {
+            let pool = Pool::default();
+            let route = Some("127.0.0.1:0".parse().unwrap());
+            let mut first = pool
+                .acquire(route, true, |_| true, async { Ok(()) })
+                .await
+                .unwrap();
+            first.admitted();
+            let checks = std::cell::Cell::new(0);
+            let mut entries = pool.entries.lock().await;
+            // Publish a volume threshold before the retiring task runs.
+            // Expiry is exercised separately below with a deterministic
+            // already-expired entry and the shared admission predicate.
+            if volume {
+                assert!(Pool::reuse(&mut entries, route, true, &|_| {
+                    let n = checks.get() + 1;
+                    checks.set(n);
+                    if n == 2 {
+                        first.entry.bytes.store(first.entry.byte_limit, Ordering::Release);
+                    }
+                    true
+                })
+                .is_none());
+                assert_eq!(checks.get(), 2);
+                assert_eq!(first.entry.next_id.load(Ordering::Acquire), 3);
+            } else {
+                tokio::time::advance(first.entry.deadline - Instant::now()).await;
+                assert!(Pool::reuse(&mut entries, route, true, &|_| true).is_none());
+            }
+            assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
+            assert!(!first.accepting_new_streams());
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_prepared_lease_cannot_begin_open_or_cut_admitted_tunnel() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        let mut active = pool
+            .acquire(route, true, |_| true, async { Ok(7u32) })
+            .await
+            .unwrap();
+        active.admitted();
+        let mut prepared = pool.try_existing(route, |_| true).unwrap();
+        assert!(prepared.accepting_new_streams());
+        assert!(active.shares_connection(&prepared));
+        active.retire();
+        assert_eq!(prepared.begin_open(), Err(ClientError::Io));
+        drop(prepared);
+        assert_eq!(active.entry.active.load(Ordering::Acquire), 1);
+        assert_eq!(*active.connection(), 7);
+        assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS - 1);
+        assert_eq!(pool.profile.available_permits(), MAX_PROFILE_CONNECTIONS - 1);
+    }
+
+    #[tokio::test]
+    async fn terminal_fresh_connection_releases_both_permits_without_publication() {
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        assert!(matches!(
+            pool.acquire(route, true, |alive| *alive, async { Ok(false) }).await,
+            Err(ClientError::Io)
+        ));
+        assert!(pool.entries.lock().await.is_empty());
+        assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(pool.profile.available_permits(), MAX_PROFILE_CONNECTIONS);
     }
 
     #[tokio::test]

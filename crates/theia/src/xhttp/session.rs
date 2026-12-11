@@ -319,7 +319,6 @@ pub(crate) trait PreparedAdapter: OpenAdapter {
     fn route(&self) -> Option<crate::network_scope::Scope>;
     fn cache(&self) -> Option<&super::slots::Cache<Self::Prepared>>;
     fn usable(prepared: &Self::Prepared) -> bool;
-    fn begin_open(prepared: &mut Self::Prepared);
     fn prepare<'a>(
         &'a self,
         operation: u64,
@@ -364,7 +363,7 @@ pub(crate) async fn open_prepared<A: PreparedAdapter>(
     let ready = adapter
         .cache()
         .and_then(|cache| cache.take(adapter.route(), stream_up, digest, A::usable));
-    let mut prepared = match ready {
+    let prepared = match ready {
         Some(slot) => {
             *stage = HelloOutcome::Acked;
             A::KIND.event(
@@ -381,10 +380,15 @@ pub(crate) async fn open_prepared<A: PreparedAdapter>(
         }
     };
     if !A::usable(&prepared) {
+        A::KIND.event(
+            Level::Warn,
+            "prepared_carrier_unusable",
+            &[("op", Value::Count(operation))],
+        );
         return Err(ClientError::Io);
     }
-    // OPEN is irreversible. Only successful OPEN can request another slot.
-    A::begin_open(&mut prepared);
+    // The adapter rechecks scope and commits the lease immediately before
+    // the irreversible OPEN. Only successful OPEN can request another slot.
     let result = adapter.finish(prepared, open, operation, stream_up).await;
     if result.is_ok() {
         if let Some(cache) = adapter.cache() {

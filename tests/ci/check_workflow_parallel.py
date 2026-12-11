@@ -262,8 +262,8 @@ contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
 matrix_rows = re.findall(
     r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", access_build)
 require(matrix_rows == [
-    ("ubuntu-24.04", "native", "Access-key native build (ubuntu-24.04)"),
     ("windows-latest", "native", "Access-key native build (windows-latest)"),
+    ("ubuntu-24.04", "native", "Access-key native build (ubuntu-24.04)"),
     ("windows-latest", "server-profile", "Isolated Windows server (windows-latest)"),
     ("windows-latest", "client-profile", "Isolated Windows client (windows-latest)"),
 ], "native access-key matrix must include independent isolated Windows roles")
@@ -300,6 +300,8 @@ for role, payload, condition in (
              f"if ($LASTEXITCODE -ne 0) {{ throw '{role} source isolation failed' }}")
     require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
     require(workflow.count("- name: " + name + "\n") == 1, "one required native lane per role")
+contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON artifact paths"),
+         "profile.dev.package.theia.debug=0", "profile.test.package.theia.debug=0")
 contains(required_step(access_build, "Real elevated TUN installer and repair lifecycle (mandatory)"),
          "if: runner.os == 'Windows' && matrix.lane == 'native'")
 for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
@@ -328,6 +330,8 @@ require("additional-packages:" not in cross, "avoid unconditional WSL apt update
 require("cargo build" not in cross and "|| true" not in cross, "cross-host must use native artifacts")
 cov, cg = job("coverage-native"), job("coverage-gate")
 contains(cov, 'PYTHONIOENCODING: "utf-8"',
+         "THEIA_TRACE_DIR: ${{ github.workspace }}/theia-coverage-traces",
+         "diagnostic-traces-coverage-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}",
          'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
          'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
@@ -414,8 +418,8 @@ require("Install independent protocol fixtures for instrumented interoperability
         "protocol fixtures must overlap exact toolchain preparation")
 
 require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
-        and workflow.index("  coverage-native:\n") < workflow.index("  access-key-build:\n"),
-        "submit the longest coverage lanes first without adding a gate")
+        and workflow.index("  access-key-build:\n") < workflow.index("  coverage-native:\n"),
+        "submit the shared native artifact producer first without adding a gate")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
             "native_clients_require_pki_and_exact_alpn": 5,
             "independent_aioquic_v1_v2_bidirectional_h3": 5,
