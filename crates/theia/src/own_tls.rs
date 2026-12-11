@@ -189,6 +189,22 @@ impl Trust {
         }
     }
 
+    /// Transitional H2 handshake adapter: keep the exact existing trust
+    /// semantics while replacing the TLS record/handshake engine.
+    #[cfg(any(feature = "client-runtime", test))]
+    pub(crate) fn verifier(&self) -> Result<Arc<dyn ServerCertVerifier>, Error> {
+        match self {
+            Self::Roots(roots) => {
+                let verifier = WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots.clone()),
+                    Arc::new(rustls::crypto::ring::default_provider()),
+                ).build().map_err(|_| invalid())?;
+                Ok(verifier)
+            }
+            Self::Pinned(anchor) => Ok(Arc::new(*anchor)),
+        }
+    }
+
     pub(crate) fn tls(
         &self,
         carrier: crate::transport_policy::Carrier,
