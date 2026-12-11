@@ -683,9 +683,13 @@ async fn handle_split_request<S: CarrierStream>(
         reject_split(&mut stream, StatusCode::BAD_REQUEST).await;
         return;
     };
-    let Some(((upload, mut up), (download, mut down))) =
-        pair.join(id, leg, (request, stream)).await
-    else {
+    let mut drain = phase.clone();
+    let paired = tokio::select! {
+        biased;
+        _ = server::await_generation_drain(&mut drain) => None,
+        result = pair.join(id, leg, (request, stream)) => result,
+    };
+    let Some(((upload, mut up), (download, mut down))) = paired else {
         return;
     };
     let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
