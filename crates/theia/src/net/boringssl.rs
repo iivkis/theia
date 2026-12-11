@@ -37,7 +37,6 @@ pub(crate) fn exporter(ssl: &SslRef, carrier: Carrier) -> Result<crate::channel_
 /// Read the original, immutable DER buffers rather than re-encoding X.509.
 /// This is required for exact SHA-256 leaf and chain-anchor fingerprints.
 /// BoringSSL owns the stack and buffers; only bounded owned copies escape.
-#[cfg(any(feature = "client-runtime", test))]
 pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientError> {
     use btls_sys as ffi;
     use foreign_types::ForeignTypeRef;
