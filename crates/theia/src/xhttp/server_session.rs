@@ -349,10 +349,6 @@ async fn relay_udp<R: Reader, W: Writer>(
                 }
                 Frame::Padding(_) => tokio::task::yield_now().await,
                 Frame::Fin => {
-                    // Both HTTP carriers require complete request EOF.
-                    crate::relay_liveness::terminal_eof(
-                        incoming.next(), ServerError::TimedOut, ServerError::Protocol,
-                    ).await?;
                     return Ok::<(), ServerError>(());
                 }
                 _ => return Err(ServerError::Protocol),
@@ -384,16 +380,45 @@ async fn relay_udp<R: Reader, W: Writer>(
         Ok::<(), ServerError>(())
     };
     // UDP FIN terminates the association (no TCP-style half close).
-    let result = tokio::select! { result=upload=>result, result=download=>result, ()=activity.expire()=>Ok(()) };
+    let (result, peer_finished) = tokio::select! {
+        result = upload => (result, true),
+        result = download => (result, false),
+        () = activity.expire() => (Ok(()), false),
+    };
     if writing.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ServerError::TimedOut);
     }
     result?;
+    if peer_finished {
+        crate::relay_liveness::terminal_eof(
+            incoming.next(), ServerError::TimedOut, ServerError::Protocol,
+        ).await?;
+    }
     let frame = Frame::Fin;
     tx_state
         .apply(Direction::Send, &frame)
         .map_err(|_| ServerError::Protocol)?;
     context.check_payload(permit)?;
     outgoing.send(&frame).await?;
+    if !peer_finished {
+        // Idle close is initiated by the server. Drain only the already
+        // in-flight request body, never emit additional origin datagrams.
+        // The client must reciprocate FIN and HTTP EOF before clean close.
+        timeout(crate::relay_liveness::CLOSE_TIMEOUT, async {
+            loop {
+                let frame = incoming.next().await?.ok_or(ServerError::Protocol)?;
+                rx_state.apply(Direction::Receive, &frame)
+                    .map_err(|_| ServerError::Protocol)?;
+                match frame {
+                    Frame::Fin => break,
+                    Frame::Datagram(_) | Frame::Padding(_) => tokio::task::yield_now().await,
+                    _ => return Err(ServerError::Protocol),
+                }
+            }
+            crate::relay_liveness::terminal_eof(
+                incoming.next(), ServerError::TimedOut, ServerError::Protocol,
+            ).await
+        }).await.map_err(|_| ServerError::TimedOut)??;
+    }
     Ok(())
 }
