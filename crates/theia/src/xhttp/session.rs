@@ -111,6 +111,24 @@ pub(crate) fn validate_handoff<C>(
     Ok(())
 }
 
+/// HTTP stream admission itself may suspend for credit or QPACK writes.
+/// Recheck before every resumed poll, preserving the actual remote error
+/// classification. After success the adapter owns the stream/HTTP status;
+/// do not discard an explicit denial via a post-success check here.
+pub(crate) async fn admission_wait<T, E>(
+    operation: impl Future<Output = Result<T, E>>,
+    check: impl Fn() -> Result<(), ClientError>,
+    mut map_error: impl FnMut(E) -> ClientError,
+) -> Result<T, ClientError> {
+    tokio::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if let Err(error) = check() {
+            return std::task::Poll::Ready(Err(error));
+        }
+        operation.as_mut().poll(cx).map(|result| result.map_err(&mut map_error))
+    }).await
+}
+
 pub(crate) trait OpenAdapter: Sync {
     type Tunnel: Send;
     const KIND: CarrierKind;
