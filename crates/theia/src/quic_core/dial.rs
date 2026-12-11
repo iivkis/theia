@@ -96,7 +96,20 @@ pub(crate) async fn connect(
     versions: VersionPolicy,
     deadline: Duration,
 ) -> Result<(Version, LabSession), Error> {
-    if deadline.is_zero() || !matches!(&name, ServerName::DnsName(_)) {
+    if !matches!(&name, ServerName::DnsName(_)) {
+        return Err(Error::Configuration);
+    }
+    connect_config(peer, handshake_udp::Config::Client { tls, name }, local, versions, deadline).await
+}
+
+pub(crate) async fn connect_config(
+    peer: SocketAddr,
+    config: handshake_udp::Config,
+    local: Option<SocketAddr>,
+    versions: VersionPolicy,
+    deadline: Duration,
+) -> Result<(Version, LabSession), Error> {
+    if deadline.is_zero() {
         return Err(Error::Configuration);
     }
     let observation = Observation::default();
@@ -104,12 +117,11 @@ pub(crate) async fn connect(
         let local = bind_source(peer, local)?;
         let scope =
             NetworkScope::pinned([local.ip(); 2], [peer.ip(); 2]).ok_or(Error::Configuration)?;
-        let (version, mut session) = handshake_udp::connect_versions_observed(
+        let (version, mut session) = handshake_udp::connect_config_observed(
             local,
             peer,
             versions,
-            tls,
-            name,
+            config,
             scope,
             &observation,
         )
