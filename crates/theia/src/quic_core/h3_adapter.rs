@@ -1208,36 +1208,34 @@ mod tests {
         for close in [false, true] {
             let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let target = receiver.local_addr().unwrap();
-            let socket = SessionIo::from(
-                tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            );
+            let socket = SessionIo::from(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let shared = Arc::new(Bridge {
                 state: Mutex::new(State::default()),
                 ready: Arc::new(Notify::new()),
             });
-            shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+            shared
+                .lock()
+                .unwrap()
+                .streams
+                .insert(0, StreamState::new(true, true));
             let weak = Arc::downgrade(&shared);
             let gate = DriverPacketGate {
                 weak: &weak,
                 ready: &shared.ready,
             };
             // Establish that the actual native socket and destination work.
-            let baseline = guarded_packet_send(
-                socket.send_marked(b"committed", target, false),
-                Some(&gate),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let baseline =
+                guarded_packet_send(socket.send_marked(b"committed", target, false), Some(&gate))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(baseline.0, 9);
             let mut received = [0; 32];
-            let (n, _) = tokio::time::timeout(
-                Duration::from_secs(2),
-                receiver.recv_from(&mut received),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut received))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(&received[..n], b"committed");
 
             // Model a selected packet whose socket future has not yet been

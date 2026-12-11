@@ -234,8 +234,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             return None;
         }
         for entry in entries.iter() {
-            if entry.active.load(Ordering::Acquire) >= MAX_TUNNELS
-                || !entry.accepting_new_streams()
+            if entry.active.load(Ordering::Acquire) >= MAX_TUNNELS || !entry.accepting_new_streams()
             {
                 continue;
             }
@@ -279,9 +278,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 return Ok(());
             };
             if entries.iter().any(|entry| {
-                entry.route == route
-                    && entry.accepting_new_streams()
-                    && alive(&entry.connection)
+                entry.route == route && entry.accepting_new_streams() && alive(&entry.connection)
             }) {
                 return Ok(());
             }
@@ -684,7 +681,10 @@ mod tests {
                     let n = checks.get() + 1;
                     checks.set(n);
                     if n == 2 {
-                        first.entry.bytes.store(first.entry.byte_limit, Ordering::Release);
+                        first
+                            .entry
+                            .bytes
+                            .store(first.entry.byte_limit, Ordering::Release);
                     }
                     true
                 })
@@ -718,7 +718,10 @@ mod tests {
         assert_eq!(active.entry.active.load(Ordering::Acquire), 1);
         assert_eq!(*active.connection(), 7);
         assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS - 1);
-        assert_eq!(pool.profile.available_permits(), MAX_PROFILE_CONNECTIONS - 1);
+        assert_eq!(
+            pool.profile.available_permits(),
+            MAX_PROFILE_CONNECTIONS - 1
+        );
     }
 
     #[tokio::test]
@@ -726,7 +729,8 @@ mod tests {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());
         assert!(matches!(
-            pool.acquire(route, true, |alive| *alive, async { Ok(false) }).await,
+            pool.acquire(route, true, |alive| *alive, async { Ok(false) })
+                .await,
             Err(ClientError::Io)
         ));
         assert!(pool.entries.lock().await.is_empty());
