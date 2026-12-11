@@ -19,10 +19,9 @@ use super::{
     wire::{encode_varint, varint, Version},
 };
 use rustls::{
-    crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
     pki_types::ServerName,
-    quic::{self, KeyChange, Keys, Secrets},
-    ClientConfig, ServerConfig, Side,
+    quic::{KeyChange, Keys, Secrets},
+    ClientConfig, ServerConfig,
 };
 use std::{
     io,
@@ -1240,19 +1239,8 @@ pub async fn accept_with_congestion(
 }
 
 fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<Keys, Error> {
-    let suite = TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|s| s.quic_suite())
-        .ok_or(Error::Protocol)?;
-    let version_tls = match version {
-        Version::V1 => quic::Version::V1,
-        Version::V2 => quic::Version::V2,
-    };
-    Ok(suite.keys(
-        destination,
-        if server { Side::Server } else { Side::Client },
-        version_tls,
-    ))
+    super::rustls_key_adapter::initial_pair(version, destination, server)
+        .map_err(|_| Error::Protocol)
 }
 
 struct InitialRoute {
