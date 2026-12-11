@@ -281,6 +281,96 @@ mod tests {
         }
     }
 
+    // Exercise the new production TLS factory through the real native UDP
+    // endpoint, including mixed-provider interoperability and key updates.
+    #[cfg(feature = "server-runtime")]
+    #[tokio::test]
+    async fn boringssl_native_udp_interoperates_and_rotates_v1_v2() {
+        use crate::quic_core::handshake_udp::{establish, Config};
+        use crate::{h2_btls, own_tls::Trust, transport_policy::Carrier};
+        use std::time::{Duration, Instant};
+        use tokio::net::UdpSocket;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key: rustls::pki_types::PrivateKeyDer<'static> =
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let mut roots = RootCertStore::empty();
+        roots.add(der.clone()).unwrap();
+
+        let bc = Arc::new(h2_btls::Client::for_carrier("localhost", &Trust::Roots(roots.clone()), Carrier::H3).unwrap());
+        let bs = Arc::new(h2_btls::Server::for_carrier(std::slice::from_ref(&der), &key, Carrier::H3).unwrap());
+        let mut reference_server = Carrier::H3.server_tls(vec![der], key).unwrap();
+        reference_server.send_tls13_tickets = 0;
+        let reference_client = Arc::new(Carrier::H3.client_tls(roots).unwrap());
+        let reference_server = Arc::new(reference_server);
+
+        for version in [Version::V1, Version::V2] {
+            for (boring_client, boring_server) in [(true, true), (true, false), (false, true)] {
+                let cc = if boring_client {
+                    let factory = Arc::clone(&bc);
+                    Config::Boring { server: false, factory: Arc::new(move || factory.ssl().map_err(|_| ())) }
+                } else {
+                    Config::Client { tls: reference_client.clone(), name: ServerName::try_from("localhost").unwrap() }
+                };
+                let sc = if boring_server {
+                    let factory = Arc::clone(&bs);
+                    Config::Boring { server: true, factory: Arc::new(move || factory.ssl().map_err(|_| ())) }
+                } else {
+                    Config::Server(reference_server.clone())
+                };
+                let ca = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let caddr = ca.local_addr().unwrap();
+                let saddr = sa.local_addr().unwrap();
+                let (client, server) = tokio::join!(
+                    establish(ca, saddr, version, [1; 8], [2; 8], cc),
+                    establish(sa, caddr, version, [2; 8], [1; 8], sc),
+                );
+                let mut client = client.unwrap();
+                let mut server = server.unwrap();
+                async fn pump(
+                    from: &mut crate::quic_core::endpoint::LabSession,
+                    to: &mut crate::quic_core::endpoint::LabSession,
+                ) {
+                    for _ in 0..50 {
+                        if from.flush(Instant::now()).await.unwrap() {
+                            for _ in 0..8 {
+                                if to.recv(Duration::from_millis(100)).await.unwrap() {
+                                    return;
+                                }
+                            }
+                            panic!("no protected application packet received");
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    panic!("scheduler did not send");
+                }
+                pump(&mut server, &mut client).await;
+                assert!(client.handshake_confirmed());
+                pump(&mut client, &mut server).await;
+                let id = client.open_bidi().unwrap();
+                client.queue(id, b"before", false).unwrap();
+                pump(&mut client, &mut server).await;
+                let mut data = [0; 6];
+                assert_eq!(server.read(id, &mut data).unwrap(), 6);
+                assert_eq!(&data, b"before");
+                pump(&mut server, &mut client).await;
+                client.update_keys().unwrap();
+                client.queue(id, b"after", true).unwrap();
+                pump(&mut client, &mut server).await;
+                assert_eq!(server.read(id, &mut data).unwrap(), 5);
+                assert_eq!(&data[..5], b"after");
+                assert!(server.finished(id));
+                pump(&mut server, &mut client).await;
+                server.queue(id, b"reply", true).unwrap();
+                pump(&mut server, &mut client).await;
+                assert_eq!(client.read(id, &mut data).unwrap(), 5);
+                assert_eq!(&data[..5], b"reply");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn actual_udp_handshake_and_stream_v1_v2() {
         use crate::quic_core::handshake_udp::{establish, Config};
