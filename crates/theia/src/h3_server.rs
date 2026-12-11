@@ -34,14 +34,14 @@ impl<S: quic::BidiStream<Bytes> + quic::RecvStream<Buf = Bytes> + Send + 'static
 /// on same-port rotation or rollback.
 #[derive(Clone)]
 pub(crate) struct OwnTlsConfig {
-    native: Arc<rustls::ServerConfig>,
+    native: crate::quic_core::handshake_udp::Config,
 }
 
 impl OwnTlsConfig {
     pub(crate) fn from_native(mut native: rustls::ServerConfig) -> Self {
         native.send_tls13_tickets = 0;
         Self {
-            native: Arc::new(native),
+            native: crate::quic_core::handshake_udp::Config::Server(Arc::new(native)),
         }
     }
 
@@ -49,12 +49,14 @@ impl OwnTlsConfig {
         certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
     ) -> Result<Self, crate::quic_transport::QuicError> {
-        let mut native = crate::transport_policy::Carrier::H3
-            .server_tls(certificates, key)
-            .map_err(|_| crate::quic_transport::QuicError::Configuration)?;
-        native.send_tls13_tickets = 0;
+        let factory = crate::h2_btls::Server::for_carrier(
+            &certificates, &key, crate::transport_policy::Carrier::H3,
+        ).map_err(|_| crate::quic_transport::QuicError::Configuration)?;
         Ok(Self {
-            native: Arc::new(native),
+            native: crate::quic_core::handshake_udp::Config::Boring {
+                server: true,
+                factory: Arc::new(move || factory.ssl().map_err(|_| ())),
+            },
         })
     }
 }
@@ -65,7 +67,7 @@ impl OwnTlsConfig {
 pub enum OwnTlsEndpoint {
     Native {
         socket: Arc<Mutex<Option<std::net::UdpSocket>>>,
-        config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
+        config: Arc<RwLock<crate::quic_core::handshake_udp::Config>>,
         scope: crate::quic_core::scope::NetworkScope,
         local: SocketAddr,
     },
@@ -145,7 +147,7 @@ impl OwnTlsEndpoint {
 async fn serve_native_generation(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
+    config: Arc<RwLock<crate::quic_core::handshake_udp::Config>>,
     context: Arc<ServerContext>,
     mut phase: watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
@@ -179,7 +181,7 @@ async fn serve_native_generation(
                 let phase = phase.clone();
                 connections.spawn(async move {
                     let _slot = slot;
-                    if let Ok(Ok(session)) = timeout(HANDSHAKE_TIMEOUT, handshake_udp::accept(candidate, tls)).await {
+                    if let Ok(Ok(session)) = timeout(HANDSHAKE_TIMEOUT, handshake_udp::accept_config(candidate, tls, handshake_udp::Congestion::Bbr)).await {
                         crate::diag!(Debug, "server.h3", "quic_verified", "connection" = Value::Count(connection_id));
                         let _ = run_native_session(session, context, phase).await;
                     } else {
