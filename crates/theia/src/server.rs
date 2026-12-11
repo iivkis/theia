@@ -1226,7 +1226,7 @@ pub(crate) async fn serve_h2_socket<S>(
                 return;
             };
             let binding = if context.requires_channel_binding() {
-                let Ok(key) = crate::h2_btls::exporter(tls.ssl()) else {
+                let Ok(key) = crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2) else {
                     return;
                 };
                 Some(Arc::new(crate::channel_binding::Admission::new(key)))
