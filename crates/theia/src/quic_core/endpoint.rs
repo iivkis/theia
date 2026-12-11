@@ -1419,3 +1419,45 @@ impl LabSession {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::atomic::{AtomicBool, Ordering}, task::Poll};
+    use tokio::sync::Notify;
+
+    struct TestGate {
+        cancelled: AtomicBool,
+        ready: Notify,
+    }
+
+    impl PacketGate for TestGate {
+        fn poll_send(&self, attempt: &mut dyn FnMut() -> Poll<MarkedSend>) -> Poll<Option<MarkedSend>> {
+            if self.cancelled.load(Ordering::Acquire) {
+                Poll::Ready(None)
+            } else {
+                attempt().map(Some)
+            }
+        }
+
+        fn ready(&self) -> &Notify { &self.ready }
+    }
+
+    #[tokio::test]
+    async fn cancellation_wakes_pending_packet_without_socket_readiness() {
+        let gate = TestGate { cancelled: AtomicBool::new(false), ready: Notify::new() };
+        let entered = Notify::new();
+        let send = std::future::poll_fn(|_| {
+            entered.notify_one();
+            Poll::Pending::<MarkedSend>
+        });
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(guarded_packet_send(send, Some(&gate)), async {
+                entered.notified().await;
+                gate.cancelled.store(true, Ordering::Release);
+                gate.ready.notify_one();
+            })
+        }).await.unwrap();
+        assert!(result.is_none());
+    }
+}
