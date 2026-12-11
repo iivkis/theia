@@ -362,14 +362,20 @@ impl Scheduler {
 
     fn cancel_frames(&mut self, mut cancelled: impl FnMut(&[u8]) -> bool) {
         self.frames.retain(|_, pending| !cancelled(&pending.bytes));
-        self.aliases.retain(|_, ids| {
-            ids.retain(|id| self.frames.contains_key(id));
-            !ids.is_empty()
-        });
+        self.prune_aliases();
         self.queue.retain(|id| self.frames.contains_key(id));
         if self.frames.is_empty() && self.ledger.bytes_in_flight() == 0 {
             self.last_eliciting = None;
         }
+    }
+
+    // ACK and cancellation share the same authoritative frame inventory.
+    // Packet-flight and late-loss metadata remain independent.
+    fn prune_aliases(&mut self) {
+        self.aliases.retain(|_, ids| {
+            ids.retain(|id| self.frames.contains_key(id));
+            !ids.is_empty()
+        });
     }
 
     /// One frame per packet. PTO may send a single probe over the current
@@ -780,10 +786,7 @@ impl Scheduler {
             self.frames.remove(id);
             self.queue.remove(id);
         }
-        self.aliases.retain(|_, ids| {
-            ids.retain(|id| !completed.contains(id));
-            !ids.is_empty()
-        });
+        self.prune_aliases();
         if self.frames.is_empty() && self.ledger.bytes_in_flight() == 0 {
             self.last_eliciting = None;
         }
