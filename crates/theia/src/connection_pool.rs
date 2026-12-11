@@ -630,8 +630,10 @@ mod tests {
     async fn concurrent_retirement_during_reservation_releases_active_count() {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());
-        let mut first = pool.acquire(route, true, |_| true, async { Ok(()) })
-            .await.unwrap();
+        let mut first = pool
+            .acquire(route, true, |_| true, async { Ok(()) })
+            .await
+            .unwrap();
         first.admitted();
         let checks = std::cell::Cell::new(0);
         let mut entries = pool.entries.lock().await;
@@ -639,9 +641,12 @@ mod tests {
             let n = checks.get() + 1;
             checks.set(n);
             // Retire between the inventory pass and final admission.
-            if n == 2 { first.retire(); }
+            if n == 2 {
+                first.retire();
+            }
             true
-        }).is_none());
+        })
+        .is_none());
         assert_eq!(checks.get(), 2);
         assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
         assert!(!first.accepting_new_streams());

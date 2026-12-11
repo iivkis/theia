@@ -172,7 +172,10 @@ pub(crate) trait FrameWriter: Send {
         frame: &'a Frame,
         check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
-        Box::pin(crate::relay_liveness::checked_future(self.send(frame), check))
+        Box::pin(crate::relay_liveness::checked_future(
+            self.send(frame),
+            check,
+        ))
     }
     /// Write FIN and finish the HTTP request body, preserving end semantics.
     fn finish(&mut self) -> impl Future<Output = Result<(), ClientError>> + Send;

@@ -1747,21 +1747,22 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
         &'a mut self,
         frame: &'a Frame,
         check: &'a (dyn Fn() -> Result<(), ServerError> + Sync),
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ServerError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ServerError>> + Send + 'a>>
+    {
         Box::pin(async move {
-        timeout(
-            FRAME_IDLE_TIMEOUT,
-            crate::xhttp::h2_write::send(
-                self.0,
-                frame,
-                false,
-                check,
-                ServerError::Protocol,
-                ServerError::Http2,
-            ),
-        )
-        .await
-        .map_err(|_| ServerError::TimedOut)?
+            timeout(
+                FRAME_IDLE_TIMEOUT,
+                crate::xhttp::h2_write::send(
+                    self.0,
+                    frame,
+                    false,
+                    check,
+                    ServerError::Protocol,
+                    ServerError::Http2,
+                ),
+            )
+            .await
+            .map_err(|_| ServerError::TimedOut)?
         })
     }
     async fn reset(&mut self) -> ServerError {

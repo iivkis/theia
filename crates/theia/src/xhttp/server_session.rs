@@ -26,7 +26,10 @@ pub(crate) trait Writer: Send {
         frame: &'a Frame,
         check: &'a (dyn Fn() -> Result<(), ServerError> + Sync),
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServerError>> + Send + 'a>> {
-        Box::pin(crate::relay_liveness::checked_future(self.send(frame), check))
+        Box::pin(crate::relay_liveness::checked_future(
+            self.send(frame),
+            check,
+        ))
     }
     /// H2 exposes a separate response reset notification; H3 reports
     /// cancellation through its request stream I/O.

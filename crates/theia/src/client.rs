@@ -1255,41 +1255,43 @@ impl FrameWriter for h2::SendStream<Bytes> {
         &'a mut self,
         frame: &'a Frame,
         check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>>
+    {
         Box::pin(async move {
-        timeout(
-            IO_TIMEOUT,
-            crate::xhttp::h2_write::send(
-                self,
-                frame,
-                false,
-                check,
-                ClientError::Protocol,
-                ClientError::Http2,
-            ),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout)?
+            timeout(
+                IO_TIMEOUT,
+                crate::xhttp::h2_write::send(
+                    self,
+                    frame,
+                    false,
+                    check,
+                    ClientError::Protocol,
+                    ClientError::Http2,
+                ),
+            )
+            .await
+            .map_err(|_| ClientError::Timeout)?
         })
     }
     fn finish_checked<'a>(
         &'a mut self,
         check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ClientError>> + Send + 'a>>
+    {
         Box::pin(async move {
-        timeout(
-            IO_TIMEOUT,
-            crate::xhttp::h2_write::send(
-                self,
-                &Frame::Fin,
-                true,
-                check,
-                ClientError::Protocol,
-                ClientError::Http2,
-            ),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout)?
+            timeout(
+                IO_TIMEOUT,
+                crate::xhttp::h2_write::send(
+                    self,
+                    &Frame::Fin,
+                    true,
+                    check,
+                    ClientError::Protocol,
+                    ClientError::Http2,
+                ),
+            )
+            .await
+            .map_err(|_| ClientError::Timeout)?
         })
     }
     fn abort(&mut self) {

@@ -965,7 +965,11 @@ mod tests {
         let (reply, result) = oneshot::channel();
         reply.send(Ok(0)).unwrap();
         opener.bidi = Some(result);
-        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        shared
+            .lock()
+            .unwrap()
+            .streams
+            .insert(0, StreamState::new(true, true));
         opener.close_inner(Code::H3_NO_ERROR);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(opener.open(&mut cx, true), Poll::Ready(Err(_))));
