@@ -100,7 +100,7 @@ impl HandshakeAdmission {
         })
     }
 
-    #[cfg(feature = "server-runtime")]
+    #[cfg(any(feature = "server-runtime", feature = "client-runtime", test))]
     pub(crate) fn branch(&self) -> Branch {
         self.branch
     }

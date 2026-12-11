@@ -83,6 +83,8 @@ pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientErro
 #[derive(Clone, Copy)]
 pub(crate) enum Profile {
     Carrier(Carrier),
+    #[cfg(any(feature = "client-runtime", test))]
+    Reality(Carrier),
     ReferenceH2,
     Http11,
     Application,
@@ -94,6 +96,10 @@ impl Profile {
         match self {
             Self::Carrier(Carrier::H2) | Self::ReferenceH2 => b"\x02h2",
             Self::Carrier(Carrier::H3) => b"\x02h3",
+            #[cfg(any(feature = "client-runtime", test))]
+            Self::Reality(Carrier::H2) => b"\x02h2",
+            #[cfg(any(feature = "client-runtime", test))]
+            Self::Reality(Carrier::H3) => b"\x02h3",
             Self::Http11 | Self::ApplicationHttp11 => b"\x08http/1.1",
             Self::Application => b"",
         }
@@ -128,6 +134,10 @@ pub(crate) fn connector(
     if matches!(profile, Profile::ReferenceH2) {
         builder.set_curves_list("X25519").map_err(|_| ClientError::Tls)?;
     }
+    #[cfg(any(feature = "client-runtime", test))]
+    if matches!(profile, Profile::Reality(_)) {
+        builder.set_curves_list("X25519").map_err(|_| ClientError::Tls)?;
+    }
     if !profile.alpn().is_empty() {
         builder.set_alpn_protos(profile.alpn()).map_err(|_| ClientError::Tls)?;
     }
@@ -149,6 +159,59 @@ pub(crate) fn client_ssl(connector: &btls::ssl::SslConnector, name: &str) -> Res
     let mut config = connector.configure().map_err(|_| ClientError::Tls)?;
     config.set_verify_hostname(true);
     config.into_ssl(name).map_err(|_| ClientError::Tls)
+}
+
+// The native hook is installed on a fresh SSL before either TCP or QUIC
+// sets its client handshake state. The SSL owns the typed admission data.
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) mod client_hello {
+    use crate::{net::error::ClientError, reality_admission::{HandshakeAdmission, MAX_HELLO}};
+    use btls::{ex_data::Index, ssl::{Ssl, SslRef}};
+    use btls_sys as ffi;
+    use foreign_types::{ForeignType, ForeignTypeRef};
+    use std::sync::{Arc, OnceLock};
+
+    fn index() -> Option<Index<Ssl, Arc<HandshakeAdmission>>> {
+        static INDEX: OnceLock<Option<Index<Ssl, Arc<HandshakeAdmission>>>> = OnceLock::new();
+        *INDEX.get_or_init(|| Ssl::new_ex_index().ok())
+    }
+
+    unsafe extern "C" fn random(
+        ssl: *mut ffi::SSL, hello: *const u8, len: usize, out: *mut u8,
+    ) -> i32 {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ssl.is_null() || hello.is_null() || out.is_null()
+                || !(38..=MAX_HELLO).contains(&len) {
+                return 0;
+            }
+            // SAFETY: the patched library supplies a live SSL and bounded
+            // immutable encoded handshake for this synchronous invocation.
+            let ssl = unsafe { SslRef::from_ptr(ssl) };
+            let Some(input) = index().and_then(|i| ssl.ex_data(i)) else { return 0 };
+            let message = unsafe { std::slice::from_raw_parts(hello, len) };
+            let Ok(marker) = input.before_transcript(message) else { return 0 };
+            // SAFETY: the native caller supplies a distinct 32-byte buffer.
+            unsafe { std::ptr::copy_nonoverlapping(marker.as_ptr(), out, marker.len()) };
+            1
+        })).unwrap_or(0)
+    }
+
+    pub(crate) fn install(ssl: &mut Ssl, input: Arc<HandshakeAdmission>) -> Result<(), ClientError> {
+        let index = index().ok_or(ClientError::Tls)?;
+        if ssl.ex_data(index).is_some() {
+            return Err(ClientError::Tls);
+        }
+        ssl.set_ex_data(index, input);
+        if ssl.ex_data(index).is_none() {
+            return Err(ClientError::Tls);
+        }
+        // SAFETY: the SSL is exclusively owned and not yet started;
+        // the static callback uses only SSL-owned ex-data.
+        if unsafe { ffi::SSL_set_theia_client_hello_random_cb(ssl.as_ptr(), Some(random)) } != 1 {
+            return Err(ClientError::Tls);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn quic_client(

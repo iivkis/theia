@@ -29,7 +29,7 @@ pub struct H3Client {
     uri: Uri,
     authorization: HeaderValue,
     own_trust: crate::own_tls::Trust,
-    identity_quic: Option<Arc<rustls::ClientConfig>>,
+    identity_quic: Option<handshake_udp::Config>,
     native_lab: Option<crate::quic_core::wire::Version>,
     native_pins: Option<(SocketAddr, crate::quic_core::scope::NetworkScope)>,
     identity_routes: Option<crate::split_http::IdentityRoutes>,
@@ -110,12 +110,10 @@ impl H3Client {
         {
             return Err(ClientError::Configuration);
         }
-        let quic = crate::identity_tls::client_tls(
-            &d.scope,
-            value.signer(),
-            crate::identity_tls::Branch::H3,
-        )
-        .map_err(|_| ClientError::Tls)?;
+        let trust = crate::identity_tls::boring_trust(
+            &d.scope, value.signer(), crate::identity_tls::Branch::H3,
+        ).map_err(|_| ClientError::Tls)?;
+        let quic = crate::h2_btls::Client::for_carrier("localhost", &trust, crate::transport_policy::Carrier::H3)?;
         Self::identity_carrier(remote, "localhost", token, value, quic)
     }
 
@@ -137,7 +135,7 @@ impl H3Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let quic = crate::identity_tls::admitted_client_tls(
+        let quic = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H3,
             secret,
@@ -161,7 +159,7 @@ impl H3Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let quic = crate::identity_tls::admitted_client_tls(
+        let quic = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H3,
             secret,
@@ -175,7 +173,7 @@ impl H3Client {
         name: &str,
         token: &str,
         value: &crate::descriptor::Verified,
-        quic: rustls::ClientConfig,
+        quic: crate::h2_btls::Client,
     ) -> Result<Self, ClientError> {
         let d = value.descriptor();
         let routes = crate::split_http::IdentityRoutes::new(&d.path_prefix)?;
@@ -191,7 +189,10 @@ impl H3Client {
             uri,
             authorization: bearer_header(token)?,
             own_trust: crate::own_tls::Trust::Roots(crate::pki::TrustRoots::empty()),
-            identity_quic: Some(Arc::new(quic)),
+            identity_quic: Some(handshake_udp::Config::Boring {
+                server: false,
+                factory: Arc::new(move || quic.ssl().map_err(|_| ())),
+            }),
             native_lab: None,
             native_pins: None,
             identity_routes: Some(routes),
@@ -616,10 +617,7 @@ impl H3Client {
            + '_ {
         Box::pin(async move {
             let tls = match &self.identity_quic {
-                Some(config) => handshake_udp::Config::Client {
-                    tls: config.clone(),
-                    name: ServerName::try_from(self.name.clone()).map_err(|_| ClientError::Configuration)?,
-                },
+                Some(config) => config.clone(),
                 None => {
                     let factory = crate::h2_btls::Client::for_carrier(
                         &self.name, &self.own_trust, crate::transport_policy::Carrier::H3,

@@ -75,7 +75,7 @@ pub enum Branch {
 }
 
 impl Branch {
-    fn carrier(self) -> crate::transport_policy::Carrier {
+    pub(crate) fn carrier(self) -> crate::transport_policy::Carrier {
         match self {
             Self::H2 => crate::transport_policy::Carrier::H2,
             Self::H3 => crate::transport_policy::Carrier::H3,
@@ -144,16 +144,37 @@ fn spki_value(key: [u8; 32]) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn pinned_roots(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<RootCertStore, Error> {
+fn pinned_anchor(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<TrustAnchor<'static>, Error> {
     let subject = subject_value(&issuer_name(scope, branch)?)?;
     let spki = spki_value(public)?;
-    let mut roots = RootCertStore::empty();
-    roots.roots.push(TrustAnchor {
+    Ok(TrustAnchor {
         subject: subject.into(),
         subject_public_key_info: spki.into(),
         name_constraints: None,
-    });
+    })
+}
+
+fn pinned_roots(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<RootCertStore, Error> {
+    let mut roots = RootCertStore::empty();
+    roots.roots.push(pinned_anchor(scope, public, branch)?);
     Ok(roots)
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) fn boring_trust(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<crate::own_tls::Trust, Error> {
+    Ok(crate::own_tls::Trust::Roots(crate::pki::TrustRoots::from_anchors(vec![
+        pinned_anchor(scope, public, branch)?,
+    ])))
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) fn boring_admitted_client(
+    value: &descriptor::Verified,
+    branch: Branch,
+    secret: Arc<crate::reality_admission::Secret>,
+) -> Result<crate::h2_btls::Client, Error> {
+    let input = Arc::new(HandshakeAdmission::new(value, branch, secret)?);
+    crate::h2_btls::Client::for_admission(input).map_err(|_| Error::Tls)
 }
 
 fn dn(name: String) -> DistinguishedName {
@@ -457,9 +478,8 @@ pub fn client_tls(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<Cli
     Ok(config)
 }
 
-// The existing Rustls fork is now only an adapter of the common
-// admission contract. BoringSSL needs an actual pre-transcript hook;
-// neither TLS message observers nor QUIC output callbacks can substitute.
+// The legacy Rustls adapter remains for independent fixtures while the
+// native BoringSSL client uses the same provider-neutral admission contract.
 use crate::reality_admission::HandshakeAdmission;
 
 fn admission_refused() -> rustls::Error {

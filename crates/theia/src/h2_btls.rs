@@ -25,6 +25,7 @@ mod client {
         name: String,
         browser_extensions: bool,
         carrier: Carrier,
+        admission: Option<std::sync::Arc<crate::reality_admission::HandshakeAdmission>>,
     }
 
     #[cfg(feature = "experimental-btls-h2")]
@@ -42,7 +43,19 @@ mod client {
 
         pub(crate) fn for_carrier(name: &str, trust: &Trust, carrier: Carrier) -> Result<Self, ClientError> {
             let connector = boringssl::connector(name, trust, boringssl::Profile::Carrier(carrier))?;
-            Ok(Self { connector, name: name.to_owned(), browser_extensions: false, carrier })
+            Ok(Self { connector, name: name.to_owned(), browser_extensions: false, carrier, admission: None })
+        }
+
+        pub(crate) fn for_admission(
+            admission: std::sync::Arc<crate::reality_admission::HandshakeAdmission>,
+        ) -> Result<Self, ClientError> {
+            let branch = admission.branch();
+            let carrier = branch.carrier();
+            let trust = crate::identity_tls::boring_trust(&admission.scope, admission.public, branch)
+                .map_err(|_| ClientError::Tls)?;
+            let name = admission.reference.clone();
+            let connector = boringssl::connector(&name, &trust, boringssl::Profile::Reality(carrier))?;
+            Ok(Self { connector, name, browser_extensions: false, carrier, admission: Some(admission) })
         }
 
         // Separate explicit measured browser-profile fixture; never a
@@ -57,7 +70,7 @@ mod client {
             builder.set_grease_enabled(true);
             builder.set_permute_extensions(true);
             builder.set_alpn_protos(b"\x02h2\x08http/1.1").map_err(|_| ClientError::Configuration)?;
-            let client = Self { connector: builder.build(), name: name.to_owned(), browser_extensions: true, carrier: Carrier::H2 };
+            let client = Self { connector: builder.build(), name: name.to_owned(), browser_extensions: true, carrier: Carrier::H2, admission: None };
             client.ssl()?;
             Ok(client)
         }
@@ -69,7 +82,11 @@ mod client {
                 config.add_application_settings(b"h2").map_err(|_| ClientError::Tls)?;
                 config.set_alps_use_new_codepoint(true);
             }
-            config.into_ssl(&self.name).map_err(|_| ClientError::Tls)
+            let mut ssl = config.into_ssl(&self.name).map_err(|_| ClientError::Tls)?;
+            if let Some(admission) = &self.admission {
+                boringssl::client_hello::install(&mut ssl, admission.clone())?;
+            }
+            Ok(ssl)
         }
 
         pub(crate) async fn connect(&self, socket: TcpStream) -> Result<Pin<Box<SslStream<TcpStream>>>, ClientError> {

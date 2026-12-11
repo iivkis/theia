@@ -13,7 +13,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout,
 };
-use tokio_rustls::TlsConnector;
 
 use crate::xhttp::session::{
     self, CarrierKind, Driver, FrameReader, FrameWriter, OpenAdapter, IO_TIMEOUT, OPEN_TIMEOUT,
@@ -47,26 +46,21 @@ enum H2WireShape {
     BrowserH2V1,
 }
 
-enum H2Tls {
-    Rustls(TlsConnector),
-    Btls {
-        client: crate::h2_btls::Client,
-        full_admission: bool,
-    },
+struct H2Tls {
+    client: crate::h2_btls::Client,
+    full_admission: bool,
 }
 
 impl H2Tls {
     fn full_admission(&self) -> bool {
-        matches!(self, Self::Rustls(_) | Self::Btls { full_admission: true, .. })
+        self.full_admission
     }
 }
 
-/// One explicit H2 endpoint with independently verified TLS/H2 connections.
-/// Own-TLS uses BoringSSL; REALITY retains its existing admitted handshake
-/// until the dedicated ClientHello/identity adapter has been migrated.
+/// One explicit H2 endpoint with independently verified BoringSSL TLS.
+/// Own-TLS and REALITY select trust/admission explicitly, never a TLS fallback.
 pub struct H2Client {
     endpoint: String,
-    server_name: ServerName<'static>,
     uri: http::Uri,
     authorization: HeaderValue,
     connector: H2Tls,
@@ -105,7 +99,7 @@ impl H2Client {
             endpoint,
             name,
             token,
-            H2Tls::Btls {
+            H2Tls {
                 client: crate::h2_btls::Client::from_trust(name, trust)?,
                 full_admission: true,
             },
@@ -125,12 +119,10 @@ impl H2Client {
         {
             return Err(ClientError::Configuration);
         }
-        let tls = crate::identity_tls::client_tls(
-            &d.scope,
-            value.signer(),
-            crate::identity_tls::Branch::H2,
-        )
-        .map_err(|_| ClientError::Tls)?;
+        let trust = crate::identity_tls::boring_trust(
+            &d.scope, value.signer(), crate::identity_tls::Branch::H2,
+        ).map_err(|_| ClientError::Tls)?;
+        let tls = crate::h2_btls::Client::from_trust("localhost", &trust)?;
         Self::identity_carrier(remote, "localhost", token, value, tls)
     }
 
@@ -152,7 +144,7 @@ impl H2Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let tls = crate::identity_tls::admitted_client_tls(
+        let tls = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H2,
             secret,
@@ -176,7 +168,7 @@ impl H2Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let tls = crate::identity_tls::admitted_client_tls(
+        let tls = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H2,
             secret,
@@ -190,14 +182,14 @@ impl H2Client {
         name: &str,
         token: &str,
         value: &crate::descriptor::Verified,
-        tls: rustls::ClientConfig,
+        tls: crate::h2_btls::Client,
     ) -> Result<Self, ClientError> {
         let d = value.descriptor();
         let mut client = Self::with_connector(
             &remote.to_string(),
             name,
             token,
-            H2Tls::Rustls(TlsConnector::from(Arc::new(tls))),
+            H2Tls { client: tls, full_admission: true },
             H2WireShape::Standard,
         )?;
         let routes = crate::split_http::IdentityRoutes::new(&d.path_prefix)?;
@@ -475,7 +467,7 @@ impl H2Client {
             endpoint,
             name,
             token,
-            H2Tls::Btls {
+            H2Tls {
                 client: crate::h2_btls::Client::from_pem(name, trusted_ca_pem)?,
                 full_admission: false,
             },
@@ -499,7 +491,7 @@ impl H2Client {
             endpoint,
             name,
             token,
-            H2Tls::Btls {
+            H2Tls {
                 client: crate::h2_btls::Client::from_pem(name, trusted_ca_pem)?,
                 full_admission: false,
             },
@@ -520,8 +512,7 @@ impl H2Client {
         if authority.port_u16().unwrap_or(0) == 0 || authority.host().is_empty() {
             return Err(ClientError::Configuration);
         }
-        let server_name =
-            ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
+        let _ = ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
         let uri = http::Uri::builder()
             .scheme("https")
             .authority(name)
@@ -530,7 +521,6 @@ impl H2Client {
             .map_err(|_| ClientError::Configuration)?;
         Ok(Self {
             endpoint: endpoint.to_owned(),
-            server_name,
             uri,
             authorization,
             connector,
@@ -718,58 +708,15 @@ impl H2Client {
             "controller" = Value::Label(controller.label()),
             "op" = Value::Count(operation)
         );
-        let (sender, driver, binding) = match &self.connector {
-            H2Tls::Rustls(connector) => {
-                let tls = connector
-                    .connect(self.server_name.clone(), socket)
-                    .await
-                    .map_err(|_| ClientError::Tls)?;
-                if !crate::transport_policy::Carrier::H2.accepts_tls(
-                    tls.get_ref().1.protocol_version(),
-                    tls.get_ref().1.alpn_protocol(),
-                ) {
-                    return Err(ClientError::Tls);
-                }
-                if let Some(pin) = self.certificate_pin {
-                    pin.verify(
-                        tls.get_ref()
-                            .1
-                            .peer_certificates()
-                            .and_then(|chain| chain.first())
-                            .ok_or(ClientError::Tls)?
-                            .as_ref(),
-                    )?;
-                }
-                let binding = if self.certificate_pin.is_some() {
-                    Some(zeroize::Zeroizing::new(
-                        tls.get_ref()
-                            .1
-                            .export_keying_material(
-                                [0u8; 32],
-                                crate::channel_binding::LABEL,
-                                Some(crate::channel_binding::H2),
-                            )
-                            .map_err(|_| ClientError::Tls)?,
-                    ))
-                } else {
-                    None
-                };
-                let (sender, driver) = start_h2(tls, self.wire_shape, carrier_lease).await?;
-                (sender, driver, binding)
-            }
-            H2Tls::Btls { client, .. } => {
-                let tls = client.connect(socket).await?;
-                let binding = if let Some(pin) = self.certificate_pin {
-                    let chain = crate::net::boringssl::peer_certificates(tls.ssl())?;
-                    pin.verify(chain.first().ok_or(ClientError::Tls)?)?;
-                    Some(crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2)?)
-                } else {
-                    None
-                };
-                let (sender, driver) = start_h2(tls, self.wire_shape, carrier_lease).await?;
-                (sender, driver, binding)
-            }
+        let tls = self.connector.client.connect(socket).await?;
+        let binding = if let Some(pin) = self.certificate_pin {
+            let chain = crate::net::boringssl::peer_certificates(tls.ssl())?;
+            pin.verify(chain.first().ok_or(ClientError::Tls)?)?;
+            Some(crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2)?)
+        } else {
+            None
         };
+        let (sender, driver) = start_h2(tls, self.wire_shape, carrier_lease).await?;
         crate::diag!(
             Trace,
             "client.h2",
