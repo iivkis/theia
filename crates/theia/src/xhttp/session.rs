@@ -909,6 +909,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn udp_rotation_counts_completed_upload_and_received_datagram_on_queue_overload() {
+        struct MeterWriter(Option<tokio::sync::oneshot::Sender<()>>);
+        impl FrameWriter for MeterWriter {
+            async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
+                assert!(matches!(frame, Frame::Datagram(data) if data == &[1, 2, 3]));
+                Ok(())
+            }
+            async fn finish(&mut self) -> Result<(), ClientError> {
+                self.0.take().unwrap().send(()).unwrap();
+                Ok(())
+            }
+        }
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for full in [false, true] {
+                let state = udp_state();
+                let (upload, rx) = mpsc::channel(1);
+                drop(upload);
+                let (download, mut down) = mpsc::channel(1);
+                if full {
+                    download.try_send(vec![9]).unwrap();
+                }
+                let (peer, frames) = mpsc::channel(2);
+                let mut reader = CloseReader(frames);
+                let (finished, observed) = tokio::sync::oneshot::channel();
+                let mut writer = MeterWriter(Some(finished));
+                let bytes = std::sync::atomic::AtomicUsize::new(0);
+                let (result, ()) = tokio::join!(
+                    relay_udp(
+                        kind,
+                        1,
+                        &state,
+                        &mut writer,
+                        &mut reader,
+                        Some(vec![1, 2, 3]),
+                        rx,
+                        download,
+                        None,
+                        |size| { bytes.fetch_add(size, Ordering::Relaxed); }
+                    ),
+                    async move {
+                        observed.await.unwrap();
+                        peer.send(Frame::Datagram(vec![4, 5])).await.unwrap();
+                        peer.send(Frame::Fin).await.unwrap();
+                    },
+                );
+                assert_eq!(result, Ok(()));
+                assert_eq!(bytes.load(Ordering::Relaxed), 5);
+                assert_eq!(down.try_recv().unwrap(), if full { vec![9] } else { vec![4, 5] });
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames() {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             for peer_first in [false, true] {
