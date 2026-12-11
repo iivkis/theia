@@ -5,7 +5,8 @@ mod quinn_reference;
 
 use quinn_reference as quic_transport;
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use theia::{
     camouflage_dual::{probe_dual_h2_h3, DualProbeError, DualProbeTarget},
@@ -19,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 
 struct Loopback {
     address: SocketAddr,
-    roots: RootCertStore,
+    roots: TrustRoots,
     tcp_task: tokio::task::JoinHandle<()>,
     udp_task: tokio::task::JoinHandle<()>,
 }
@@ -108,7 +109,7 @@ async fn fixture(both: bool) -> Loopback {
         let (tcp, _) = listener.accept().await.unwrap();
         let _ = acceptor.accept(tcp).await;
     });
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let udp_task = if let Some(endpoint) = endpoint {
         tokio::spawn(async move {
@@ -215,7 +216,7 @@ async fn rejected_approval_and_trust_fail_before_any_network_connect() {
         &fixture,
         ProbeApproval::isolated_loopback_fixture(fixture.address),
     );
-    no_roots.roots = RootCertStore::empty();
+    no_roots.roots = TrustRoots::empty();
     assert!(matches!(
         probe_dual_h2_h3(&preview(), no_roots).await,
         Err(DualProbeError::NoTrustAnchors)
@@ -242,7 +243,7 @@ async fn wrong_ca_and_sni_never_produce_h2_or_h3_verified_pair() {
             ProbeApproval::isolated_loopback_fixture(fixture.address),
         );
         let other = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(other.cert.der().clone()).unwrap();
         wrong.roots = roots;
         let report = probe_dual_h2_h3(&preview(), wrong).await.unwrap();

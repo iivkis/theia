@@ -5,7 +5,8 @@ mod quinn_reference;
 
 use quinn_reference as quic_transport;
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{net::SocketAddr, time::Duration};
 use theia::{
     camouflage_discovery::Observation,
@@ -14,7 +15,7 @@ use theia::{
 };
 use tokio::time::timeout;
 
-fn server() -> (quinn::Endpoint, SocketAddr, RootCertStore) {
+fn server() -> (quinn::Endpoint, SocketAddr, TrustRoots) {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
@@ -24,7 +25,7 @@ fn server() -> (quinn::Endpoint, SocketAddr, RootCertStore) {
         key.into(),
     )
     .unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let addr = server.local_addr().unwrap();
     (server, addr, roots)
@@ -98,7 +99,7 @@ async fn wrong_hostname_and_untrusted_ca_never_produce_positive_h3_evidence() {
         .await;
         assert!(matches!(wrong_name, Err(H3ProbeError::HandshakeRejected)));
         let wrong = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut wrong_roots = RootCertStore::empty();
+        let mut wrong_roots = TrustRoots::empty();
         wrong_roots.add(wrong.cert.der().clone()).unwrap();
         let wrong_ca = probe_quic_h3(
             request(address, "localhost"),
@@ -125,7 +126,7 @@ async fn explicit_consent_and_bounds_are_enforced_before_udp_io() {
         ),
         (
             request(address, "localhost"),
-            RootCertStore::empty(),
+            TrustRoots::empty(),
             ProbeApproval::isolated_loopback_fixture(address),
             H3ProbeError::NoTrustAnchors,
         ),
@@ -170,7 +171,7 @@ async fn silent_udp_peer_times_out_without_false_success_or_http_fallback() {
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = blackhole.local_addr().unwrap();
         let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(signed.cert.der().clone()).unwrap();
         let mut request = request(address, "localhost");
         request.deadline = Duration::from_millis(100);

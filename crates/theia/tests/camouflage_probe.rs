@@ -2,7 +2,8 @@
 //! probe of one explicitly approved pinned address. No DNS, public sweeps,
 //! real REALITY camouflage, H3 probe, or user-facing scanner in this slice.
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -56,8 +57,8 @@ async fn fixture_with_group(alpn: &[u8], group: rustls::NamedGroup) -> Fixture {
     }
 }
 
-fn roots(cert: rustls::pki_types::CertificateDer<'static>) -> RootCertStore {
-    let mut trust = RootCertStore::empty();
+fn roots(cert: rustls::pki_types::CertificateDer<'static>) -> TrustRoots {
+    let mut trust = TrustRoots::empty();
     trust.add(cert).unwrap();
     trust
 }
@@ -224,7 +225,7 @@ async fn handshake_timeout_is_bounded_and_does_not_emit_success() {
                 server_name: "localhost".to_string(),
                 deadline: Duration::from_millis(100),
             },
-            RootCertStore::empty(),
+            TrustRoots::empty(),
             ProbeApproval::isolated_loopback_fixture(address),
         ),
     )
@@ -279,7 +280,7 @@ async fn public_probe_scope_is_exact_ip_on_tcp_443_only() {
     let bad = request(SocketAddr::new(ip, 8443), "example.com");
     let result = probe_tls_h2(
         bad,
-        RootCertStore::empty(),
+        TrustRoots::empty(),
         ProbeApproval::public_https_ip(ip),
     )
     .await;
@@ -287,7 +288,7 @@ async fn public_probe_scope_is_exact_ip_on_tcp_443_only() {
     let other = request("93.184.216.11:443".parse().unwrap(), "example.com");
     let result = probe_tls_h2(
         other,
-        RootCertStore::empty(),
+        TrustRoots::empty(),
         ProbeApproval::public_https_ip(ip),
     )
     .await;

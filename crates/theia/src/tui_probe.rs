@@ -12,7 +12,7 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeError, ProbeRequest},
     camouflage_workflow::{build_preview, DiscoveryPreview, PreviewScope},
 };
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
@@ -252,7 +252,7 @@ impl ProbePanel {
             .spawn(move || {
                 let outcome = (|| {
                     let certs = rustls_native_certs::load_native_certs();
-                    let mut roots = RootCertStore::empty();
+                    let mut roots = TrustRoots::empty();
                     let (accepted, _) = roots.add_parsable_certificates(certs.certs);
                     if accepted == 0 {
                         return Some(Err(ProbeUiError::NoTrustAnchors));

@@ -7,7 +7,7 @@
 //! ASN, provider prefix or the candidate's popularity.
 use crate::camouflage_discovery::{plausible_public_address, Observation, TlsEvidence};
 use crate::net::probe::REFERENCE_PROBES;
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use rustls_pki_types::ServerName;
 use crate::net::boringssl::{self, Profile};
 use std::{
@@ -105,7 +105,7 @@ pub struct ProbeReport {
 /// TLS-in-TLS resistance.
 pub async fn probe_tls_h2(
     request: ProbeRequest,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: ProbeApproval,
 ) -> Result<ProbeReport, ProbeError> {
     // These validations run BEFORE acquiring a socket or issuing any I/O.
@@ -125,7 +125,7 @@ pub async fn probe_tls_h2(
     }
     // REALITY requires a real TLS 1.3 X25519 witness. A successful
     // handshake using a different group is not that evidence.
-    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots.into()), Profile::ReferenceH2)
+    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2)
         .map_err(|_| ProbeError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, server_name.to_str().as_ref())
         .map_err(|_| ProbeError::TlsRejected)?;

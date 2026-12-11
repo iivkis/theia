@@ -5,7 +5,8 @@ mod quinn_reference;
 
 use quinn_reference as quic_transport;
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -31,7 +32,7 @@ fn preview() -> theia::camouflage_workflow::DiscoveryPreview {
 
 fn target(
     address: SocketAddr,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: ProbeApproval,
     sni: &str,
     consent: CandidateConsent,
@@ -59,7 +60,7 @@ async fn empty_duplicate_and_over_quota_batches_refuse_before_network() {
     let address: SocketAddr = "127.0.0.1:45678".parse().unwrap();
     let unit = target(
         address,
-        RootCertStore::empty(),
+        TrustRoots::empty(),
         ProbeApproval::Denied,
         "localhost",
         CandidateConsent::PlannedIp,
@@ -78,7 +79,7 @@ async fn empty_duplicate_and_over_quota_batches_refuse_before_network() {
 #[tokio::test]
 async fn one_denied_second_target_blocks_entire_batch_before_any_socket() {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(signed.cert.der().clone()).unwrap();
     let address: SocketAddr = "127.0.0.1:49221".parse().unwrap();
     let first = target(
@@ -148,7 +149,7 @@ async fn explicitly_pinned_seed_domain_requires_both_real_tcp_h2_and_udp_h3() {
             tokio::time::sleep(Duration::from_millis(150)).await;
             drop(connection);
         });
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(cert).unwrap();
         let ip: IpAddr = address.ip();
         let approved = CandidateConsent::PinnedDomain {
@@ -188,7 +189,7 @@ async fn domain_consent_is_bound_to_selected_dns_name_and_pinned_address() {
     let address = SocketAddr::new(ip, 443);
     let mut approved = target(
         address,
-        RootCertStore::empty(),
+        TrustRoots::empty(),
         ProbeApproval::public_https_ip(ip),
         "google.com",
         CandidateConsent::PinnedDomain {

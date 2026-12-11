@@ -14,7 +14,7 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -381,7 +381,7 @@ impl DomainPanel {
             .spawn(move || {
                 let result = (|| {
                     let certs = rustls_native_certs::load_native_certs();
-                    let mut roots = RootCertStore::empty();
+                    let mut roots = TrustRoots::empty();
                     let (valid, _) = roots.add_parsable_certificates(certs.certs);
                     if valid == 0 {
                         return Some(Err(DomainUiError::NoTrustAnchors));

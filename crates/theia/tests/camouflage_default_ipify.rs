@@ -1,6 +1,7 @@
 //! M3.5b2b4: default ipify.org provider, explicit approval, local-only TLS tests.
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::time::Duration;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -34,11 +35,11 @@ fn default_service_is_exact_dual_stack_ipify_org_and_plain_text() {
 #[tokio::test]
 async fn no_consent_or_roots_never_starts_dns_or_connect() {
     assert!(matches!(
-        observe_default_ipify(RootCertStore::empty(), IpifyConsent::Denied).await,
+        observe_default_ipify(TrustRoots::empty(), IpifyConsent::Denied).await,
         Err(EgressError::NotApproved)
     ));
     assert!(matches!(
-        observe_default_ipify(RootCertStore::empty(), IpifyConsent::Approved).await,
+        observe_default_ipify(TrustRoots::empty(), IpifyConsent::Approved).await,
         Err(EgressError::NoTrustAnchors)
     ));
 }
@@ -47,7 +48,7 @@ async fn no_consent_or_roots_never_starts_dns_or_connect() {
 /// (SNI, Host, URI path), without reaching ipify or any public endpoint.
 async fn ipify_fixture(
     body: &'static [u8],
-) -> (SocketAddr, RootCertStore, tokio::task::JoinHandle<()>) {
+) -> (SocketAddr, TrustRoots, tokio::task::JoinHandle<()>) {
     let signed = generate_simple_self_signed(vec![DEFAULT_EGRESS_SERVICE_HOST.into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
@@ -63,7 +64,7 @@ async fn ipify_fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let task = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();

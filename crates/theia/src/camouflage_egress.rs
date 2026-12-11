@@ -5,7 +5,7 @@
 //! No DNS lookup, redirect, proxy, credential, background retry, automatic
 //! third-party endpoint, or network I/O occurs without an exact approval.
 use crate::camouflage_discovery::plausible_public_address;
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use rustls_pki_types::ServerName;
 use crate::net::boringssl::{self, Profile};
 use std::{
@@ -184,7 +184,7 @@ pub fn default_ipify_request(pinned_address: SocketAddr) -> EgressRequest {
 /// The caller supplies its approved CA root store. HTTPS authenticates the
 /// witness, not independent ownership, NAT type or IP-CIDR scan permission.
 pub async fn observe_default_ipify(
-    roots: RootCertStore,
+    roots: TrustRoots,
     consent: IpifyConsent,
 ) -> Result<EgressObservation, EgressError> {
     if consent != IpifyConsent::Approved {
@@ -269,7 +269,7 @@ fn body_length(header: &[u8]) -> Result<usize, EgressError> {
 /// All errors are fail-closed with no partial/positive IP evidence.
 pub async fn observe_public_egress(
     request: EgressRequest,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: EgressApproval,
 ) -> Result<EgressObservation, EgressError> {
     // No socket, name resolution, or any I/O before all input checks.
@@ -290,7 +290,7 @@ pub async fn observe_public_egress(
     if !matches!(server_name, ServerName::DnsName(_)) {
         return Err(EgressError::InvalidRequest);
     }
-    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots.into()), Profile::Http11)
+    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots), Profile::Http11)
         .map_err(|_| EgressError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, &request.server_name)
         .map_err(|_| EgressError::TlsRejected)?;

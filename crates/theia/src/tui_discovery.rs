@@ -10,7 +10,7 @@ use crate::{
     camouflage_interfaces::{collect_assigned_interfaces, NativeInterfaces},
     camouflage_workflow::{build_preview, EgressAssessment, PreviewScope},
 };
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tokio::sync::oneshot;
 
@@ -92,7 +92,7 @@ impl DiscoveryPanel {
             .spawn(move || {
                 let result = (|| {
                     let certs = rustls_native_certs::load_native_certs();
-                    let mut roots = RootCertStore::empty();
+                    let mut roots = TrustRoots::empty();
                     let (accepted, _) = roots.add_parsable_certificates(certs.certs);
                     if accepted == 0 {
                         return Some(Err(EgressError::NoTrustAnchors));

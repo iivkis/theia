@@ -1,7 +1,8 @@
 //! M3.5b2b2: consented, strictly verified HTTPS egress echo with no
 //! external CI traffic, plus an offline preview that never infers approval.
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -21,7 +22,7 @@ use tokio_rustls::TlsAcceptor;
 
 struct Fixture {
     address: SocketAddr,
-    roots: RootCertStore,
+    roots: TrustRoots,
     server: JoinHandle<()>,
 }
 
@@ -41,7 +42,7 @@ async fn fixture(body: &'static [u8], status: &'static str, alpn: &'static [u8])
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -193,7 +194,7 @@ async fn reject_empty_roots_invalid_host_and_header_injection_before_network() {
     let f = fixture(b"93.184.216.10", "200 OK", b"http/1.1").await;
     let approval = EgressApproval::isolated_loopback_fixture(f.address);
     assert!(matches!(
-        observe_public_egress(request(f.address), RootCertStore::empty(), approval).await,
+        observe_public_egress(request(f.address), TrustRoots::empty(), approval).await,
         Err(EgressError::NoTrustAnchors)
     ));
     let mut bad = request(f.address);
@@ -215,7 +216,7 @@ async fn reject_empty_roots_invalid_host_and_header_injection_before_network() {
 async fn wrong_ca_and_hostname_fail_closed() {
     let f = fixture(b"93.184.216.10", "200 OK", b"http/1.1").await;
     let wrong = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(wrong.cert.der().clone()).unwrap();
     assert!(matches!(
         observe_public_egress(
@@ -331,7 +332,7 @@ async fn timeouts_and_invalid_deadline_never_return_positive_evidence() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     });
     let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let mut bounded = request(address);
     bounded.deadline = Duration::from_millis(50);
