@@ -1284,28 +1284,9 @@ async fn row(state: &State<'_>, host: &str, roots: &rustls::RootCertStore) -> Ve
                 } else {
                     crate::quic_core::wire::Version::V2
                 };
-                let observation = match crate::net::tls::roots_tls13(roots.clone(), b"h3") {
-                    Ok(config) => {
-                        probe::quic_https(
-                            host,
-                            peer,
-                            scope,
-                            version,
-                            strategy.is_some(),
-                            Arc::new(config),
-                            &permitted,
-                            deadline,
-                        )
-                        .await
-                    }
-                    Err(_) => UdpObservation {
-                        received: false,
-                        verified_tls: false,
-                        transformed: false,
-                        rtt: None,
-                        result: Err(Failure::Tls),
-                    },
-                };
+                let observation = probe::quic_https(
+                    host, peer, scope, version, strategy.is_some(), roots, &permitted, deadline,
+                ).await;
                 apply_udp_observation(cell, observation, strategy.is_some());
                 observation.result.is_err()
             }

@@ -419,11 +419,11 @@ async fn session(
         let roots = tokio::task::spawn_blocking(crate::net::tls::native_roots)
             .await
             .map_err(|_| ClientError::Tls)?;
-        let quic_tls = Arc::new(
-            crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| ClientError::Tls)?,
-        );
-        let tls =
-            Arc::new(crate::net::tls::application_probe(roots).map_err(|_| ClientError::Tls)?);
+        if roots.is_empty() {
+            return Err(ClientError::Tls);
+        }
+        let tls = Arc::new(roots);
+        let quic_tls = tls.clone();
         let proxy = proxy_lifecycle(&doc, id, digest, tx).await?;
         let mut proxy_checked = false;
         for domain in domains {
@@ -746,7 +746,7 @@ async fn https(
     digest: [u8; 32],
     allow_dpi: bool,
     action: Action,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<rustls::RootCertStore>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     let (name, _) = target;
     let started = Instant::now();
@@ -816,14 +816,12 @@ async fn https(
 async fn application_head(
     local: TcpStream,
     name: &str,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<rustls::RootCertStore>,
 ) -> Result<u16, ClientError> {
-    let server_name = rustls::pki_types::ServerName::try_from(name.to_owned())
-        .map_err(|_| ClientError::Configuration)?;
-    let mut stream = tokio_rustls::TlsConnector::from(tls)
-        .connect(server_name, local)
-        .await
-        .map_err(|_| ClientError::Tls)?;
+    use crate::net::boringssl;
+    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone()), boringssl::Profile::Application)?;
+    let ssl = boringssl::client_ssl(&connector, name)?;
+    let mut stream = boringssl::connect(ssl, local).await.map_err(|_| ClientError::Tls)?;
     stream
         .write_all(
             format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -941,7 +939,7 @@ async fn proxy_https(
     address: &str,
     socks: bool,
     name: &str,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<rustls::RootCertStore>,
 ) -> Result<(u16, u128), ClientError> {
     let started = Instant::now();
     check_proxy(instance, digest).await?;
@@ -1035,7 +1033,7 @@ async fn udp_https(
     digest: [u8; 32],
     automatic: bool,
     action: Action,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<rustls::RootCertStore>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     use crate::quic_core::{dial, h3_adapter, handshake_udp, wire::Version};
     let (name, port) = target;
@@ -1107,8 +1105,8 @@ async fn udp_https(
             }).await
         };
         let app = async {
-            let server_name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
-            let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, tls, server_name, Version::V1)).await.map_err(|error| {
+            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone()))?;
+            let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, config, Version::V1)).await.map_err(|error| {
                 #[cfg(test)]
                 eprintln!("diagnostic loopback handshake: {error:?}");
                 match error {
@@ -1204,7 +1202,7 @@ pub(super) async fn transport_fixture(
         .is_err());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let tls = Arc::new(crate::net::tls::application_probe(roots.clone()).unwrap());
+    let tls = Arc::new(roots.clone());
     let server_tls = Arc::new(
         crate::net::tls::server_tls13_builder()
             .unwrap()
@@ -1292,7 +1290,7 @@ pub(super) async fn transport_fixture(
     if action == Action::Direct {
         return;
     }
-    let quic_tls = Arc::new(crate::net::tls::roots_tls13(roots, b"h3").unwrap());
+    let quic_tls = Arc::new(roots);
     for automatic in [true, false] {
         // Use the resolver's first permitted localhost candidate for UDP;
         // unlike TCP, a connected UDP socket cannot detect an absent peer.
@@ -1570,7 +1568,7 @@ mod tests {
         let der = cert.cert.der().clone();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der.clone()).unwrap();
-        let tls = Arc::new(crate::net::tls::application_probe(roots).unwrap());
+        let tls = Arc::new(roots);
         let server = Arc::new(
             crate::net::tls::server_tls13_builder()
                 .unwrap()

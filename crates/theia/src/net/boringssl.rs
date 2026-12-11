@@ -163,6 +163,17 @@ pub(crate) fn quic_client(
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct TlsFailure;
+
+impl std::fmt::Display for TlsFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS verification or handshake failed")
+    }
+}
+
+impl std::error::Error for TlsFailure {}
+
 /// Handshake only. Callers must still check exact protocol/ALPN where
 /// required by their evidence contract; a missing ALPN is not inferred.
 pub(crate) async fn connect<S>(
@@ -173,12 +184,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut stream = Box::pin(tokio_btls::SslStream::new(ssl, socket)
-        .map_err(|_| std::io::Error::other("TLS setup failed"))?);
+        .map_err(|_| std::io::Error::other(TlsFailure))?);
     stream.as_mut().connect().await.map_err(|error| {
-        error.into_io_error().unwrap_or_else(|_| std::io::Error::other("TLS handshake failed"))
+        error.into_io_error().unwrap_or_else(|_| std::io::Error::other(TlsFailure))
     })?;
     if !stream.ssl().is_init_finished() || stream.ssl().session_reused() {
-        return Err(std::io::Error::other("TLS full handshake required"));
+        return Err(std::io::Error::other(TlsFailure));
     }
     Ok(stream)
 }
