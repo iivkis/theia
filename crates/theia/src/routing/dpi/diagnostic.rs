@@ -507,6 +507,7 @@ pub(crate) async fn quic_https(
             })
             .await
         };
+        let check = || if scoped() { Ok(()) } else { Err(Failure::Denied) };
         let forward = async {
             let mut first = true;
             let mut outgoing = vec![0; crate::protocol::MAX_DATAGRAM + 1];
@@ -534,13 +535,13 @@ pub(crate) async fn quic_https(
                                     if !scoped() {
                                         return Err(Failure::Denied);
                                     }
-                                    crate::udp_relay::send_datagram(&remote, part).await.map_err(udp_io)?;
+                                    crate::udp_relay::send_checked(&remote, part, None, &check, udp_io).await?;
                                 }
                                 transformed.store(true, Ordering::Release);
                                 continue;
                             }
                         }
-                        crate::udp_relay::send_datagram(&remote, &outgoing[..n]).await.map_err(udp_io)?;
+                        crate::udp_relay::send_checked(&remote, &outgoing[..n], None, &check, udp_io).await?;
                     }
                     result = remote.recv(&mut incoming) => {
                         let n = result.map_err(udp_io)?;
@@ -551,7 +552,7 @@ pub(crate) async fn quic_https(
                             return Err(Failure::Denied);
                         }
                         received.store(true, Ordering::Release);
-                        crate::udp_relay::send_datagram(&relay, &incoming[..n]).await.map_err(udp_io)?;
+                        crate::udp_relay::send_checked(&relay, &incoming[..n], None, &check, udp_io).await?;
                     }
                 }
             }

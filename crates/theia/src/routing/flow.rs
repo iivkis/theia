@@ -505,21 +505,7 @@ impl Drop for FlowLease {
     }
 }
 
-/// Revalidate on every poll, including I/O that previously returned
-/// Pending. No authorization lock is held across an I/O wait.
-pub(super) async fn poll_io_checked<T, E>(
-    mut operation: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
-    mut check: impl FnMut() -> Result<(), E>,
-    io_error: impl Fn(std::io::Error) -> E,
-) -> Result<T, E> {
-    std::future::poll_fn(|cx| {
-        if let Err(error) = check() {
-            return std::task::Poll::Ready(Err(error));
-        }
-        operation(cx).map(|result| result.map_err(&io_error))
-    })
-    .await
-}
+pub(super) use crate::relay_liveness::poll_io_checked;
 
 pub(super) async fn write_once_checked<E>(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),

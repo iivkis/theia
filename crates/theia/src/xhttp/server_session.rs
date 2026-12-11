@@ -6,11 +6,10 @@ use crate::{
     server::{GenerationPhase, ServerContext, ServerError, SessionPermit},
 };
 use std::{future::Future, time::Duration};
-use tokio::{io::AsyncWriteExt, net::TcpStream, sync::watch, time::timeout};
+use tokio::{io::AsyncWrite, net::TcpStream, sync::watch, time::timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) trait Reader: Send {
     fn next(&mut self) -> impl Future<Output = Result<Option<Frame>, ServerError>> + Send;
@@ -218,20 +217,23 @@ async fn relay_tcp<R: Reader, W: Writer>(
                         "session" = Value::Count(session_id),
                         "bytes" = Value::Count(data.len() as u64)
                     );
-                    context.check_payload(permit)?;
-                    timeout(FRAME_IDLE_TIMEOUT, write.write_all(&data))
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
+                    timeout(FRAME_IDLE_TIMEOUT, crate::relay_liveness::write_all_checked(
+                        &mut write, &data, || context.check_payload(permit), |_| ServerError::Io,
+                    ))
+                    .await
+                    .map_err(|_| ServerError::TimedOut)??;
                     traffic.upload(data.len());
                     activity.data(data.len());
                 }
                 Frame::Fin => {
                     event!(W, Debug, "upload_fin", "session" = Value::Count(session_id));
-                    timeout(FRAME_IDLE_TIMEOUT, write.shutdown())
-                        .await
-                        .map_err(|_| ServerError::TimedOut)?
-                        .map_err(|_| ServerError::Io)?;
+                    timeout(FRAME_IDLE_TIMEOUT, crate::relay_liveness::poll_io_checked(
+                        |cx| std::pin::Pin::new(&mut write).poll_shutdown(cx),
+                        || context.check_payload(permit),
+                        |_| ServerError::Io,
+                    ))
+                    .await
+                    .map_err(|_| ServerError::TimedOut)??;
                     activity.half_closed();
                     break;
                 }
@@ -337,25 +339,16 @@ async fn relay_udp<R: Reader, W: Writer>(
                 .map_err(|_| ServerError::Protocol)?;
             match frame {
                 Frame::Datagram(data) => {
-                    context.check_payload(permit)?;
-                    crate::udp_relay::send_datagram(&socket, &data)
-                        .await
-                        .map_err(|_| ServerError::Io)?;
+                    crate::udp_relay::send_checked(
+                        &socket, &data, None,
+                        || context.check_payload(permit),
+                        |_| ServerError::Io,
+                    ).await?;
                     traffic.upload(data.len());
                     activity.touch();
                 }
                 Frame::Padding(_) => tokio::task::yield_now().await,
                 Frame::Fin => {
-                    // H3 must observe request EOF before STOP_SENDING; H2
-                    // already terminates on protocol FIN.
-                    if W::H3
-                        && timeout(CLOSE_TIMEOUT, incoming.next())
-                            .await
-                            .map_err(|_| ServerError::TimedOut)??
-                            .is_some()
-                    {
-                        return Err(ServerError::Protocol);
-                    }
                     return Ok::<(), ServerError>(());
                 }
                 _ => return Err(ServerError::Protocol),
@@ -387,16 +380,45 @@ async fn relay_udp<R: Reader, W: Writer>(
         Ok::<(), ServerError>(())
     };
     // UDP FIN terminates the association (no TCP-style half close).
-    let result = tokio::select! { result=upload=>result, result=download=>result, ()=activity.expire()=>Ok(()) };
+    let (result, peer_finished) = tokio::select! {
+        result = upload => (result, true),
+        result = download => (result, false),
+        () = activity.expire() => (Ok(()), false),
+    };
     if writing.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ServerError::TimedOut);
     }
     result?;
+    if peer_finished {
+        crate::relay_liveness::terminal_eof(
+            incoming.next(), ServerError::TimedOut, ServerError::Protocol,
+        ).await?;
+    }
     let frame = Frame::Fin;
     tx_state
         .apply(Direction::Send, &frame)
         .map_err(|_| ServerError::Protocol)?;
     context.check_payload(permit)?;
     outgoing.send(&frame).await?;
+    if !peer_finished {
+        // Idle close is initiated by the server. Drain only the already
+        // in-flight request body, never emit additional origin datagrams.
+        // The client must reciprocate FIN and HTTP EOF before clean close.
+        timeout(crate::relay_liveness::CLOSE_TIMEOUT, async {
+            loop {
+                let frame = incoming.next().await?.ok_or(ServerError::Protocol)?;
+                rx_state.apply(Direction::Receive, &frame)
+                    .map_err(|_| ServerError::Protocol)?;
+                match frame {
+                    Frame::Fin => break,
+                    Frame::Datagram(_) | Frame::Padding(_) => tokio::task::yield_now().await,
+                    _ => return Err(ServerError::Protocol),
+                }
+            }
+            crate::relay_liveness::terminal_eof(
+                incoming.next(), ServerError::TimedOut, ServerError::Protocol,
+            ).await
+        }).await.map_err(|_| ServerError::TimedOut)??;
+    }
     Ok(())
 }

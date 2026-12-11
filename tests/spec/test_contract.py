@@ -632,6 +632,10 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn(opened, compact)
         self.assertLess(compact.index(guard), compact.index(opened))
         self.assertGreaterEqual(compact.count("context.check_payload(permit)?"), 4)
+        self.assertIn("relay_liveness::write_all_checked(", compact)
+        self.assertIn("relay_liveness::poll_io_checked(", compact)
+        self.assertIn("udp_relay::send_checked(", compact)
+        self.assertIn("relay_liveness::terminal_eof(", compact)
         self.assertIn("routing_revoke_cancels_blocked_open_ok", h2)
         self.assertIn("permit.routing.snapshot.policy()", h2)
         self.assertIn("routing_publication_revokes_idle_payload_without_revoking_auth_only_apply", h2)
@@ -697,6 +701,24 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("Duration::from_secs(300)", server_session)
         self.assertIn("h2_request_trailers_after_fin_reset_the_stream",
                       read("crates/theia/tests/server_h2.rs"))
+
+    def test_shared_xhttp_checked_io_and_terminal_udp_contract(self):
+        prefix = "crates/theia/src/"
+        client = read(prefix + "xhttp/session.rs")
+        server = read(prefix + "xhttp/server_session.rs")
+        for source in (client, server):
+            self.assertIn("relay_liveness::write_all_checked(", source)
+            self.assertIn("relay_liveness::poll_io_checked(", source)
+            self.assertIn("relay_liveness::terminal_eof(", source)
+        self.assertIn("udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames", client)
+        self.assertIn("udp_peer_fin_cancels_partial_frame_without_appending_fin", client)
+        self.assertIn("terminal_eof_rejects_trailing_frames_and_missing_http_end",
+                      read(prefix + "relay_liveness.rs"))
+        self.assertIn("maintenance_cancellation_drops_pending_demand_and_inflight_prepare",
+                      read(prefix + "xhttp/slots.rs"))
+        diagnostic = read(prefix + "routing/dpi/diagnostic.rs")
+        self.assertNotIn("udp_relay::send_datagram(", diagnostic)
+        self.assertEqual(diagnostic.count("udp_relay::send_checked("), 3)
 
     def test_m31_explicit_h3_cli_wiring(self):
         proxy = read("crates/theia/src/local_proxy.rs")

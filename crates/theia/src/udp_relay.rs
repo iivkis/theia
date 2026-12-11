@@ -57,7 +57,7 @@ pub(crate) async fn connect(address: SocketAddr) -> io::Result<UdpSocket> {
     }
     crate::routing::carrier_socket::connect_plain_udp(address).await
 }
-#[cfg(any(feature = "server-runtime", test))]
+#[cfg(test)]
 pub(crate) async fn send_datagram(socket: &UdpSocket, data: &[u8]) -> io::Result<()> {
     if data.len() > protocol::MAX_DATAGRAM || socket.send(data).await? != data.len() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
@@ -68,7 +68,6 @@ pub(crate) async fn send_datagram(socket: &UdpSocket, data: &[u8]) -> io::Result
 /// A pending socket must not retain permission to emit a datagram.
 /// Recheck after each readiness wait, directly before the actual syscall.
 /// WouldBlock retries readiness, never an already emitted datagram.
-#[cfg(any(feature = "client-runtime", test))]
 pub(crate) async fn send_checked<E>(
     socket: &UdpSocket,
     data: &[u8],
