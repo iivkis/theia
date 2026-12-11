@@ -340,11 +340,19 @@ pub(crate) async fn finish_open(
     reader: &mut impl FrameReader,
     writer: &mut impl FrameWriter,
     open: &Frame,
+    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
+    check()?;
     state
         .apply(Direction::Send, open)
         .map_err(|_| ClientError::Protocol)?;
-    writer.send(open).await?;
+    // Credit waits can outlive the initial handoff check. Never resume
+    // an OPEN frame after scope/retirement invalidation; a partial write
+    // is terminal, not a reason to retry on a new carrier.
+    if let Err(error) = writer.send_checked(open, check).await {
+        writer.abort();
+        return Err(error);
+    }
     loop {
         let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
         state
@@ -1100,7 +1108,7 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                    finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &|| Ok(())).await,
                     Err(ClientError::Protocol)
                 );
                 assert!(writer.0.is_empty());
@@ -1135,7 +1143,7 @@ mod tests {
             .unwrap();
             assert_eq!(stage, HelloOutcome::Acked);
             assert_eq!(
-                finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open).await,
+                finish_open(kind, 1, &mut state, &mut reader, &mut writer, &open, &|| Ok(())).await,
                 Err(ClientError::Open(crate::protocol::ErrorCode::PolicyDenied))
             );
             assert_eq!(writer.0, vec![open.clone()]);
