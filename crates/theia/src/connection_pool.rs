@@ -239,7 +239,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             // Retirement is also published outside the entries mutex by
             // existing leases. Recheck after reservation; burn the ID but
             // release the provisional active count if admission lost the race.
-            if entry.retired.load(Ordering::Acquire) || !alive(&entry.connection) {
+            if !alive(&entry.connection) || entry.retired.load(Ordering::Acquire) {
                 entry.retire();
                 entry.active.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -639,7 +639,8 @@ mod tests {
             let n = checks.get() + 1;
             checks.set(n);
             // Retire between the inventory pass and final admission.
-            if n == 1 { true } else { first.retire(); false }
+            if n == 2 { first.retire(); }
+            true
         }).is_none());
         assert_eq!(checks.get(), 2);
         assert_eq!(first.entry.active.load(Ordering::Acquire), 1);
