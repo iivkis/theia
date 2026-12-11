@@ -36,6 +36,8 @@ linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
 btls = "=0.5.6"
+btls-sys = "=0.5.6"
+foreign-types = "=0.5.0"
 tokio-btls = "=0.5.6"
 serde = { version = "=1.0.228", features = ["derive"] }
 regex = "=1.13.2"
