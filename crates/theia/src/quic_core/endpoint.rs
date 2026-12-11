@@ -18,7 +18,8 @@ use super::{
     lifecycle::{Idle, Shutdown, ShutdownPhase},
     path::{ConnectionId, Paths, PeerIds},
 };
-use rustls::quic::{Keys, Secrets};
+use rustls::quic::Keys;
+use super::handshake::ApplicationKeys;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -56,8 +57,7 @@ enum Protection {
 }
 
 pub(crate) struct Established {
-    pub keys: Keys,
-    pub secrets: Secrets,
+    pub protection: ApplicationKeys,
     pub idle_timeout: Duration,
     pub binding: zeroize::Zeroizing<[u8; 32]>,
     pub peer_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
@@ -172,8 +172,7 @@ impl LabSession {
         established: Established,
     ) -> Result<Self, Error> {
         let Established {
-            keys,
-            secrets,
+            protection,
             idle_timeout,
             binding,
             peer_leaf,
@@ -185,17 +184,18 @@ impl LabSession {
             early_application,
             post_handshake,
         } = established;
-        let mut session = Self::connect_inner(
-            socket,
-            peer,
-            server,
-            local_cid,
-            remote_cid,
-            Protection::Rotating {
-                reader: Box::new(key_update::Receiver::new(keys.remote, secrets.clone())),
-                writer: key_update::Sender::new(keys.local, secrets),
+        let protection = match protection {
+            ApplicationKeys::Legacy { keys, next } => Protection::Rotating {
+                reader: Box::new(key_update::Receiver::new(keys.remote, next.clone())),
+                writer: key_update::Sender::new(keys.local, next),
             },
-            server,
+            ApplicationKeys::Native { local, remote } => Protection::Rotating {
+                reader: Box::new(key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?),
+                writer: key_update::Sender::from_traffic_secret(local).map_err(Error::Packet)?,
+            },
+        };
+        let mut session = Self::connect_inner(
+            socket, peer, server, local_cid, remote_cid, protection, server,
         )?;
         // Preserve the actual path controller and RTT learned during TLS.
         // Fixed-key fixtures still use the isolated CUBIC scheduler.
