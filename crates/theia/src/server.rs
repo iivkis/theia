@@ -1545,9 +1545,13 @@ async fn handle_split_request(
     let Some(id) = crate::split_http::pair_id(&request) else {
         return reject(&mut respond, StatusCode::BAD_REQUEST).await;
     };
-    let Some(((upload, mut up), (mut download, mut down))) =
-        pair.join(id, leg, (request, respond)).await
-    else {
+    let mut drain = phase.clone();
+    let paired = tokio::select! {
+        biased;
+        _ = await_generation_drain(&mut drain) => None,
+        result = pair.join(id, leg, (request, respond)) => result,
+    };
+    let Some(((upload, mut up), (mut download, mut down))) = paired else {
         return Ok(());
     };
     let permit = match context.authorize_split_pair(&upload, &download, peer, binding) {
