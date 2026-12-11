@@ -790,15 +790,17 @@ impl H3Client {
             lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
-        let check_admission = || session::validate_handoff(
-            CarrierKind::H3,
-            operation,
-            &lease,
-            route,
-            session::PreparedAdapter::route(self),
-            lease.connection().driver.is_finished(),
-            session::Handoff::HttpAdmission,
-        );
+        let check_admission = || {
+            session::validate_handoff(
+                CarrierKind::H3,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.is_finished(),
+                session::Handoff::HttpAdmission,
+            )
+        };
         // Only a protocol-level graceful refusal during HTTP admission can
         // retry. The lease's Drop removes the draining connection from reuse
         // while other admitted leases retain it.
@@ -837,7 +839,8 @@ impl H3Client {
                 sender.send_request(headers.request(Some(Leg::Download))?),
                 &check_admission,
                 &mut admission_error,
-            ).await?;
+            )
+            .await?;
             download.finish().await.map_err(&mut admission_error)?;
             session::validate_handoff(
                 CarrierKind::H3,
@@ -852,7 +855,8 @@ impl H3Client {
                 sender.send_request(headers.request(Some(Leg::Upload))?),
                 &check_admission,
                 &mut admission_error,
-            ).await?;
+            )
+            .await?;
             let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -892,7 +896,8 @@ impl H3Client {
                 sender.send_request(headers.request(None)?),
                 &check_admission,
                 &mut admission_error,
-            ).await?;
+            )
+            .await?;
             let hello_sent = match session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -985,15 +990,17 @@ impl H3Client {
             },
             &mut tx,
             open,
-            &|| session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::Open,
-            ),
+            &|| {
+                session::validate_handoff(
+                    CarrierKind::H3,
+                    operation,
+                    &lease,
+                    route,
+                    session::PreparedAdapter::route(self),
+                    lease.connection().driver.is_finished(),
+                    session::Handoff::Open,
+                )
+            },
         )
         .await?;
         lease.admitted();

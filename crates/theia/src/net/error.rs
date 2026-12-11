@@ -208,10 +208,22 @@ mod tests {
     #[test]
     fn client_and_server_policy_denial_share_sanitized_category() {
         let denial = ClientError::Open(ErrorCode::PolicyDenied);
-        assert_eq!(error_kind(&denial), server_error_kind(ServerError::PolicyDenied));
-        assert_eq!(error_kind(&ClientError::Open(ErrorCode::ResourceLimit)), "resource_limit");
-        assert_eq!(error_kind(&ClientError::Open(ErrorCode::DialFailed)), "open_rejected");
-        assert_eq!(ClientError::Io.to_string(), "client network operation failed");
+        assert_eq!(
+            error_kind(&denial),
+            server_error_kind(ServerError::PolicyDenied)
+        );
+        assert_eq!(
+            error_kind(&ClientError::Open(ErrorCode::ResourceLimit)),
+            "resource_limit"
+        );
+        assert_eq!(
+            error_kind(&ClientError::Open(ErrorCode::DialFailed)),
+            "open_rejected"
+        );
+        assert_eq!(
+            ClientError::Io.to_string(),
+            "client network operation failed"
+        );
         assert_eq!(endpoint_unavailable(denial), None);
     }
 

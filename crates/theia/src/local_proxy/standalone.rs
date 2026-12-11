@@ -1587,7 +1587,8 @@ async fn forward_modified_udp(
     while let Some(data) = rx.recv().await {
         // A filtered datagram is not a successful delivery. The same
         // sink owns the SOCKS syscall or exact TUN ring receipt.
-        let _delivered = sink.send(runtime, target, flow, delivery, address, port, &data)
+        let _delivered = sink
+            .send(runtime, target, flow, delivery, address, port, &data)
             .await?;
     }
     Ok(())

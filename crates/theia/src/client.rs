@@ -839,15 +839,17 @@ impl H2Client {
             lease.connection().driver.is_finished(),
             session::Handoff::HttpAdmission,
         )?;
-        let check_admission = || session::validate_handoff(
-            CarrierKind::H2,
-            operation,
-            &lease,
-            route,
-            session::PreparedAdapter::route(self),
-            lease.connection().driver.is_finished(),
-            session::Handoff::HttpAdmission,
-        );
+        let check_admission = || {
+            session::validate_handoff(
+                CarrierKind::H2,
+                operation,
+                &lease,
+                route,
+                session::PreparedAdapter::route(self),
+                lease.connection().driver.is_finished(),
+                session::Handoff::HttpAdmission,
+            )
+        };
         // Only a protocol-level graceful refusal during HTTP admission can
         // retry. The lease's Drop removes the draining connection from reuse
         // while other admitted leases retain it.
@@ -868,7 +870,8 @@ impl H2Client {
             .lock()
             .map_err(|_| ClientError::Http2)?
             .clone();
-        let mut sender = session::admission_wait(sender.ready(), &check_admission, &mut admission_error).await?;
+        let mut sender =
+            session::admission_wait(sender.ready(), &check_admission, &mut admission_error).await?;
         session::validate_handoff(
             CarrierKind::H2,
             operation,
@@ -896,7 +899,9 @@ impl H2Client {
             let (download, _) = sender
                 .send_request(headers.request(Some(Leg::Download))?, true)
                 .map_err(&mut admission_error)?;
-            let mut sender = session::admission_wait(sender.ready(), &check_admission, &mut admission_error).await?;
+            let mut sender =
+                session::admission_wait(sender.ready(), &check_admission, &mut admission_error)
+                    .await?;
             session::validate_handoff(
                 CarrierKind::H2,
                 operation,
@@ -1014,15 +1019,17 @@ impl H2Client {
             },
             &mut outgoing,
             open,
-            &|| session::validate_handoff(
-                CarrierKind::H2,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::Open,
-            ),
+            &|| {
+                session::validate_handoff(
+                    CarrierKind::H2,
+                    operation,
+                    &lease,
+                    route,
+                    session::PreparedAdapter::route(self),
+                    lease.connection().driver.is_finished(),
+                    session::Handoff::Open,
+                )
+            },
         )
         .await?;
         lease.admitted();
