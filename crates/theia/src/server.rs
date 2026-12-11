@@ -1562,16 +1562,18 @@ async fn handle_split_request(
         }
     };
     // GET has no request body or trailers; never dial until its EOF is proven.
-    let empty = timeout(HANDSHAKE_TIMEOUT, async {
+    let empty = tokio::select! {
+        biased;
+        _ = await_generation_drain(&mut drain) => return Ok(()),
+        result = timeout(HANDSHAKE_TIMEOUT, async {
         download.body_mut().data().await.is_none()
             && download
                 .body_mut()
                 .trailers()
                 .await
                 .is_ok_and(|value| value.is_none())
-    })
-    .await
-    .unwrap_or(false);
+    }) => result.unwrap_or(false),
+    };
     if !empty {
         let _ = reject(&mut up, StatusCode::BAD_REQUEST).await;
         return reject(&mut down, StatusCode::BAD_REQUEST).await;
