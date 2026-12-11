@@ -1,4 +1,4 @@
-//! BoringSSL QUIC TLS bridge feasibility test. No socket, packet encryption,
+//! BoringSSL QUIC TLS bridge. No socket, packet encryption,
 //! application admission, or runtime selection. Only authenticated TLS
 //! handshake inputs/outputs and owned traffic-secret events cross this boundary.
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -15,7 +15,7 @@ const MAX_PARAMS: usize = 16 * 1024;
 type RawLevel = ffi::ssl_encryption_level_t;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Level {
+pub(crate) enum Level {
     Initial,
     Handshake,
     Application,
@@ -40,7 +40,7 @@ impl Level {
     }
 }
 
-enum Event {
+pub(crate) enum Event {
     Crypto(Level, Vec<u8>),
     Secret {
         level: Level,
@@ -170,7 +170,7 @@ static METHOD: ffi::ssl_quic_method_st = ffi::ssl_quic_method_st {
     send_alert: Some(alert),
 };
 
-struct Bridge {
+pub(crate) struct Bridge {
     ssl: Ssl,
     received: [usize; 3],
     failed: bool,
@@ -178,8 +178,8 @@ struct Bridge {
 
 impl Bridge {
     // The caller supplies an SSL with the full verified TLS policy. This
-    // feasibility boundary is private and deliberately not runtime selectable.
-    fn new(mut ssl: Ssl, server: bool, params: &[u8]) -> Result<Self, ()> {
+    // bridge owns the SSL and never exposes a partially verified session.
+    pub(crate) fn new(mut ssl: Ssl, server: bool, params: &[u8]) -> Result<Self, ()> {
         if params.len() > MAX_PARAMS { return Err(()); }
         ssl.set_ex_data(index().ok_or(())?, Mutex::new(State::default()));
         // SAFETY: fresh owned SSL, callback table has static lifetime,
@@ -195,7 +195,7 @@ impl Bridge {
         Ok(Self { ssl, received: [0; 3], failed: false })
     }
 
-    fn advance(&mut self) -> Result<(), ()> {
+    pub(crate) fn advance(&mut self) -> Result<(), ()> {
         if self.failed { return Err(()); }
         // SAFETY: unique owned SSL; callbacks only access its separate
         // typed ex-data. No mutex is held while entering the library.
@@ -208,7 +208,7 @@ impl Bridge {
         Ok(())
     }
 
-    fn receive(&mut self, level: Level, bytes: &[u8]) -> Result<(), ()> {
+    pub(crate) fn receive(&mut self, level: Level, bytes: &[u8]) -> Result<(), ()> {
         if self.failed { return Err(()); }
         let total = self.received[level as usize].checked_add(bytes.len()).ok_or(())?;
         if total > MAX_CRYPTO { self.failed = true; return Err(()); }
@@ -231,14 +231,14 @@ impl Bridge {
         }
     }
 
-    fn next(&mut self) -> Result<Option<Event>, ()> {
+    pub(crate) fn next(&mut self) -> Result<Option<Event>, ()> {
         if self.failed { return Err(()); }
         let mut state = self.ssl.ex_data(index().ok_or(())?).ok_or(())?.lock().map_err(|_| ())?;
         if state.failed { return Err(()); }
         Ok(state.events.pop_front())
     }
 
-    fn authenticated(&self) -> bool {
+    pub(crate) fn authenticated(&self) -> bool {
         !self.failed
             && crate::net::boringssl::verified(&self.ssl, crate::transport_policy::Carrier::H3)
             && index().and_then(|i| self.ssl.ex_data(i)).is_some_and(|state| {
@@ -250,7 +250,7 @@ impl Bridge {
             })
     }
 
-    fn exporter(&self) -> Result<crate::channel_binding::Key, ()> {
+    pub(crate) fn exporter(&self) -> Result<crate::channel_binding::Key, ()> {
         if !self.authenticated() {
             return Err(());
         }
@@ -258,7 +258,15 @@ impl Bridge {
             .map_err(|_| ())
     }
 
-    fn params(&self) -> Result<Vec<u8>, ()> {
+    pub(crate) fn peer_leaf(&self) -> Option<rustls::pki_types::CertificateDer<'static>> {
+        if !self.authenticated() {
+            return None;
+        }
+        crate::net::boringssl::peer_certificates(&self.ssl).ok()?
+            .into_iter().next().map(rustls::pki_types::CertificateDer::from)
+    }
+
+    pub(crate) fn params(&self) -> Result<Vec<u8>, ()> {
         if !self.authenticated() {
             return Err(());
         }
@@ -285,6 +293,7 @@ fn bounded_callback_state_refuses_early_data_duplicate_secrets_and_overflow() {
     assert!(!state.crypto(Level::Initial, &[0]));
 }
 
+#[cfg(test)]
 fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
     use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
         x509::{store::X509StoreBuilder, X509}};
@@ -318,8 +327,10 @@ fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
     )
 }
 
+#[cfg(test)]
 type Secret = (Level, bool, u16, Zeroizing<Vec<u8>>);
 
+#[cfg(test)]
 fn transfer(from: &mut Bridge, to: &mut Bridge, keys: &mut Vec<Secret>) -> Result<bool, ()> {
     let mut progress = false;
     while let Some(event) = from.next()? {
