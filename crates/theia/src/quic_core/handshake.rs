@@ -9,7 +9,6 @@ use super::{
 use crate::net::boringssl_quic::{Bridge, Event, Level as BoringLevel};
 use rustls::quic::{self, Connection};
 
-
 const MAX_CRYPTO: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +40,7 @@ pub enum KeyChange {
 }
 
 enum Engine {
-    Legacy(Connection),
+    Legacy(Box<Connection>),
     Boring(Box<Boring>),
 }
 
@@ -112,7 +111,7 @@ impl Boring {
         let data = std::mem::take(&mut self.crypto[level as usize]);
         let keys = match level {
             Level::Initial => self.take_pair(Level::Handshake)?.map(|(local, remote)| {
-                Ok(KeyChange::Handshake(quic::Keys {
+                Ok::<_, Error>(KeyChange::Handshake(quic::Keys {
                     local: local.keys().map_err(|_| Error::BoringTls)?.into(),
                     remote: remote.keys().map_err(|_| Error::BoringTls)?.into(),
                 }))
@@ -144,7 +143,7 @@ pub struct Driver {
 
 impl Driver {
     pub fn new(tls: Connection) -> Self {
-        Self::with_engine(Engine::Legacy(tls))
+        Self::with_engine(Engine::Legacy(Box::new(tls)))
     }
 
     pub(crate) fn new_boring(ssl: btls::ssl::Ssl, server: bool, version: Version, params: &[u8]) -> Result<Self, Error> {
@@ -185,12 +184,12 @@ impl Driver {
         }
     }
 
-    pub(crate) fn peer_leaf(&self) -> Option<rustls::pki_types::CertificateDer<'static>> {
+    pub(crate) fn peer_leaf(&self) -> Option<Vec<u8>> {
         if !self.tls_complete() {
             return None;
         }
         match &self.tls {
-            Engine::Legacy(tls) => tls.peer_certificates()?.first().cloned(),
+            Engine::Legacy(tls) => tls.peer_certificates()?.first().map(|cert| cert.as_ref().to_vec()),
             Engine::Boring(tls) => tls.bridge.peer_leaf(),
         }
     }
