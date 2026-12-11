@@ -60,7 +60,7 @@ pub(crate) struct Established {
     pub protection: ApplicationKeys,
     pub idle_timeout: Duration,
     pub binding: zeroize::Zeroizing<[u8; 32]>,
-    pub peer_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
+    pub peer_leaf: Option<Vec<u8>>,
     pub peer_limits: super::parameters::Limits,
     pub peer_reset_token: Option<[u8; 16]>,
     pub peer_disable_migration: bool,
@@ -125,7 +125,7 @@ pub struct LabSession {
     confirmed: bool,
     idle: Idle,
     binding: Option<zeroize::Zeroizing<[u8; 32]>>,
-    peer_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
+    peer_leaf: Option<Vec<u8>>,
     peer_application_close: Option<u64>,
 }
 
@@ -321,7 +321,7 @@ impl LabSession {
     }
 
     pub(crate) fn peer_leaf(&self) -> Option<&[u8]> {
-        self.peer_leaf.as_ref().map(AsRef::as_ref)
+        self.peer_leaf.as_deref()
     }
 
     pub fn handshake_confirmed(&self) -> bool {
