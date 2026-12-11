@@ -1163,8 +1163,10 @@ impl Tunnel {
             decoder: &mut self.decoder,
             stream: &mut self.incoming,
         };
+        let lease = &self._lease;
         session::relay_udp(
             CarrierKind::H2,
+            self.operation,
             &self.state,
             &mut self.outgoing,
             &mut reader,
@@ -1172,6 +1174,7 @@ impl Tunnel {
             upload,
             download,
             flow,
+            |bytes| lease.record_data(bytes),
         )
         .await
     }
