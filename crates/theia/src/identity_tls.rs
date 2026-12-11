@@ -549,7 +549,18 @@ pub(crate) fn checked_boring_server_for_reference(
     guard: Arc<crate::reality_admission::ReplayGuard>,
     index: usize,
 ) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
-    let input = Arc::new(HandshakeAdmission::for_reference(value, branch, secret, index)?);
+    let input = HandshakeAdmission::for_reference(value, branch, secret, index)?;
+    checked_boring_server(identity, input, guard)
+}
+
+#[cfg(feature = "server-runtime")]
+pub(crate) fn checked_boring_server(
+    identity: &Identity,
+    input: HandshakeAdmission,
+    guard: Arc<crate::reality_admission::ReplayGuard>,
+) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+    let branch = input.branch();
+    let input = Arc::new(input);
     if identity.scope() != &input.scope || identity.public_key() != input.public {
         return Err(Error::Key);
     }
