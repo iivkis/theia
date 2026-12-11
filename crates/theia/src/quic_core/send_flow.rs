@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 const MAX_STREAM_COUNT: u64 = 1 << 60;
 const MAX_ACTIVE_PER_TYPE: usize = 64;
+// Local uni, local bidi and peer bidi each have the same active cap.
+pub(super) const MAX_ACTIVE_SEND_DIRECTIONS: usize = 3 * MAX_ACTIVE_PER_TYPE;
 pub const MAX_CHUNK: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
