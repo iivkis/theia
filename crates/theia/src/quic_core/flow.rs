@@ -564,6 +564,28 @@ mod tests {
     }
 
     #[test]
+    fn partially_consumed_reset_replenishes_connection_credit_exactly_once() {
+        let mut f = ReceiveFlow::new(true, 1, 1, 16, 16, 16).unwrap();
+        for n in 0..1024u64 {
+            let id = 4 * n + 2;
+            f.insert(id, 0, b"abc", false).unwrap();
+            let (read, connection, _) = f.read_replenish(id, &mut [0; 2]).unwrap();
+            assert_eq!(read, 2);
+            assert_eq!(connection, 18 + 7 * n);
+            f.abandon(id).unwrap();
+            assert_eq!(f.retire(id), None);
+            f.reset(id, 7, 42).unwrap();
+            assert_eq!(f.retire(id), Some((Some(n + 2), Some(23 + 7 * n))));
+            assert_eq!(f.retire(id), None);
+            f.reset(id, 7, 42).unwrap();
+            assert_eq!(f.used(), 7 * (n + 1));
+            assert_eq!(f.max_data, 23 + 7 * n);
+            assert!(f.streams.is_empty());
+            assert!(f.recent_closed.len() <= RECENT_CLOSED);
+        }
+    }
+
+    #[test]
     fn reset_charges_final_size_once_and_discards_buffer() {
         let mut f = ReceiveFlow::new(true, 1, 1, 16, 8, 12).unwrap();
         f.insert(0, 0, b"abc", false).unwrap();

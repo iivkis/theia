@@ -362,14 +362,20 @@ impl Scheduler {
 
     fn cancel_frames(&mut self, mut cancelled: impl FnMut(&[u8]) -> bool) {
         self.frames.retain(|_, pending| !cancelled(&pending.bytes));
-        self.aliases.retain(|_, ids| {
-            ids.retain(|id| self.frames.contains_key(id));
-            !ids.is_empty()
-        });
+        self.prune_aliases();
         self.queue.retain(|id| self.frames.contains_key(id));
         if self.frames.is_empty() && self.ledger.bytes_in_flight() == 0 {
             self.last_eliciting = None;
         }
+    }
+
+    // ACK and cancellation share the same authoritative frame inventory.
+    // Packet-flight and late-loss metadata remain independent.
+    fn prune_aliases(&mut self) {
+        self.aliases.retain(|_, ids| {
+            ids.retain(|id| self.frames.contains_key(id));
+            !ids.is_empty()
+        });
     }
 
     /// One frame per packet. PTO may send a single probe over the current
@@ -780,10 +786,7 @@ impl Scheduler {
             self.frames.remove(id);
             self.queue.remove(id);
         }
-        self.aliases.retain(|_, ids| {
-            ids.retain(|id| !completed.contains(id));
-            !ids.is_empty()
-        });
+        self.prune_aliases();
         if self.frames.is_empty() && self.ledger.bytes_in_flight() == 0 {
             self.last_eliciting = None;
         }
@@ -1649,6 +1652,58 @@ mod tests {
         );
         assert_eq!(s.queue.len(), 4);
         assert!(s.stream_pending(0));
+    }
+
+    #[test]
+    fn cancelled_batch_aliases_and_pto_never_resurrect_stream_data() {
+        let now = Instant::now();
+        for bbr in [false, true] {
+            let mut s = if bbr { Scheduler::with_bbr(now) } else { Scheduler::default() };
+            s.enqueue(vec![0x0a, 2, 1, 42]).unwrap();
+            s.enqueue(vec![0x0a, 6, 1, 43]).unwrap();
+            let (ids, _, probe) = s.candidate_batch(now, 1100).unwrap().unwrap();
+            assert_eq!(ids, vec![0, 1]);
+            assert!(!probe);
+            s.record_batch(0, 100, &ids, false, now).unwrap();
+            s.cancel_stream(2);
+            assert_eq!(s.aliases.get(&0), Some(&vec![1]));
+            assert!(!s.frames.contains_key(&0));
+            assert_eq!(s.ledger.bytes_in_flight(), 100);
+            let at = s.pto_deadline().unwrap();
+            let (id, bytes, probe) = s.candidate(at).unwrap().unwrap();
+            assert_eq!((id, bytes, probe), (1, vec![0x0a, 6, 1, 43], true));
+            s.record(1, 100, Some((id, probe)), at).unwrap();
+            s.acknowledge(&ack(0), at).unwrap();
+            assert!(s.frames.is_empty());
+            assert!(s.aliases.is_empty());
+            assert!(s.queue.is_empty());
+            s.acknowledge(&ack(1), at).unwrap();
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
+        }
+    }
+
+    #[test]
+    fn cancelled_selected_packet_burns_number_without_touching_ready_set_or_flight() {
+        let now = Instant::now();
+        let mut s = Scheduler::default();
+        s.enqueue(vec![0x0a, 2, 1, 42]).unwrap();
+        s.enqueue(vec![0x0a, 6, 1, 43]).unwrap();
+        let (ids, _, _) = s.candidate_batch(now, 1100).unwrap().unwrap();
+        assert_eq!(ids, vec![0, 1]);
+        s.burn_unsent(0, now).unwrap();
+        assert_eq!(s.ledger.bytes_in_flight(), 0);
+        assert!(s.aliases.is_empty());
+        assert_eq!(s.queue.len(), 2);
+        s.cancel_stream(2);
+        s.enqueue_terminal(vec![4, 2, 7, 1]).unwrap();
+        let (ids, _, probe) = s.candidate_batch(now, 1100).unwrap().unwrap();
+        assert_eq!(ids, vec![1, 2]);
+        s.record_batch(1, 100, &ids, probe, now).unwrap();
+        assert_eq!(s.acknowledge(&ack(0), now), Err(Error::Ledger));
+        assert_eq!(s.ledger.bytes_in_flight(), 100);
+        s.acknowledge(&ack(1), now).unwrap();
+        assert!(s.frames.is_empty() && s.aliases.is_empty() && s.queue.is_empty());
     }
 
     #[test]

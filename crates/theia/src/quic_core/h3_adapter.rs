@@ -4,7 +4,7 @@
 //! never hold the state mutex across UDP I/O. Each direction has one bounded
 //! handoff slot and one waker. There is no task per stream or per datagram.
 use super::{
-    endpoint::{Error as NativeError, LabSession},
+    endpoint::{Error as NativeError, LabSession, MarkedSend, PacketGate},
     flow,
     lifecycle::ShutdownPhase,
     scheduler, send_flow,
@@ -344,6 +344,35 @@ fn fail(weak: &Weak<Bridge>, error: CE) {
     }
 }
 
+struct DriverPacketGate<'a> {
+    weak: &'a Weak<Bridge>,
+    ready: &'a Notify,
+}
+
+impl PacketGate for DriverPacketGate<'_> {
+    fn poll_send(
+        &self,
+        attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+    ) -> Poll<Option<MarkedSend>> {
+        let Some(shared) = self.weak.upgrade() else {
+            return Poll::Ready(None);
+        };
+        // Same lock as SendSide::cancel and close publication. The socket
+        // poll is nonblocking; release the lock even when it returns Pending.
+        let state = shared.lock().expect("bridge mutex");
+        if state.error.is_some() || state.close.is_some()
+            || state.streams.values().any(|s| s.tx && s.reset.is_some() && !s.reset_sent)
+        {
+            return Poll::Ready(None);
+        }
+        attempt().map(Some)
+    }
+
+    fn ready(&self) -> &Notify {
+        self.ready
+    }
+}
+
 async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) {
     let mut burst = 0;
     loop {
@@ -396,7 +425,8 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
             fail(&weak, internal());
             return;
         }
-        let sent = match session.flush(Instant::now()).await {
+        let gate = DriverPacketGate { weak: &weak, ready: &ready };
+        let sent = match session.flush_checked(Instant::now(), Some(&gate)).await {
             Ok(sent) => sent,
             Err(_) => {
                 fail(&weak, internal());
@@ -582,7 +612,12 @@ impl Opener {
         }
         if slot.is_none() {
             if state.open.len() >= OPEN_LIMIT {
-                return Poll::Ready(Err(invalid()));
+                // A cancelled caller must not monopolize bounded open
+                // slots until the driver next runs. No stream ID exists yet.
+                state.open.retain(|request| !request.result.is_closed());
+                if state.open.len() >= OPEN_LIMIT {
+                    return Poll::Ready(Err(invalid()));
+                }
             }
             let (result, rx) = oneshot::channel();
             state.open.push_back(OpenRequest { bidi, result });
@@ -953,6 +988,51 @@ mod tests {
         // A later destructor must never replace a previously committed close.
         opener.close_inner(Code::H3_INTERNAL_ERROR);
         assert!(shared.lock().unwrap().close.is_none());
+    }
+
+    #[test]
+    fn cancelled_open_churn_keeps_queue_bounded_without_allocating_streams() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..OPEN_LIMIT * 4 {
+            let mut opener = Opener::new(shared.clone());
+            assert!(opener.open(&mut cx, true).is_pending());
+            drop(opener);
+            let state = shared.lock().unwrap();
+            assert!(state.open.len() <= OPEN_LIMIT);
+            assert!(state.streams.is_empty());
+        }
+        let mut live = Opener::new(shared.clone());
+        assert!(live.open(&mut cx, true).is_pending());
+        assert_eq!(shared.lock().unwrap().open.iter().filter(|r| !r.result.is_closed()).count(), 1);
+    }
+
+    #[test]
+    fn selected_packet_gate_never_polls_socket_after_published_reset() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        let weak = Arc::downgrade(&shared);
+        let gate = DriverPacketGate { weak: &weak, ready: &shared.ready };
+        let mut polls = 0;
+        assert!(gate.poll_send(&mut || {
+            polls += 1;
+            Poll::Pending
+        }).is_pending());
+        let mut send = SendSide::new(shared.clone(), 0);
+        quic::SendStream::reset(&mut send, CANCEL);
+        assert!(matches!(gate.poll_send(&mut || {
+            polls += 1;
+            Poll::Pending
+        }), Poll::Ready(None)));
+        assert_eq!(polls, 1);
+        shared.lock().unwrap().streams.get_mut(&0).unwrap().reset_sent = true;
+        assert!(gate.poll_send(&mut || Poll::Pending).is_pending());
     }
 
     #[test]

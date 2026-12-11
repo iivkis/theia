@@ -378,6 +378,28 @@ mod tests {
         f.encode(second, b"x", true).unwrap();
     }
     #[test]
+    fn cancelled_stream_churn_never_refunds_cumulative_send_credit() {
+        let mut f = SendFlow::new(false, 1, 8, 3).unwrap();
+        for n in 0..1024u64 {
+            let id = f.open().unwrap();
+            assert_eq!(id, 4 * n + 2);
+            f.encode(id, b"abc", false).unwrap();
+            f.reset(id, 7).unwrap().unwrap();
+            f.retire(id);
+            assert!(f.streams.is_empty());
+            assert_eq!(f.used, (n + 1) * 3);
+            assert_eq!(f.open(), Err(Error::Limit));
+            f.max_streams(n + 2).unwrap();
+            f.max_data((n + 2) * 3).unwrap();
+            f.max_streams(n + 1).unwrap();
+            f.max_data((n + 1) * 3).unwrap();
+            assert_eq!(f.max_streams, n + 2);
+            assert_eq!(f.max_data, (n + 2) * 3);
+            assert_eq!(f.reset(id, 9), Ok(None));
+        }
+    }
+
+    #[test]
     fn reset_serializes_committed_offset_and_is_idempotent() {
         let mut f = SendFlow::new(false, 1, 8, 8).unwrap();
         let id = f.open().unwrap();
