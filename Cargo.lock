@@ -1779,9 +1779,11 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "btls",
+ "btls-sys",
  "bytes",
  "crossterm",
  "flate2",
+ "foreign-types",
  "h2",
  "h3",
  "h3-quinn",
