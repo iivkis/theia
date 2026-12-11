@@ -31,7 +31,7 @@ pub mod descriptor;
 pub mod descriptor_cli;
 pub mod diagnostics;
 pub mod executable;
-#[cfg(feature = "experimental-btls-h2")]
+#[cfg(any(feature = "client-runtime", feature = "server-runtime", test))]
 mod h2_btls;
 #[cfg(any(feature = "client-runtime", test))]
 pub mod h3_client;
