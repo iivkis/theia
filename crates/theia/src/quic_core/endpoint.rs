@@ -554,15 +554,12 @@ impl LabSession {
         if !self.active() {
             return Err(Error::Closed);
         }
-        if self.send.is_closed(id) {
-            return Ok(());
-        }
-        if !self.scheduler.can_queue() {
-            return Err(Error::Schedule(super::scheduler::Error::Limit));
-        }
+        // Commit final offset once, discard every unsent/retransmittable
+        // STREAM reference, then use the bounded terminal reserve. A full
+        // data queue must not let a cancelled stream continue emitting.
         if let Some(frame) = self.send.reset(id, code).map_err(Error::Send)? {
             self.scheduler.cancel_stream(id);
-            if let Err(e) = self.scheduler.enqueue(frame) {
+            if let Err(e) = self.scheduler.enqueue_terminal(frame) {
                 self.abort();
                 return Err(Error::Schedule(e));
             }
@@ -574,7 +571,9 @@ impl LabSession {
         if !self.active() {
             return Err(Error::Closed);
         }
-        self.receive.check_stop(id).map_err(Error::Receive)?;
+        if !self.receive.needs_stop(id).map_err(Error::Receive)? {
+            return Ok(());
+        }
         let mut frame = vec![5];
         for value in [id, code] {
             let mut scratch = [0; 8];
@@ -582,7 +581,10 @@ impl LabSession {
                 super::wire::encode_varint(value, &mut scratch).ok_or(Error::Protocol)?,
             );
         }
-        self.scheduler.enqueue(frame).map_err(Error::Schedule)?;
+        if let Err(e) = self.scheduler.enqueue_terminal(frame) {
+            self.abort();
+            return Err(Error::Schedule(e));
+        }
         self.receive.abandon(id).map_err(Error::Receive)
     }
 
@@ -612,6 +614,7 @@ impl LabSession {
         let Some((grant, data)) = self.receive.retire(id) else {
             return Ok(false);
         };
+        self.scheduler.cancel_receive_stream(id);
         if let Some(limit) = grant {
             let bidi = id & 2 == 0;
             if bidi {
