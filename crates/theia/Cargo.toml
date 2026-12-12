@@ -27,6 +27,7 @@ client-runtime = [
     "windows-sys/Win32_Devices_DeviceAndDriverInstallation",
     "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform",
     "windows-sys/Win32_System_Services",
+    "windows-sys/Win32_System_JobObjects",
 ]
 experimental-btls-h2 = []
 # Post-MVP isolated platform experiments, never needed for System Proxy.
@@ -83,4 +84,4 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 # Retain the cross-role native regression fixtures in test-only graphs.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 smoltcp = { version = "=0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Services"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Services", "Win32_System_JobObjects"] }

@@ -3,6 +3,7 @@
 //! The fixed elevated entry copies a pinned snapshot and installs only the
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
 mod broker;
+mod job;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
 
 use super::super::identity::{INSTALLED_CLIENT_EXE, PREVIOUS_CLIENT_EXE};
@@ -66,6 +67,8 @@ const EXIT_CONFLICT: u32 = 11;
 const EXIT_INSTALL: u32 = 12;
 const EXIT_OPEN: u32 = 13;
 const HELPER_WAIT_MS: u32 = 240_000;
+const EXIT_TIMEOUT: u32 = 43;
+const INSTALLER_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
@@ -208,6 +211,7 @@ impl Plan {
         match code {
             0 => Ok("TUN готов. Откройте защищённую панель и нажмите «Подключить».".into()),
             EXIT_CHANGED => Err(changed()),
+            EXIT_TIMEOUT => Err("Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.".into()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
@@ -952,7 +956,16 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         "installer_spawn",
         "repair" = Value::Flag(repair)
     );
+    let job = job::InstallerJob::new()?;
     let mut child = command.spawn()?;
+    // The fixed loader cannot execute the installer until it receives stdin.
+    // Attach before sending any script or policy; refuse uncontained execution.
+    if let Err(error) = job.attach(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let deadline = std::time::Instant::now() + INSTALLER_LIMIT;
     crate::diag!(
         Info,
         "tun_setup",
@@ -977,8 +990,8 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
             }
         })
     });
-    let written = (|| -> io::Result<()> {
-        let mut input = child.stdin.take().ok_or_else(denied)?;
+    let mut input = child.stdin.take().ok_or_else(denied)?;
+    let writer = std::thread::spawn(move || -> io::Result<()> {
         writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes()))?;
         writeln!(input, "{}", STANDARD.encode(config.as_bytes()))?;
         if let Some(pair) = &pair {
@@ -988,14 +1001,21 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         // A child that exits without requesting a swap needs no response.
         let _ = input_sender.send(input);
         Ok(())
-    })();
-    drop(input_sender);
-    let status = child.wait();
+    });
+    // Supervise independently of both pipes, including a blocked initial write.
+    let status = job.wait(&mut child, deadline);
+    let written = writer.join().unwrap_or_else(|_| Err(denied()));
     let evidence = reader.join().unwrap_or_else(|_| {
         crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
         RepairEvidence::default()
     });
-    let status = status?;
+    let status = status.map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            io::Error::other(InstallFailure(EXIT_TIMEOUT))
+        } else {
+            error
+        }
+    })?;
     crate::diag!(
         Info,
         "tun_setup",
