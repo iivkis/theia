@@ -7,7 +7,8 @@ use super::{
     ack_tx::History,
     endpoint::LabSession,
     frames::{self, Frame},
-    handshake::{Driver, Level},
+    handshake::{ApplicationKeys, Driver, KeyChange, Level},
+    key_material::{self, KeyPair},
     initial::crypto_frame,
     negotiation::VersionPolicy,
     packet::{self, Reader, Writer},
@@ -15,14 +16,7 @@ use super::{
     recovery::PathBudget,
     scheduler::Scheduler,
     spaces::Space,
-    tls,
     wire::{encode_varint, varint, Version},
-};
-use rustls::{
-    crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-    pki_types::ServerName,
-    quic::{self, KeyChange, Keys, Secrets},
-    ClientConfig, ServerConfig, Side,
 };
 use std::{
     io,
@@ -46,7 +40,7 @@ pub enum Error {
     Timeout,
     VersionNegotiation(Version),
     Io(io::Error),
-    Tls(rustls::Error),
+    Tls(()),
     Driver(super::handshake::Error),
     Packet(packet::Error),
     Schedule(super::scheduler::Error),
@@ -54,8 +48,7 @@ pub enum Error {
 }
 
 /// Explicit controller selection for interoperability and benchmark trials.
-/// Existing native entry points retain their BBR default; production
-/// configuration and the accepted Quinn backend are not changed.
+/// Native entry points retain their BBR default; CUBIC is explicit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Congestion {
     Cubic,
@@ -63,12 +56,39 @@ pub enum Congestion {
     Bbr,
 }
 
+#[derive(Clone)]
 pub enum Config {
-    Client {
-        tls: Arc<ClientConfig>,
-        name: ServerName<'static>,
+    /// A fresh verified SSL per connection/version attempt.
+    Boring {
+        server: bool,
+        factory: Arc<dyn Fn() -> Result<btls::ssl::Ssl, ()> + Send + Sync>,
     },
-    Server(Arc<ServerConfig>),
+}
+
+impl Config {
+    /// Explicit DNS identity and provider-independent trust anchors.
+    pub fn client(name: &str, roots: crate::pki::TrustRoots) -> Result<Self, Error> {
+        crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots(roots))
+            .map_err(|_| Error::Tls(()))
+    }
+
+    #[cfg(any(feature = "server-runtime", test))]
+    pub fn server(
+        certificates: &[rustls_pki_types::CertificateDer<'_>],
+        key: &rustls_pki_types::PrivateKeyDer<'_>,
+    ) -> Result<Self, Error> {
+        let acceptor = crate::h2_btls::Server::for_carrier(
+            certificates, key, crate::transport_policy::Carrier::H3,
+        ).map_err(|_| Error::Tls(()))?;
+        Ok(Self::Boring {
+            server: true,
+            factory: Arc::new(move || acceptor.ssl().map_err(|_| ())),
+        })
+    }
+
+    fn is_server(&self) -> bool {
+        matches!(self, Self::Boring { server: true, .. })
+    }
 }
 
 struct Epoch {
@@ -80,11 +100,11 @@ struct Epoch {
 
 impl Epoch {
     #[cfg(test)]
-    fn new(keys: Keys) -> Self {
+    fn new(keys: KeyPair) -> Self {
         Self::with_schedule(keys, Scheduler::default())
     }
 
-    fn with_schedule(keys: Keys, schedule: Scheduler) -> Self {
+    fn with_schedule(keys: KeyPair, schedule: Scheduler) -> Self {
         Self {
             reader: Reader::new(keys.remote),
             writer: Writer::new(keys.local),
@@ -371,7 +391,7 @@ struct Handshake {
     driver: Driver,
     epochs: [Option<Epoch>; 2],
     application_schedule: Scheduler,
-    application: Option<(Keys, Secrets)>,
+    application: Option<ApplicationKeys>,
     budget: PathBudget,
     server: bool,
     version: Version,
@@ -410,14 +430,14 @@ impl Handshake {
                     .map_err(Error::Schedule)?;
             }
             match flight.keys {
-                Some(KeyChange::Handshake { keys }) if self.epochs[1].is_none() => {
+                Some(KeyChange::Handshake(keys)) if self.epochs[1].is_none() => {
                     self.epochs[1] = Some(Epoch::with_schedule(
                         keys,
                         self.application_schedule.fork_space(),
                     ))
                 }
-                Some(KeyChange::OneRtt { keys, next }) if self.application.is_none() => {
-                    self.application = Some((keys, next))
+                Some(KeyChange::Application(keys)) if self.application.is_none() => {
+                    self.application = Some(keys)
                 }
                 Some(_) => return Err(Error::Protocol),
                 None => {}
@@ -916,7 +936,7 @@ pub async fn establish(
     {
         return Err(Error::Scope);
     }
-    let server = matches!(&config, Config::Server(_));
+    let server = config.is_server();
     let original = if server { local } else { remote };
     establish_inner(
         socket.into(),
@@ -948,9 +968,11 @@ pub async fn connect(
     socket: UdpSocket,
     peer: SocketAddr,
     version: Version,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
 ) -> Result<LabSession, Error> {
+    if config.is_server() {
+        return Err(Error::Scope);
+    }
     let local = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     let original = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     establish(
@@ -959,7 +981,7 @@ pub async fn connect(
         version,
         local,
         original,
-        Config::Client { tls, name },
+        config,
     )
     .await
 }
@@ -971,15 +993,13 @@ pub async fn connect_versions(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
 ) -> Result<(Version, LabSession), Error> {
     connect_versions_scoped(
         local,
         peer,
         versions,
-        tls,
-        name,
+        config,
         super::scope::NetworkScope::loopback(),
     )
     .await
@@ -990,16 +1010,14 @@ pub async fn connect_versions_scoped(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
 ) -> Result<(Version, LabSession), Error> {
     connect_versions_scoped_with_congestion(
         local,
         peer,
         versions,
-        tls,
-        name,
+        config,
         scope,
         Congestion::Bbr,
     )
@@ -1010,45 +1028,47 @@ pub async fn connect_versions_scoped_with_congestion(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
     congestion: Congestion,
 ) -> Result<(Version, LabSession), Error> {
-    connect_scoped(local, peer, versions, tls, name, scope, (congestion, None)).await
+    connect_scoped(local, peer, versions, config, scope, (congestion, None)).await
 }
 
 /// Keep the same observation across version negotiation and the caller's deadline.
-pub(crate) async fn connect_versions_observed(
+pub(crate) async fn connect_config_observed(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
     observation: &super::dial::Observation,
 ) -> Result<(Version, LabSession), Error> {
-    connect_scoped(
-        local,
-        peer,
-        versions,
-        tls,
-        name,
-        scope,
-        (Congestion::Bbr, Some(observation)),
-    )
-    .await
+    connect_scoped(local, peer, versions, config, scope, (Congestion::Bbr, Some(observation))).await
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) async fn connect_config_scoped(
+    local: SocketAddr,
+    peer: SocketAddr,
+    versions: VersionPolicy,
+    config: Config,
+    scope: super::scope::NetworkScope,
+) -> Result<(Version, LabSession), Error> {
+    connect_scoped(local, peer, versions, config, scope, (Congestion::Bbr, None)).await
 }
 
 async fn connect_scoped(
     local: SocketAddr,
     peer: SocketAddr,
     versions: VersionPolicy,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     scope: super::scope::NetworkScope,
     options: (Congestion, Option<&super::dial::Observation>),
 ) -> Result<(Version, LabSession), Error> {
+    if config.is_server() {
+        return Err(Error::Scope);
+    }
     let (congestion, observation) = options;
     let mut version = versions.preferred();
     for restarted in [false, true] {
@@ -1082,10 +1102,7 @@ async fn connect_scoped(
             SessionIo::direct_carrier(socket, scope, carrier_lease, pinned),
             peer,
             route,
-            Config::Client {
-                tls: tls.clone(),
-                name: name.clone(),
-            },
+            config.clone(),
             congestion,
             observation,
         )
@@ -1109,8 +1126,7 @@ async fn connect_scoped(
 pub(crate) async fn connect_diagnostic_socket(
     socket: UdpSocket,
     peer: SocketAddr,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     version: Version,
 ) -> Result<LabSession, Error> {
     let local = socket.local_addr().map_err(Error::Io)?;
@@ -1120,8 +1136,7 @@ pub(crate) async fn connect_diagnostic_socket(
     connect_exact_diagnostic(
         socket,
         peer,
-        tls,
-        name,
+        config,
         version,
         super::scope::NetworkScope::loopback(),
     )
@@ -1135,8 +1150,7 @@ pub(crate) async fn connect_captured_diagnostic_socket(
     socket: UdpSocket,
     local: SocketAddr,
     peer: SocketAddr,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     version: Version,
 ) -> Result<LabSession, Error> {
     use crate::routing::wintun::capture::{SOURCE4, SOURCE6};
@@ -1156,17 +1170,19 @@ pub(crate) async fn connect_captured_diagnostic_socket(
     let scope = super::scope::NetworkScope::pinned([local.ip(); 2], [peer.ip(); 2])
         .filter(|scope| scope.permits(local, peer))
         .ok_or(Error::Scope)?;
-    connect_exact_diagnostic(socket, peer, tls, name, version, scope).await
+    connect_exact_diagnostic(socket, peer, config, version, scope).await
 }
 
 async fn connect_exact_diagnostic(
     socket: UdpSocket,
     peer: SocketAddr,
-    tls: Arc<ClientConfig>,
-    name: ServerName<'static>,
+    config: Config,
     version: Version,
     scope: super::scope::NetworkScope,
 ) -> Result<LabSession, Error> {
+    if config.is_server() {
+        return Err(Error::Scope);
+    }
     let cid = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     let original = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     if cid == original || cid == [0; CID_LEN] || original == [0; CID_LEN] {
@@ -1187,7 +1203,7 @@ async fn connect_exact_diagnostic(
         SessionIo::direct_carrier(socket, scope, Default::default(), Some(peer)),
         peer,
         route,
-        Config::Client { tls, name },
+        config,
         Congestion::Bbr,
         None,
     )
@@ -1196,15 +1212,26 @@ async fn connect_exact_diagnostic(
 
 /// The candidate is created exclusively after the listener validates Retry.
 /// TLS and CID parameters must still authenticate before returning a session.
-pub async fn accept(candidate: Candidate, tls: Arc<ServerConfig>) -> Result<LabSession, Error> {
-    accept_with_congestion(candidate, tls, Congestion::Bbr).await
+pub async fn accept(candidate: Candidate, config: Config) -> Result<LabSession, Error> {
+    accept_with_congestion(candidate, config, Congestion::Bbr).await
 }
 
 pub async fn accept_with_congestion(
     candidate: Candidate,
-    tls: Arc<ServerConfig>,
+    config: Config,
     congestion: Congestion,
 ) -> Result<LabSession, Error> {
+    accept_config(candidate, config, congestion).await
+}
+
+pub(crate) async fn accept_config(
+    candidate: Candidate,
+    config: Config,
+    congestion: Congestion,
+) -> Result<LabSession, Error> {
+    if !config.is_server() {
+        return Err(Error::Scope);
+    }
     let (socket, peer, binding, token, initial_reset, versions, retry_validated) =
         candidate.into_parts();
     let original = binding.original;
@@ -1232,27 +1259,16 @@ pub async fn accept_with_congestion(
             versions,
             restarted: false,
         },
-        Config::Server(tls),
+        config,
         congestion,
         None,
     )
     .await
 }
 
-fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<Keys, Error> {
-    let suite = TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(|s| s.quic_suite())
-        .ok_or(Error::Protocol)?;
-    let version_tls = match version {
-        Version::V1 => quic::Version::V1,
-        Version::V2 => quic::Version::V2,
-    };
-    Ok(suite.keys(
-        destination,
-        if server { Side::Server } else { Side::Client },
-        version_tls,
-    ))
+fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<KeyPair, Error> {
+    key_material::initial_pair(version, destination, server)
+        .map_err(|_| Error::Protocol)
 }
 
 struct InitialRoute {
@@ -1292,7 +1308,7 @@ async fn establish_inner(
     {
         return Err(Error::Scope);
     }
-    let server = matches!(&config, Config::Server(_));
+    let server = config.is_server();
     let parameters = params(
         server,
         version,
@@ -1302,16 +1318,12 @@ async fn establish_inner(
         retry.as_deref(),
         initial_reset,
     )?;
-    let connection = match config {
-        Config::Client { tls: config, name } => tls::client(config, version, name, parameters),
-        Config::Server(config) => {
-            if config.send_tls13_tickets != 0 {
-                return Err(Error::Protocol);
-            }
-            tls::server(config, version, parameters)
+    let driver = match config {
+        Config::Boring { server, factory } => {
+            let ssl = factory().map_err(|_| Error::Tls(()))?;
+            Driver::new_boring(ssl, server, version, &parameters).map_err(Error::Driver)?
         }
-    }
-    .map_err(Error::Tls)?;
+    };
     let destination = retry.as_deref().unwrap_or(&original);
     let keys = initial_keys(version, destination, server)?;
     let initial = match congestion {
@@ -1321,7 +1333,7 @@ async fn establish_inner(
     let mut application_schedule = initial.fork_space();
     application_schedule.enable_application_buffer();
     let mut handshake = Handshake {
-        driver: Driver::new(connection),
+        driver,
         epochs: [Some(Epoch::with_schedule(keys, initial)), None],
         application_schedule,
         application: None,
@@ -1457,7 +1469,7 @@ async fn establish_inner(
     };
     // Key discard releases the Initial and (server) Handshake flight.
     handshake.epochs = [None, None];
-    let (keys, secrets) = handshake.application.take().ok_or(Error::Protocol)?;
+    let protection = handshake.application.take().ok_or(Error::Protocol)?;
     LabSession::after_handshake(
         socket,
         peer,
@@ -1465,8 +1477,7 @@ async fn establish_inner(
         local,
         &handshake.remote,
         super::endpoint::Established {
-            keys,
-            secrets,
+            protection,
             idle_timeout,
             binding,
             peer_leaf,

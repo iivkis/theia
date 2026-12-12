@@ -1,19 +1,16 @@
 //! Real native CI H3 server regression, using a raw verified H3 client fixture.
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use bytes::{Buf, Bytes};
-use http::{Request, StatusCode};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use theia::{
     client::ClientError,
     config::{Inbound, ServerPolicy, User},
     h3_client::H3Client,
     h3_server,
-    protocol::{self, Address, Decoder, ErrorCode, Frame},
+    protocol::{Address, ErrorCode},
     server::ServerContext,
 };
 use tokio::{
@@ -24,19 +21,13 @@ use tokio::{
 };
 
 const TOKEN: [u8; 32] = [0x42; 32];
-type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type ServerTask = JoinHandle<Result<(), theia::server::ServerError>>;
 
 fn token() -> String {
     URL_SAFE_NO_PAD.encode(TOKEN)
 }
 
-fn fixture(private: bool) -> (quinn::Endpoint, SocketAddr, ServerTask) {
-    let (client, remote, task, _roots) = fixture_with_roots(private);
-    (client, remote, task)
-}
-
-fn fixture_with_roots(private: bool) -> (quinn::Endpoint, SocketAddr, ServerTask, RootCertStore) {
+fn fixture_with_roots(private: bool) -> (SocketAddr, ServerTask, RootCertStore) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -46,9 +37,8 @@ fn fixture_with_roots(private: bool) -> (quinn::Endpoint, SocketAddr, ServerTask
     let remote = endpoint.local_addr().unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
-    let client = quinn_reference::client_endpoint(bind, roots.clone()).unwrap();
     let server = tokio::spawn(h3_server::serve(endpoint, context(private)));
-    (client, remote, server, roots)
+    (remote, server, roots)
 }
 
 fn context(private: bool) -> Arc<ServerContext> {
@@ -86,234 +76,10 @@ fn context(private: bool) -> Arc<ServerContext> {
     Arc::new(ServerContext::new(&inbound, &users, &policy))
 }
 
-fn request(auth: Option<&str>) -> Request<()> {
-    let mut request = Request::post("https://localhost/v1/theia-example/session")
-        .header(
-            "theia-routing-digest",
-            fixture_digest()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>(),
-        )
-        .header("content-type", "application/octet-stream");
-    if let Some(token) = auth {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    request.body(()).unwrap()
-}
-
-async fn send(stream: &mut ClientStream, frame: Frame) {
-    stream
-        .send_data(Bytes::from(protocol::encode(&frame).unwrap()))
-        .await
-        .unwrap();
-}
-
-#[derive(Default)]
-struct Frames {
-    decoder: Decoder,
-    ready: VecDeque<Frame>,
-}
-
-impl Frames {
-    async fn next(&mut self, stream: &mut ClientStream) -> Option<Frame> {
-        loop {
-            if let Some(frame) = self.ready.pop_front() {
-                return Some(frame);
-            }
-            let Some(mut data) = stream.recv_data().await.unwrap() else {
-                self.decoder.finish().unwrap();
-                return None;
-            };
-            self.ready.extend(
-                self.decoder
-                    .feed(&data.copy_to_bytes(data.remaining()))
-                    .unwrap(),
-            );
-        }
-    }
-}
-
-async fn open(stream: &mut ClientStream, frames: &mut Frames, port: u16) -> Frame {
-    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
-    send(
-        stream,
-        Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: 0,
-        },
-    )
-    .await;
-    assert_eq!(
-        frames.next(stream).await,
-        Some(Frame::HelloAck {
-            version: protocol::VERSION,
-            accepted_capabilities: 0,
-        })
-    );
-    send(
-        stream,
-        Frame::OpenTcp {
-            address: Address::Dns("localhost".into()),
-            port,
-        },
-    )
-    .await;
-    frames.next(stream).await.unwrap()
-}
-
-async fn open_with_padding(stream: &mut ClientStream, frames: &mut Frames, port: u16) -> Frame {
-    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
-    send(
-        stream,
-        Frame::Hello {
-            version: protocol::VERSION,
-            capabilities: protocol::CAP_PADDING,
-        },
-    )
-    .await;
-    assert_eq!(
-        frames.next(stream).await,
-        Some(Frame::HelloAck {
-            version: protocol::VERSION,
-            accepted_capabilities: protocol::CAP_PADDING,
-        })
-    );
-    send(stream, Frame::Padding(vec![0x91; 1024])).await;
-    send(
-        stream,
-        Frame::OpenTcp {
-            address: Address::Dns("localhost".into()),
-            port,
-        },
-    )
-    .await;
-    frames.next(stream).await.unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn authenticated_h3_server_relays_tcp_before_request_fin_and_after_half_close() {
-    timeout(Duration::from_secs(20), async {
-        let (endpoint, remote, server) = fixture(true);
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = target.local_addr().unwrap().port();
-        let echo = tokio::spawn(async move {
-            let (mut tcp, _) = target.accept().await.unwrap();
-            let mut first = [0; 5];
-            tcp.read_exact(&mut first).await.unwrap();
-            assert_eq!(&first, b"early");
-            tcp.write_all(&first).await.unwrap();
-            let mut rest = Vec::new();
-            tcp.read_to_end(&mut rest).await.unwrap();
-            tcp.write_all(&rest).await.unwrap();
-            tcp.shutdown().await.unwrap();
-        });
-        let conn = quinn_reference::connect(&endpoint, remote, "localhost")
-            .await
-            .unwrap();
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
-            .await
-            .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        let mut stream = sender.send_request(request(Some(&token()))).await.unwrap();
-        let mut frames = Frames::default();
-        assert_eq!(
-            open_with_padding(&mut stream, &mut frames, port).await,
-            Frame::OpenOk
-        );
-        send(&mut stream, Frame::Padding(vec![0x13; 123])).await;
-        send(&mut stream, Frame::Data(b"early".to_vec())).await;
-        assert_eq!(
-            frames.next(&mut stream).await,
-            Some(Frame::Data(b"early".to_vec()))
-        );
-        let payload: Vec<_> = (0..128 * 1024).map(|n| (n % 251) as u8).collect();
-        for chunk in payload.chunks(4096) {
-            send(&mut stream, Frame::Data(chunk.to_vec())).await;
-        }
-        send(&mut stream, Frame::Fin).await;
-        stream.finish().await.unwrap();
-        let mut received = Vec::new();
-        loop {
-            match frames.next(&mut stream).await.unwrap() {
-                Frame::Data(data) => received.extend(data),
-                Frame::Fin => break,
-                other => panic!("unexpected frame: {other:?}"),
-            }
-        }
-        assert_eq!(received, payload);
-        assert!(frames.next(&mut stream).await.is_none());
-        echo.await.unwrap();
-        driver.abort();
-        server.abort();
-        endpoint.close(0u32.into(), b"done");
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h3_rejects_missing_wrong_and_ungranted_bearers_and_denied_tcp() {
-    timeout(Duration::from_secs(20), async {
-        let (endpoint, remote, server) = fixture(false);
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = target.local_addr().unwrap().port();
-        let conn = quinn_reference::connect(&endpoint, remote, "localhost")
-            .await
-            .unwrap();
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
-            .await
-            .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        let wrong = URL_SAFE_NO_PAD.encode([0x44; 32]);
-        let other = URL_SAFE_NO_PAD.encode([0x43; 32]);
-        for (auth, status) in [
-            (None, StatusCode::UNAUTHORIZED),
-            (Some(wrong.as_str()), StatusCode::UNAUTHORIZED),
-            (Some(other.as_str()), StatusCode::FORBIDDEN),
-        ] {
-            let mut stream = sender.send_request(request(auth)).await.unwrap();
-            // Authorization must reject from request headers without waiting
-            // for request EOF. Finishing the upload races the server's
-            // intentional STOP_SENDING(H3_REQUEST_CANCELLED) on Windows.
-            assert_eq!(stream.recv_response().await.unwrap().status(), status);
-            // The server sends an HTTP denial and stops reading the rejected
-            // request. Depending on the QUIC scheduler, the response body may
-            // end with FIN or the expected cancellation; neither carries DATA.
-            match stream.recv_data().await {
-                Ok(None) => {}
-                Err(h3::error::StreamError::RemoteTerminate { code, .. })
-                    if code == h3::error::Code::H3_REQUEST_CANCELLED => {}
-                _ => panic!("denied H3 response must have no body or unexpected reset"),
-            }
-        }
-
-        let mut stream = sender.send_request(request(Some(&token()))).await.unwrap();
-        let mut frames = Frames::default();
-        assert_eq!(
-            open(&mut stream, &mut frames, port).await,
-            Frame::OpenError(ErrorCode::PolicyDenied)
-        );
-        assert!(frames.next(&mut stream).await.is_none());
-        assert!(timeout(Duration::from_millis(250), target.accept())
-            .await
-            .is_err());
-        driver.abort();
-        server.abort();
-        endpoint.close(0u32.into(), b"done");
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_h3_client_and_server_relay_exact_bytes() {
     timeout(Duration::from_secs(20), async {
-        let (_endpoint, remote, server, roots) = fixture_with_roots(true);
+        let (remote, server, roots) = fixture_with_roots(true);
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = target.local_addr().unwrap().port();
         let echo = tokio::spawn(async move {
@@ -354,7 +120,7 @@ async fn production_h3_client_and_server_relay_exact_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
     timeout(Duration::from_secs(20), async {
-        let (_endpoint, remote, server, roots) = fixture_with_roots(false);
+        let (remote, server, roots) = fixture_with_roots(false);
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = target.local_addr().unwrap().port();
         let address = Address::V4([127, 0, 0, 1]);
@@ -413,51 +179,6 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
     .unwrap();
 }
 
-/// Real QUIC peers with the correct certificate but an incompatible or
-/// absent application protocol must never reach SmartTheia authorization.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn production_h3_client_refuses_incompatible_alpn_before_application_data() {
-    timeout(Duration::from_secs(25), async {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let mut roots = RootCertStore::empty();
-        roots.add(der.clone()).unwrap();
-        for protocols in [vec![b"h2".to_vec()], Vec::new()] {
-            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![der.clone()], key.clone_key().into())
-            .unwrap();
-            tls.alpn_protocols = protocols;
-            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-            let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-            let peer = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
-            let remote = peer.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let incoming = peer.accept().await.expect("real UDP connection");
-                if let Ok(connection) = incoming.await {
-                    // If the TLS implementation permits an absent ALPN,
-                    // the application must still refuse before opening streams.
-                    assert!(connection.accept_bi().await.is_err());
-                    assert!(connection.accept_uni().await.is_err());
-                }
-            });
-            let client = H3Client::new(remote, "localhost", &token(), roots.clone()).unwrap();
-            let result = client
-                .open(Address::V4([127, 0, 0, 1]), 443, fixture_digest())
-                .await;
-            assert!(matches!(result, Err(ClientError::Tls)));
-            server.await.unwrap();
-        }
-    })
-    .await
-    .expect("bounded incompatible QUIC ALPN matrix");
-}
-
 #[test]
 fn production_h3_client_rejects_invalid_configuration() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -478,150 +199,14 @@ fn production_h3_client_rejects_invalid_configuration() {
     ));
 }
 
-/// REALITY negative architectural evidence: the *current* conventional H3
-/// listener accepts fully authenticated QUIC/TLS before knowing the bearer,
-/// and an unauthorized active probe can read its HTTP 401 response. This is
-/// a deliberately red readiness *claim*, not a failing CI assertion: the
-/// existing server must preserve strict bearer denial and must not pretend
-/// it provides REALITY-like anti-probing before TLS/HTTP.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conventional_h3_active_probe_sees_unauthorized_response_but_no_tunnel() {
-    timeout(Duration::from_secs(15), async {
-        let (endpoint, remote, server) = fixture(false);
-        let conn = quinn_reference::connect(&endpoint, remote, "localhost")
-            .await
-            .expect("standard QUIC handshake is permitted without bearer");
-        let mut exporter = [0u8; 32];
-        conn.export_keying_material(
-            &mut exporter,
-            b"EXPORTER-Theia-F18-active-probe-baseline-only",
-            b"this-fixture-is-NOT-REALITY",
-        )
-        .expect("TLS channel exists before HTTP application authentication");
-        assert_ne!(exporter, [0u8; 32]);
-        zeroize::Zeroize::zeroize(&mut exporter);
-
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
-            .await
-            .unwrap();
-        let driver_task = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-
-        // An observer with a valid CA can distinguish this endpoint by a
-        // visible rejection on the production /v1/theia-example/session route. It cannot
-        // obtain an authorized tunnel, and this is not a pre-TLS proof.
-        let mut anonymous = sender.send_request(request(None)).await.unwrap();
-        assert_eq!(
-            anonymous.recv_response().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let mut invalid = sender
-            .send_request(request(Some(&URL_SAFE_NO_PAD.encode([0x7e; 32]))))
-            .await
-            .unwrap();
-        assert_eq!(
-            invalid.recv_response().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        // Correct bearer can provoke HTTP 200 even without SmartTheia
-        // HELLO/OPEN_OK; this is not authorization to relay application data.
-        let valid_bearer = token();
-        let mut authorized = sender
-            .send_request(request(Some(&valid_bearer)))
-            .await
-            .unwrap();
-        assert_eq!(
-            authorized.recv_response().await.unwrap().status(),
-            StatusCode::OK
-        );
-
-        driver_task.abort();
-        server.abort();
-        endpoint.close(0u32.into(), b"done");
-    })
-    .await
-    .expect("bounded real H3 active-probing baseline completed");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h3_rejects_unnegotiated_padding_before_target_dial() {
-    timeout(Duration::from_secs(10), async {
-        let (endpoint, remote, server) = fixture(true);
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = target.local_addr().unwrap().port();
-        let conn = quinn_reference::connect(&endpoint, remote, "localhost")
-            .await
-            .unwrap();
-        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
-            .await
-            .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        let mut stream = sender.send_request(request(Some(&token()))).await.unwrap();
-        assert_eq!(
-            stream.recv_response().await.unwrap().status(),
-            StatusCode::OK
-        );
-        let mut frames = Frames::default();
-        send(
-            &mut stream,
-            Frame::Hello {
-                version: protocol::VERSION,
-                capabilities: 0,
-            },
-        )
-        .await;
-        assert_eq!(
-            frames.next(&mut stream).await,
-            Some(Frame::HelloAck {
-                version: protocol::VERSION,
-                accepted_capabilities: 0
-            })
-        );
-        let mut bytes = vec![0x13, 0, 0, 0, 0, 1, 0x42];
-        bytes.extend(
-            protocol::encode(&Frame::OpenTcp {
-                address: Address::V4([127, 0, 0, 1]),
-                port,
-            })
-            .unwrap(),
-        );
-        stream.send_data(Bytes::from(bytes)).await.unwrap();
-        match stream.recv_data().await {
-            Err(h3::error::StreamError::RemoteTerminate { code, .. })
-                if code == h3::error::Code::H3_REQUEST_CANCELLED => {}
-            _ => panic!("unnegotiated PADDING must cancel the H3 stream"),
-        }
-        assert!(timeout(Duration::from_millis(250), target.accept())
-            .await
-            .is_err());
-        driver.abort();
-        server.abort();
-        endpoint.close(0u32.into(), b"done");
-    })
-    .await
-    .unwrap();
-}
-
-fn native_tls_fixture() -> (Arc<rustls::ServerConfig>, RootCertStore) {
+fn native_tls_fixture() -> (theia::quic_core::handshake_udp::Config, RootCertStore) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
-    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![der.clone()], key.into())
-    .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.send_tls13_tickets = 0;
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+    let tls = theia::quic_core::handshake_udp::Config::server(std::slice::from_ref(&der), &key).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
-    (Arc::new(tls), roots)
+    (tls, roots)
 }
 
 async fn native_fixture(private: bool) -> (SocketAddr, JoinHandle<()>, RootCertStore) {
@@ -861,11 +446,11 @@ async fn native_version_specific_probe_rejects_bad_trust_and_unapproved_endpoint
 /// Run in release mode on a quiet machine; independent network/CPU/RSS
 /// measurements remain separate acceptance requirements.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "manual native version loopback benchmark; Quinn baseline remains native_quic_network"]
+#[ignore = "manual native version loopback benchmark"]
 async fn native_xhttp_version_comparison_samples() {
     use theia::quic_core::wire::Version;
     timeout(Duration::from_secs(240), async {
-        let (_endpoint, qaddr, qserver, qroots) = fixture_with_roots(true);
+        let (default_addr, default_server, default_roots) = fixture_with_roots(true);
         let (naddr, nserver, nroots) = native_fixture(true).await;
         let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         println!("backend,stream_up,sample,bytes,open_us,relay_us");
@@ -882,7 +467,7 @@ async fn native_xhttp_version_comparison_samples() {
                             .with_native_lab(version)
                             .unwrap()
                     } else {
-                        H3Client::new(qaddr, "localhost", &token(), qroots.clone()).unwrap()
+                        H3Client::new(default_addr, "localhost", &token(), default_roots.clone()).unwrap()
                     };
                     let client = client.with_stream_up(split).unwrap();
                     let (open, relay) = exact_relay_sample(&client, &payload).await;
@@ -895,7 +480,7 @@ async fn native_xhttp_version_comparison_samples() {
                 }
             }
         }
-        qserver.abort();
+        default_server.abort();
         nserver.abort();
     })
     .await

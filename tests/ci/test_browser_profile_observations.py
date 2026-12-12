@@ -18,9 +18,6 @@ class ObservationTests(unittest.TestCase):
             "h2-http": dict(settings=[[2,0],[6,8192]], frames_before_headers=[],
                             connection_window_updates=[], pseudo_headers=[":method",":scheme",":authority",":path"],
                             ordinary_fields=2, request_end_stream=False),
-            "h3-session": dict(alpn_h3=True, sni_present=True, ordinary_fields=2),
-            "h3-initial": dict(version=1, destination_cid_len=8, source_cid_len=8, token_len=0,
-                               packet_len=1200, datagram_len=1200),
         }
         for variant in ("native","browser"):
             for name, data in observations.items():
@@ -33,7 +30,7 @@ class ObservationTests(unittest.TestCase):
             result = checker.compare(directory)
             self.assertEqual(result["acceptance"], "not_evaluated")
             self.assertEqual(result["full_parity"], "not_established")
-            self.assertEqual(len(result["pairs"]), 4)
+            self.assertEqual(len(result["pairs"]), 2)
 
     def test_difference_missing_and_malformed(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -70,7 +67,7 @@ class ObservationTests(unittest.TestCase):
             for revision, os_name in (("b"*40, "Linux"), ("a"*40, "Windows")):
                 with self.assertRaises(ValueError):
                     checker.compare_run(directory, revision, os_name)
-            path = directory / "sample-00" / "native-h3-session.json"
+            path = directory / "sample-00" / "native-h2-tls.json"
             path.write_text(path.read_text() + " ")
             with self.assertRaises(ValueError):
                 checker.compare_run(directory, "a"*40, "Linux")

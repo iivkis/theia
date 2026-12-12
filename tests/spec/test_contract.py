@@ -44,7 +44,8 @@ class SpecContractTests(unittest.TestCase):
         paths = [Path(path.decode("utf-8")) for path in tracked.split(b"\0") if path]
         forbidden = [
             str(path) for path in paths
-            if path.suffix.lower() in {".md", ".markdown", ".log"}
+            if (path.suffix.lower() in {".md", ".markdown", ".log"}
+                and path.as_posix() not in {"vendor/btls-sys/README.md", "vendor/btls-sys/README.theia.md"})
             or any(part.lower() in {"logs", "journals"} for part in path.parts[:-1])
         ]
         self.assertEqual(forbidden, [], "Documentation belongs in Notion; logs are not tracked")
@@ -201,90 +202,54 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("ingress_defaults_and_legacy_proxy_keys_are_rejected", read("crates/theia/src/config.rs"))
         self.assertIn("wininet_system_proxy_requires_independent_confirmation", read("crates/theia/src/lib.rs"))
 
-    def test_m01_api_spike_isolated_and_locked(self):
-        from pathlib import Path
-        spike = ROOT / "spikes" / "transport-feasibility"
-        self.assertTrue((spike / "Cargo.toml").is_file())
-        self.assertTrue((spike / "Cargo.lock").is_file())
-        parser = (spike / "src" / "client_hello.rs").read_text(encoding="utf-8")
-        probe = (spike / "tests" / "client_hello_baseline.rs").read_text(encoding="utf-8")
-        for required in ("has_grease_extension", "has_alps", "supported_groups", "read_groups",
-                         "17_513", "17_613"):
+    def test_native_tls_and_quic_contracts_replace_retired_spikes(self):
+        for retired in ("transport-feasibility", "btls-h2-feasibility"):
+            self.assertFalse((ROOT / "spikes" / retired).exists())
+        parser = read("crates/theia/tests/support/client_hello.rs")
+        for required in ("has_grease_extension", "has_alps", "supported_groups",
+                         "read_groups", "17_513", "17_613", "parse_tls_records",
+                         "parse_handshake", "MAX_HELLO", "extensions_in_wire_order",
+                         "quic_transport_parameters_present", "ParseError::Truncated",
+                         "is_grease"):
             self.assertIn(required, parser)
-        self.assertIn("default_rustls_h2_cannot_pass_named_browser_gate", probe)
-        for required in ("parse_tls_records", "parse_handshake", "MAX_HELLO",
-                         "extensions_in_wire_order", "quic_transport_parameters_present",
-                         "ParseError::Truncated", "is_grease"):
-            self.assertIn(required, parser)
-        for required in ("rustls::ClientConnection::new", "rustls::quic::ClientConnection::new",
-                         "default_rustls_h2_clienthello", "default_rustls_quic_h3_clienthello",
-                         "write_tls", "write_hs"):
-            self.assertIn(required, probe)
-        self.assertFalse((spike / "utls_reference").exists())
         live_probe = read("scripts/independent-h2-probe.py")
         for required in ("ssl.PROTOCOL_TLS_CLIENT", "ssl.CERT_REQUIRED",
                          "ssl.TLSVersion.TLSv1_3", "check_hostname",
                          "validate_loopback", "SSLCertVerificationError", "receive_no_content"):
             self.assertIn(required, live_probe)
-        live_tests = (spike / "tests" / "independent_h2_loopback.rs").read_text(encoding="utf-8")
-        for required in ("TcpListener::bind", "independent_tls13_h2_request_with_verified_identity",
-                         "independent_tls13_rejects_wrong_hostname_before_h2",
-                         "independent_tls13_rejects_untrusted_ca_before_h2"):
-            self.assertIn(required, live_tests)
+        native = read("crates/theia/tests/independent_native_tls.rs")
+        for required in ("native_clients_require_pki_and_exact_alpn", "wrong.example",
+                         "ClientError::Tls", "ClientError::Unauthorized"):
+            self.assertIn(required, native)
+        self.assertIn("independent_aioquic_v1_v2_bidirectional_h3",
+                      read("crates/theia/tests/independent_native_quic.rs"))
+        h2 = read("crates/theia/tests/server_h2.rs")
+        for required in ("slow_h2_response_reader_does_not_block_tcp_upload",
+                         "eight_h2_tunnels_survive_one_stream_reset",
+                         "tls_wrong_hostname_and_untrusted_ca_fail_closed"):
+            self.assertIn(required, h2)
+        h3 = read("crates/theia/tests/h3_server.rs")
+        for required in ("production_h3_client_and_server_relay_exact_bytes",
+                         "production_h3_client_rejects_tls_bearer_and_acl_failures",
+                         "native_xhttp_loopback_preserves_grants_and_both_stream_modes",
+                         "pinned_native_h3_ipv4_ipv6_pool_auth_and_drain"):
+            self.assertIn(required, h3)
         workflow = read(".github/workflows/ci.yml")
-        self.assertNotIn("actions/setup-go", workflow)
         extended = read(".github/workflows/extended-validation.yml")
-        self.assertIn("--test independent_h2_loopback -- --ignored", extended)
+        self.assertNotIn("actions/setup-go", workflow)
+        self.assertIn("native_clients_require_pki_and_exact_alpn", workflow)
+        self.assertIn("independent_aioquic_v1_v2_bidirectional_h3", workflow)
         self.assertIn("run_browser_profile_observations.py browser-profile-observations", extended)
         self.assertNotIn("run_browser_profile_observations.py browser-profile-observations", workflow)
         runner = read("tests/benchmark/run_browser_profile_observations.py")
         self.assertIn("actual_chromium_h2_settings_and_pseudo_order_reference", runner)
-        self.assertIn("actual_chromium_h3_initial_reference", runner)
         self.assertIn("subprocess.run(command", runner)
-        h2_tls = (spike / "tests" / "h2_tls.rs")
-        self.assertTrue(h2_tls.is_file())
-        loss_test = spike / "tests" / "quic_bbr_loss.rs"
-        self.assertTrue(loss_test.is_file())
-        loss_code = loss_test.read_text(encoding="utf-8")
-        for required in ("DeterministicLoss", "active_bbr_recovers_byte_exactly_from_synthetic_udp_loss",
-                         "connection.stats().path", "congestion_state", "dropped_datagrams", "lost_packets", "PAYLOAD_LEN"):
-            self.assertIn(required, loss_code)
-        h2_source = h2_tls.read_text(encoding="utf-8")
-        h3_source = (spike / "tests" / "h3_quic.rs").read_text(encoding="utf-8")
-        self.assertIn("tls13_h2_megabyte_flow_control_and_half_close", h2_source)
-        self.assertIn("tls13_h2_slow_response_reader_stalls_and_recovers", h2_source)
-        self.assertIn("h3_quic_slow_response_reader_stalls_and_recovers", h3_source)
-        self.assertIn("transport.send_window(48 * 1024)", h3_source)
-        self.assertIn("transport.stream_receive_window(quinn::VarInt::from_u32(32 * 1024))", h3_source)
-        for test_name in ("tls13_h2_eight_concurrent_full_duplex_streams",
-                          "tls13_h2_cancel_stream_preserves_connection"):
-            self.assertIn(test_name, h2_source)
-        for test_name in ("h3_quic_eight_concurrent_bidirectional_streams",
-                          "h3_quic_cancel_stream_preserves_sibling_request"):
-            self.assertIn(test_name, h3_source)
-        for required in ("tls13_h2_full_duplex_response_before_request_eof",
-                         "tls13_h2_rejects_wrong_hostname",
-                         "tls13_h2_rejects_untrusted_ca",
-                         "tls13_h2_rejects_alpn_mismatch",
-                         "reserve_capacity", "release_capacity"):
-            self.assertIn(required, h2_tls.read_text(encoding="utf-8"))
-        source = (spike / "src" / "lib.rs").read_text(encoding="utf-8")
-        self.assertIn("http2_response_before_request_eof", source)
-        self.assertIn("congestion::BbrConfig", source)
-        self.assertIn("h3_client_has_split", source)
-        self.assertNotIn("mod theia", source)
-        # The root workspace owns product tests; this isolated spike remains optional.
-        root_manifest = ROOT / "Cargo.toml"
-        if root_manifest.is_file():
-            workspace = tomllib.loads(root_manifest.read_text(encoding="utf-8")).get("workspace", {})
-            self.assertNotIn("spikes/transport-feasibility", workspace.get("members", []),
-                             "Research-only spike must not be part of the production workspace")
 
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
         self.assertEqual(workspace["members"], ["crates/theia"])
-        self.assertIn("spikes/transport-feasibility", workspace["exclude"])
+        self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())
         package = toml("crates/theia/Cargo.toml")["package"]
         self.assertEqual(package["name"], "theia")
@@ -345,7 +310,7 @@ class SpecContractTests(unittest.TestCase):
                      "pub use crate::net::address::allowed_destination;", "URL_SAFE_NO_PAD", "Sha256::digest",
                      "ct_eq(", "lookup_host(", "carrier_socket::connect_plain_tcp",
                      "server_session::handle_frames", "TlsAcceptor", "Carrier::H2.h2_server()",
-                     "Carrier::H2.accepts_tls("):
+                     "crate::net::boringssl::exporter("):
             self.assertIn(term, implementation)
         self.assertIn("Frame::OpenOk", read("crates/theia/src/xhttp/server_session.rs"))
         address_policy = read("crates/theia/src/net/address.rs")
@@ -357,9 +322,12 @@ class SpecContractTests(unittest.TestCase):
         policy = read("crates/theia/src/transport_policy.rs")
         for term in ("MAX_BIDI_STREAMS: u32 = 32", "MAX_HEADER_LIST_BYTES: u32 = 8192",
                      "builder.max_concurrent_streams(MAX_BIDI_STREAMS)",
-                     "builder.max_header_list_size(MAX_HEADER_LIST_BYTES)",
-                     "rustls::ProtocolVersion::TLSv1_3"):
+                     "builder.max_header_list_size(MAX_HEADER_LIST_BYTES)"):
             self.assertIn(term, policy)
+        tls = read("crates/theia/src/net/boringssl.rs")
+        for term in ("set_min_proto_version(Some(SslVersion::TLS1_3))",
+                     "set_max_proto_version(Some(SslVersion::TLS1_3))", "carrier.accepts_alpn("):
+            self.assertIn(term, tls)
         for term in ("h2_tls_stream_acknowledges_tcp_open_only_after_echo_dial",
                      "h2_tls_default_policy_rejects_private_ip_without_tcp_dial",
                      "h2_tls_rejects_missing_bearer_before_smarttheia",
@@ -646,8 +614,8 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn(".run(upload, download, ServerError::TimedOut)", shared)
         self.assertIn("tokio::try_join!(upload, download)", read("crates/theia/src/relay_liveness.rs"))
         tests = read("crates/theia/tests/h3_server.rs")
-        self.assertIn("authenticated_h3_server_relays_tcp_before_request_fin_and_after_half_close", tests)
-        self.assertIn("h3_rejects_missing_wrong_and_ungranted_bearers_and_denied_tcp", tests)
+        self.assertIn("production_h3_client_and_server_relay_exact_bytes", tests)
+        self.assertIn("production_h3_client_rejects_tls_bearer_and_acl_failures", tests)
 
     def test_m31_h3_client_gate(self):
         client = read("crates/theia/src/h3_client.rs")
@@ -833,39 +801,23 @@ class SpecContractTests(unittest.TestCase):
                      "auto_denied_h3_bearer_never_retries_working_h2"):
             self.assertIn(name, tests)
 
-    def test_m33_quic_congestion_comparison_is_extended_acceptance(self):
+    def test_native_quic_comparison_is_extended_validation(self):
         fast = read(".github/workflows/ci.yml")
         workflow = read(".github/workflows/extended-validation.yml")
-        gate = workflow.split("\n  extended-gate:\n", 1)[1]
-        # Native BBR comparison stays in explicit extended acceptance, not
-        # ordinary per-merge MVP CI. Production QUIC regressions remain.
-        self.assertIn("transport-feasibility-linux", gate)
-        self.assertIn("transport-feasibility-windows", gate)
-        self.assertNotIn("transport-feasibility-linux", fast)
-        self.assertNotIn("transport-feasibility-windows", fast)
-        self.assertNotIn("\n  quic-bbr-comparison:\n", workflow)
-        bbr = ("comparison_records_all_controller_scenarios_ci_only "
-               "-- --ignored --exact --nocapture")
-        for name in ("transport-feasibility-linux", "transport-feasibility-windows"):
-            match = re.search(
-                r"(?ms)^  " + re.escape(name)
-                + r":\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
-                workflow,
-            )
-            self.assertIsNotNone(match)
-            block = match.group(1)
-            self.assertIn(bbr, block)
-            self.assertIn("python tests/benchmark/check_bbr_comparison.py", block)
-            self.assertIn("name: quic-controller-comparison-", block)
-            self.assertIn("if-no-files-found: error", block)
-        benchmark = read("spikes/transport-feasibility/tests/quic_congestion_comparison.rs")
-        for expected in ("quinn::congestion::Bbr", "quinn::congestion::Cubic",
-                         "loss_delay_jitter", "max_transmit_segments",
-                         "THEIA_BBR_RESULTS_PATH", "MAX_PENDING_DATAGRAMS"):
-            self.assertIn(expected, benchmark)
-        checker = read("tests/benchmark/check_bbr_comparison.py")
-        self.assertIn("no relative performance ranking", checker)
-
+        for retired in ("transport-feasibility-linux", "transport-feasibility-windows",
+                        "quic-bbr-comparison"):
+            self.assertNotIn(retired, workflow)
+            self.assertNotIn(retired, fast)
+        self.assertIn("run_native_quic_comparison.py", workflow)
+        self.assertNotIn("run_native_quic_comparison.py", fast)
+        self.assertIn("name: native-quic-comparison-", workflow)
+        runner = read("tests/benchmark/run_native_quic_comparison.py")
+        for expected in ("native-default", "native-v1", "native-v2",
+                         "incomplete comparison matrix", "native_xhttp_version_comparison_samples",
+                         "diagnostic_only=True"):
+            self.assertIn(expected, runner)
+        self.assertIn("native_xhttp_version_comparison_samples",
+                      read("crates/theia/tests/h3_server.rs"))
 
     def test_bbr_first_cubic_fallback_policy(self):
         tcp = read("crates/theia/src/tcp_bbr.rs")
@@ -878,12 +830,16 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("crate::tcp_bbr::bind", server)
         self.assertIn("crate::tcp_bbr::select(&socket)", server)
         self.assertIn("Congestion::Bbr => Scheduler::with_bbr", read("crates/theia/src/quic_core/handshake_udp.rs"))
-        self.assertIn("BbrConfig::default()", read("crates/theia/tests/support/quinn_reference.rs"))
+        self.assertIn("cubic_curve_and_window_recovery", read("crates/theia/src/quic_core/congestion.rs"))
+        self.assertFalse((ROOT / "crates/theia/tests/support/quinn_reference.rs").exists())
 
     def test_native_quic_has_no_normal_quinn_dependency(self):
         manifest = toml("crates/theia/Cargo.toml")
-        for dependency in ("quinn", "quinn-proto", "h3-quinn"):
-            self.assertNotIn(dependency, manifest["dependencies"])
+        forbidden = {"quinn", "quinn-proto", "quinn-udp", "h3-quinn", "rustls", "tokio-rustls"}
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            self.assertFalse(forbidden & set(manifest.get(section, {})))
+        self.assertFalse(forbidden & {package["name"] for package in toml("Cargo.lock")["package"]})
+        self.assertTrue({"btls", "btls-sys", "tokio-btls"} <= set(manifest["dependencies"]))
         self.assertIn("cargo tree --locked -p theia -e normal,build", read(".github/workflows/ci.yml"))
         self.assertIn("Candidate::admitted", read("crates/theia/src/reality_quic.rs"))
         self.assertIn("receive_to", read("crates/theia/src/quic_core/listener.rs"))
@@ -951,22 +907,23 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("review_generated_reality_mode", read("crates/theia/src/tui_editor.rs"))
         self.assertIn("retired_local_tls_reality_invitation_and_profile_fail_closed",
                       read("crates/theia/src/invite.rs"))
-        self.assertIn("retired_local_tls_reality_server_schema_is_rejected",
-                      read("crates/theia/tests/reality_security_feasibility.rs"))
+        self.assertIn("retired_security_modes_are_rejected_even_with_experimental_backend",
+                      read("crates/theia/src/config.rs"))
 
-    def test_m35a_test_only_feasibility_never_claims_security_mode(self):
-        tests = read("crates/theia/tests/reality_security_feasibility.rs")
+    def test_native_boringssl_exporter_and_retired_security_modes(self):
+        admission = read("crates/theia/src/reality_admission.rs")
+        for name in ("native_boringssl_reality_h2_requires_admission_and_agrees_on_exporter",
+                     "native_boringssl_reality_quic_v1_v2_agree_on_exporter"):
+            self.assertIn(name, admission)
+        quic = read("crates/theia/src/net/boringssl_quic.rs")
+        self.assertIn("real_boringssl_quic_handshake_produces_matching_directional_secrets", quic)
+        self.assertIn("boringssl_quic_refuses_wrong_name_root_or_alpn_without_exporter", quic)
+        self.assertIn("h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection",
+                      read("crates/theia/tests/security_profile.rs"))
         config = read("crates/theia/src/config.rs")
         invite = read("crates/theia/src/invite.rs")
-        for name in (
-            "verified_h2_tls_exporter_is_identical_on_peers_and_context_separated",
-            "verified_h3_quic_exporter_matches_both_peers_with_domain_separation",
-            "tls_exporter_is_unavailable_for_untrusted_certificates",
-            "v1_toml_refuses_unsupported_server_security_and_shaping_fields",
-            "v1_toml_refuses_unsupported_client_modes_even_if_supplied_as_profile",
-            "replacement_v1_invite_rejects_unsupported_mode_and_identity_injection",
-        ):
-            self.assertIn(name, tests)
+        self.assertIn("retired_security_modes_are_rejected_even_with_experimental_backend", config)
+        self.assertIn("unknown_keys_versions_and_malformed_input_fail", config)
         self.assertIn('profile.security_mode.is_plain()', config)
         self.assertIn('wire.carrier != "smarttheia-xhttp"', invite)
         self.assertIn("replacement_v1_roundtrips_own_tls_and_rejects_retired_profiles", invite)

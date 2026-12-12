@@ -9,7 +9,8 @@ use crate::{
 };
 use bytes::Bytes;
 use http::{Method, Request};
-use rustls::{pki_types::ServerName, RootCertStore};
+use crate::pki::TrustRoots;
+use crate::net::boringssl::{self, Profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,7 +22,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{task::JoinHandle, time::timeout};
-use tokio_rustls::TlsConnector;
 
 pub const MAX_PLAN: usize = 16 * 1024;
 const MAX_STATE: usize = 64 * 1024;
@@ -345,21 +345,17 @@ impl Drop for Driver {
 
 /// One complete PKI-verified TLS 1.3/X25519 + H2 request, not just ALPN.
 /// No arbitrary path, redirect, authentication or application payload.
-async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = crate::net::tls::reference_h2(roots).ok()?;
-    let name = ServerName::try_from(target.server_name.clone()).ok()?;
+async fn h2_head(target: &Target, roots: TrustRoots) -> Option<u16> {
+    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2).ok()?;
+    let ssl = boringssl::client_ssl(&connector, &target.server_name).ok()?;
     let tcp = crate::routing::carrier_socket::connect_plain_tcp(target.address)
         .await
         .ok()?;
     if tcp.peer_addr().ok()? != target.address {
         return None;
     }
-    let tls = TlsConnector::from(Arc::new(tls))
-        .connect(name, tcp)
-        .await
-        .ok()?;
-    if tls.get_ref().1.alpn_protocol() != Some(&b"h2"[..])
-        || tls.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+    let tls = boringssl::connect(ssl, tcp).await.ok()?;
+    if !boringssl::verified(tls.ssl(), crate::transport_policy::Carrier::H2)
     {
         return None;
     }
@@ -377,15 +373,11 @@ async fn h2_head(target: &Target, roots: RootCertStore) -> Option<u16> {
 
 /// Separate H3 application witness over the existing strict QUIC verifier.
 /// A QUIC handshake alone cannot produce a successful observation.
-async fn h3_head(target: &Target, roots: RootCertStore) -> Option<u16> {
-    let tls = crate::transport_policy::Carrier::H3
-        .client_tls(roots)
-        .ok()?;
-    let name = ServerName::try_from(target.server_name.clone()).ok()?;
-    let (_, session) = dial::connect(
+async fn h3_head(target: &Target, roots: TrustRoots) -> Option<u16> {
+    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
+    let (_, session) = dial::connect_config(
         target.address,
-        name,
-        Arc::new(tls),
+        tls,
         None,
         VersionPolicy::exact(Version::V1),
         ATTEMPT,
@@ -454,7 +446,7 @@ pub(crate) struct SearchObservation {
 
 async fn check_target_measured(
     target: &Target,
-    roots: &RootCertStore,
+    roots: &TrustRoots,
     own: &HashSet<IpAddr>,
 ) -> SearchObservation {
     let mut rounds = [Evidence::default(); 2];
@@ -497,7 +489,7 @@ async fn check_target_measured(
     }
 }
 
-async fn check_target(target: &Target, roots: &RootCertStore, own: &HashSet<IpAddr>) -> Evidence {
+async fn check_target(target: &Target, roots: &TrustRoots, own: &HashSet<IpAddr>) -> Evidence {
     check_target_measured(target, roots, own).await.evidence
 }
 
@@ -1361,39 +1353,26 @@ mod tests {
     async fn application_fixture(
         h2_status: u16,
         h3_status: u16,
-    ) -> (Target, RootCertStore, Driver, Driver) {
+    ) -> (Target, TrustRoots, Driver, Driver) {
         use rcgen::generate_simple_self_signed;
-        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use rustls_pki_types::PrivatePkcs8KeyDer;
         use tokio::net::TcpListener;
-        use tokio_rustls::TlsAcceptor;
 
         let signed = generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
         let cert = signed.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key.clone_key().into())
-        .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let acceptor = crate::test_tls::Acceptor::new(&[cert.clone()], &key.clone_key().into(), b"h2");
         let (listener, udp_socket) = crate::shared_port::reserve_shared_port();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         udp_socket.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(crate::quinn_reference::server_config(vec![cert], key.into()).unwrap()),
-            udp_socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
+        let tls = crate::quic_core::handshake_udp::Config::server(&[cert], &key.into()).unwrap();
+        let mut endpoint = crate::quic_core::listener::Listener::new(
+            tokio::net::UdpSocket::from_std(udp_socket).unwrap(), 4,
+        ).unwrap();
         let tcp = Driver(tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let Ok(tls) = acceptor.accept(socket).await else {
@@ -1416,13 +1395,14 @@ mod tests {
         }));
         let udp = Driver(tokio::spawn(async move {
             let incoming = endpoint.accept().await.unwrap();
-            let Ok(connection) = crate::quinn_reference::accept(incoming).await else {
+            let Ok(session) = crate::quic_core::handshake_udp::accept(incoming, tls).await else {
                 return;
             };
+            let (connection, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut builder = h3::server::builder();
             builder.max_field_section_size(8192);
             let mut server = builder
-                .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                .build::<_, Bytes>(connection)
                 .await
                 .unwrap();
             while let Ok(Some(resolver)) = server.accept().await {
@@ -1461,7 +1441,7 @@ mod tests {
     // Private fixture bypasses only the public-IP/DNS gate, not PKI or ALPN.
     // Production callers can reach these functions only through check().
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn independent_local_h2_h3_head_responses_are_observed() {
+    async fn local_h2_h3_head_responses_are_observed() {
         let (target, roots, _tcp, _udp) = application_fixture(204, 302).await;
         let (h2, h3) = tokio::join!(
             timeout(ATTEMPT, h2_head(&target, roots.clone())),
@@ -1484,7 +1464,7 @@ mod tests {
         let (target, _, _tcp, _udp) = application_fixture(200, 200).await;
         let other =
             rcgen::generate_simple_self_signed(vec!["reference.example.org".into()]).unwrap();
-        let mut wrong = RootCertStore::empty();
+        let mut wrong = TrustRoots::empty();
         wrong.add(other.cert.der().clone()).unwrap();
         let (h2, h3) = tokio::join!(
             timeout(ATTEMPT, h2_head(&target, wrong.clone())),

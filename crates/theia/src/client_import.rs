@@ -142,7 +142,7 @@ pub fn checked_ca_ref(raw: Option<&str>) -> Result<Option<String>, ImportError> 
         .strip_prefix("file:")
         .ok_or(ImportError::InvalidSource)?;
     let contents = read_local_file(Path::new(path), MAX_CA)?;
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(contents.as_slice())) {
         roots
             .add(cert.map_err(|_| ImportError::InvalidSource)?)
@@ -185,9 +185,7 @@ impl PrivateBearer {
             return Err(ImportError::UnsafeStorage);
         }
         let mut random = Zeroizing::new([0u8; RANDOM_BYTES]);
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut random[..])
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random[..])
             .map_err(|_| ImportError::UnsafeStorage)?;
         let mut suffix = String::with_capacity(RANDOM_BYTES * 2);
         for byte in random.iter() {
@@ -552,9 +550,7 @@ mod storage_tests {
     impl Scratch {
         fn new() -> Self {
             let mut random = [0u8; 16];
-            rustls::crypto::ring::default_provider()
-                .secure_random
-                .fill(&mut random)
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
                 .unwrap();
             let name = format!("theia-storage-test-{}", URL_SAFE_NO_PAD.encode(random));
             let path = std::env::temp_dir().join(name);

@@ -1,8 +1,8 @@
-//! Packet protection using rustls keys. Each Reader/Writer belongs to
+//! Packet protection using transport-owned keys. Each Reader/Writer belongs to
 //! exactly one packet-number space and key generation. This codec is not
 //! an endpoint; CID/version routing, key updates and TLS admission are external.
 use super::wire::{decode_number, MAX_VARINT};
-use rustls::quic::DirectionalKeys;
+use super::key_material::CodecKeys;
 
 const MAX_PACKET: usize = 65527;
 
@@ -70,13 +70,14 @@ pub struct Opened {
 }
 
 pub struct Reader {
-    keys: DirectionalKeys,
+    keys: CodecKeys,
     replay: ReplayWindow,
     failures: u64,
 }
 
 impl Reader {
-    pub fn new(keys: DirectionalKeys) -> Self {
+    pub fn new(keys: impl Into<CodecKeys>) -> Self {
+        let keys = keys.into();
         Self {
             keys,
             replay: ReplayWindow::default(),
@@ -154,16 +155,17 @@ impl Reader {
 /// The supplied header must already contain a correct packet length, where
 /// applicable, and a 4-byte packet-number field at its end.
 pub struct Writer {
-    keys: DirectionalKeys,
+    keys: CodecKeys,
     next: u64,
 }
 
 impl Writer {
-    pub fn new(keys: DirectionalKeys) -> Self {
+    pub fn new(keys: impl Into<CodecKeys>) -> Self {
+        let keys = keys.into();
         Self { keys, next: 0 }
     }
 
-    pub(crate) fn with_next(keys: DirectionalKeys, next: u64) -> Self {
+    pub(crate) fn with_next(keys: CodecKeys, next: u64) -> Self {
         Self { keys, next }
     }
 
@@ -225,7 +227,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::{crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256, quic, Side};
+    use crate::quic_core::{key_material::initial_pair, wire::Version};
 
     #[test]
     fn replay_window_reordering_and_bounds() {
@@ -242,15 +244,10 @@ mod tests {
 
     #[test]
     fn packet_protection_tamper_reorder_and_replay() {
-        let suite = TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .unwrap()
-            .quic_suite()
-            .unwrap();
-        for version in [quic::Version::V1, quic::Version::V2] {
+        for version in [Version::V1, Version::V2] {
             let cid = [1; 8];
-            let c = suite.keys(&cid, Side::Client, version);
-            let s = suite.keys(&cid, Side::Server, version);
+            let c = initial_pair(version, &cid, false).unwrap();
+            let s = initial_pair(version, &cid, true).unwrap();
             // Use a short-header-shaped fixture with public test keys only.
             let mut writer = Writer::new(c.local);
             let mut reader = Reader::new(s.remote);

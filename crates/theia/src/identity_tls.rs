@@ -20,10 +20,7 @@ use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair as _},
 };
-use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, TrustAnchor},
-    ClientConfig, RootCertStore, ServerConfig,
-};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, TrustAnchor};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
@@ -75,15 +72,11 @@ pub enum Branch {
 }
 
 impl Branch {
-    fn carrier(self) -> crate::transport_policy::Carrier {
+    pub(crate) fn carrier(self) -> crate::transport_policy::Carrier {
         match self {
             Self::H2 => crate::transport_policy::Carrier::H2,
             Self::H3 => crate::transport_policy::Carrier::H3,
         }
-    }
-
-    fn alpn(self) -> &'static [u8] {
-        self.carrier().alpn()
     }
 }
 
@@ -101,7 +94,7 @@ fn issuer_name(scope: &Scope, branch: Branch) -> Result<String, Error> {
     hash.update([0]);
     hash.update(scope.endpoint.as_bytes());
     hash.update([0]);
-    hash.update(branch.alpn());
+    hash.update(branch.carrier().alpn());
     Ok(format!(
         "{CA_NAME_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(hash.finalize())
@@ -144,16 +137,31 @@ fn spki_value(key: [u8; 32]) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn pinned_roots(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<RootCertStore, Error> {
+fn pinned_anchor(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<TrustAnchor<'static>, Error> {
     let subject = subject_value(&issuer_name(scope, branch)?)?;
     let spki = spki_value(public)?;
-    let mut roots = RootCertStore::empty();
-    roots.roots.push(TrustAnchor {
+    Ok(TrustAnchor {
         subject: subject.into(),
         subject_public_key_info: spki.into(),
         name_constraints: None,
-    });
-    Ok(roots)
+    })
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) fn boring_trust(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<crate::own_tls::Trust, Error> {
+    Ok(crate::own_tls::Trust::Roots(crate::pki::TrustRoots::from_anchors(vec![
+        pinned_anchor(scope, public, branch)?,
+    ])))
+}
+
+#[cfg(any(feature = "client-runtime", test))]
+pub(crate) fn boring_admitted_client(
+    value: &descriptor::Verified,
+    branch: Branch,
+    secret: Arc<crate::reality_admission::Secret>,
+) -> Result<crate::h2_btls::Client, Error> {
+    let input = Arc::new(HandshakeAdmission::new(value, branch, secret)?);
+    crate::h2_btls::Client::for_admission(input).map_err(|_| Error::Tls)
 }
 
 fn dn(name: String) -> DistinguishedName {
@@ -265,13 +273,8 @@ impl Identity {
 
         // Verify the library-generated issuer matches the independently
         // reconstructible anchor, refusing any encoding drift.
-        let expected = pinned_roots(&self.scope, self.public, branch)?;
-        let mut actual = RootCertStore::empty();
-        actual
-            .add(cert.der().clone())
-            .map_err(|_| Error::Certificate)?;
-        let expected = &expected.roots[0];
-        let actual = &actual.roots[0];
+        let expected = pinned_anchor(&self.scope, self.public, branch)?;
+        let actual = webpki::anchor_from_trusted_cert(cert.der()).map_err(|_| Error::Certificate)?;
         if expected.subject.as_ref() != actual.subject.as_ref()
             || expected.subject_public_key_info.as_ref() != actual.subject_public_key_info.as_ref()
             || actual.name_constraints.is_some()
@@ -315,52 +318,36 @@ impl Identity {
         Ok((cert.der().clone(), key.into()))
     }
 
-    pub fn server_tls(&self, name: &str, branch: Branch) -> Result<ServerConfig, Error> {
-        let resolver = Arc::new(RenewingLeaf::new(self, name, branch)?);
-        let mut config = crate::net::tls::server_tls13_builder()
-            .map_err(|_| Error::Tls)?
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
-        branch.carrier().configure_server(&mut config);
-        config.send_tls13_tickets = 0;
-        Ok(config)
+    #[cfg(any(feature = "server-runtime", test))]
+    pub(crate) fn boring_server(&self, name: &str, branch: Branch) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+        let cache = RenewingLeaf::with_builder(self, name, branch, |identity, name, branch, now| {
+            let (certificate, private) = identity.leaf(name, branch, now)?;
+            crate::h2_btls::Server::for_carrier(&[certificate], &private, branch.carrier()).map_err(|_| Error::Tls)
+        })?;
+        Ok(Arc::new(cache))
     }
 
-    #[cfg(test)]
-    fn server_tls_at(
-        &self,
-        name: &str,
-        branch: Branch,
-        now: OffsetDateTime,
-    ) -> Result<ServerConfig, Error> {
-        let (leaf, key) = self.leaf(name, branch, now)?;
-        let mut config = crate::net::tls::server_tls13_builder()
-            .map_err(|_| Error::Tls)?
-            .with_no_client_auth()
-            .with_single_cert(vec![leaf], key)
-            .map_err(|_| Error::Tls)?;
-        branch.carrier().configure_server(&mut config);
-        config.send_tls13_tickets = 0;
-        Ok(config)
-    }
 }
 
 /// Cache a short-lived leaf per immutable identity, name and branch.
 /// Existing sessions retain their negotiated keys; renewal affects only
 /// new full handshakes. The resolver never chooses a different signer.
-struct CachedLeaf {
+struct CachedLeaf<T> {
     issued_at: OffsetDateTime,
-    key: Arc<rustls::sign::CertifiedKey>,
+    key: Arc<T>,
 }
 
-struct RenewingLeaf {
+type LeafBuilder<T> = dyn Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync;
+
+pub(crate) struct RenewingLeaf<T> {
     identity: Identity,
     name: String,
     branch: Branch,
-    leaf: Mutex<CachedLeaf>,
+    build: Box<LeafBuilder<T>>,
+    leaf: Mutex<CachedLeaf<T>>,
 }
 
-impl fmt::Debug for RenewingLeaf {
+impl<T> fmt::Debug for RenewingLeaf<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RenewingLeaf")
             .field("branch", &self.branch)
@@ -368,25 +355,27 @@ impl fmt::Debug for RenewingLeaf {
     }
 }
 
-impl RenewingLeaf {
+impl<T> RenewingLeaf<T> {
     fn issue(
+        build: &LeafBuilder<T>,
         identity: &Identity,
         name: &str,
         branch: Branch,
         now: OffsetDateTime,
-    ) -> Result<CachedLeaf, Error> {
-        let (cert, private) = identity.leaf(name, branch, now)?;
-        let provider = rustls::crypto::ring::default_provider();
-        let key = rustls::sign::CertifiedKey::from_der(vec![cert], private, &provider)
-            .map_err(|_| Error::Tls)?;
+    ) -> Result<CachedLeaf<T>, Error> {
         Ok(CachedLeaf {
             issued_at: now,
-            key: Arc::new(key),
+            key: Arc::new(build(identity, name, branch, now)?),
         })
     }
 
-    fn new(identity: &Identity, name: &str, branch: Branch) -> Result<Self, Error> {
-        let leaf = Self::issue(identity, name, branch, OffsetDateTime::now_utc())?;
+    fn with_builder(
+        identity: &Identity,
+        name: &str,
+        branch: Branch,
+        build: impl Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let leaf = Self::issue(&build, identity, name, branch, OffsetDateTime::now_utc())?;
         Ok(Self {
             identity: Identity {
                 scope: identity.scope.clone(),
@@ -395,224 +384,86 @@ impl RenewingLeaf {
             },
             name: name.to_owned(),
             branch,
+            build: Box::new(build),
             leaf: Mutex::new(leaf),
         })
     }
 
-    fn certificate_at(
-        &self,
-        now: OffsetDateTime,
-    ) -> Result<Arc<rustls::sign::CertifiedKey>, Error> {
+    pub(crate) fn certificate_at(&self, now: OffsetDateTime) -> Result<Arc<T>, Error> {
         let mut leaf = self.leaf.lock().map_err(|_| Error::Tls)?;
         if now < leaf.issued_at {
-            // Do not extend a validity period on clock rollback.
             return Err(Error::Clock);
         }
         if now - leaf.issued_at >= Duration::seconds(LEAF_RENEWAL) {
-            *leaf = Self::issue(&self.identity, &self.name, self.branch, now)?;
+            *leaf = Self::issue(self.build.as_ref(), &self.identity, &self.name, self.branch, now)?;
         }
         Ok(Arc::clone(&leaf.key))
     }
 }
 
-impl rustls::server::ResolvesServerCert for RenewingLeaf {
-    fn resolve(
-        &self,
-        hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        if !hello
-            .server_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&self.name))
-            || !hello
-                .alpn()
-                .is_some_and(|mut offered| offered.any(|value| value == self.branch.alpn()))
-        {
-            return None;
-        }
-        self.certificate_at(OffsetDateTime::now_utc()).ok()
+use crate::reality_admission::HandshakeAdmission;
+
+#[cfg(any(feature = "server-runtime", test))]
+pub(crate) fn boring_quic_server(
+    cache: Arc<RenewingLeaf<crate::h2_btls::Server>>,
+) -> crate::quic_core::handshake_udp::Config {
+    crate::quic_core::handshake_udp::Config::Boring {
+        server: true,
+        factory: Arc::new(move || cache.certificate_at(OffsetDateTime::now_utc())
+            .map_err(|_| ())?.ssl().map_err(|_| ())),
     }
 }
 
-/// Independent trust, reconstructed only from the enrolled key and scope.
-/// Do not append public/system roots or accept a root from the peer.
-pub fn client_tls(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<ClientConfig, Error> {
-    let mut config = branch
-        .carrier()
-        .client_tls(pinned_roots(scope, public, branch)?)
-        .map_err(|_| Error::Tls)?;
-    crate::net::tls::require_full_handshake(&mut config);
-    Ok(config)
-}
-
-/// Connection-local admission input, derived exclusively from a verified
-/// descriptor and independently provisioned secret. Debug must not print
-/// either secret material or the admission field.
-struct AdmissionInput {
-    scope: Scope,
-    public: [u8; 32],
-    reference: String,
-    branch: Branch,
-    not_before: u64,
-    not_after: u64,
-    secret: Arc<crate::reality_admission::Secret>,
-}
-
-impl fmt::Debug for AdmissionInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdmissionInput")
-            .field("branch", &self.branch)
-            .finish_non_exhaustive()
-    }
-}
-
-impl AdmissionInput {
-    fn new(
-        value: &descriptor::Verified,
-        branch: Branch,
-        secret: Arc<crate::reality_admission::Secret>,
-    ) -> Result<Self, Error> {
-        let now = crate::reference_health::unix_now().map_err(|_| Error::Clock)?;
-        value.check_time(now).map_err(|_| Error::Descriptor)?;
-        Self::for_reference(
-            value,
-            branch,
-            secret,
-            usize::from(value.descriptor().active_reference),
-        )
-    }
-
-    fn for_reference(
-        value: &descriptor::Verified,
-        branch: Branch,
-        secret: Arc<crate::reality_admission::Secret>,
-        index: usize,
-    ) -> Result<Self, Error> {
-        let now = crate::reference_health::unix_now().map_err(|_| Error::Clock)?;
-        value.check_time(now).map_err(|_| Error::Descriptor)?;
-        let d = value.descriptor();
-        let reference = d.references.get(index).ok_or(Error::Descriptor)?;
-        if branch == Branch::H3 && (!d.h3 || !reference.h3 || !value.effective_modes().h3) {
-            return Err(Error::Descriptor);
-        }
-        if branch == Branch::H2 && !value.effective_modes().h2 {
-            return Err(Error::Descriptor);
-        }
-        Ok(Self {
-            scope: d.scope.clone(),
-            public: value.signer(),
-            reference: reference.server_name.clone(),
-            branch,
-            not_before: d.not_before,
-            not_after: d.not_after,
-            secret,
-        })
-    }
-
-    fn now(&self) -> Result<u64, rustls::Error> {
-        let now = crate::reference_health::unix_now().map_err(|_| Self::refused())?;
-        if now < self.not_before || now >= self.not_after {
-            return Err(Self::refused());
-        }
-        Ok(now)
-    }
-
-    fn context(&self) -> crate::reality_admission::Context<'_> {
-        crate::reality_admission::Context {
-            scope: &self.scope,
-            identity: self.public,
-            reference: &self.reference,
-            branch: self.branch,
-        }
-    }
-
-    fn refused() -> rustls::Error {
-        rustls::Error::General("initial handshake refused".into())
-    }
-}
-
-impl rustls::client::ClientHelloRandom for AdmissionInput {
-    fn random(&self, handshake: &[u8]) -> Result<[u8; 32], rustls::Error> {
-        let mut hello = handshake.to_vec();
-        crate::reality_admission::seal(&self.secret, &self.context(), &mut hello, self.now()?)
-            .map_err(|_| Self::refused())?;
-        hello
-            .get(6..38)
-            .ok_or_else(Self::refused)?
-            .try_into()
-            .map_err(|_| Self::refused())
-    }
-}
-
-struct AdmissionCheck {
-    input: AdmissionInput,
-    guard: Arc<crate::reality_admission::ReplayGuard>,
-}
-impl fmt::Debug for AdmissionCheck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdmissionCheck").finish_non_exhaustive()
-    }
-}
-impl rustls::server::ClientHelloCheck for AdmissionCheck {
-    fn check(&self, handshake: &[u8]) -> Result<(), rustls::Error> {
-        self.guard
-            .admit(
-                &self.input.secret,
-                &self.input.context(),
-                handshake,
-                self.input.now()?,
-            )
-            .map_err(|_| AdmissionInput::refused())
-    }
-}
-
-/// Construct the admitted TLS client. Its connection name must be the
-/// signed reference SNI, and trust remains the independent Theia root.
-pub fn admitted_client_tls(
-    value: &descriptor::Verified,
-    branch: Branch,
-    secret: Arc<crate::reality_admission::Secret>,
-) -> Result<ClientConfig, Error> {
-    let input = AdmissionInput::new(value, branch, secret)?;
-    let mut tls = client_tls(&input.scope, input.public, branch)?;
-    tls.client_hello_random = Some(Arc::new(input));
-    Ok(tls)
-}
-
-/// A checked TLS server for controlled transport tests. Failure aborts TLS,
-/// so this is not a substitute for the external reference relay.
-pub fn checked_server_tls(
-    identity: &Identity,
-    value: &descriptor::Verified,
-    branch: Branch,
-    secret: Arc<crate::reality_admission::Secret>,
-    guard: Arc<crate::reality_admission::ReplayGuard>,
-) -> Result<ServerConfig, Error> {
-    checked_server_tls_for_reference(
-        identity,
-        value,
-        branch,
-        secret,
-        guard,
-        usize::from(value.descriptor().active_reference),
-    )
-}
-
-pub(crate) fn checked_server_tls_for_reference(
+/// Server-side BoringSSL REALITY. The dispatcher has its own replay window;
+/// this callback checks the actual ClientHello seen by TLS against the
+/// separate handshake window. No outbound ClientHello mutation is involved.
+#[cfg(feature = "server-runtime")]
+pub(crate) fn checked_boring_server_for_reference(
     identity: &Identity,
     value: &descriptor::Verified,
     branch: Branch,
     secret: Arc<crate::reality_admission::Secret>,
     guard: Arc<crate::reality_admission::ReplayGuard>,
     index: usize,
-) -> Result<ServerConfig, Error> {
-    let input = AdmissionInput::for_reference(value, branch, secret, index)?;
+) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+    let input = HandshakeAdmission::for_reference(value, branch, secret, index)?;
+    checked_boring_server(identity, input, guard)
+}
+
+#[cfg(feature = "server-runtime")]
+pub(crate) fn checked_boring_server(
+    identity: &Identity,
+    input: HandshakeAdmission,
+    guard: Arc<crate::reality_admission::ReplayGuard>,
+) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+    let branch = input.branch();
+    let input = Arc::new(input);
     if identity.scope() != &input.scope || identity.public_key() != input.public {
         return Err(Error::Key);
     }
-    let mut tls = identity.server_tls(&input.reference, branch)?;
-    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    tls.client_hello_check = Some(Arc::new(AdmissionCheck { input, guard }));
-    Ok(tls)
+    let name = input.reference.clone();
+    let cache = RenewingLeaf::with_builder(identity, &name, branch, move |identity, name, branch, now| {
+        let (certificate, private) = identity.leaf(name, branch, now)?;
+        let input = Arc::clone(&input);
+        let guard = Arc::clone(&guard);
+        crate::h2_btls::Server::for_carrier_with(
+            &[certificate],
+            &private,
+            branch.carrier(),
+            move |builder| {
+                // The admitted first flight is required to carry X25519.
+                // Keep the handshake on that offered group without HRR.
+                builder.set_curves_list("X25519")
+                    .map_err(|_| crate::net::error::ServerError::Tls)?;
+                builder.set_select_certificate_callback(move |hello| {
+                    input.verify_client_hello_body(&guard, hello.as_bytes())
+                        .map_err(|_| btls::ssl::SelectCertError::ERROR)
+                });
+                Ok(())
+            },
+        ).map_err(|_| Error::Tls)
+    })?;
+    Ok(Arc::new(cache))
 }
 
 fn storage_error(error: WriteFailure) -> Error {
@@ -625,13 +476,11 @@ fn storage_error(error: WriteFailure) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::pki_types::ServerName;
     use std::time::Duration as StdDuration;
     use tokio::{
         net::{TcpListener, TcpStream},
         time::timeout,
     };
-    use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     fn scope() -> Scope {
         Scope {
@@ -643,7 +492,7 @@ mod tests {
     #[test]
     fn renewable_leaf_is_cached_then_replaced_without_changing_identity() {
         let identity = Identity::generate(scope()).unwrap();
-        let resolver = RenewingLeaf::new(&identity, "edge.example.org", Branch::H2).unwrap();
+        let resolver = identity.boring_server("edge.example.org", Branch::H2).unwrap();
         let issued = resolver.leaf.lock().unwrap().issued_at;
         let initial = resolver.certificate_at(issued).unwrap();
         let cached = resolver
@@ -653,7 +502,6 @@ mod tests {
         let renewed_at = issued + Duration::seconds(LEAF_RENEWAL);
         let renewed = resolver.certificate_at(renewed_at).unwrap();
         assert!(!Arc::ptr_eq(&initial, &renewed));
-        assert_ne!(initial.cert[0], renewed.cert[0]);
         assert_eq!(resolver.identity.public_key(), identity.public_key());
         assert!(resolver.certificate_at(issued).is_err());
         assert!(Arc::ptr_eq(
@@ -667,46 +515,39 @@ mod tests {
         let identity = Identity::generate(scope()).unwrap();
         identity.issuer(Branch::H2).unwrap();
         identity.issuer(Branch::H3).unwrap();
-        let h2 = pinned_roots(identity.scope(), identity.public_key(), Branch::H2).unwrap();
-        let h3 = pinned_roots(identity.scope(), identity.public_key(), Branch::H3).unwrap();
-        assert_ne!(h2.roots[0].subject.as_ref(), h3.roots[0].subject.as_ref());
+        let h2 = pinned_anchor(identity.scope(), identity.public_key(), Branch::H2).unwrap();
+        let h3 = pinned_anchor(identity.scope(), identity.public_key(), Branch::H3).unwrap();
+        assert_ne!(h2.subject.as_ref(), h3.subject.as_ref());
         let mut foreign = scope();
         foreign.inbound = "other".into();
-        let other = pinned_roots(&foreign, identity.public_key(), Branch::H2).unwrap();
+        let other = pinned_anchor(&foreign, identity.public_key(), Branch::H2).unwrap();
         assert_ne!(
-            h2.roots[0].subject.as_ref(),
-            other.roots[0].subject.as_ref()
+            h2.subject.as_ref(),
+            other.subject.as_ref()
         );
-        assert!(client_tls(&scope(), [0; 32], Branch::H2).is_err());
+        assert!(boring_trust(&scope(), [0; 32], Branch::H2).is_err());
     }
 
-    async fn tcp_attempt(server: ServerConfig, client: ClientConfig, name: &'static str) -> bool {
+    async fn tcp_attempt(server: crate::h2_btls::Server, trust: crate::own_tls::Trust, name: &'static str) -> bool {
         timeout(StdDuration::from_secs(5), async {
-            let acceptor = TlsAcceptor::from(Arc::new(server));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let worker = tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                acceptor.accept(tcp).await.is_ok()
-            });
-            let connector = TlsConnector::from(Arc::new(client));
-            let tcp = TcpStream::connect(address).await.unwrap();
-            let result = connector
-                .connect(ServerName::try_from(name).unwrap(), tcp)
-                .await;
-            let success = result.is_ok();
-            if let Ok(stream) = &result {
+            let client = crate::h2_btls::Client::from_trust(name, &trust).unwrap();
+            let (client, server) = tokio::join!(
+                async { client.connect(TcpStream::connect(address).await.unwrap()).await },
+                async { server.accept(listener.accept().await.unwrap().0).await },
+            );
+            if let Ok(client) = client {
+                let server = server.unwrap();
                 assert_eq!(
-                    stream.get_ref().1.protocol_version(),
-                    Some(rustls::ProtocolVersion::TLSv1_3)
+                    &crate::net::boringssl::exporter(client.ssl(), crate::transport_policy::Carrier::H2).unwrap()[..],
+                    &crate::net::boringssl::exporter(server.ssl(), crate::transport_policy::Carrier::H2).unwrap()[..]
                 );
-                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                true
+            } else {
+                false
             }
-            assert_eq!(worker.await.unwrap(), success);
-            success
-        })
-        .await
-        .unwrap()
+        }).await.unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -714,107 +555,22 @@ mod tests {
         let identity = Identity::generate(scope()).unwrap();
         let public = identity.public_key();
         let name = "edge.example.org";
-        let server = || identity.server_tls(name, Branch::H2).unwrap();
-        let client = || client_tls(&scope(), public, Branch::H2).unwrap();
+        let server_at = |branch, now| {
+            let (cert, key) = identity.leaf(name, branch, now).unwrap();
+            crate::h2_btls::Server::from_der(&[cert], &key).unwrap()
+        };
+        let server = || server_at(Branch::H2, OffsetDateTime::now_utc());
+        let client = || boring_trust(&scope(), public, Branch::H2).unwrap();
         assert!(tcp_attempt(server(), client(), name).await);
         let other = Identity::generate(scope()).unwrap();
-        assert!(
-            !tcp_attempt(
-                server(),
-                client_tls(&scope(), other.public_key(), Branch::H2).unwrap(),
-                name
-            )
-            .await
-        );
+        assert!(!tcp_attempt(server(), boring_trust(&scope(), other.public_key(), Branch::H2).unwrap(), name).await);
         let mut foreign = scope();
         foreign.inbound = "different".into();
-        assert!(
-            !tcp_attempt(
-                server(),
-                client_tls(&foreign, public, Branch::H2).unwrap(),
-                name
-            )
-            .await
-        );
+        assert!(!tcp_attempt(server(), boring_trust(&foreign, public, Branch::H2).unwrap(), name).await);
         assert!(!tcp_attempt(server(), client(), "wrong.example.org").await);
         let expired = OffsetDateTime::now_utc() - Duration::seconds(LEAF_LIFETIME + 600);
-        let old_server = identity.server_tls_at(name, Branch::H2, expired).unwrap();
-        assert!(!tcp_attempt(old_server, client(), name).await);
-        let h3_leaf = identity
-            .leaf(name, Branch::H3, OffsetDateTime::now_utc())
-            .unwrap();
-        let mut wrong_branch =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![h3_leaf.0], h3_leaf.1)
-                .unwrap();
-        wrong_branch.alpn_protocols = vec![b"h2".to_vec()];
-        assert!(!tcp_attempt(wrong_branch, client(), name).await);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn h3_full_quic_handshake_accepts_only_the_independent_identity() {
-        timeout(StdDuration::from_secs(15), async {
-            let identity = Identity::generate(scope()).unwrap();
-            let wrong = Identity::generate(scope()).unwrap();
-            let endpoint = quinn::Endpoint::server(
-                crate::quinn_reference::server_from_tls(
-                    identity.server_tls("edge.example.org", Branch::H3).unwrap(),
-                )
-                .unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap();
-            let remote = endpoint.local_addr().unwrap();
-            let worker = tokio::spawn(async move {
-                let incoming = endpoint.accept().await.unwrap();
-                let connection = crate::quinn_reference::accept(incoming).await.unwrap();
-                let _ = connection.closed().await;
-            });
-            let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            client.set_default_client_config(
-                crate::quinn_reference::client_from_tls(
-                    client_tls(&scope(), identity.public_key(), Branch::H3).unwrap(),
-                )
-                .unwrap(),
-            );
-            let connection = crate::quinn_reference::connect(&client, remote, "edge.example.org")
-                .await
-                .unwrap();
-            connection.close(0u32.into(), b"test done");
-            worker.await.unwrap();
-
-            let endpoint = quinn::Endpoint::server(
-                crate::quinn_reference::server_from_tls(
-                    identity.server_tls("edge.example.org", Branch::H3).unwrap(),
-                )
-                .unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-            .unwrap();
-            let remote = endpoint.local_addr().unwrap();
-            let worker = tokio::spawn(async move {
-                let incoming = endpoint.accept().await.unwrap();
-                assert!(crate::quinn_reference::accept(incoming).await.is_err());
-            });
-            let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            client.set_default_client_config(
-                crate::quinn_reference::client_from_tls(
-                    client_tls(&scope(), wrong.public_key(), Branch::H3).unwrap(),
-                )
-                .unwrap(),
-            );
-            assert!(
-                crate::quinn_reference::connect(&client, remote, "edge.example.org")
-                    .await
-                    .is_err()
-            );
-            worker.await.unwrap();
-        })
-        .await
-        .unwrap();
+        assert!(!tcp_attempt(server_at(Branch::H2, expired), client(), name).await);
+        assert!(!tcp_attempt(server_at(Branch::H3, OffsetDateTime::now_utc()), client(), name).await);
     }
 
     #[tokio::test]
@@ -826,9 +582,10 @@ mod tests {
         let name = "edge.example.org";
         for version in [Version::V1, Version::V2] {
             for (key, valid) in [(identity.public_key(), true), (wrong.public_key(), false)] {
-                let mut sc = identity.server_tls(name, Branch::H3).unwrap();
-                sc.send_tls13_tickets = 0;
-                let cc = client_tls(&scope(), key, Branch::H3).unwrap();
+                let cache = identity.boring_server(name, Branch::H3).unwrap();
+                let sc = boring_quic_server(cache);
+                let trust = boring_trust(&scope(), key, Branch::H3).unwrap();
+                let cc = crate::net::boringssl::quic_client(name, &trust).unwrap();
                 let mut listener =
                     Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
                 let addr = listener.local_addr();
@@ -839,11 +596,10 @@ mod tests {
                             socket,
                             addr,
                             version,
-                            Arc::new(cc),
-                            ServerName::try_from(name).unwrap()
+                            cc
                         ),
                         async {
-                            handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc))
+                            handshake_udp::accept(listener.accept().await.unwrap(), sc)
                                 .await
                         },
                     )

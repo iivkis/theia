@@ -616,7 +616,7 @@ impl UdpIngress {
 mod tests {
     use super::*;
     use crate::quic_core::initial::Writer;
-    use rustls::Side;
+    use crate::quic_core::initial::Side;
     use std::time::Duration;
 
     fn initial(version: Version, dst: &[u8], src: &[u8], token: &[u8]) -> Vec<u8> {

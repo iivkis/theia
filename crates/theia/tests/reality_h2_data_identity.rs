@@ -11,10 +11,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair},
 };
-use rustls::{
-    pki_types::{PrivatePkcs8KeyDer, ServerName},
-    RootCertStore,
-};
+use rustls_pki_types::PrivatePkcs8KeyDer;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -22,10 +19,12 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+#[path = "support/tls.rs"]
+mod tls_fixture;
+use tls_fixture::{Acceptor as TlsAcceptor, Connector as TlsConnector};
 use zeroize::Zeroize;
 
-const LABEL: &[u8] = b"EXPORTER-Theia-F18-H2-DATA-research-only";
+const LABEL: &str = "EXPORTER-Theia-F18-H2-DATA-research-only";
 const CONTEXT: &[u8] = b"verified-tls-h2-lab";
 const DEADLINE: Duration = Duration::from_secs(20);
 const CHALLENGE: usize = 32;
@@ -45,32 +44,8 @@ fn nonce() -> [u8; 32] {
 fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
-    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![der.clone()],
-        PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    server.alpn_protocols = vec![b"h2".to_vec()];
-    let mut roots = RootCertStore::empty();
-    roots.add(der).unwrap();
-    let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    client.alpn_protocols = vec![b"h2".to_vec()];
-    (
-        TlsAcceptor::from(Arc::new(server)),
-        TlsConnector::from(Arc::new(client)),
-    )
+    let server = TlsAcceptor::new(&[der.clone()], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(), b"h2");
+    (server, TlsConnector::new(&[der]))
 }
 
 // Require END_STREAM and exactly N bytes; never accumulate oversized data.
@@ -141,11 +116,10 @@ async fn verified_h2_data_proof_rejects_malformed_challenges_and_wrong_identity(
         let server_task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let tls = acceptor.accept(socket).await.unwrap();
-            let conn = tls.get_ref().1;
-            assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
-            let mut exporter = conn
-                .export_keying_material([0u8; 32], LABEL, Some(CONTEXT))
-                .unwrap();
+            let conn = tls.ssl();
+            assert_eq!(conn.selected_alpn_protocol(), Some(&b"h2"[..]));
+            let mut exporter = [0u8; 32];
+            conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT)).unwrap();
             let mut connection = h2::server::handshake(tls).await.unwrap();
             let mut handlers = JoinSet::new();
             let mut accepted = 0;
@@ -177,14 +151,13 @@ async fn verified_h2_data_proof_rejects_malformed_challenges_and_wrong_identity(
 
         let socket = TcpStream::connect(remote).await.unwrap();
         let tls = connector
-            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .connect("localhost", socket)
             .await
             .unwrap();
-        let conn = tls.get_ref().1;
-        assert_eq!(conn.alpn_protocol(), Some(&b"h2"[..]));
-        let mut exporter = conn
-            .export_keying_material([0u8; 32], LABEL, Some(CONTEXT))
-            .unwrap();
+        let conn = tls.ssl();
+        assert_eq!(conn.selected_alpn_protocol(), Some(&b"h2"[..]));
+        let mut exporter = [0u8; 32];
+            conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT)).unwrap();
         let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
         let driver = tokio::spawn(async move {
             let _ = connection.await;

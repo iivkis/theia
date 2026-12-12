@@ -113,129 +113,6 @@ jobs:
           python3 -m unittest discover -s tests/ci -p 'test_classifier_bundle.py'
           python3 -m unittest discover -s tests/ci -p 'test_browser_profile_observations.py'
 
-  transport-feasibility-linux:
-    name: Transport feasibility (Linux)
-    needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-      THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
-      THEIA_BBR_RESULTS_PATH: ${{ github.workspace }}/theia-bbr-ubuntu-latest.csv
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          save-if: false
-          cache-workspace-crates: false
-          workspaces: "spikes/transport-feasibility -> target"
-          key: "transport-feasibility"
-      - name: Test actual HTTP/2 and HTTP/3 TLS transports
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked
-      # Reuse this already-built isolated Cargo workspace instead of
-      # provisioning another Linux/Windows BBR-only matrix.
-      - name: Compare verified QUIC BBR and CUBIC with deterministic UDP impairment
-        shell: pwsh
-        run: |
-          cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test quic_congestion_comparison comparison_records_all_controller_scenarios_ci_only -- --ignored --exact --nocapture
-          if ($LASTEXITCODE -ne 0) { throw 'QUIC comparison failed' }
-      - name: Validate reproducibility and evidence coverage
-        shell: pwsh
-        run: |
-          python tests/benchmark/check_bbr_comparison.py $env:THEIA_BBR_RESULTS_PATH
-          if ($LASTEXITCODE -ne 0) { throw 'QUIC comparison validation failed' }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: quic-controller-comparison-${{ runner.os }}
-          path: ${{ env.THEIA_BBR_RESULTS_PATH }}
-          if-no-files-found: error
-      - name: Report synthetic BBR loss recovery diagnostics (not a benchmark)
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test quic_bbr_loss -- --nocapture
-      - name: Fingerprint baseline diagnostics (default rustls, NOT browser profile)
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test client_hello_baseline -- --nocapture
-      - name: Check all targets
-        run: cargo check --manifest-path spikes/transport-feasibility/Cargo.toml --all-targets --locked
-      - name: Validate pinned dependency tree
-        run: cargo metadata --manifest-path spikes/transport-feasibility/Cargo.toml --locked --format-version 1 --no-deps > /dev/null
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Independent OpenSSL TLS1.3 H2 and strict certificate checks
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test independent_h2_loopback -- --ignored --nocapture
-      - name: Upload sanitized trace logs on CI failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostic-traces-quic-bbr-comparison-ubuntu-latest
-          path: ${{ env.THEIA_TRACE_DIR }}/*.log*
-          if-no-files-found: ignore
-          retention-days: 3
-
-  transport-feasibility-windows:
-    name: Transport feasibility (Windows)
-    needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-      THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
-      THEIA_BBR_RESULTS_PATH: ${{ github.workspace }}/theia-bbr-windows-latest.csv
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          save-if: false
-          cache-workspace-crates: false
-          workspaces: "spikes/transport-feasibility -> target"
-          key: "transport-feasibility-windows"
-      - name: Native Windows TLS/H2 and QUIC/H3 tests
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked
-      # Reuse this already-built isolated Cargo workspace instead of
-      # provisioning another Linux/Windows BBR-only matrix.
-      - name: Compare verified QUIC BBR and CUBIC with deterministic UDP impairment
-        shell: pwsh
-        run: |
-          cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test quic_congestion_comparison comparison_records_all_controller_scenarios_ci_only -- --ignored --exact --nocapture
-          if ($LASTEXITCODE -ne 0) { throw 'QUIC comparison failed' }
-      - name: Validate reproducibility and evidence coverage
-        shell: pwsh
-        run: |
-          python tests/benchmark/check_bbr_comparison.py $env:THEIA_BBR_RESULTS_PATH
-          if ($LASTEXITCODE -ne 0) { throw 'QUIC comparison validation failed' }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: quic-controller-comparison-${{ runner.os }}
-          path: ${{ env.THEIA_BBR_RESULTS_PATH }}
-          if-no-files-found: error
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Independent OpenSSL TLS1.3 H2 and strict certificate checks
-        run: cargo test --manifest-path spikes/transport-feasibility/Cargo.toml --locked --test independent_h2_loopback -- --ignored --nocapture
-      - name: Upload sanitized trace logs on CI failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: diagnostic-traces-quic-bbr-comparison-windows-latest
-          path: ${{ env.THEIA_TRACE_DIR }}/*.log*
-          if-no-files-found: ignore
-          retention-days: 3
-
   native-performance:
     name: Native performance (${{ matrix.os }})
     needs: specification
@@ -411,44 +288,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  btls-h2-feasibility:
-    name: BoringTLS H2 feasibility (${{ matrix.os }})
-    needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.specification.outputs.tested_sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-          save-if: false
-          cache-workspace-crates: false
-          workspaces: "spikes/btls-h2-feasibility -> target"
-          key: "btls-h2"
-      - name: Real BoringSSL TCP first flight and strict TLS certificate matrix
-        shell: pwsh
-        run: |
-          cargo test --manifest-path spikes/btls-h2-feasibility/Cargo.toml --locked
-          if ($LASTEXITCODE -ne 0) { throw 'BoringSSL candidate regressions failed' }
-      - name: Isolated Clippy warnings as errors
-        shell: pwsh
-        run: |
-          cargo clippy --manifest-path spikes/btls-h2-feasibility/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'BoringTLS H2 Clippy failed' }
-
   btls-h2-production-feature:
     name: BoringTLS H2 production feature (${{ matrix.os }})
     needs: specification
@@ -543,7 +382,7 @@ jobs:
         run: cargo test --workspace --locked --test client_h2 client_binary_chromium_socks5 -- --ignored --exact --nocapture
       - name: Verify Chromium navigation over the explicit Theia H3 transport
         run: cargo test --workspace --locked --test client_h2 client_binary_chromium_socks5_over_h3 -- --ignored --exact --nocapture
-      - name: Measure repeated actual native and Chromium H2/H3 loopback sessions
+      - name: Measure repeated actual native and Chromium H2 loopback sessions
         run: python tests/benchmark/run_browser_profile_observations.py browser-profile-observations --revision "${{ needs.specification.outputs.tested_sha }}" --samples 3
       - name: Validate exact-revision observation inventory and report differences
         run: python tests/benchmark/check_browser_profile_observations.py browser-profile-observations --expected-revision "${{ needs.specification.outputs.tested_sha }}" --expected-platform "${{ runner.os }}"
@@ -565,7 +404,7 @@ jobs:
         run: cargo test --workspace --locked --test independent_quic_modify independent_aioquic_live_modify_v1_v2 -- --ignored --exact --nocapture
       - name: Independent live QUIC v1/v2 through production UDP relay
         run: cargo test --workspace --locked --lib udp_relay::tests::independent_quic_product_relay_v1_v2 -- --ignored --exact --nocapture
-      - name: Measure matched native and Quinn loopback samples (diagnostic)
+      - name: Measure native version and default-runtime loopback samples (diagnostic)
         run: python tests/benchmark/run_native_quic_comparison.py --revision "${{ needs.specification.outputs.tested_sha }}" --output native-quic-comparison.json
       - uses: actions/upload-artifact@v4
         with:
@@ -725,7 +564,7 @@ jobs:
         run: cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client
 
   extended-gate:
-    needs: [specification, transport-feasibility-linux, transport-feasibility-windows, native-performance, classifier-performance, btls-h2-feasibility, btls-h2-production-feature, browser-e2e, native-backend-build, network-kernel, release-profile]
+    needs: [specification, native-performance, classifier-performance, btls-h2-production-feature, browser-e2e, native-backend-build, network-kernel, release-profile]
     if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
     runs-on: ubuntu-latest
     steps:
@@ -736,7 +575,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ["JOB_RESULTS"])
-          expected = {"specification", "transport-feasibility-linux", "transport-feasibility-windows", "native-performance", "classifier-performance", "btls-h2-feasibility", "btls-h2-production-feature", "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
+          expected = {"specification", "native-performance", "classifier-performance", "btls-h2-production-feature", "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
           if set(results) != expected or any(value["result"] != "success" for value in results.values()):
               raise SystemExit("Extended acceptance incomplete")
           PY

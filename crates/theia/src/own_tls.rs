@@ -1,22 +1,49 @@
 //! Explicit Own-TLS chain anchor from a trusted access key.
 //! The fingerprint selects exactly one presented certificate; ordinary
 //! WebPKI still checks the chain, hostname, certificate time and usage.
-//! TLS CertificateVerify and Finished remain rustls responsibilities.
-use rustls::{
-    client::{
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        WebPkiServerVerifier,
-    },
-    crypto::{verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
-};
+//! TLS CertificateVerify and Finished remain BoringSSL responsibilities.
+use crate::pki::TrustRoots;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use webpki::Error;
 use subtle::ConstantTimeEq;
 
 const PREFIX: &str = "anchor-sha256:";
 const MAX_CHAIN: usize = 32;
+
+// Standalone WebPKI: preserve the existing ring chain-signature policy,
+// independently of any TLS handshake implementation.
+const CHAIN_ALGORITHMS: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm] = &[
+    webpki::ring::ECDSA_P256_SHA256,
+    webpki::ring::ECDSA_P256_SHA384,
+    webpki::ring::ECDSA_P384_SHA256,
+    webpki::ring::ECDSA_P384_SHA384,
+    webpki::ring::ED25519,
+    webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+    webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+    webpki::ring::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+];
+
+fn verify_chain(
+    leaf: &CertificateDer<'_>,
+    chain: &[CertificateDer<'_>],
+    roots: &[rustls_pki_types::TrustAnchor<'_>],
+    name: &ServerName<'_>,
+    now: UnixTime,
+) -> Result<(), webpki::Error> {
+    if chain.len() >= MAX_CHAIN || roots.is_empty() {
+        return Err(webpki::Error::UnknownIssuer);
+    }
+    let leaf = webpki::EndEntityCert::try_from(leaf)?;
+    leaf.verify_for_usage(CHAIN_ALGORITHMS, roots, chain, now, webpki::KeyUsage::server_auth(), None, None)?;
+    leaf.verify_is_valid_for_subject_name(name)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Anchor([u8; 32]);
@@ -46,7 +73,7 @@ impl Anchor {
         let leaf = chain.first().ok_or_else(invalid)?;
         let anchor = Self::from_der(chain.last().ok_or_else(invalid)?.as_ref());
         let name = ServerName::try_from(name.to_owned()).map_err(|_| invalid())?;
-        anchor.verify_server_cert(leaf, &chain[1..], &name, &[], UnixTime::now())?;
+        anchor.verify_chain(leaf, &chain[1..], &name, UnixTime::now())?;
         Ok(anchor)
     }
 
@@ -105,79 +132,34 @@ impl Anchor {
 }
 
 fn invalid() -> Error {
-    Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+    Error::UnknownIssuer
 }
 
-impl ServerCertVerifier for Anchor {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
+impl Anchor {
+    fn verify_chain(
+        self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
         now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        if intermediates.len() >= MAX_CHAIN {
+    ) -> Result<(), Error> {
+        if chain.len() >= MAX_CHAIN {
             return Err(invalid());
         }
-        let (anchor, chain) = if self.matches(end_entity.as_ref()) {
-            (end_entity, &intermediates[..0])
+        let (anchor, intermediates) = if self.matches(leaf.as_ref()) {
+            (leaf, &chain[..0])
         } else {
-            let index = intermediates
-                .iter()
-                .position(|cert| self.matches(cert.as_ref()))
-                .ok_or_else(invalid)?;
-            (&intermediates[index], &intermediates[..index])
+            let i = chain.iter().position(|cert| self.matches(cert.as_ref())).ok_or_else(invalid)?;
+            (&chain[i], &chain[..i])
         };
-        let mut roots = RootCertStore::empty();
-        roots.add(anchor.clone()).map_err(|_| invalid())?;
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .map_err(|_| invalid())?;
-        verifier.verify_server_cert(end_entity, chain, server_name, ocsp_response, now)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        let root = webpki::anchor_from_trusted_cert(anchor)?;
+        verify_chain(leaf, intermediates, std::slice::from_ref(&root), name, now)
     }
 }
 
 #[derive(Clone)]
 pub(crate) enum Trust {
-    Roots(RootCertStore),
+    Roots(TrustRoots),
     Pinned(Anchor),
 }
 
@@ -189,24 +171,21 @@ impl Trust {
         }
     }
 
-    pub(crate) fn tls(
+    /// Verify the original peer DER directly, without invoking Rustls's
+    /// TLS verifier. BoringSSL authenticates CertificateVerify/Finished.
+    pub(crate) fn verify_chain(
         &self,
-        carrier: crate::transport_policy::Carrier,
-    ) -> Result<ClientConfig, Error> {
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<(), webpki::Error> {
         match self {
-            Self::Roots(roots) => carrier.client_tls(roots.clone()),
-            Self::Pinned(anchor) => {
-                let mut config = crate::net::tls::client_tls13_builder()?
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(*anchor))
-                    .with_no_client_auth();
-                carrier.configure_client(&mut config);
-                // Revalidate the anchor on every new physical TLS connection.
-                crate::net::tls::require_full_handshake(&mut config);
-                Ok(config)
-            }
+            Self::Roots(roots) => verify_chain(leaf, chain, roots.anchors(), name, now),
+            Self::Pinned(pin) => pin.verify_chain(leaf, chain, name, now),
         }
     }
+
 }
 
 #[cfg(test)]
@@ -229,30 +208,27 @@ mod tests {
         assert_eq!(Anchor::parse(&format!("{PREFIX}{raw}")), Some(pin));
         assert!(Anchor::parse(&format!("{PREFIX}{}", raw.to_uppercase())).is_none());
         assert!(pin
-            .verify_server_cert(leaf, &[], &name, &[], UnixTime::now())
+            .verify_chain(leaf, &[], &name, UnixTime::now())
             .is_ok());
         assert!(pin
-            .verify_server_cert(other.cert.der(), &[], &name, &[], UnixTime::now())
+            .verify_chain(other.cert.der(), &[], &name, UnixTime::now())
             .is_err());
         assert!(pin
-            .verify_server_cert(leaf, &[], &wrong_name, &[], UnixTime::now())
+            .verify_chain(leaf, &[], &wrong_name, UnixTime::now())
             .is_err());
         assert!(pin
-            .verify_server_cert(
+            .verify_chain(
                 leaf,
                 &[],
                 &name,
-                &[],
                 UnixTime::since_unix_epoch(std::time::Duration::ZERO)
             )
             .is_err());
-        for carrier in [
-            crate::transport_policy::Carrier::H2,
-            crate::transport_policy::Carrier::H3,
-        ] {
-            let tls = Trust::Pinned(pin).tls(carrier).unwrap();
-            assert_eq!(tls.alpn_protocols, vec![carrier.alpn().to_vec()]);
-            assert!(!tls.enable_early_data);
-        }
+        let trust = Trust::Pinned(pin);
+        assert!(trust.verify_chain(leaf, &[], &name, UnixTime::now()).is_ok());
+        let empty = Trust::Roots(TrustRoots::empty());
+        assert!(!empty.usable());
+        assert!(empty.verify_chain(leaf, &[], &name, UnixTime::now()).is_err());
+
     }
 }

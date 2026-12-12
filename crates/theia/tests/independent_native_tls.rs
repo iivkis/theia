@@ -4,7 +4,7 @@
 mod private_pem;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rustls::RootCertStore;
+use theia::pki::TrustRoots as RootCertStore;
 use std::{
     fs,
     net::SocketAddr,

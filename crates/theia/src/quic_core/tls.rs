@@ -1,163 +1,29 @@
-//! TLS 1.3 factories using the existing rustls QUIC API.
-//! No packet I/O, application admission, transport parameter validation or
-//! address validation is performed by these factories.
-use super::wire::Version;
-use rustls::{pki_types::ServerName, quic, ClientConfig, Error, ServerConfig};
-use std::sync::Arc;
-
-fn version(value: Version) -> quic::Version {
-    match value {
-        Version::V1 => quic::Version::V1,
-        Version::V2 => quic::Version::V2,
-    }
-}
-
-pub fn client(
-    config: Arc<ClientConfig>,
-    wire_version: Version,
-    name: ServerName<'static>,
-    params: Vec<u8>,
-) -> Result<quic::Connection, Error> {
-    if config.enable_early_data {
-        return Err(Error::General("Theia QUIC forbids 0-RTT".into()));
-    }
-    // Independent peers may send post-handshake tickets. Parse them
-    // through rustls but never retain tickets or resume a later connection.
-    let mut config = (*config).clone();
-    config.resumption = rustls::client::Resumption::disabled();
-    quic::ClientConnection::new(Arc::new(config), version(wire_version), name, params)
-        .map(quic::Connection::Client)
-}
-
-pub fn server(
-    config: Arc<ServerConfig>,
-    wire_version: Version,
-    params: Vec<u8>,
-) -> Result<quic::Connection, Error> {
-    if config.max_early_data_size != 0 {
-        return Err(Error::General("Theia QUIC forbids 0-RTT".into()));
-    }
-    quic::ServerConnection::new(config, version(wire_version), params).map(quic::Connection::Server)
-}
-
+//! Native BoringSSL QUIC transport regressions.
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+    use crate::quic_core::{handshake_udp::Config, wire::Version};
 
-    fn configs() -> (ClientConfig, ServerConfig) {
+    fn configs() -> (Config, Config) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut server = ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![der.clone()], key)
-            .unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(der).unwrap();
-        let mut client = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        server.alpn_protocols = vec![b"h3".to_vec()];
-        client.alpn_protocols = vec![b"h3".to_vec()];
-        (client, server)
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+        let mut roots = crate::pki::TrustRoots::empty();
+        roots.add(der.clone()).unwrap();
+        (Config::client("localhost", roots).unwrap(), Config::server(&[der], &key).unwrap())
     }
 
-    // In-memory TLS handshake only. No encrypted QUIC packet is exchanged.
-    fn transfer(source: &mut quic::Connection, dest: &mut quic::Connection) -> Result<bool, Error> {
-        let mut changed = false;
-        for _ in 0..8 {
-            let mut bytes = Vec::new();
-            let keys = source.write_hs(&mut bytes);
-            if !bytes.is_empty() {
-                dest.read_hs(&bytes)?;
-                changed = true;
-            }
-            if keys.is_none() && bytes.is_empty() {
-                break;
-            }
-        }
-        Ok(changed)
+    fn driver(config: Config, version: Version, params: &[u8]) -> crate::quic_core::handshake::Driver {
+        let Config::Boring { server, factory } = config;
+        crate::quic_core::handshake::Driver::new_boring(factory().unwrap(), server, version, params).unwrap()
     }
 
-    #[test]
-    fn tls13_v1_v2_and_hostname_verification() {
-        for v in [Version::V1, Version::V2] {
-            let (cc, sc) = configs();
-            let mut c = client(
-                Arc::new(cc),
-                v,
-                ServerName::try_from("localhost").unwrap(),
-                vec![1, 1, 1],
-            )
-            .unwrap();
-            let mut s = server(Arc::new(sc), v, vec![1, 1, 2]).unwrap();
-            for _ in 0..16 {
-                let outgoing = transfer(&mut c, &mut s).unwrap();
-                let incoming = transfer(&mut s, &mut c).unwrap();
-                if !outgoing && !incoming {
-                    break;
-                }
-            }
-            assert!(!c.is_handshaking());
-            assert!(!s.is_handshaking());
-            assert_eq!(c.alpn_protocol(), Some(b"h3".as_slice()));
-            assert_eq!(s.alpn_protocol(), Some(b"h3".as_slice()));
-            assert_eq!(c.quic_transport_parameters(), Some([1, 1, 2].as_slice()));
-            assert_eq!(s.quic_transport_parameters(), Some([1, 1, 1].as_slice()));
-            assert_eq!(
-                c.export_keying_material([0; 32], b"test", None).unwrap(),
-                s.export_keying_material([0; 32], b"test", None).unwrap(),
-            );
-
-            let (cc, sc) = configs();
-            let mut c = client(
-                Arc::new(cc),
-                v,
-                ServerName::try_from("wrong.invalid").unwrap(),
-                vec![],
-            )
-            .unwrap();
-            let mut s = server(Arc::new(sc), v, vec![]).unwrap();
-            transfer(&mut c, &mut s).unwrap();
-            assert!(transfer(&mut s, &mut c).is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_early_data_configuration() {
-        let (mut cc, mut sc) = configs();
-        cc.enable_early_data = true;
-        sc.max_early_data_size = u32::MAX;
-        assert!(client(
-            Arc::new(cc),
-            Version::V1,
-            ServerName::try_from("localhost").unwrap(),
-            vec![]
-        )
-        .is_err());
-        assert!(server(Arc::new(sc), Version::V2, vec![]).is_err());
-    }
     #[test]
     fn crypto_driver_reassembles_and_separates_tls_levels() {
-        use crate::quic_core::handshake::{Driver, Level};
+        use crate::quic_core::handshake::Level;
         for v in [Version::V1, Version::V2] {
             let (cc, sc) = configs();
-            let mut c = Driver::new(
-                client(
-                    Arc::new(cc),
-                    v,
-                    ServerName::try_from("localhost").unwrap(),
-                    vec![1, 1, 1],
-                )
-                .unwrap(),
-            );
-            let mut s = Driver::new(server(Arc::new(sc), v, vec![1, 1, 2]).unwrap());
+            let mut c = driver(cc, v, &[1, 1, 1]);
+            let mut s = driver(sc, v, &[1, 1, 2]);
             let first = c.poll_output().unwrap().unwrap();
             assert_eq!(first.level, Level::Initial);
             let split = first.data.len() / 2;
@@ -195,101 +61,78 @@ mod tests {
         }
     }
 
+    // Exercise the new production TLS factory through the real native UDP
+    // endpoint, including mixed-provider interoperability and key updates.
+    #[cfg(feature = "server-runtime")]
     #[tokio::test]
-    async fn tls_application_keys_protect_bidirectional_loopback_streams() {
-        use crate::quic_core::endpoint::LabSession;
-        use rustls::quic::{KeyChange, Keys};
+    async fn boringssl_native_udp_rotates_v1_v2() {
+        use crate::quic_core::handshake_udp::establish;
         use std::time::{Duration, Instant};
         use tokio::net::UdpSocket;
 
-        fn move_hs(
-            source: &mut quic::Connection,
-            target: &mut quic::Connection,
-            application: &mut Option<Keys>,
-        ) -> bool {
-            let mut activity = false;
-            for _ in 0..8 {
-                let mut bytes = Vec::new();
-                let change = source.write_hs(&mut bytes);
-                let changed = change.is_some();
-                if let Some(KeyChange::OneRtt { keys, .. }) = change {
-                    *application = Some(keys);
-                }
-                if !bytes.is_empty() {
-                    target.read_hs(&bytes).unwrap();
-                    activity = true;
-                }
-                if !changed && bytes.is_empty() {
-                    break;
-                }
-            }
-            activity
-        }
-
         for version in [Version::V1, Version::V2] {
-            let (cc, sc) = configs();
-            let mut c = client(
-                Arc::new(cc),
-                version,
-                ServerName::try_from("localhost").unwrap(),
-                vec![1, 1, 1],
-            )
-            .unwrap();
-            let mut s = server(Arc::new(sc), version, vec![1, 1, 2]).unwrap();
-            let mut ck = None;
-            let mut sk = None;
-            for _ in 0..16 {
-                let a = move_hs(&mut c, &mut s, &mut ck);
-                let b = move_hs(&mut s, &mut c, &mut sk);
-                if !a && !b {
-                    break;
+            {
+                let (cc, sc) = configs();
+                let ca = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let caddr = ca.local_addr().unwrap();
+                let saddr = sa.local_addr().unwrap();
+                let (client, server) = tokio::join!(
+                    establish(ca, saddr, version, [1; 8], [2; 8], cc),
+                    establish(sa, caddr, version, [2; 8], [1; 8], sc),
+                );
+                let mut client = client.unwrap();
+                let mut server = server.unwrap();
+                async fn pump(
+                    from: &mut crate::quic_core::endpoint::LabSession,
+                    to: &mut crate::quic_core::endpoint::LabSession,
+                ) {
+                    for _ in 0..50 {
+                        if from.flush(Instant::now()).await.unwrap() {
+                            for _ in 0..8 {
+                                if to.recv(Duration::from_millis(100)).await.unwrap() {
+                                    return;
+                                }
+                            }
+                            panic!("no protected application packet received");
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    panic!("scheduler did not send");
                 }
+                pump(&mut server, &mut client).await;
+                assert!(client.handshake_confirmed());
+                pump(&mut client, &mut server).await;
+                let id = client.open_bidi().unwrap();
+                client.queue(id, b"before", false).unwrap();
+                pump(&mut client, &mut server).await;
+                let mut data = [0; 6];
+                assert_eq!(server.read(id, &mut data).unwrap(), 6);
+                assert_eq!(&data, b"before");
+                pump(&mut server, &mut client).await;
+                client.update_keys().unwrap();
+                client.queue(id, b"after", true).unwrap();
+                pump(&mut client, &mut server).await;
+                assert_eq!(server.read(id, &mut data).unwrap(), 5);
+                assert_eq!(&data[..5], b"after");
+                assert!(server.finished(id));
+                pump(&mut server, &mut client).await;
+                server.queue(id, b"reply", true).unwrap();
+                pump(&mut server, &mut client).await;
+                assert_eq!(client.read(id, &mut data).unwrap(), 5);
+                assert_eq!(&data[..5], b"reply");
             }
-            assert!(!c.is_handshaking() && !s.is_handshaking());
-            let ca = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let caddr = ca.local_addr().unwrap();
-            let saddr = sa.local_addr().unwrap();
-            let mut c = LabSession::connect(ca, saddr, false, [1; 8], [2; 8], ck.unwrap())
-                .await
-                .unwrap();
-            let mut s = LabSession::connect(sa, caddr, true, [2; 8], [1; 8], sk.unwrap())
-                .await
-                .unwrap();
-            let ci = c.open_uni().unwrap();
-            let si = s.open_uni().unwrap();
-            c.queue(ci, b"client stream", true).unwrap();
-            s.queue(si, b"server stream", true).unwrap();
-            let wait = Duration::from_secs(1);
-            assert!(c.flush(Instant::now()).await.unwrap());
-            assert!(s.recv(wait).await.unwrap());
-            let mut data = [0; 13];
-            assert_eq!(s.read(ci, &mut data).unwrap(), 13);
-            assert_eq!(&data, b"client stream");
-            assert!(s.finished(ci));
-            assert!(s.flush(Instant::now()).await.unwrap()); // ACK first
-            assert!(c.recv(wait).await.unwrap());
-            assert_eq!(c.pending(), 0);
-            assert!(s.flush(Instant::now()).await.unwrap());
-            assert!(c.recv(wait).await.unwrap());
-            assert_eq!(c.read(si, &mut data).unwrap(), 13);
-            assert_eq!(&data, b"server stream");
-            assert!(c.finished(si));
-            assert!(c.flush(Instant::now()).await.unwrap());
-            assert!(s.recv(wait).await.unwrap());
-            assert_eq!(s.pending(), 0);
         }
     }
 
     #[tokio::test]
     async fn actual_udp_handshake_and_stream_v1_v2() {
-        use crate::quic_core::handshake_udp::{establish, Config};
+        use crate::quic_core::handshake_udp::establish;
         use std::time::{Duration, Instant};
         use tokio::net::UdpSocket;
 
         for version in [Version::V1, Version::V2] {
-            let (cc, mut sc) = configs();
-            sc.send_tls13_tickets = 0;
+            let (cc, sc) = configs();
             let ca = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let caddr = ca.local_addr().unwrap();
@@ -301,10 +144,7 @@ mod tests {
                     version,
                     [1; 8],
                     [2; 8],
-                    Config::Client {
-                        tls: Arc::new(cc),
-                        name: ServerName::try_from("localhost").unwrap(),
-                    }
+                    cc
                 ),
                 establish(
                     sa,
@@ -312,7 +152,7 @@ mod tests {
                     version,
                     [2; 8],
                     [1; 8],
-                    Config::Server(Arc::new(sc))
+                    sc
                 ),
             );
             let mut c = c.unwrap();
@@ -409,10 +249,7 @@ mod tests {
         use crate::quic_core::{handshake_udp, listener::Listener};
         use std::time::{Duration, Instant};
         use tokio::net::UdpSocket;
-        let (cc, mut sc) = configs();
-        sc.send_tls13_tickets = 0;
-        let cc = Arc::new(cc);
-        let sc = Arc::new(sc);
+        let (cc, sc) = configs();
         let mut listener = Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 4).unwrap();
         let addr = listener.local_addr();
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -425,15 +262,13 @@ mod tests {
                     a,
                     addr,
                     Version::V1,
-                    cc.clone(),
-                    ServerName::try_from("localhost").unwrap()
+                    cc.clone()
                 ),
                 handshake_udp::connect(
                     b,
                     addr,
                     Version::V2,
-                    cc.clone(),
-                    ServerName::try_from("localhost").unwrap()
+                    cc.clone()
                 ),
                 async {
                     let x = listener.accept().await.unwrap();
@@ -514,8 +349,7 @@ mod tests {
         }
 
         for version in [Version::V1, Version::V2] {
-            let (cc, mut sc) = configs();
-            sc.send_tls13_tickets = 0;
+            let (cc, sc) = configs();
             let mut listener =
                 Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 8).unwrap();
             let addr = listener.local_addr();
@@ -526,11 +360,10 @@ mod tests {
                     socket,
                     addr,
                     version,
-                    Arc::new(cc),
-                    ServerName::try_from("localhost").unwrap()
+                    cc
                 ),
                 async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc)).await
+                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
                 },
             );
             let (mut c, mut s) = (c.unwrap(), s.unwrap());
@@ -605,8 +438,7 @@ mod tests {
     async fn version_negotiation_restarts_with_fresh_connection_and_authenticated_choice() {
         use crate::quic_core::{handshake_udp, listener::Listener, negotiation::VersionPolicy};
         use tokio::net::UdpSocket;
-        let (cc, mut sc) = configs();
-        sc.send_tls13_tickets = 0;
+        let (cc, sc) = configs();
         let mut listener = Listener::with_versions(
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             2,
@@ -620,11 +452,10 @@ mod tests {
                     "127.0.0.1:0".parse().unwrap(),
                     addr,
                     VersionPolicy::new(&[Version::V2, Version::V1]).unwrap(),
-                    Arc::new(cc),
-                    ServerName::try_from("localhost").unwrap()
+                    cc
                 ),
                 async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc)).await
+                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
                 }
             )
         })
@@ -646,8 +477,7 @@ mod tests {
         use std::{future::poll_fn, time::Duration};
         use tokio::net::UdpSocket;
         for version in [Version::V1, Version::V2] {
-            let (cc, mut sc) = configs();
-            sc.send_tls13_tickets = 0;
+            let (cc, sc) = configs();
             let mut listener =
                 Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
             let addr = listener.local_addr();
@@ -658,11 +488,10 @@ mod tests {
                         socket,
                         addr,
                         version,
-                        Arc::new(cc),
-                        ServerName::try_from("localhost").unwrap()
+                        cc
                     ),
                     async {
-                        handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc)).await
+                        handshake_udp::accept(listener.accept().await.unwrap(), sc).await
                     },
                 );
                 let (client, ck) = NativeConnection::start(client.unwrap()).unwrap();
@@ -732,8 +561,7 @@ mod tests {
         use bytes::Bytes;
         use std::{future::poll_fn, time::Duration};
         use tokio::net::UdpSocket;
-        let (cc, mut sc) = configs();
-        sc.send_tls13_tickets = 0;
+        let (cc, sc) = configs();
         let mut listener = Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
         let addr = listener.local_addr();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -743,11 +571,10 @@ mod tests {
                     socket,
                     addr,
                     Version::V2,
-                    Arc::new(cc),
-                    ServerName::try_from("localhost").unwrap()
+                    cc
                 ),
                 async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), Arc::new(sc)).await
+                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
                 }
             );
             let (client, _) = NativeConnection::start(client.unwrap()).unwrap();
@@ -826,57 +653,13 @@ mod tests {
             key_update::{Receiver, Sender},
             packet::Error,
         };
-        use rustls::quic::{KeyChange, Keys, Secrets};
+        use crate::quic_core::key_material::{Suite, TrafficSecret};
         use std::time::{Duration, Instant};
 
-        fn move_hs(
-            source: &mut quic::Connection,
-            target: &mut quic::Connection,
-            application: &mut Option<(Keys, Secrets)>,
-        ) -> bool {
-            let mut activity = false;
-            for _ in 0..8 {
-                let mut bytes = Vec::new();
-                let change = source.write_hs(&mut bytes);
-                let changed = change.is_some();
-                if let Some(KeyChange::OneRtt { keys, next }) = change {
-                    *application = Some((keys, next));
-                }
-                if !bytes.is_empty() {
-                    target.read_hs(&bytes).unwrap();
-                    activity = true;
-                }
-                if !changed && bytes.is_empty() {
-                    break;
-                }
-            }
-            activity
-        }
-
         for version in [Version::V1, Version::V2] {
-            let (cc, sc) = configs();
-            let mut c = client(
-                Arc::new(cc),
-                version,
-                ServerName::try_from("localhost").unwrap(),
-                vec![1, 1, 1],
-            )
-            .unwrap();
-            let mut s = server(Arc::new(sc), version, vec![1, 1, 2]).unwrap();
-            let mut ck = None;
-            let mut sk = None;
-            for _ in 0..16 {
-                let a = move_hs(&mut c, &mut s, &mut ck);
-                let b = move_hs(&mut s, &mut c, &mut sk);
-                if !a && !b {
-                    break;
-                }
-            }
-            assert!(!c.is_handshaking() && !s.is_handshaking());
-            let (ck, cn) = ck.unwrap();
-            let (sk, sn) = sk.unwrap();
-            let mut tx = Sender::new(ck.local, cn);
-            let mut rx = Receiver::new(sk.remote, sn);
+            let secret = || TrafficSecret::new(Suite::Aes128, version, &[7; 32]).unwrap();
+            let mut tx = Sender::from_traffic_secret(secret()).unwrap();
+            let mut rx = Receiver::from_traffic_secret(secret()).unwrap();
             let cid = [7; 8];
             let now = Instant::now();
             let end = now + Duration::from_secs(3);

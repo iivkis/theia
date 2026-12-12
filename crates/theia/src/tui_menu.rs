@@ -1984,9 +1984,7 @@ impl FirstSetup {
         let config = match self.role {
             Role::Server => {
                 let mut token = Zeroizing::new([0u8; 32]);
-                rustls::crypto::ring::default_provider()
-                    .secure_random
-                    .fill(&mut token[..])
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token[..])
                     .map_err(|_| "Не удалось получить случайные данные.")?;
                 let digest = format!("{:x}", Sha256::digest(&token[..]));
                 let inbound = config::Inbound {

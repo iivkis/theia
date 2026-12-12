@@ -9,7 +9,7 @@ use crate::{
     camouflage_probe::{probe_tls_h2, ProbeApproval, ProbeError, ProbeReport, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 use std::{collections::HashSet, fmt, net::SocketAddr, time::Duration};
 use tokio::{task::JoinSet, time::timeout};
 
@@ -21,7 +21,7 @@ const MAX_BATCH_DEADLINE: Duration = Duration::from_secs(20);
 #[derive(Clone)]
 pub struct BatchTarget {
     pub request: ProbeRequest,
-    pub roots: RootCertStore,
+    pub roots: TrustRoots,
     pub approval: ProbeApproval,
 }
 

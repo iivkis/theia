@@ -75,7 +75,7 @@ use crate::{
     },
     security_profile::SecurityMode,
 };
-use rustls::RootCertStore;
+use crate::pki::TrustRoots;
 #[cfg(test)]
 use std::net::UdpSocket;
 use std::{
@@ -166,7 +166,7 @@ async fn load_client_with_budget(
         let cert = load_file(reference, CA_LIMIT, false)?;
         use sha2::{Digest, Sha256};
         let identity = Sha256::digest(cert.as_slice()).into();
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         for cert in rustls_pemfile::certs(&mut BufReader::new(cert.as_slice())) {
             roots
                 .add(cert.map_err(|_| ClientError::Configuration)?)

@@ -1,10 +1,10 @@
 //! M3.5b2b3: bounded *explicitly selected* TLS/H2 probe batch.
 //! No external CI calls, no DNS, no CIDR sweep or implicit target selection.
 use rcgen::generate_simple_self_signed;
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 use theia::{
@@ -15,11 +15,12 @@ use theia::{
     camouflage_workflow::{build_preview, PreviewScope},
 };
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 struct Fixture {
     address: SocketAddr,
-    roots: RootCertStore,
+    roots: TrustRoots,
     server: JoinHandle<()>,
 }
 
@@ -27,19 +28,11 @@ async fn fixture(alpn: &[u8]) -> Fixture {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key.into())
-    .unwrap();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let tls = tls_fixture::Acceptor::new(&[cert.clone()], &(key.into()), alpn);
+    let acceptor = tls;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let mut roots = RootCertStore::empty();
+    let mut roots = TrustRoots::empty();
     roots.add(cert).unwrap();
     let server = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
@@ -52,7 +45,7 @@ async fn fixture(alpn: &[u8]) -> Fixture {
     }
 }
 
-fn target(address: SocketAddr, roots: RootCertStore, approval: ProbeApproval) -> BatchTarget {
+fn target(address: SocketAddr, roots: TrustRoots, approval: ProbeApproval) -> BatchTarget {
     BatchTarget {
         request: ProbeRequest {
             address,
@@ -185,7 +178,7 @@ async fn no_implicit_public_targets_even_if_caller_constructs_a_valid_approval()
         &preview,
         vec![BatchTarget {
             request,
-            roots: RootCertStore::empty(),
+            roots: TrustRoots::empty(),
             approval: ProbeApproval::public_https_ip(ip),
         }],
     )
@@ -218,7 +211,7 @@ async fn duplicate_socket_and_oversized_or_empty_batch_fail_before_network() {
         .map(|_| {
             target(
                 fixture.address,
-                RootCertStore::empty(),
+                TrustRoots::empty(),
                 ProbeApproval::Denied,
             )
         })
@@ -240,7 +233,7 @@ async fn individual_timeout_does_not_make_unobserved_fingerprint_eligible() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
         let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
+        let mut roots = TrustRoots::empty();
         roots.add(signed.cert.der().clone()).unwrap();
         let mut request = target(
             address,

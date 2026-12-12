@@ -11,9 +11,11 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
+
+#[cfg(test)]
+use std::sync::Arc;
 
 const REPO: &str = "/XTLS/Xray-rules-dat/releases";
 const LATEST: &str = "https://github.com/XTLS/Xray-rules-dat/releases/latest";
@@ -195,30 +197,28 @@ struct Reply {
     bytes: Vec<u8>,
 }
 
-fn roots() -> Result<rustls::RootCertStore, Error> {
-    let mut roots = rustls::RootCertStore::empty();
+fn roots() -> Result<crate::pki::TrustRoots, Error> {
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if roots.is_empty() {
         return Err(Error::Tls);
     }
     Ok(roots)
 }
-async fn get_once(uri: Uri, limit: usize, roots: &rustls::RootCertStore) -> Result<Reply, Error> {
+async fn get_once(uri: Uri, limit: usize, roots: &crate::pki::TrustRoots) -> Result<Reply, Error> {
     let host = uri.host().ok_or(Error::Format)?.to_owned();
-    let tls = crate::transport_policy::Carrier::H2
-        .client_tls(roots.clone())
-        .map_err(|_| Error::Tls)?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let carrier = crate::transport_policy::Carrier::H2;
+    let connector = crate::net::boringssl::connector(
+        &host, &crate::own_tls::Trust::Roots(roots.clone()),
+        crate::net::boringssl::Profile::Carrier(carrier),
+    ).map_err(|_| Error::Tls)?;
     let (mut sender, _driver) = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let tcp = tokio::net::TcpStream::connect((host.as_str(), 443))
             .await
             .map_err(|_| Error::Network)?;
-        let name = rustls::pki_types::ServerName::try_from(host).map_err(|_| Error::Tls)?;
-        let tls = connector.connect(name, tcp).await.map_err(|_| Error::Tls)?;
-        if !crate::transport_policy::Carrier::H2.accepts_tls(
-            tls.get_ref().1.protocol_version(),
-            tls.get_ref().1.alpn_protocol(),
-        ) {
+        let ssl = crate::net::boringssl::client_ssl(&connector, &host).map_err(|_| Error::Tls)?;
+        let tls = crate::net::boringssl::connect(ssl, tcp).await.map_err(|_| Error::Tls)?;
+        if !crate::net::boringssl::verified(tls.ssl(), carrier) {
             return Err(Error::Tls);
         }
         let (sender, conn) = h2::client::Builder::new()

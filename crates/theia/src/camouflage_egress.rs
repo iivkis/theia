@@ -5,19 +5,19 @@
 //! No DNS lookup, redirect, proxy, credential, background retry, automatic
 //! third-party endpoint, or network I/O occurs without an exact approval.
 use crate::camouflage_discovery::plausible_public_address;
-use rustls::{pki_types::ServerName, RootCertStore};
+use crate::pki::TrustRoots;
+use rustls_pki_types::ServerName;
+use crate::net::boringssl::{self, Profile};
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
     str,
-    sync::Arc,
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
-use tokio_rustls::TlsConnector;
 
 /// Official dual-stack ipify endpoint; IPv4 or IPv6 is returned depending on
 /// the outbound connection's address family. The root path is plain-text IP,
@@ -184,7 +184,7 @@ pub fn default_ipify_request(pinned_address: SocketAddr) -> EgressRequest {
 /// The caller supplies its approved CA root store. HTTPS authenticates the
 /// witness, not independent ownership, NAT type or IP-CIDR scan permission.
 pub async fn observe_default_ipify(
-    roots: RootCertStore,
+    roots: TrustRoots,
     consent: IpifyConsent,
 ) -> Result<EgressObservation, EgressError> {
     if consent != IpifyConsent::Approved {
@@ -269,7 +269,7 @@ fn body_length(header: &[u8]) -> Result<usize, EgressError> {
 /// All errors are fail-closed with no partial/positive IP evidence.
 pub async fn observe_public_egress(
     request: EgressRequest,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: EgressApproval,
 ) -> Result<EgressObservation, EgressError> {
     // No socket, name resolution, or any I/O before all input checks.
@@ -290,9 +290,10 @@ pub async fn observe_public_egress(
     if !matches!(server_name, ServerName::DnsName(_)) {
         return Err(EgressError::InvalidRequest);
     }
-    let tls =
-        crate::net::tls::roots_tls13(roots, b"http/1.1").map_err(|_| EgressError::TlsRejected)?;
-    let connector = TlsConnector::from(Arc::new(tls));
+    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots), Profile::Http11)
+        .map_err(|_| EgressError::TlsRejected)?;
+    let ssl = boringssl::client_ssl(&connector, &request.server_name)
+        .map_err(|_| EgressError::TlsRejected)?;
     let source = EgressSource {
         server_name: request.server_name.clone(),
         pinned_ip: request.address.ip(),
@@ -306,12 +307,9 @@ pub async fn observe_public_egress(
         let tcp = crate::routing::carrier_socket::connect_plain_tcp(request.address)
             .await
             .map_err(|_| EgressError::ConnectFailed)?;
-        let mut stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|_| EgressError::TlsRejected)?;
-        if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1".as_slice())
-            || stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+        let mut stream = boringssl::connect(ssl, tcp).await.map_err(|_| EgressError::TlsRejected)?;
+        if stream.ssl().selected_alpn_protocol() != Some(b"http/1.1".as_slice())
+            || stream.ssl().version2() != Some(btls::ssl::SslVersion::TLS1_3)
         {
             return Err(EgressError::TlsRejected);
         }

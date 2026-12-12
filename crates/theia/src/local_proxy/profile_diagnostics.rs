@@ -419,11 +419,11 @@ async fn session(
         let roots = tokio::task::spawn_blocking(crate::net::tls::native_roots)
             .await
             .map_err(|_| ClientError::Tls)?;
-        let quic_tls = Arc::new(
-            crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| ClientError::Tls)?,
-        );
-        let tls =
-            Arc::new(crate::net::tls::application_probe(roots).map_err(|_| ClientError::Tls)?);
+        if roots.is_empty() {
+            return Err(ClientError::Tls);
+        }
+        let tls = Arc::new(roots);
+        let quic_tls = tls.clone();
         let proxy = proxy_lifecycle(&doc, id, digest, tx).await?;
         let mut proxy_checked = false;
         for domain in domains {
@@ -746,7 +746,7 @@ async fn https(
     digest: [u8; 32],
     allow_dpi: bool,
     action: Action,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     let (name, _) = target;
     let started = Instant::now();
@@ -816,14 +816,12 @@ async fn https(
 async fn application_head(
     local: TcpStream,
     name: &str,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<u16, ClientError> {
-    let server_name = rustls::pki_types::ServerName::try_from(name.to_owned())
-        .map_err(|_| ClientError::Configuration)?;
-    let mut stream = tokio_rustls::TlsConnector::from(tls)
-        .connect(server_name, local)
-        .await
-        .map_err(|_| ClientError::Tls)?;
+    use crate::net::boringssl;
+    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone()), boringssl::Profile::Application)?;
+    let ssl = boringssl::client_ssl(&connector, name)?;
+    let mut stream = boringssl::connect(ssl, local).await.map_err(|_| ClientError::Tls)?;
     stream
         .write_all(
             format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -941,7 +939,7 @@ async fn proxy_https(
     address: &str,
     socks: bool,
     name: &str,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, u128), ClientError> {
     let started = Instant::now();
     check_proxy(instance, digest).await?;
@@ -1035,7 +1033,7 @@ async fn udp_https(
     digest: [u8; 32],
     automatic: bool,
     action: Action,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<(u16, ActualRoute, u128), ClientError> {
     use crate::quic_core::{dial, h3_adapter, handshake_udp, wire::Version};
     let (name, port) = target;
@@ -1107,8 +1105,8 @@ async fn udp_https(
             }).await
         };
         let app = async {
-            let server_name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| ClientError::Configuration)?;
-            let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, tls, server_name, Version::V1)).await.map_err(|error| {
+            let config = crate::net::boringssl::quic_client(name, &crate::own_tls::Trust::Roots((*tls).clone()))?;
+            let mut session = Box::pin(handshake_udp::connect_diagnostic_socket(client, peer, config, Version::V1)).await.map_err(|error| {
                 #[cfg(test)]
                 eprintln!("diagnostic loopback handshake: {error:?}");
                 match error {
@@ -1202,18 +1200,13 @@ pub(super) async fn transport_fixture(
     assert!(egress::diagnostic_target(carrier, cache, name, [0; 32])
         .await
         .is_err());
-    let mut roots = rustls::RootCertStore::empty();
+    let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let tls = Arc::new(crate::net::tls::application_probe(roots.clone()).unwrap());
-    let server_tls = Arc::new(
-        crate::net::tls::server_tls13_builder()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-            )
-            .unwrap(),
+    let tls = Arc::new(roots.clone());
+    let server_tls = crate::test_tls::Acceptor::new(
+        &[cert.cert.der().clone()],
+        &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        b"",
     );
     for automatic in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1237,7 +1230,7 @@ pub(super) async fn transport_fixture(
                 .is_err());
             continue;
         }
-        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls.clone());
+        let acceptor = server_tls.clone();
         let origin = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = acceptor.accept(socket).await.unwrap();
@@ -1292,7 +1285,7 @@ pub(super) async fn transport_fixture(
     if action == Action::Direct {
         return;
     }
-    let quic_tls = Arc::new(crate::net::tls::roots_tls13(roots, b"h3").unwrap());
+    let quic_tls = Arc::new(roots);
     for automatic in [true, false] {
         // Use the resolver's first permitted localhost candidate for UDP;
         // unlike TCP, a connected UDP socket cannot detect an absent peer.
@@ -1301,20 +1294,22 @@ pub(super) async fn transport_fixture(
             .unwrap()
             .find(|addr| addr.ip().is_loopback())
             .unwrap();
-        let endpoint = crate::quinn_reference::server_endpoint(
-            bind,
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let port = endpoint.local_addr().unwrap().port();
+        let tls = crate::quic_core::handshake_udp::Config::server(
+            &[cert.cert.der().clone()],
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        ).unwrap();
+        let mut endpoint = crate::quic_core::listener::Listener::new(
+            tokio::net::UdpSocket::bind(bind).await.unwrap(), 4,
+        ).unwrap();
+        let port = endpoint.local_addr().port();
         let (done, mut completed) = oneshot::channel::<()>();
         let origin = async {
-            let conn = crate::quinn_reference::accept(endpoint.accept().await.unwrap())
-                .await
-                .unwrap();
+            let session = crate::quic_core::handshake_udp::accept(
+                endpoint.accept().await.unwrap(), tls,
+            ).await.unwrap();
+            let (conn, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut driver = h3::server::builder()
-                .build::<_, bytes::Bytes>(h3_quinn::Connection::new(conn))
+                .build::<_, bytes::Bytes>(conn)
                 .await
                 .unwrap();
             let (request, mut stream) = driver
@@ -1358,7 +1353,7 @@ pub(super) async fn transport_fixture(
             tokio::join!(probe, origin)
         })
         .await
-        .expect("bounded independent HTTP/3 diagnostic fixture");
+        .expect("bounded native HTTP/3 diagnostic fixture");
         assert_eq!(code, 204);
         assert!(
             matches!(route, ActualRoute::Xhttp { carrier, fallback, .. } if carrier == label && matches!(fallback, Some(FallbackCause::Disabled)) == (automatic && action == Action::DirectDpi))
@@ -1568,19 +1563,13 @@ mod tests {
     async fn head_fixture(reply: Vec<u8>, name: &str) -> Result<u16, ClientError> {
         let cert = rcgen::generate_simple_self_signed(vec!["diagnostic.example".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
-        let tls = Arc::new(crate::net::tls::application_probe(roots).unwrap());
-        let server = Arc::new(
-            crate::net::tls::server_tls13_builder()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![der],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())
-                        .into(),
-                )
-                .unwrap(),
+        let tls = Arc::new(roots);
+        let server = crate::test_tls::Acceptor::new(
+            &[der],
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            b"",
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = TcpStream::connect(listener.local_addr().unwrap())
@@ -1588,7 +1577,7 @@ mod tests {
             .unwrap();
         let worker = async {
             let (socket, _) = listener.accept().await.unwrap();
-            let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(server).accept(socket).await
+            let Ok(mut stream) = server.accept(socket).await
             else {
                 return;
             };

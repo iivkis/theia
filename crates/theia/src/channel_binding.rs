@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-pub(crate) const LABEL: &[u8] = b"EXPORTER-SmartTheia-XHTTP-Admission-v1";
+pub(crate) const LABEL_TEXT: &str = "EXPORTER-SmartTheia-XHTTP-Admission-v1";
+pub(crate) const LABEL: &[u8] = LABEL_TEXT.as_bytes();
 pub(crate) const H2: &[u8] = b"h2";
 pub(crate) const H3: &[u8] = b"h3";
 const HEADER: &str = "theia-channel-proof";

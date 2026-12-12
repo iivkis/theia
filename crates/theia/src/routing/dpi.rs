@@ -795,7 +795,7 @@ impl Engine {
                                     key.network,
                                     version,
                                     true,
-                                    config,
+                                    &config,
                                     &live,
                                     (tokio::time::Instant::now() + budget).min(deadline),
                                 )
@@ -2585,21 +2585,14 @@ mod tests {
     async fn real_tls_peer_accepts_native_record_strategies_and_rejects_wrong_name() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(certificate.clone()).unwrap();
         let config = tls::tls_config(roots).unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let acceptor = crate::test_tls::Acceptor::new(
+            &[certificate],
+            &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            b"",
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         timeout(Duration::from_secs(10), async {
@@ -2663,7 +2656,7 @@ mod tests {
         let key_path = directory.0.join("key.pem");
         std::fs::write(&cert_path, cert.cert.pem()).unwrap();
         std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let config = tls::tls_config(roots.clone()).unwrap();
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2703,12 +2696,15 @@ mod tests {
 
         async fn application(
             socket: TcpStream,
-            config: Arc<rustls::ClientConfig>,
+            config: Arc<crate::pki::TrustRoots>,
         ) -> std::io::Result<()> {
-            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-            let mut tls = tokio_rustls::TlsConnector::from(config)
-                .connect(name, socket)
-                .await?;
+            use crate::net::boringssl;
+            let connector = boringssl::connector(
+                "localhost", &crate::own_tls::Trust::Roots((*config).clone()), boringssl::Profile::Application,
+            ).map_err(|_| std::io::Error::other(boringssl::TlsFailure))?;
+            let ssl = boringssl::client_ssl(&connector, "localhost")
+                .map_err(|_| std::io::Error::other(boringssl::TlsFailure))?;
+            let mut tls = boringssl::connect(ssl, socket).await?;
             tls.write_all(PING).await?;
             let mut reply = [0; PONG.len()];
             tls.read_exact(&mut reply).await?;

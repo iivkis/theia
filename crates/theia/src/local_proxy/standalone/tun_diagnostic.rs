@@ -699,7 +699,7 @@ async fn tcp_application(
     peer: SocketAddr,
     local: SocketAddr,
     name: &str,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     connected: &AtomicBool,
     verified: &AtomicBool,

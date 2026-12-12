@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run fresh loopback-only browser and native test sessions, bound to tested SHA."""
+"""Run fresh loopback-only browser and native H2 sessions, bound to tested SHA."""
 import argparse
 import importlib.metadata
 import json
@@ -12,9 +12,7 @@ from check_browser_profile_observations import CHROMIUM, FILES, PLAYWRIGHT, comp
 
 CASES = [
     ("h2_wire_fingerprint", "real_default_h2_settings_and_pseudo_headers_are_measured", False),
-    ("reality_h3_first_flight", "actual_native_h3_client_initial_reference", False),
     ("chromium_h2_reference", "actual_chromium_h2_settings_and_pseudo_order_reference", True),
-    ("reality_h3_first_flight", "actual_chromium_h3_initial_reference", True),
 ]
 
 

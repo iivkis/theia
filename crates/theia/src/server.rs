@@ -30,7 +30,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+pub use crate::h2_btls::Server as TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1099,9 +1099,30 @@ pub(crate) async fn await_generation_drain(phase: &mut watch::Receiver<Generatio
     }
 }
 
+/// Native TLS listeners, including renewing identity fixtures.
+#[derive(Clone)]
+pub(crate) enum H2Acceptor {
+    Btls(TlsAcceptor),
+    Renewing(Arc<crate::identity_tls::RenewingLeaf<TlsAcceptor>>),
+}
+
+impl From<TlsAcceptor> for H2Acceptor {
+    fn from(value: TlsAcceptor) -> Self {
+        Self::Btls(value)
+    }
+}
+
 pub async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    context: Arc<ServerContext>,
+) -> Result<(), ServerError> {
+    serve_owned(listener, acceptor.into(), context).await
+}
+
+pub(crate) async fn serve_owned(
+    listener: TcpListener,
+    acceptor: H2Acceptor,
     context: Arc<ServerContext>,
 ) -> Result<(), ServerError> {
     let (_owner, phase) = watch::channel(GenerationPhase::Active);
@@ -1110,11 +1131,11 @@ pub async fn serve(
 
 pub(crate) async fn serve_generation(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    acceptor: impl Into<H2Acceptor> + Send,
     context: Arc<ServerContext>,
     phase: watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
-    serve_generation_with_tls(listener, Arc::new(RwLock::new(acceptor)), context, phase).await
+    serve_generation_with_tls(listener, Arc::new(RwLock::new(acceptor.into())), context, phase).await
 }
 
 /// A short, per-new-TCP-socket acceptor load; active TLS sessions retain the
@@ -1122,7 +1143,7 @@ pub(crate) async fn serve_generation(
 /// replaces only the acceptor pointer after validating the full H2+H3 set.
 pub(crate) async fn serve_generation_with_tls(
     listener: TcpListener,
-    acceptor: Arc<RwLock<TlsAcceptor>>,
+    acceptor: Arc<RwLock<H2Acceptor>>,
     context: Arc<ServerContext>,
     mut phase: watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
@@ -1188,69 +1209,72 @@ pub(crate) async fn serve_generation_with_tls(
 /// supply the exact original byte stream and selected identity TLS config.
 pub(crate) async fn serve_h2_socket<S>(
     socket: S,
-    tls_acceptor: TlsAcceptor,
+    tls_acceptor: impl Into<H2Acceptor> + Send,
     context: Arc<ServerContext>,
     peer: std::net::SocketAddr,
     slot: ConnectionSlot,
     connection_id: u64,
-    mut phase: watch::Receiver<GenerationPhase>,
+    phase: watch::Receiver<GenerationPhase>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let _slot = slot;
-    let tls = match timeout(HANDSHAKE_TIMEOUT, tls_acceptor.accept(socket)).await {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(_)) => {
-            crate::diag!(
-                Warn,
-                "server.h2",
-                "tls_handshake_failed",
-                "connection" = Value::Count(connection_id)
-            );
-            return;
-        }
-        Err(_) => {
-            crate::diag!(
-                Warn,
-                "server.h2",
-                "tls_handshake_timeout",
-                "connection" = Value::Count(connection_id)
-            );
-            return;
+    let acceptor = match tls_acceptor.into() {
+        H2Acceptor::Btls(acceptor) => Arc::new(acceptor),
+        H2Acceptor::Renewing(cache) => {
+            let Ok(acceptor) = cache.certificate_at(time::OffsetDateTime::now_utc()) else {
+                return;
+            };
+            acceptor
         }
     };
-    if !crate::transport_policy::Carrier::H2.accepts_tls(
-        tls.get_ref().1.protocol_version(),
-        tls.get_ref().1.alpn_protocol(),
-    ) {
-        crate::diag!(
-            Warn,
-            "server.h2",
-            "alpn_rejected",
-            "connection" = Value::Count(connection_id)
-        );
+    let Some(tls) = verified_handshake(acceptor.accept(socket), connection_id).await else {
         return;
-    }
-    crate::diag!(
-        Trace,
-        "server.h2",
-        "tls_verified",
-        "connection" = Value::Count(connection_id)
-    );
+    };
     let binding = if context.requires_channel_binding() {
-        let Ok(key) = tls.get_ref().1.export_keying_material(
-            [0u8; 32],
-            crate::channel_binding::LABEL,
-            Some(crate::channel_binding::H2),
-        ) else {
+        let Ok(key) = crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2) else {
             return;
         };
-        Some(Arc::new(crate::channel_binding::Admission::new(
-            zeroize::Zeroizing::new(key),
-        )))
+        Some(Arc::new(crate::channel_binding::Admission::new(key)))
     } else {
         None
     };
+    serve_verified_h2(tls, context, peer, connection_id, phase, binding).await;
+}
+
+async fn verified_handshake<T, E>(
+    handshake: impl std::future::Future<Output = Result<T, E>>,
+    connection_id: u64,
+) -> Option<T> {
+    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(tls)) => Some(tls),
+        Ok(Err(_)) => {
+            crate::diag!(Warn, "server.h2", "tls_handshake_failed",
+                "connection" = Value::Count(connection_id));
+            None
+        }
+        Err(_) => {
+            crate::diag!(Warn, "server.h2", "tls_handshake_timeout",
+                "connection" = Value::Count(connection_id));
+            None
+        }
+    }
+}
+
+// One application engine: TLS implementations cannot change HTTP admission,
+// pairing, quotas, GOAWAY or stream ownership.
+async fn serve_verified_h2<S>(
+    tls: S,
+    context: Arc<ServerContext>,
+    peer: std::net::SocketAddr,
+    connection_id: u64,
+    mut phase: watch::Receiver<GenerationPhase>,
+    binding: Option<Arc<crate::channel_binding::Admission>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    crate::diag!(Trace, "server.h2", "tls_verified",
+        "connection" = Value::Count(connection_id));
     let builder = crate::transport_policy::Carrier::H2.h2_server();
     let Ok(Ok(mut connection)) = timeout(HANDSHAKE_TIMEOUT, builder.handshake(tls)).await else {
         crate::diag!(
@@ -1749,18 +1773,19 @@ impl crate::xhttp::server_session::Writer for H2Writer<'_> {
 pub(crate) use crate::net::tls::pem_data;
 
 fn check_certificate_name(
-    leaf: &rustls::pki_types::CertificateDer<'_>,
+    leaf: &rustls_pki_types::CertificateDer<'_>,
     name: &str,
 ) -> Result<(), ServerError> {
-    let name = rustls::pki_types::ServerName::try_from(name.to_owned())
+    let name = rustls_pki_types::ServerName::try_from(name.to_owned())
         .map_err(|_| ServerError::Config)?;
-    let cert = rustls::server::ParsedCertificate::try_from(leaf).map_err(|_| ServerError::Tls)?;
-    rustls::client::verify_server_name(&cert, &name).map_err(|_| ServerError::Tls)
+    let cert = webpki::EndEntityCert::try_from(leaf).map_err(|_| ServerError::Tls)?;
+    cert.verify_is_valid_for_subject_name(&name)
+        .map_err(|_| ServerError::Tls)
 }
 
 struct TlsMaterial {
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
+    certs: Vec<rustls_pki_types::CertificateDer<'static>>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     identity: crate::reload_preflight::IdentityHash,
 }
@@ -1938,13 +1963,10 @@ pub fn tls_fingerprint_file(path: &Path) -> Result<[u8; 32], ServerError> {
 }
 
 fn tls_acceptor(
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
-) -> Result<TlsAcceptor, ServerError> {
-    let tls = crate::transport_policy::Carrier::H2
-        .server_tls(certs, key)
-        .map_err(|_| ServerError::Tls)?;
-    Ok(TlsAcceptor::from(Arc::new(tls)))
+    certs: Vec<rustls_pki_types::CertificateDer<'static>>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
+) -> Result<H2Acceptor, ServerError> {
+    crate::h2_btls::Server::from_der(&certs, &key).map(H2Acceptor::Btls)
 }
 
 /// Prepare all TCP and UDP listeners and TLS identity before launching tasks.
@@ -2012,7 +2034,7 @@ impl GenerationLimits {
 enum ReadyListener {
     Plain(
         TcpListener,
-        TlsAcceptor,
+        H2Acceptor,
         crate::h3_server::OwnTlsEndpoint,
         Arc<ServerContext>,
         crate::h3_server::OwnTlsConfig,
@@ -2213,7 +2235,7 @@ async fn prepare_selected_listeners_inner(
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct HotIdentity {
     id: String,
-    h2: Arc<RwLock<TlsAcceptor>>,
+    h2: Arc<RwLock<H2Acceptor>>,
     h3: crate::h3_server::OwnTlsEndpoint,
 }
 
@@ -2222,7 +2244,7 @@ struct HotIdentity {
 /// exactly the startup configuration builders.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct PreparedSamePortTls {
-    h2: Vec<TlsAcceptor>,
+    h2: Vec<H2Acceptor>,
     h3: Vec<crate::h3_server::OwnTlsConfig>,
     identities: Vec<crate::reload_preflight::IdentityHash>,
 }
@@ -2266,7 +2288,7 @@ struct StructuralRollbackSlot {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct RollbackSlot {
     expires: Instant,
-    h2: Vec<TlsAcceptor>,
+    h2: Vec<H2Acceptor>,
     h3: Vec<crate::h3_server::OwnTlsConfig>,
     identities: Vec<crate::reload_preflight::IdentityHash>,
     refs: Vec<(String, String)>,
@@ -3550,7 +3572,7 @@ async fn run_reality_document_inner(
     enum Ready {
         Plain(
             TcpListener,
-            TlsAcceptor,
+            H2Acceptor,
             crate::h3_server::OwnTlsEndpoint,
             Arc<ServerContext>,
         ),
@@ -3712,7 +3734,7 @@ async fn run_reality_document_inner(
     for item in ready {
         match item {
             Ready::Plain(listener, acceptor, endpoint, context) => {
-                tasks.spawn(serve(listener, acceptor, context.clone()));
+                tasks.spawn(serve_owned(listener, acceptor, context.clone()));
                 tasks.spawn(endpoint.serve(context));
             }
             Ready::Reality(tcp, quic, silent, manager, live_generation) => {
@@ -3883,7 +3905,7 @@ async fn run_document_with_config(
 
     let mut tasks = JoinSet::new();
     for (listener, acceptor, endpoint, context) in prepared {
-        tasks.spawn(serve(listener, acceptor, context.clone()));
+        tasks.spawn(serve_owned(listener, acceptor, context.clone()));
         tasks.spawn(endpoint.serve(context));
     }
     #[cfg(target_os = "linux")]
@@ -4461,8 +4483,8 @@ mod hardening_tests {
         let context = Arc::new(context);
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = signed.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-        let mut roots = rustls::RootCertStore::empty();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target.local_addr().unwrap().port();
@@ -4489,20 +4511,12 @@ mod hardening_tests {
         } else {
             let listener = TcpListener::bind(carrier_bind).await.unwrap();
             let remote = listener.local_addr().unwrap();
-            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key.into())
-            .unwrap();
-            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let tls = TlsAcceptor::from_der(&[cert], &key.into()).unwrap();
             (
                 remote,
                 tokio::spawn(serve_generation(
                     listener,
-                    TlsAcceptor::from(Arc::new(tls)),
+                    tls,
                     context,
                     phase,
                 )),
@@ -5248,6 +5262,9 @@ mod hardening_tests {
         let cert = rcgen::generate_simple_self_signed(vec!["theia.example".into()]).unwrap();
         assert!(check_certificate_name(cert.cert.der(), "theia.example").is_ok());
         assert!(check_certificate_name(cert.cert.der(), "other.example").is_err());
+        let malformed = rustls_pki_types::CertificateDer::from(vec![0]);
+        assert!(check_certificate_name(&malformed, "theia.example").is_err());
+        assert!(check_certificate_name(cert.cert.der(), "bad name").is_err());
     }
 
     /// Required native CI fixture: Python/OpenSSL+h2 and aioquic are

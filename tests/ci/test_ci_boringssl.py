@@ -29,15 +29,16 @@ class BoringSSLBundleTests(unittest.TestCase):
         self.header.parent.mkdir(parents=True)
         self.header.write_text("/* fixture header */")
         self.expected = {
-            "schema": 1, "sha": "a" * 40, "target": bssl.TARGET,
+            "schema": 2, "sha": "a" * 40, "target": bssl.TARGET,
             "rustc": "fixture compiler", "lock_sha256": "b" * 64,
-            "package_id": "registry+https://github.com/rust-lang/crates.io-index#btls-sys@0.5.6",
-            "crate_checksum": "c" * 64, "features": ["default"],
+            "package": "btls-sys@0.5.6",
+            "source_revision": "c" * 40, "features": ["default"],
         }
+        self.package_id = "path+file:///fixture/vendor/btls-sys#0.5.6"
         self.events = [
-            {"reason": "compiler-artifact", "package_id": self.expected["package_id"],
+            {"reason": "compiler-artifact", "package_id": self.package_id,
              "target": {"kind": ["lib"]}, "features": ["default"]},
-            {"reason": "build-script-executed", "package_id": self.expected["package_id"],
+            {"reason": "build-script-executed", "package_id": self.package_id,
              "out_dir": str(self.out), "linked_paths": ["native=" + str(self.lib)]},
             {"reason": "build-finished", "success": True},
         ]
@@ -48,7 +49,7 @@ class BoringSSLBundleTests(unittest.TestCase):
                                   (self.events if events is None else events)),
                         encoding="utf-8")
         bundle = self.root / name
-        bssl.stage(path, bundle, self.expected)
+        bssl.stage(path, bundle, self.expected, self.package_id)
         return bundle
 
     def test_cargo_command_uses_strict_utf8_not_windows_ansi(self):
@@ -56,6 +57,42 @@ class BoringSSLBundleTests(unittest.TestCase):
             self.assertEqual(bssl.command("cargo", "metadata"), '{"name":"日本語"}')
             run.assert_called_once_with(("cargo", "metadata"), cwd=bssl.ROOT,
                                         encoding="utf-8", errors="strict")
+
+    def test_identity_accepts_vendored_pin_and_rejects_other_sources(self):
+        vendor = self.root / "vendor/btls-sys"
+        vendor.mkdir(parents=True)
+        revision = self.expected["source_revision"]
+        (vendor / "BORINGSSL_REVISION").write_text(revision + "\n")
+        lock = self.root / "Cargo.lock"
+        path_package = '[[package]]\nname = "btls-sys"\nversion = "0.5.6"\n'
+        lock.write_text(path_package)
+        package = {"name": "btls-sys", "version": "0.5.6", "source": None,
+                   "manifest_path": str(vendor / "Cargo.toml"), "id": self.package_id}
+        metadata = {"packages": [package], "resolve": {"nodes": [
+            {"id": self.package_id, "features": ["default"]}]}}
+        sha = self.expected["sha"]
+        compiler = f"host: {bssl.TARGET}"
+        gitlink = f"160000 commit {revision}\tvendor/btls-sys/deps/boringssl"
+
+        def identity(link=gitlink):
+            with patch.object(bssl, "command", side_effect=[
+                    sha, compiler, link, json.dumps(metadata)]):
+                return bssl.identity(sha)
+
+        observed, local_id = identity()
+        self.assertEqual(observed["source_revision"], revision)
+        self.assertEqual(observed["package"], "btls-sys@0.5.6")
+        self.assertEqual(local_id, self.package_id)
+        self.assertNotIn("package_id", observed)
+        with self.assertRaises(ValueError):
+            identity("wrong gitlink")
+        package["manifest_path"] = str(self.root / "other/Cargo.toml")
+        with self.assertRaises(ValueError):
+            identity()
+        package["manifest_path"] = str(vendor / "Cargo.toml")
+        lock.write_text(path_package + 'source = "registry+other"\n')
+        with self.assertRaises(ValueError):
+            identity()
 
     def test_exact_native_bundle_round_trip(self):
         bundle = self.stage()
@@ -65,10 +102,26 @@ class BoringSSLBundleTests(unittest.TestCase):
         self.assertEqual((bundle / "include/openssl/x509v3.h").read_bytes(),
                          self.header.read_bytes())
 
+    def test_stage_uses_headers_from_the_actually_linked_native_cache(self):
+        cache = self.out / "theia-ci-native"
+        native_lib = cache / "lib"
+        native_lib.mkdir(parents=True)
+        for name in ("crypto.lib", "ssl.lib"):
+            (native_lib / name).write_bytes(b"!<arch>\n" + name.encode())
+        header = cache / "include/openssl/x509v3.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"/* current cached headers */")
+        events = deepcopy(self.events)
+        events[1]["linked_paths"] = ["native=" + str(native_lib)]
+        bundle = self.stage(events)
+        self.assertEqual((bundle / "include/openssl/x509v3.h").read_bytes(),
+                         header.read_bytes())
+        self.assertNotEqual(header.read_bytes(), self.header.read_bytes())
+
     def test_stale_features_source_and_compiler_are_rejected(self):
         bundle = self.stage()
-        for field in ("sha", "target", "rustc", "lock_sha256", "package_id",
-                      "crate_checksum", "features"):
+        for field in ("sha", "target", "rustc", "lock_sha256", "package",
+                      "source_revision", "features"):
             wrong = {**self.expected, field: "different"}
             with self.subTest(field=field), self.assertRaises(ValueError):
                 bssl.verify(bundle, wrong)

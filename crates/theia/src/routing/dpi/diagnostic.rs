@@ -4,7 +4,7 @@ use super::{strategy::Strategy, tcp};
 use crate::{
     net::{
         guarded_io::{revoked, GuardedIo},
-        tls as verified_tls,
+        boringssl as verified_tls,
     },
     network_scope,
 };
@@ -12,7 +12,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Mutex,
     },
     time::Duration,
 };
@@ -91,7 +91,7 @@ pub(crate) fn handshake_failure(error: &std::io::Error) -> Failure {
     use std::io::ErrorKind;
     if error
         .get_ref()
-        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+        .and_then(|cause| cause.downcast_ref::<verified_tls::TlsFailure>())
         .is_some()
     {
         return Failure::Tls;
@@ -114,29 +114,25 @@ pub(crate) fn handshake_failure(error: &std::io::Error) -> Failure {
 pub(crate) async fn https_application(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     name: &str,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     verified: &AtomicBool,
 ) -> Result<u16, Failure> {
     if !live() {
         return Err(Failure::Denied);
     }
-    let mut config = verified_tls::application_probe(roots.clone()).map_err(|_| Failure::Tls)?;
-    verified_tls::configure_client(&mut config, b"http/1.1");
-    verified_tls::require_full_handshake(&mut config);
-    let server =
-        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
-    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(server, GuardedIo::new(stream, live))
-        .await
-        .map_err(|error| handshake_failure(&error))?;
+    let connector = verified_tls::connector(
+        name, &crate::own_tls::Trust::Roots(roots.clone()), verified_tls::Profile::ApplicationHttp11,
+    ).map_err(|_| Failure::Tls)?;
+    let ssl = verified_tls::client_ssl(&connector, name).map_err(|_| Failure::Tls)?;
+    let mut stream = verified_tls::connect(ssl, GuardedIo::new(stream, live))
+        .await.map_err(|error| handshake_failure(&error))?;
     if !live() {
         return Err(Failure::Denied);
     }
     if stream
-        .get_ref()
-        .1
-        .alpn_protocol()
+        .ssl()
+        .selected_alpn_protocol()
         .is_some_and(|p| p != b"http/1.1")
     {
         return Err(Failure::Tls);
@@ -159,7 +155,7 @@ pub(crate) async fn https(
     peer: SocketAddr,
     scope: network_scope::Scope,
     strategy: Option<Strategy>,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> Observation {
@@ -412,25 +408,20 @@ pub(crate) async fn captured_h3_application(
     peer: SocketAddr,
     name: &str,
     version: crate::quic_core::wire::Version,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     on_verified: impl FnOnce(Option<Duration>) -> Result<(), Failure>,
 ) -> Result<Option<u16>, Failure> {
     if !live() {
         return Err(Failure::Denied);
     }
-    let mut config =
-        crate::net::tls::roots_tls13(roots.clone(), b"h3").map_err(|_| Failure::Tls)?;
-    verified_tls::configure_client(&mut config, b"h3");
-    verified_tls::require_full_handshake(&mut config);
-    let server =
-        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Failure::Tls)?;
+    let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
+        .map_err(|_| Failure::Tls)?;
     let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
         socket,
         local,
         peer,
-        Arc::new(config),
-        server,
+        config,
         version,
     )
     .await
@@ -453,7 +444,7 @@ pub(crate) async fn quic_https(
     scope: network_scope::Scope,
     version: crate::quic_core::wire::Version,
     modify: bool,
-    config: Arc<rustls::ClientConfig>,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> UdpObservation {
@@ -468,6 +459,8 @@ pub(crate) async fn quic_https(
         if !scoped() {
             return Err(Failure::Denied);
         }
+        let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
+            .map_err(|_| Failure::Tls)?;
         let (remote, _admission) = udp_socket(peer, scope).await?;
         // Failure of the private probe transport is local setup, not
         // evidence that the remote endpoint is unavailable.
@@ -481,16 +474,10 @@ pub(crate) async fn quic_https(
             .await
             .map_err(setup)?;
         let app = async {
-            let mut config = (*config).clone();
-            verified_tls::configure_client(&mut config, b"h3");
-            verified_tls::require_full_handshake(&mut config);
-            let server_name = rustls::pki_types::ServerName::try_from(name.to_owned())
-                .map_err(|_| Failure::Tls)?;
             let session = handshake_udp::connect_diagnostic_socket(
                 client,
                 relay_address,
-                Arc::new(config),
-                server_name,
+                config,
                 version,
             )
             .await
@@ -591,6 +578,7 @@ pub(crate) async fn quic_https(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -613,7 +601,7 @@ mod tests {
         );
         let tls = Error::new(
             ErrorKind::UnexpectedEof,
-            rustls::Error::NoCertificatesPresented,
+            verified_tls::TlsFailure,
         );
         assert_eq!(handshake_failure(&tls), Failure::Tls);
     }
@@ -679,18 +667,10 @@ mod tests {
     #[tokio::test]
     async fn direct_and_transformed_flights_reach_a_verified_fixture() {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into())
-            .unwrap();
-        server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let acceptor = crate::test_tls::Acceptor::new(&[cert.cert.der().clone()], &key.into(), b"http/1.1");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
         let scope = network_scope::observe(peer).unwrap();

@@ -34,27 +34,26 @@ impl<S: quic::BidiStream<Bytes> + quic::RecvStream<Buf = Bytes> + Send + 'static
 /// on same-port rotation or rollback.
 #[derive(Clone)]
 pub(crate) struct OwnTlsConfig {
-    native: Arc<rustls::ServerConfig>,
+    native: crate::quic_core::handshake_udp::Config,
 }
 
 impl OwnTlsConfig {
-    pub(crate) fn from_native(mut native: rustls::ServerConfig) -> Self {
-        native.send_tls13_tickets = 0;
-        Self {
-            native: Arc::new(native),
-        }
+    pub(crate) fn from_native(native: crate::quic_core::handshake_udp::Config) -> Self {
+        Self { native }
     }
 
     pub(crate) fn new(
-        certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-        key: rustls::pki_types::PrivateKeyDer<'static>,
+        certificates: Vec<rustls_pki_types::CertificateDer<'static>>,
+        key: rustls_pki_types::PrivateKeyDer<'static>,
     ) -> Result<Self, crate::quic_transport::QuicError> {
-        let mut native = crate::transport_policy::Carrier::H3
-            .server_tls(certificates, key)
-            .map_err(|_| crate::quic_transport::QuicError::Configuration)?;
-        native.send_tls13_tickets = 0;
+        let factory = crate::h2_btls::Server::for_carrier(
+            &certificates, &key, crate::transport_policy::Carrier::H3,
+        ).map_err(|_| crate::quic_transport::QuicError::Configuration)?;
         Ok(Self {
-            native: Arc::new(native),
+            native: crate::quic_core::handshake_udp::Config::Boring {
+                server: true,
+                factory: Arc::new(move || factory.ssl().map_err(|_| ())),
+            },
         })
     }
 }
@@ -65,7 +64,7 @@ impl OwnTlsConfig {
 pub enum OwnTlsEndpoint {
     Native {
         socket: Arc<Mutex<Option<std::net::UdpSocket>>>,
-        config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
+        config: Arc<RwLock<crate::quic_core::handshake_udp::Config>>,
         scope: crate::quic_core::scope::NetworkScope,
         local: SocketAddr,
     },
@@ -145,7 +144,7 @@ impl OwnTlsEndpoint {
 async fn serve_native_generation(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
+    config: Arc<RwLock<crate::quic_core::handshake_udp::Config>>,
     context: Arc<ServerContext>,
     mut phase: watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
@@ -179,7 +178,7 @@ async fn serve_native_generation(
                 let phase = phase.clone();
                 connections.spawn(async move {
                     let _slot = slot;
-                    if let Ok(Ok(session)) = timeout(HANDSHAKE_TIMEOUT, handshake_udp::accept(candidate, tls)).await {
+                    if let Ok(Ok(session)) = timeout(HANDSHAKE_TIMEOUT, handshake_udp::accept_config(candidate, tls, handshake_udp::Congestion::Bbr)).await {
                         crate::diag!(Debug, "server.h3", "quic_verified", "connection" = Value::Count(connection_id));
                         let _ = run_native_session(session, context, phase).await;
                     } else {
@@ -216,7 +215,7 @@ mod endpoint_tests {
     #[tokio::test]
     async fn concrete_own_tls_uses_native_and_prebinds_once() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
         let config = OwnTlsConfig::new(vec![cert.cert.der().clone()], key.into()).unwrap();
         let endpoint =
             OwnTlsEndpoint::bind("127.0.0.1:0".parse().unwrap(), config.clone()).unwrap();
@@ -264,7 +263,7 @@ pub async fn run_native_lab(
 pub async fn serve_native_pinned<F>(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -282,7 +281,7 @@ where
 /// backend selector; callers must opt in and perform independent acceptance.
 pub async fn serve_native_external<F>(
     socket: tokio::net::UdpSocket,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -298,7 +297,7 @@ where
 async fn serve_native_scoped<F>(
     socket: tokio::net::UdpSocket,
     scope: crate::quic_core::scope::NetworkScope,
-    tls: Arc<rustls::ServerConfig>,
+    tls: crate::quic_core::handshake_udp::Config,
     context: Arc<ServerContext>,
     shutdown: F,
 ) -> Result<(), ServerError>
@@ -306,7 +305,7 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     use crate::quic_core::{handshake_udp, listener::Listener, negotiation::VersionPolicy};
-    if !context.allows_native_lab() || tls.send_tls13_tickets != 0 || tls.max_early_data_size != 0 {
+    if !context.allows_native_lab() {
         return Err(ServerError::Io);
     }
     let mut listener = Listener::with_scope(socket, 128, VersionPolicy::both(), scope)
@@ -425,7 +424,7 @@ async fn run_h3<C, F>(
             Ok(Some(resolver)) => resolver,
             Ok(None) if draining => {
                 // Do not drop already-admitted streams when the H3 accept
-                // side reports no further requests. Quinn drives DATA/FIN.
+                // side reports no further requests. The transport drives DATA/FIN.
                 while handlers.join_next().await.is_some() {}
                 let _ = timeout(CLOSE_TIMEOUT, &mut closed).await;
                 break;

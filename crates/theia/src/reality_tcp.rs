@@ -355,8 +355,9 @@ impl PreparedTcp {
                             generation.select(&live.guard,Branch::H2,hello,now));
                         if let Some(route)=selected {
                             let Some(connection)=route.context.connection_slot() else { return; };
+                            let Ok(acceptor) = route.tcp.certificate_at(time::OffsetDateTime::now_utc()) else { return; };
                             drop(slot);
-                            server::serve_h2_socket(inspected.io,route.tcp.clone(),route.context.clone(),
+                            server::serve_h2_socket(inspected.io,server::H2Acceptor::Btls((*acceptor).clone()),route.context.clone(),
                                 peer,connection,crate::diagnostics::next_id(),connection_phase).await;
                         } else {
                             let Some(value)=generation.relay_value(now) else { return; };

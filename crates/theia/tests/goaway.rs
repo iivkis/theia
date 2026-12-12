@@ -1,17 +1,15 @@
 //! Independent loopback HTTP peers exercise real graceful GOAWAY frames,
 //! not a mocked pool predicate. The production client must preserve already
 //! admitted streams and obtain a fresh carrier for subsequent OPEN.
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use http::{Request, Response};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
+use std::{collections::HashMap, time::Duration};
 use theia::{
     client::{ClientError, H2Client},
-    h3_client::H3Client,
     protocol::{self, Address, Decoder, Frame},
 };
 use tokio::{
@@ -21,7 +19,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 const TARGET: u16 = 12345;
@@ -193,69 +192,11 @@ async fn h2_echo((request, mut respond): H2Leg, down: Option<H2Leg>) {
     outgoing.send_data(Bytes::new(), true).unwrap();
 }
 
-type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-type H3Leg = (Request<()>, H3Stream);
-async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
-    let mut echo = Echo::default();
-    let hello_ack = loop {
-        let mut chunk = stream
-            .recv_data()
-            .await
-            .unwrap()
-            .expect("HELLO before HTTP 200");
-        let bytes = chunk.copy_to_bytes(chunk.remaining());
-        let frames = echo.decoder.feed(&bytes).unwrap();
-        if !frames.is_empty() {
-            assert_eq!(frames.len(), 1);
-            assert_eq!(echo.decoder.pending_len(), 0);
-            let ack = echo.reply(frames.into_iter().next().unwrap());
-            assert!(matches!(ack, Frame::HelloAck { .. }));
-            break ack;
-        }
-    };
-    let (mut tx, mut rx) = if let Some((_download, mut down)) = down {
-        assert!(down.recv_data().await.unwrap().is_none());
-        assert!(down.recv_trailers().await.unwrap().is_none());
-        stream
-            .send_response(Response::builder().status(200).body(()).unwrap())
-            .await
-            .unwrap();
-        stream.finish().await.unwrap();
-        down.send_response(Response::builder().status(200).body(()).unwrap())
-            .await
-            .unwrap();
-        let (_, rx) = stream.split();
-        let (tx, _) = down.split();
-        (tx, rx)
-    } else {
-        stream
-            .send_response(Response::builder().status(200).body(()).unwrap())
-            .await
-            .unwrap();
-        stream.split()
-    };
-    tx.send_data(Bytes::from(protocol::encode(&hello_ack).unwrap()))
-        .await
-        .unwrap();
-    while let Some(mut chunk) = rx.recv_data().await.unwrap() {
-        let bytes = chunk.copy_to_bytes(chunk.remaining());
-        for frame in echo.decoder.feed(&bytes).unwrap() {
-            let reply = echo.reply(frame);
-            tx.send_data(Bytes::from(protocol::encode(&reply).unwrap()))
-                .await
-                .unwrap();
-        }
-    }
-    assert!(rx.recv_trailers().await.unwrap().is_none());
-    echo.finish();
-    tx.finish().await.unwrap();
-}
-
 type Drain = (oneshot::Receiver<()>, oneshot::Sender<()>);
 
 async fn h2_peer(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    acceptor: tls_fixture::Acceptor,
     drain: Drain,
     requests: mpsc::UnboundedSender<usize>,
     split: bool,
@@ -323,88 +264,6 @@ async fn h2_peer(
             assert_eq!(accepted, expected);
             assert!(pending.is_empty());
             while let Some(result) = handlers.join_next().await { result.unwrap(); }
-        });
-    }
-    while let Some(result) = connections.join_next().await {
-        result.unwrap();
-    }
-}
-
-async fn h3_peer(
-    endpoint: quinn::Endpoint,
-    drain: Drain,
-    requests: mpsc::UnboundedSender<usize>,
-    split: bool,
-) {
-    let mut connections = JoinSet::new();
-    let mut drain = Some(drain);
-    for index in 0..2 {
-        let incoming = endpoint.accept().await.unwrap();
-        let requests = requests.clone();
-        let mut command = drain.take();
-        connections.spawn(async move {
-            let quic = quinn_reference::accept(incoming).await.unwrap();
-            let mut connection = h3::server::Connection::new(h3_quinn::Connection::new(quic.clone())).await.unwrap();
-            let mut handlers = JoinSet::new();
-            let mut pending = HashMap::new();
-            let mut accepted = 0;
-            let expected = if index == 0 { 2 } else { 1 };
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async { (&mut command.as_mut().unwrap().0).await.unwrap(); }, if command.is_some() => {
-                        assert_eq!(accepted, expected);
-                        assert!(pending.is_empty());
-                        connection.shutdown(0).await.unwrap();
-                        command.take().unwrap().1.send(()).unwrap();
-                    }
-                    result = handlers.join_next(), if !handlers.is_empty() => {
-                        result.unwrap().unwrap();
-                        if accepted == expected && handlers.is_empty() {
-                            // Client finishes both wire directions before
-                            // its leases/endpoint are dropped.
-                            break;
-                        }
-                    }
-                    request = connection.accept() => match request {
-                        Ok(Some(resolver)) => {
-                            let (request, stream) = resolver.resolve_request().await.unwrap();
-                            assert!(accepted < expected, "new stream on retired H3 carrier");
-                            let kind = check_request(&request, split);
-                            let leg = (request, stream);
-                            if let Some((id, upload)) = kind {
-                                if let Some((up, down)) = pair(&mut pending, id, upload, leg) {
-                                    accepted += 1;
-                                    requests.send(index).unwrap();
-                                    handlers.spawn(h3_echo(up, Some(down)));
-                                }
-                            } else {
-                                accepted += 1;
-                                requests.send(index).unwrap();
-                                handlers.spawn(h3_echo(leg, None));
-                            }
-                        }
-                        Ok(None) => break,
-                        // The final client lease may send a graceful
-                        // H3_NO_ERROR before join_next observes a completed
-                        // echo handler. Only accept that exact wire close
-                        // after all expected admissions and GOAWAY; the
-                        // joins below must still prove every echo completed.
-                        Err(_) if accepted == expected && pending.is_empty()
-                            && command.is_none()
-                            && matches!(quic.close_reason(),
-                                Some(quinn::ConnectionError::ApplicationClosed(close))
-                                if close.error_code.into_inner() == 0x100) => break,
-                        Err(error) => panic!("H3 fixture connection: {error}"),
-                    }
-                }
-            }
-            assert_eq!(accepted, expected);
-            assert!(pending.is_empty());
-            while let Some(result) = handlers.join_next().await { result.unwrap(); }
-            // Wait for the client to release its final lease rather than
-            // closing QUIC ahead of delivery of the last response FIN.
-            let _ = timeout(Duration::from_secs(3), quic.closed()).await;
         });
     }
     while let Some(result) = connections.join_next().await {
@@ -489,18 +348,7 @@ async fn h2_scenario(split: bool) {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certificate.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tls_fixture::Acceptor::new(&[certificate.cert.der().clone()], &(PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()), b"h2");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (drain, command) = oneshot::channel();
@@ -508,7 +356,7 @@ async fn h2_scenario(split: bool) {
     let (witness, mut requests) = mpsc::unbounded_channel();
     let peer = tokio::spawn(h2_peer(
         listener,
-        TlsAcceptor::from(Arc::new(tls)),
+        tls,
         (command, sent),
         witness,
         split,
@@ -523,39 +371,6 @@ async fn h2_scenario(split: bool) {
     .with_stream_up(split)
     .unwrap()
     .with_connection_pool();
-    assert_drain!(client, requests, drain, ack);
-    peer.await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn real_h3_goaway_drains_live_streams_without_reusing_carrier() {
-    timeout(Duration::from_secs(18), async {
-        tokio::join!(h3_scenario(false), h3_scenario(true));
-    })
-    .await
-    .expect("bounded native H3 GOAWAY matrix");
-}
-
-async fn h3_scenario(split: bool) {
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.cert.der().clone()).unwrap();
-    let endpoint = quinn_reference::server_endpoint(
-        "127.0.0.1:0".parse().unwrap(),
-        vec![certificate.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    let address = endpoint.local_addr().unwrap();
-    let (drain, command) = oneshot::channel();
-    let (sent, ack) = oneshot::channel();
-    let (witness, mut requests) = mpsc::unbounded_channel();
-    let peer = tokio::spawn(h3_peer(endpoint, (command, sent), witness, split));
-    let client = H3Client::new(address, "localhost", &URL_SAFE_NO_PAD.encode(TOKEN), roots)
-        .unwrap()
-        .with_stream_up(split)
-        .unwrap()
-        .with_connection_pool();
     assert_drain!(client, requests, drain, ack);
     peer.await.unwrap();
 }

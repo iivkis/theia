@@ -5,7 +5,7 @@ use crate::{
     net::{
         address::allowed_destination,
         guarded_io::{revoked, GuardedIo},
-        tls,
+        boringssl as tls,
     },
     network_scope,
     routing::carrier_socket,
@@ -378,7 +378,7 @@ async fn exchange(
     resolver: &Resolver,
     peer: SocketAddr,
     request_bytes: Vec<u8>,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<btls::ssl::SslConnector>,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Vec<u8>, u32), DnsError> {
     if !live() {
@@ -409,14 +409,10 @@ async fn exchange(
         {
             return Err(DnsError::PolicyDenied);
         }
-        let server = rustls::pki_types::ServerName::try_from(resolver.hostname.clone())
-            .map_err(|_| DnsError::Tls)?;
+        let ssl = tls::client_ssl(&config, &resolver.hostname).map_err(|_| DnsError::Tls)?;
         let guarded = GuardedIo::new(socket, &scoped);
-        let stream = tokio_rustls::TlsConnector::from(config)
-            .connect(server, guarded)
-            .await
-            .map_err(|_| DnsError::Tls)?;
-        if stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+        let stream = tls::connect(ssl, guarded).await.map_err(|_| DnsError::Tls)?;
+        if stream.ssl().selected_alpn_protocol() != Some(b"h2".as_slice()) {
             return Err(DnsError::Tls);
         }
         let (sender, connection) = h2::client::Builder::new()
@@ -594,7 +590,7 @@ async fn lookup_family(
     policy: &PreparedPolicy,
     target: &str,
     kind: Kind,
-    config: Arc<rustls::ClientConfig>,
+    config: Arc<btls::ssl::SslConnector>,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Answer, Instant), DnsError> {
     let started = Instant::now();
@@ -627,7 +623,7 @@ pub(crate) async fn resolve(
     resolver: Option<&Resolver>,
     policy: &PreparedPolicy,
     target: &str,
-    roots: &rustls::RootCertStore,
+    roots: &crate::pki::TrustRoots,
     live: &(dyn Fn() -> bool + Sync),
     deadline: Instant,
 ) -> Result<Pins, DnsError> {
@@ -647,9 +643,11 @@ pub(crate) async fn resolve(
     }
     // Explicit deterministic bootstrap, no implicit fallback or second dial.
     let peer = SocketAddr::new(resolver.bootstrap[0], 443);
-    let mut config = tls::application_probe(roots.clone()).map_err(|_| DnsError::Tls)?;
-    tls::configure_client(&mut config, b"h2");
-    let config = Arc::new(config);
+    let config = Arc::new(tls::connector(
+        &resolver.hostname,
+        &crate::own_tls::Trust::Roots(roots.clone()),
+        tls::Profile::ApplicationH2,
+    ).map_err(|_| DnsError::Tls)?);
     let result = tokio::time::timeout_at(deadline, async {
         let a = lookup_family(
             resolver,

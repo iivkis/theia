@@ -31,7 +31,7 @@ pub mod descriptor;
 pub mod descriptor_cli;
 pub mod diagnostics;
 pub mod executable;
-#[cfg(feature = "experimental-btls-h2")]
+#[cfg(any(feature = "client-runtime", feature = "server-runtime", test))]
 mod h2_btls;
 #[cfg(any(feature = "client-runtime", test))]
 pub mod h3_client;
@@ -48,8 +48,12 @@ pub mod live_auth;
 pub mod local_proxy;
 pub mod management;
 mod net;
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
 mod network_scope;
 mod own_tls;
+pub mod pki;
 mod padding;
 pub mod product;
 pub mod protocol;
@@ -59,9 +63,6 @@ pub mod quic_core;
 pub mod quic_transport;
 #[cfg(test)]
 extern crate self as theia;
-#[cfg(test)]
-#[path = "../tests/support/quinn_reference.rs"]
-pub(crate) mod quinn_reference;
 #[cfg(feature = "server-runtime")]
 pub(crate) mod quota;
 pub mod reality_admission;

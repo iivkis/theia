@@ -18,7 +18,8 @@ use super::{
     lifecycle::{Idle, Shutdown, ShutdownPhase},
     path::{ConnectionId, Paths, PeerIds},
 };
-use rustls::quic::{Keys, Secrets};
+use super::key_material::KeyPair;
+use super::handshake::ApplicationKeys;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -56,11 +57,10 @@ enum Protection {
 }
 
 pub(crate) struct Established {
-    pub keys: Keys,
-    pub secrets: Secrets,
+    pub protection: ApplicationKeys,
     pub idle_timeout: Duration,
     pub binding: zeroize::Zeroizing<[u8; 32]>,
-    pub peer_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
+    pub peer_leaf: Option<Vec<u8>>,
     pub peer_limits: super::parameters::Limits,
     pub peer_reset_token: Option<[u8; 16]>,
     pub peer_disable_migration: bool,
@@ -125,7 +125,7 @@ pub struct LabSession {
     confirmed: bool,
     idle: Idle,
     binding: Option<zeroize::Zeroizing<[u8; 32]>>,
-    peer_leaf: Option<rustls::pki_types::CertificateDer<'static>>,
+    peer_leaf: Option<Vec<u8>>,
     peer_application_close: Option<u64>,
 }
 
@@ -144,8 +144,9 @@ impl LabSession {
         server: bool,
         local_cid: [u8; CID_LEN],
         remote_cid: [u8; CID_LEN],
-        keys: Keys,
+        keys: impl Into<KeyPair>,
     ) -> Result<Self, Error> {
+        let keys = keys.into();
         Self::connect_inner(
             socket.into(),
             peer,
@@ -172,8 +173,7 @@ impl LabSession {
         established: Established,
     ) -> Result<Self, Error> {
         let Established {
-            keys,
-            secrets,
+            protection,
             idle_timeout,
             binding,
             peer_leaf,
@@ -185,17 +185,13 @@ impl LabSession {
             early_application,
             post_handshake,
         } = established;
+        let ApplicationKeys { local, remote } = protection;
+        let protection = Protection::Rotating {
+            reader: Box::new(key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?),
+            writer: key_update::Sender::from_traffic_secret(local).map_err(Error::Packet)?,
+        };
         let mut session = Self::connect_inner(
-            socket,
-            peer,
-            server,
-            local_cid,
-            remote_cid,
-            Protection::Rotating {
-                reader: Box::new(key_update::Receiver::new(keys.remote, secrets.clone())),
-                writer: key_update::Sender::new(keys.local, secrets),
-            },
-            server,
+            socket, peer, server, local_cid, remote_cid, protection, server,
         )?;
         // Preserve the actual path controller and RTT learned during TLS.
         // Fixed-key fixtures still use the isolated CUBIC scheduler.
@@ -321,7 +317,7 @@ impl LabSession {
     }
 
     pub(crate) fn peer_leaf(&self) -> Option<&[u8]> {
-        self.peer_leaf.as_ref().map(AsRef::as_ref)
+        self.peer_leaf.as_deref()
     }
 
     pub fn handshake_confirmed(&self) -> bool {
@@ -1393,7 +1389,7 @@ impl LabSession {
                 Frame::Crypto { offset, data } if !self.server => {
                     // Independent TLS 1.3 peers may send NewSessionTicket
                     // in 1-RTT, even though we never resume. Feed only the
-                    // authenticated, bounded CRYPTO stream to rustls.
+                    // authenticated, bounded CRYPTO stream to BoringSSL.
                     // Fixed-key fixtures and server-side peers cannot use
                     // this path; unexpected TLS output is a protocol error.
                     let driver = self.post_handshake.as_mut().ok_or(Error::Protocol)?;

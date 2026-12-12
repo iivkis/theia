@@ -208,7 +208,7 @@ impl Demux {
 mod tests {
     use super::*;
     use crate::quic_core::initial::Writer;
-    use rustls::Side;
+    use crate::quic_core::initial::Side;
 
     fn short(cid: [u8; CID_LEN]) -> Vec<u8> {
         let mut bytes = vec![0x43];

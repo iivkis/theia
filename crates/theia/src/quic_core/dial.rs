@@ -6,13 +6,11 @@ use super::{
     endpoint::LabSession, handshake_udp, negotiation::VersionPolicy, scope::NetworkScope,
     wire::Version,
 };
-use rustls::{pki_types::ServerName, ClientConfig};
 use std::{
     io,
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
     },
     time::{Duration, Instant},
 };
@@ -85,18 +83,14 @@ pub(crate) fn bind_source(
     Ok(bind)
 }
 
-/// An exact address, DNS name, TLS config and explicit version. Full TLS,
-/// transport parameters and HANDSHAKE_DONE must authenticate before return.
-/// The outer deadline also covers local socket setup and confirmation.
-pub(crate) async fn connect(
+pub(crate) async fn connect_config(
     peer: SocketAddr,
-    name: ServerName<'static>,
-    tls: Arc<ClientConfig>,
+    config: handshake_udp::Config,
     local: Option<SocketAddr>,
     versions: VersionPolicy,
     deadline: Duration,
 ) -> Result<(Version, LabSession), Error> {
-    if deadline.is_zero() || !matches!(&name, ServerName::DnsName(_)) {
+    if deadline.is_zero() {
         return Err(Error::Configuration);
     }
     let observation = Observation::default();
@@ -104,12 +98,11 @@ pub(crate) async fn connect(
         let local = bind_source(peer, local)?;
         let scope =
             NetworkScope::pinned([local.ip(); 2], [peer.ip(); 2]).ok_or(Error::Configuration)?;
-        let (version, mut session) = handshake_udp::connect_versions_observed(
+        let (version, mut session) = handshake_udp::connect_config_observed(
             local,
             peer,
             versions,
-            tls,
-            name,
+            config,
             scope,
             &observation,
         )
@@ -242,16 +235,13 @@ mod tests {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = peer.local_addr().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let tls = crate::transport_policy::Carrier::H3
-            .client_tls(roots)
-            .unwrap();
+        let tls = handshake_udp::Config::client("localhost", roots).unwrap();
         let (result, ()) = tokio::join!(
-            connect(
+            connect_config(
                 address,
-                ServerName::try_from("localhost").unwrap(),
-                Arc::new(tls),
+                tls,
                 None,
                 VersionPolicy::exact(Version::V1),
                 Duration::from_millis(300)

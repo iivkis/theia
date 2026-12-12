@@ -79,9 +79,7 @@ impl Editor {
             .map_err(|_| "Selected inbound cannot issue auto invitations")?;
 
         let mut token = Zeroizing::new([0u8; 32]);
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token[..])
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token[..])
             .map_err(|_| "Secure random generator unavailable")?;
         let digest = format!("{:x}", Sha256::digest(&token[..]));
         let mut candidate = self.draft.clone();
@@ -162,9 +160,7 @@ impl Editor {
             .map_err(|_| "Selected inbound cannot issue auto invitations")?;
 
         let mut token = Zeroizing::new([0u8; 32]);
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut token[..])
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token[..])
             .map_err(|_| "Secure random generator unavailable")?;
         let digest = format!("{:x}", Sha256::digest(&token[..]));
         if digest == previous_digest {

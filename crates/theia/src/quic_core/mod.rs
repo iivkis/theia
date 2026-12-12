@@ -1,5 +1,4 @@
-//! Native QUIC foundation. Not a selectable endpoint until interoperability,
-//! security and performance gates pass. Existing H3 remains on Quinn.
+//! Native QUIC v1/v2 transport foundation and HTTP/3 integration.
 #![forbid(unsafe_code)]
 
 pub mod ack;
@@ -17,6 +16,7 @@ pub mod handshake;
 pub mod handshake_udp;
 pub mod ingress;
 pub mod initial;
+pub mod key_material;
 pub mod key_update;
 pub mod lifecycle;
 pub mod listener;
@@ -32,7 +32,8 @@ pub mod scope;
 pub mod send_flow;
 pub mod spaces;
 pub mod stream;
-pub mod tls;
+#[cfg(test)]
+mod tls;
 pub mod wire;
 
 #[cfg(test)]
@@ -48,7 +49,7 @@ mod mutation_tests {
         spaces::Space,
         wire::{self, Version},
     };
-    use rustls::Side;
+    use crate::quic_core::initial::Side;
 
     fn exercise(bytes: &[u8], ingress: &mut Ingress, tick: u64) {
         for space in [Space::Initial, Space::Handshake, Space::Application] {

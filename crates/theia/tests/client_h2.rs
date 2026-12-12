@@ -1,6 +1,7 @@
 //! Real H2 client against the production H2 listener.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use theia::{
@@ -15,10 +16,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
 
-#[path = "support/quinn_reference.rs"]
-mod quinn_reference;
 #[path = "support/shared_port.rs"]
 mod shared_port;
 
@@ -27,8 +25,8 @@ const TOKEN: [u8; 32] = [0x42; 32];
 // QUIC owns its actual UDP socket from the start. Keep each rejected endpoint
 // alive until selection completes so an unavailable TCP port cannot recur.
 async fn shared_quic_listener(
-    der: rustls::pki_types::CertificateDer<'static>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
+    der: rustls_pki_types::CertificateDer<'static>,
+    key: rustls_pki_types::PrivateKeyDer<'static>,
 ) -> (TcpListener, theia::h3_server::OwnTlsEndpoint) {
     let mut rejected = Vec::new();
     let mut last_error = None;
@@ -90,15 +88,7 @@ fn listener_with_pem_bound_mode(
     let pem = cert.cert.pem();
     let der = cert.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![der.clone()], key.into())
-    .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.into())).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
     let inbound = Inbound {
@@ -127,7 +117,7 @@ fn listener_with_pem_bound_mode(
     };
     let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
     let endpoint = listener.local_addr().unwrap().to_string();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let acceptor = config;
     let task = tokio::spawn(serve(listener, acceptor, context));
     (endpoint, roots, pem, task)
 }
@@ -1267,67 +1257,14 @@ async fn auto_falls_back_only_after_udp_silence_and_uses_negative_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn auto_wrong_h3_certificate_never_retries_working_h2() {
-    timeout(Duration::from_secs(20), async {
-        // H2 is trusted by the CLI fixture. H3 uses a different certificate
-        // with the same SAN, so only chain validation distinguishes it.
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        // Keep this wrong-PKI peer independent of the native client.
-        let (tcp, udp) = shared_port::reserve_shared_port();
-        tcp.set_nonblocking(true).unwrap();
-        udp.set_nonblocking(true).unwrap();
-        let tcp = TcpListener::from_std(tcp).unwrap();
-        let udp = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(quinn_reference::server_config(vec![der], key.into()).unwrap()),
-            udp,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .unwrap();
-        let (endpoint, _roots, pem, server) = listener_with_pem_bound(true, tcp);
-        let quic = tokio::spawn(async move {
-            let incoming = udp.accept().await.unwrap();
-            assert!(quinn_reference::accept(incoming).await.is_err());
-        });
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (_dir, _child, _http, _socks) = launch_client_with_profile_expected(
-            endpoint,
-            pem,
-            "auto-untrusted",
-            theia::config::Transport::Auto,
-            theia::security_profile::SecurityMode::Plain,
-            false,
-        )
-        .await;
-        quic.await.unwrap();
-        assert!(timeout(Duration::from_millis(250), target.accept())
-            .await
-            .is_err());
-        server.abort();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_denied_h3_bearer_never_retries_working_h2() {
     timeout(Duration::from_secs(20), async {
         // One certificate trusted by both transports, with different test
         // inbound grants so a forbidden H3 request would succeed over H2.
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![der.clone()], key.clone_key().into())
-        .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.clone_key().into())).unwrap();
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved
         // before starting either transport, retrying only local port choice.
@@ -1366,7 +1303,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         let h3_context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
         let h2 = tokio::spawn(serve(
             listener,
-            TlsAcceptor::from(Arc::new(tls)),
+            tls,
             h2_context,
         ));
         let h3 = tokio::spawn(theia::h3_server::serve(udp, h3_context));

@@ -3,7 +3,8 @@
 //! authentication. Never rewrite a datagram that is passed to the reference.
 #![forbid(unsafe_code)]
 
-use ring::{aead, hkdf};
+use ring::aead;
+use crate::quic_core::{key_material, wire::Version};
 
 pub(crate) type Cid = Vec<u8>;
 pub(crate) const MAX_DATAGRAM: usize = 65527;
@@ -245,60 +246,14 @@ pub(crate) fn retry_integrity_tag(
     tag.as_ref().try_into().ok()
 }
 
-struct Size(usize);
-impl hkdf::KeyType for Size {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
-fn expand<const N: usize>(key: &hkdf::Prk, label: &[u8]) -> Option<[u8; N]> {
-    let mut info = Vec::with_capacity(10 + label.len());
-    info.extend_from_slice(&(N as u16).to_be_bytes());
-    info.push((6 + label.len()) as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(0);
-    let parts = [info.as_slice()];
-    let mut result = [0; N];
-    key.expand(&parts, Size(N)).ok()?.fill(&mut result).ok()?;
-    Some(result)
-}
 struct InitialKeys {
-    hp: aead::quic::HeaderProtectionKey,
-    packet: aead::LessSafeKey,
-    iv: [u8; 12],
+    keys: key_material::DirectionalKeys,
 }
 impl InitialKeys {
     fn client(dcid: &[u8], version: u32) -> Option<Self> {
-        const SALT: [u8; 20] = [
-            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
-            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
-        ];
-        const SALT_V2: [u8; 20] = [
-            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26,
-            0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
-        ];
-        let (salt, key_label, iv_label, hp_label): (&[u8], &[u8], &[u8], &[u8]) = match version {
-            V1 => (&SALT, b"quic key", b"quic iv", b"quic hp"),
-            V2 => (&SALT_V2, b"quicv2 key", b"quicv2 iv", b"quicv2 hp"),
-            _ => return None,
-        };
-        let initial = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(dcid);
-        let secret = expand::<32>(&initial, b"client in")?;
-        let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &secret);
-        let hp = aead::quic::HeaderProtectionKey::new(
-            &aead::quic::AES_128,
-            &expand::<16>(&prk, hp_label)?,
-        )
-        .ok()?;
-        let packet = aead::LessSafeKey::new(
-            aead::UnboundKey::new(&aead::AES_128_GCM, &expand::<16>(&prk, key_label)?).ok()?,
-        );
-        Some(Self {
-            hp,
-            packet,
-            iv: expand::<12>(&prk, iv_label)?,
-        })
+        let version = Version::from_wire(version)?;
+        let keys = key_material::initial(version, dcid, false).ok()?.keys().ok()?;
+        Some(Self { keys })
     }
 
     fn open(
@@ -309,7 +264,7 @@ impl InitialKeys {
     ) -> Option<(u64, Vec<u8>)> {
         let mut packet = bytes.get(..header.end)?.to_vec();
         let sample = packet.get(header.pn + 4..header.pn + 20)?;
-        let mask = self.hp.new_mask(sample).ok()?;
+        let mask = self.keys.header.new_mask(sample).ok()?;
         packet[0] ^= mask[0] & 0x0f;
         if packet[0] & 0x0c != 0 {
             return None;
@@ -322,19 +277,8 @@ impl InitialKeys {
             truncated = (truncated << 8) | u64::from(*byte);
         }
         let pn = decode_number(truncated, len, largest)?;
-        let mut nonce = self.iv;
-        for (a, b) in nonce[4..].iter_mut().zip(pn.to_be_bytes()) {
-            *a ^= b;
-        }
         let (aad, ciphertext) = packet.split_at_mut(header.pn + len);
-        let plain = self
-            .packet
-            .open_in_place(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(&*aad),
-                ciphertext,
-            )
-            .ok()?;
+        let plain = self.keys.packet.open(pn, aad, ciphertext).ok()?;
         Some((pn, plain.to_vec()))
     }
 }
@@ -525,9 +469,9 @@ mod tests {
     fn rfc9001_client_key_derivation() {
         let dcid = hex("8394c8f03e515708");
         let keys = InitialKeys::client(&dcid, V1).unwrap();
-        assert_eq!(keys.iv.as_slice(), hex("fa044b2f42a3fd3b46fb255c"));
+        assert_eq!(keys.keys.packet.iv().as_slice(), hex("fa044b2f42a3fd3b46fb255c"));
         assert_eq!(
-            keys.hp
+            keys.keys.header
                 .new_mask(&hex("d1b1c98dd7689fb8ec11d242b123dc9b"))
                 .unwrap()
                 .as_slice(),
@@ -547,7 +491,7 @@ mod tests {
         assert!(!retry_valid(&bad, &dcid));
         assert!(!retry_valid(&retry, &[0; 8]));
         let keys = InitialKeys::client(&dcid, V2).unwrap();
-        assert_eq!(keys.iv.as_slice(), hex("91f73e2351d8fa91660e909f"));
+        assert_eq!(keys.keys.packet.iv().as_slice(), hex("91f73e2351d8fa91660e909f"));
         assert!(InitialKeys::client(&dcid, 0).is_none());
     }
     #[test]
@@ -590,19 +534,10 @@ mod tests {
         packet.extend_from_slice(&pn.to_be_bytes());
         let mut plain = frames.to_vec();
         plain.resize(payload_len, 0);
-        let mut nonce = keys.iv;
-        for (a, b) in nonce[4..].iter_mut().zip(u64::from(pn).to_be_bytes()) {
-            *a ^= b;
-        }
-        keys.packet
-            .seal_in_place_append_tag(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(packet.as_slice()),
-                &mut plain,
-            )
-            .unwrap();
+        let tag = keys.keys.packet.seal(u64::from(pn), &packet, &mut plain).unwrap();
+        plain.extend_from_slice(tag.as_ref());
         packet.extend_from_slice(&plain);
-        let mask = keys.hp.new_mask(&packet[offset + 4..offset + 20]).unwrap();
+        let mask = keys.keys.header.new_mask(&packet[offset + 4..offset + 20]).unwrap();
         packet[0] ^= mask[0] & 15;
         packet[offset] ^= mask[1];
         packet[offset + 1] ^= mask[2];

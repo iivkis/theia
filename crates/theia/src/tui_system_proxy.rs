@@ -594,18 +594,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
         let inbound = config::Inbound {
             id: "proxy-test".into(),
             path_prefix: Some("/v1/theia-example".into()),
@@ -636,7 +625,7 @@ pub(crate) mod tests {
         let server = runtime.spawn(async move {
             crate::server::serve(
                 tokio::net::TcpListener::from_std(upstream).unwrap(),
-                tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls)),
+                tls,
                 context,
             )
             .await

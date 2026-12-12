@@ -45,8 +45,8 @@ def expected_set(payload):
 
 mandatory = {"specification", "rust-tests", "windows-smoke", "native-checks", "access-key-build",
              "access-key-cross-host", "coverage-native", "coverage-gate"}
-deferred = {"transport-feasibility-linux", "transport-feasibility-windows", "native-performance",
-            "classifier-performance", "btls-h2-feasibility", "btls-h2-production-feature",
+deferred = {"native-performance",
+            "classifier-performance", "btls-h2-production-feature",
             "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
 require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},
@@ -213,6 +213,22 @@ for name in mandatory - {"specification"}:
         contains(payload, "shared-key: native-default-deps-v4",
                  'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
                  'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
+# Native BoringSSL cache is exact-only, independent of Rust and test artifacts.
+for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke"):
+    payload = job(name)
+    profile = "coverage" if name == "coverage-native" else "native"
+    contains(payload, f"ci-boringssl-cache.py plan {profile}",
+             "id: boringssl-native-key", "id: boringssl-native-cache",
+             "path: ${{ steps.boringssl-native-key.outputs.path }}",
+             "key: ${{ steps.boringssl-native-key.outputs.key }}")
+    require("restore-keys:" not in payload, "native dependency cache must never restore a prefix")
+    if name == "access-key-build":
+        require("ci-boringssl-cache.py ready" not in payload, "access-key lanes are read-only")
+    else:
+        contains(payload, "ci-boringssl-cache.py ready",
+                 "success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true'",
+                 "if: success() && steps.boringssl-native-ready.outputs.ready == 'true'")
+contains(job("specification"), "test_ci_boringssl_cache.py")
 require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must not change")
 for name in ("rust-tests", "windows-smoke"):
     payload = job(name)
@@ -232,6 +248,7 @@ contains(checks, "check: windows-clippy", "if: matrix.check == 'windows-clippy'"
          "id: clippy-cache", "shared-key: native-clippy-deps-v2",
          "name: access-key-windows-boringssl", "scripts/ci-boringssl.py verify",
          'BORING_BSSL_PATH: ${{ runner.temp }}/theia-boringssl',
+         "THEIA_CI_BORINGSSL_BUNDLE: verified",
          "if: steps.clippy-cache.outputs.cache-hit != 'true'",
          "shared-key: native-default-deps-v4", "save-if: false")
 require(checks.count("save-if: true") == 1, "only trusted Windows Clippy writes its dependency cache")
@@ -261,6 +278,11 @@ contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows' && matrix.lane == 'native'\n        shell: powershell",
          'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+# Both native role graphs now require the shared BoringSSL engine, while
+# Retired QUIC and TLS engines must be absent from every dependency graph.
+contains(access_build, "cargo tree --locked -p theia -e normal,build,dev --all-features --target all",
+         "for dep in btls btls-sys tokio-btls; do",
+         "if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' \"$graph\"; then")
 # Exact lane inventory: no optional or extra artifact-producing jobs.
 matrix_rows = re.findall(
     r"(?m)^          - os: (\S+)\n            lane: (\S+)\n            job_name: (.+)$", access_build)
@@ -310,7 +332,7 @@ contains(required_step(access_build, "Real elevated TUN installer and repair lif
 for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
              "Stage exact native BoringSSL libraries and patched headers for Clippy"):
     contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
-for name in ("Verify native product graph has no Quinn packages",
+for name in ("Verify full native graph has no retired QUIC or TLS engines",
              "Verify isolated dependency profiles on Linux and Windows"):
     contains(required_step(access_build, name), "if: matrix.lane == 'native'")
 require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
@@ -370,48 +392,9 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
          "ci-coverage.py collect", "--llvm-json coverage-segments.json",
          "--shard ${{ matrix.shard }} --shards 5", "name: coverage-shard-a${{ github.run_attempt }}-${{ runner.os }}-${{ matrix.shard }}",
          "coverage-raw-failure-", "if-no-files-found: error")
-# The extra dependency family cache must be exact, dependency-only and
-# written only by successful Windows shards 1 (shared) and 3 (TUI),
-# with separate exact keys and no new job.
-rustls_plan = required_step(cov, "Plan exact vendored rustls dependency cache")
-rustls_restore = required_step(cov, "Restore exact instrumented rustls dependency family")
-rustls_discard = required_step(cov, "Discard non-exact rustls family cache restore")
-rustls_activate = required_step(cov, "Activate exact vendored dependency freshness")
-rustls_stage = required_step(cov, "Stage validated instrumented rustls dependency bundle")
-rustls_save = required_step(cov, "Save exact instrumented rustls family from trusted coverage producer")
-contains(rustls_plan, "if: runner.os == 'Windows'", "id: coverage-rustls-plan",
-         "python scripts/ci-coverage-rustls-cache.py plan")
-contains(rustls_restore, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'",
-         "actions/cache/restore@v4", "id: coverage-rustls",
-         "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
-         "windows-instrumented-rustls-v2-llvm-cov-0.9.1-",
-         "${{ matrix.shard == 3 && '-tui-test-v2' || '' }}",
-         "needs.specification.outputs.rust_commit", "steps.coverage-rustls-plan.outputs.source_digest",
-         "hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py')")
-require("restore-keys:" not in rustls_restore, "vendor dependency cache must never use a prefix fallback")
-contains(rustls_discard, "if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
-         "python scripts/ci-coverage-rustls-cache.py discard")
-contains(rustls_activate, "if: runner.os == 'Windows' && steps.coverage-rustls.outputs.cache-hit == 'true'",
-         "CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}",
-         "CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}",
-         "python scripts/ci-coverage-rustls-cache.py activate")
-contains(rustls_stage, "if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
-         "python scripts/ci-coverage-rustls-cache.py stage")
-contains(rustls_save, "if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'",
-         "actions/cache/save@v4", "path: ${{ steps.coverage-rustls-plan.outputs.paths }}",
-         "key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}")
-require(cov.index("uses: Swatinem/rust-cache@v2") <
-        cov.index("Plan exact vendored rustls dependency cache") <
-        cov.index("Restore exact instrumented rustls dependency family") <
-        cov.index("Discard non-exact rustls family cache restore") <
-        cov.index("Activate exact vendored dependency freshness") <
-        cov.index("cargo llvm-cov clean --profraw-only"),
-        "exact dependency cache must replace broad variants before fresh native counters")
-require(cov.index("Normalize exact-SHA native line evidence") <
-        cov.index("Stage validated instrumented rustls dependency bundle") <
-        cov.index("Save exact instrumented rustls family from trusted coverage producer"),
-        "only successful exact evidence producer may publish dependency cache")
-contains(job("specification"), "test_ci_coverage_rustls_cache.py", "test_ci_coverage_interop.py")
+# Registry reference peers use the ordinary dependency cache only.
+require("coverage-rustls" not in cov, "retired vendored TLS cache must not return")
+contains(job("specification"), "test_ci_coverage_interop.py")
 interop_source = (ROOT / "scripts/ci-coverage-interop.py").read_text(encoding="utf-8")
 contains(interop_source, '"cargo", "llvm-cov", "test", "--workspace", "--all-features"',
          '"--locked", "--no-report", *target, "--", name',
@@ -552,7 +535,7 @@ require({entry["filter"]: entry["priority"] for entry in profile["overrides"]} =
     "test(=compiled_tui_real_terminal_needs_y_and_obeys_content_bound_cas)": 90,
 }, "start both long integration cases early without changing their deadlines")
 for term in ("run_browser_profile_observations.py browser-profile-observations", "run_native_quic_comparison.py",
-             "native_binary_performance_comparison", "comparison_records_all_controller_scenarios_ci_only",
+             "native_binary_performance_comparison",
              "drivers/windows/windivert/test-package.ps1", "scripts/network-kernel-tests.py",
              "cargo build --locked -p theia --release --no-default-features --features server-runtime --bin theia-server",
              "cargo build --locked -p theia --release --no-default-features --features client-runtime --bin theia-client"):
@@ -562,9 +545,6 @@ contains(job("network-kernel", extended), "sudo -n unshare -n true", "network-ke
          "cargo llvm-cov show-env --sh", "scripts/network-kernel-tests.py --verify-coverage coverage.json")
 contains(job("native-backend-build", extended), "make -C drivers/linux",
          "drivers/windows/windivert/test-package.ps1", "OfficialPackageVerified=$false", "if-no-files-found: error")
-for name in ("transport-feasibility-linux", "transport-feasibility-windows"):
-    contains(job(name, extended), "comparison_records_all_controller_scenarios_ci_only",
-             "check_bbr_comparison.py", "--test independent_h2_loopback -- --ignored")
 contains(job("native-performance", extended), "abbb89834a406b4c53be0f1ac0b3ab1a65e66f8d",
          "check_native_performance.py", "--require-comparison", "--require-smoke")
 contains(job("classifier-performance", extended), "917417b09f209334939c38551112081c480eb958",

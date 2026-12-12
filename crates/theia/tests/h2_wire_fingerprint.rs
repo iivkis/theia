@@ -4,7 +4,7 @@
 //! No TLS secrets, authorization values, HPACK block or raw frames are logged.
 #[path = "support/browser_profile_evidence.rs"]
 mod browser_profile_evidence;
-#[path = "../../../spikes/transport-feasibility/src/client_hello.rs"]
+#[path = "support/client_hello.rs"]
 mod client_hello;
 #[path = "support/h2_wire.rs"]
 mod h2_wire;
@@ -33,7 +33,8 @@ use h2_wire::{inspect, Observation, MAX_CAPTURE_BYTES};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
 };
-use rustls::{pki_types::PrivatePkcs8KeyDer, RootCertStore};
+use rustls_pki_types::PrivatePkcs8KeyDer;
+use theia::pki::TrustRoots as RootCertStore;
 use std::{
     io,
     pin::Pin,
@@ -50,7 +51,8 @@ use tokio::{
     net::TcpListener,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+#[path = "support/tls.rs"]
+mod tls_fixture;
 
 const DEADLINE: Duration = Duration::from_secs(25);
 
@@ -117,7 +119,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Tap<T> {
 
 /// Private ephemeral root and signed leaf with distinct certificate subjects.
 /// This tests real PKI, not InsecureSkipVerify or a fake TLS fixture.
-fn tls_fixture() -> (TlsAcceptor, String, RootCertStore) {
+fn tls_fixture() -> (tls_fixture::Acceptor, String, RootCertStore) {
     let mut ca_params = CertificateParams::new(vec!["fixture-root.invalid".into()]).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -136,26 +138,15 @@ fn tls_fixture() -> (TlsAcceptor, String, RootCertStore) {
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone(), ca.der().clone()],
-        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-    )
-    .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tls_fixture::Acceptor::new(&[leaf.der().clone(), ca.der().clone()], &(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()), b"h2");
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    (TlsAcceptor::from(Arc::new(tls)), ca.pem(), roots)
+    (tls, ca.pem(), roots)
 }
 
 #[derive(Clone, Copy)]
 enum Backend {
-    Rustls,
+    OwnTls,
     #[cfg(feature = "experimental-btls-h2")]
     BoringSsl,
     #[cfg(feature = "experimental-btls-h2")]
@@ -174,7 +165,7 @@ async fn measure(backend: Backend) -> Observation {
             let hello = Arc::new(Mutex::new(Capture::default()));
             let tapped_socket = Tap { inner: socket, capture: hello.clone() };
             let tls = acceptor.accept(tapped_socket).await.expect("strict TLS 1.3");
-            if matches!(backend, Backend::Rustls) {
+            if matches!(backend, Backend::OwnTls) {
                 emit_tls("native-h2-tls.json", &hello);
             } else {
                 let mut capture = hello.lock().unwrap();
@@ -182,7 +173,7 @@ async fn measure(backend: Backend) -> Observation {
                 capture.raw.fill(0);
                 capture.raw.clear();
             }
-            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(b"h2".as_slice()));
             let capture = Arc::new(Mutex::new(Capture::default()));
             let tapped = Tap {
                 inner: tls,
@@ -236,8 +227,8 @@ async fn measure(backend: Backend) -> Observation {
         });
         let token = URL_SAFE_NO_PAD.encode([0x42; 32]);
         let client = match backend {
-            Backend::Rustls => H2Client::new(&endpoint.to_string(), "localhost", &token, roots)
-                .expect("default rustls client"),
+            Backend::OwnTls => H2Client::new(&endpoint.to_string(), "localhost", &token, roots)
+                .expect("default BoringSSL Own-TLS client"),
             #[cfg(feature = "experimental-btls-h2")]
             Backend::BoringSsl => H2Client::new_experimental_btls(
                 &endpoint.to_string(),
@@ -265,7 +256,7 @@ async fn measure(backend: Backend) -> Observation {
         eprintln!(
             "M3.4i production H2 first-flight backend={} SETTINGS={:?} preceding_frame_types={:?} connection_WINDOW_UPDATE_increments={:?} optional_settings_ack={} pseudo_names={:?} ordinary_fields={} END_STREAM={}",
             match backend {
-                Backend::Rustls => "rustls",
+                Backend::OwnTls => "own-tls-boringssl",
                 #[cfg(feature = "experimental-btls-h2")]
                 Backend::BoringSsl => "experimental-btls",
                 #[cfg(feature = "experimental-btls-h2")]
@@ -293,7 +284,7 @@ async fn measure(backend: Backend) -> Observation {
 #[cfg(feature = "experimental-btls-h2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_browser_h2_profile_has_measured_distinct_bounded_first_flight() {
-    let regular = measure(Backend::Rustls).await;
+    let regular = measure(Backend::OwnTls).await;
     let observed = measure(Backend::BrowserH2V1).await;
     assert_eq!(regular.settings, [(2, 0), (6, 8192)]);
     assert_eq!(
@@ -322,7 +313,7 @@ async fn named_browser_h2_profile_has_measured_distinct_bounded_first_flight() {
 /// pseudo-header order method/scheme/path/authority, not Chrome H2 settings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_default_h2_settings_and_pseudo_headers_are_measured() {
-    let observed = measure(Backend::Rustls).await;
+    let observed = measure(Backend::OwnTls).await;
     browser_profile_evidence::emit("native-h2-http.json", &observed.sanitized_json());
     // New fail-closed baseline: reject unsolicited H2 server PUSH_PROMISE
     // without relaxing Theia's 8 KiB response-header decoding budget.
@@ -341,20 +332,20 @@ async fn real_default_h2_settings_and_pseudo_headers_are_measured() {
 
 #[cfg(feature = "experimental-btls-h2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_experimental_btls_and_rustls_share_h2_engine_not_chrome_profile() {
-    let rustls = measure(Backend::Rustls).await;
+async fn real_experimental_and_default_btls_share_h2_engine_not_chrome_profile() {
+    let own_tls = measure(Backend::OwnTls).await;
     let btls = measure(Backend::BoringSsl).await;
     // Both production H2Client backends use the same h2::client::Builder.
-    assert_eq!(btls.settings, rustls.settings);
+    assert_eq!(btls.settings, own_tls.settings);
     assert_eq!(btls.settings, [(2, 0), (6, 8192)]);
-    assert_eq!(btls.pseudo_headers, rustls.pseudo_headers);
-    assert_eq!(btls.frames_before_headers, rustls.frames_before_headers);
+    assert_eq!(btls.pseudo_headers, own_tls.pseudo_headers);
+    assert_eq!(btls.frames_before_headers, own_tls.frames_before_headers);
     assert_eq!(
         btls.connection_window_updates,
-        rustls.connection_window_updates
+        own_tls.connection_window_updates
     );
     assert!(btls.connection_window_updates.is_empty());
-    assert_eq!(btls.ordinary_fields, rustls.ordinary_fields);
+    assert_eq!(btls.ordinary_fields, own_tls.ordinary_fields);
     // The Go uTLS repository's minimal H2 probe is a standards-compliant
     // NEGATIVE CONTROL, not a Chrome133 HTTP/2 reference capture.
     let go_probe_settings: &[(u16, u32)] = &[];

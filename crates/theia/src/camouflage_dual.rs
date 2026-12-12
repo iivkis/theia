@@ -7,7 +7,8 @@ use crate::{
     camouflage_probe::{probe_tls_h2, ProbeApproval, ProbeError, ProbeReport, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls_pki_types::ServerName;
+use crate::pki::TrustRoots;
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
@@ -16,7 +17,7 @@ use std::{
 #[derive(Clone)]
 pub struct DualProbeTarget {
     pub request: ProbeRequest,
-    pub roots: RootCertStore,
+    pub roots: TrustRoots,
     pub approval: ProbeApproval,
 }
 
@@ -337,7 +338,7 @@ mod tests {
                 server_name: "google.com".to_owned(),
                 deadline: Duration::from_secs(2),
             },
-            roots: RootCertStore::empty(),
+            roots: TrustRoots::empty(),
             approval: ProbeApproval::public_https_ip(ip),
         };
         let approved = CandidateConsent::PinnedDomain {
@@ -405,7 +406,7 @@ mod tests {
                 server_name: "manual.example".into(),
                 deadline: Duration::from_secs(1),
             },
-            roots: RootCertStore::empty(),
+            roots: TrustRoots::empty(),
             approval: ProbeApproval::public_https_ip(ip),
         };
         let consent = CandidateConsent::ManualDomain {
@@ -459,7 +460,7 @@ mod tests {
                 server_name: "google.com".to_owned(),
                 deadline: Duration::from_secs(1),
             },
-            roots: RootCertStore::empty(),
+            roots: TrustRoots::empty(),
             approval: ProbeApproval::public_https_ip(ip),
         };
         assert!(known_server_address(&preview, ip));
@@ -484,7 +485,7 @@ mod tests {
                 server_name: "secret.example".into(),
                 deadline: Duration::from_secs(2),
             },
-            roots: RootCertStore::empty(),
+            roots: TrustRoots::empty(),
             approval: ProbeApproval::Denied,
         };
         assert_eq!(format!("{target:?}"), "DualProbeTarget(<redacted>)");

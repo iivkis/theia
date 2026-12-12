@@ -508,27 +508,18 @@ async fn run(
 mod wildcard_tests {
     use super::*;
     use crate::quic_core::{dial, handshake_udp, wire::Version};
-    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+    use rustls_pki_types::PrivatePkcs8KeyDer;
 
     #[tokio::test]
     async fn native_wildcard_handshake_pins_received_destination_and_replies_from_it() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
-        let client_tls = Arc::new(
-            crate::transport_policy::Carrier::H3
-                .client_tls(roots)
-                .unwrap(),
-        );
-        let mut server_tls = crate::transport_policy::Carrier::H3
-            .server_tls(
-                vec![der],
-                PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-            )
-            .unwrap();
-        server_tls.send_tls13_tickets = 0;
-        let server_tls = Arc::new(server_tls);
+        let client_tls = handshake_udp::Config::client("localhost", roots).unwrap();
+        let server_tls = handshake_udp::Config::server(
+            &[der], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        ).unwrap();
         for (bind, target) in [
             #[cfg(target_os = "linux")]
             ("0.0.0.0:0", "127.0.0.2:0"),
@@ -560,9 +551,8 @@ mod wildcard_tests {
                     }
                 };
                 let client = async {
-                    let (_, session) = dial::connect(
+                    let (_, session) = dial::connect_config(
                         peer,
-                        ServerName::try_from("localhost").unwrap(),
                         client_tls.clone(),
                         None,
                         VersionPolicy::exact(Version::V1),

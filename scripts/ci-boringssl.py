@@ -41,15 +41,24 @@ def identity(sha):
     lock_path = ROOT / "Cargo.lock"
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     locked = [p for p in lock["package"] if p["name"] == "btls-sys"]
-    require(len(locked) == 1 and locked[0].get("checksum")
-            and locked[0].get("source", "").startswith("registry+"),
-            "ambiguous or unpinned BoringSSL dependency")
+    require(len(locked) == 1 and "source" not in locked[0]
+            and "checksum" not in locked[0],
+            "BoringSSL must resolve to the pinned vendored path package")
     package = locked[0]
+    vendor = ROOT / "vendor" / "btls-sys"
+    revision = (vendor / "BORINGSSL_REVISION").read_text(encoding="utf-8").strip()
+    require(len(revision) == 40 and all(c in "0123456789abcdef" for c in revision),
+            "invalid BoringSSL source pin")
+    gitlink = command("git", "ls-tree", sha, "--", "vendor/btls-sys/deps/boringssl")
+    require(gitlink == f"160000 commit {revision}\tvendor/btls-sys/deps/boringssl",
+            "BoringSSL gitlink differs from source pin")
     metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version",
                                   "1", "--filter-platform", TARGET))
     packages = [p for p in metadata["packages"] if p["name"] == "btls-sys"]
     require(len(packages) == 1 and packages[0]["version"] == package["version"]
-            and packages[0]["source"] == package["source"], "wrong resolved btls-sys")
+            and packages[0]["source"] is None
+            and Path(packages[0]["manifest_path"]).resolve() == (vendor / "Cargo.toml").resolve(),
+            "wrong resolved vendored btls-sys")
     package_id = packages[0]["id"]
     nodes = [node for node in metadata["resolve"]["nodes"] if node["id"] == package_id]
     require(len(nodes) == 1, "missing resolved features")
@@ -57,10 +66,11 @@ def identity(sha):
     require("fips" not in features and "fips-link-precompiled" not in features,
             "unsupported FIPS bundle; require a normal source build")
     return {
-        "schema": 1, "sha": sha, "target": TARGET, "rustc": compiler,
-        "lock_sha256": digest(lock_path), "package_id": package_id,
-        "crate_checksum": package["checksum"], "features": features,
-    }
+        "schema": 2, "sha": sha, "target": TARGET, "rustc": compiler,
+        "lock_sha256": digest(lock_path),
+        "package": f"btls-sys@{package['version']}",
+        "source_revision": revision, "features": features,
+    }, package_id
 
 
 def regular_files(directory):
@@ -75,13 +85,13 @@ def regular_files(directory):
     return result
 
 
-def stage(events, directory, expected):
+def stage(events, directory, expected, package_id):
     require(not directory.exists(), "bundle destination already exists")
     events = [json.loads(line) for line in events.read_text(encoding="utf-8-sig").splitlines()
               if line.strip()]
     require(any(e.get("reason") == "build-finished" and e.get("success") is True
                 for e in events), "Cargo did not complete successfully")
-    relevant = [e for e in events if e.get("package_id") == expected["package_id"]]
+    relevant = [e for e in events if e.get("package_id") == package_id]
     builds = [e for e in relevant if e.get("reason") == "build-script-executed"]
     libs = [e for e in relevant if e.get("reason") == "compiler-artifact"
             and "lib" in e.get("target", {}).get("kind", [])]
@@ -109,7 +119,11 @@ def stage(events, directory, expected):
             require(stream.read(8) == b"!<arch>\n", f"{name} is not a COFF archive")
         sources[name] = source
     # Match the include-path order of the locked btls-sys build script.
-    includes = [out / "boringssl" / "include", out / "boringssl" / "src" / "include"]
+    cached = out / "theia-ci-native"
+    if any(path.is_relative_to(cached) for path in search):
+        includes = [cached / "include"]
+    else:
+        includes = [out / "boringssl" / "include", out / "boringssl" / "src" / "include"]
     header = next((p for p in includes if (p / "openssl" / "x509v3.h").is_file()), None)
     require(header is not None, "patched BoringSSL headers missing")
     regular_files(header)
@@ -148,10 +162,10 @@ def main():
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--events", type=Path)
     args = parser.parse_args()
-    expected = identity(args.sha)
+    expected, package_id = identity(args.sha)
     if args.command == "stage":
         require(args.events is not None, "Cargo events required")
-        stage(args.events, args.bundle, expected)
+        stage(args.events, args.bundle, expected, package_id)
     else:
         require(args.events is None, "unexpected Cargo events")
         verify(args.bundle, expected)

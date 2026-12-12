@@ -9,7 +9,8 @@ use crate::{
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
 use http::{header, HeaderValue, Request, Uri};
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls_pki_types::ServerName;
+use crate::pki::TrustRoots;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,7 +29,7 @@ pub struct H3Client {
     uri: Uri,
     authorization: HeaderValue,
     own_trust: crate::own_tls::Trust,
-    identity_quic: Option<Arc<rustls::ClientConfig>>,
+    identity_quic: Option<handshake_udp::Config>,
     native_lab: Option<crate::quic_core::wire::Version>,
     native_pins: Option<(SocketAddr, crate::quic_core::scope::NetworkScope)>,
     identity_routes: Option<crate::split_http::IdentityRoutes>,
@@ -50,9 +51,9 @@ impl H3Client {
         remote: SocketAddr,
         name: &str,
         token: &str,
-        roots: RootCertStore,
+        roots: impl Into<TrustRoots>,
     ) -> Result<Self, ClientError> {
-        Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots))
+        Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots.into()))
     }
 
     pub(crate) fn new_with_trust(
@@ -109,12 +110,10 @@ impl H3Client {
         {
             return Err(ClientError::Configuration);
         }
-        let quic = crate::identity_tls::client_tls(
-            &d.scope,
-            value.signer(),
-            crate::identity_tls::Branch::H3,
-        )
-        .map_err(|_| ClientError::Tls)?;
+        let trust = crate::identity_tls::boring_trust(
+            &d.scope, value.signer(), crate::identity_tls::Branch::H3,
+        ).map_err(|_| ClientError::Tls)?;
+        let quic = crate::h2_btls::Client::for_carrier("localhost", &trust, crate::transport_policy::Carrier::H3)?;
         Self::identity_carrier(remote, "localhost", token, value, quic)
     }
 
@@ -136,7 +135,7 @@ impl H3Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let quic = crate::identity_tls::admitted_client_tls(
+        let quic = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H3,
             secret,
@@ -160,7 +159,7 @@ impl H3Client {
             .get(usize::from(d.active_reference))
             .ok_or(ClientError::Configuration)?
             .server_name;
-        let quic = crate::identity_tls::admitted_client_tls(
+        let quic = crate::identity_tls::boring_admitted_client(
             value,
             crate::identity_tls::Branch::H3,
             secret,
@@ -174,7 +173,7 @@ impl H3Client {
         name: &str,
         token: &str,
         value: &crate::descriptor::Verified,
-        quic: rustls::ClientConfig,
+        quic: crate::h2_btls::Client,
     ) -> Result<Self, ClientError> {
         let d = value.descriptor();
         let routes = crate::split_http::IdentityRoutes::new(&d.path_prefix)?;
@@ -189,8 +188,11 @@ impl H3Client {
             name: name.to_owned(),
             uri,
             authorization: bearer_header(token)?,
-            own_trust: crate::own_tls::Trust::Roots(RootCertStore::empty()),
-            identity_quic: Some(Arc::new(quic)),
+            own_trust: crate::own_tls::Trust::Roots(crate::pki::TrustRoots::empty()),
+            identity_quic: Some(handshake_udp::Config::Boring {
+                server: false,
+                factory: Arc::new(move || quic.ssl().map_err(|_| ())),
+            }),
             native_lab: None,
             native_pins: None,
             identity_routes: Some(routes),
@@ -616,14 +618,16 @@ impl H3Client {
         Box::pin(async move {
             let tls = match &self.identity_quic {
                 Some(config) => config.clone(),
-                None => Arc::new(
-                    self.own_trust
-                        .tls(crate::transport_policy::Carrier::H3)
-                        .map_err(|_| ClientError::Tls)?,
-                ),
+                None => {
+                    let factory = crate::h2_btls::Client::for_carrier(
+                        &self.name, &self.own_trust, crate::transport_policy::Carrier::H3,
+                    )?;
+                    handshake_udp::Config::Boring {
+                        server: false,
+                        factory: Arc::new(move || factory.ssl().map_err(|_| ())),
+                    }
+                }
             };
-            let name =
-                ServerName::try_from(self.name.clone()).map_err(|_| ClientError::Configuration)?;
             let session = if let Some(version) = self.native_lab {
                 // Keep explicit test scopes; never broaden a caller's pinned
                 // addresses or bypass an identity/pin using the lab selectors.
@@ -633,23 +637,22 @@ impl H3Client {
                 timeout(self.connect_timeout, async {
                     let (_, mut session) = match self.native_pins {
                         Some((local, scope)) => {
-                            handshake_udp::connect_versions_scoped(
+                            handshake_udp::connect_config_scoped(
                                 local,
                                 self.remote,
                                 VersionPolicy::exact(version),
                                 tls,
-                                name,
                                 scope,
                             )
                             .await
                         }
                         None => {
-                            handshake_udp::connect_versions(
+                            handshake_udp::connect_config_scoped(
                                 SocketAddr::new(self.remote.ip(), 0),
                                 self.remote,
                                 VersionPolicy::exact(version),
                                 tls,
-                                name,
+                                crate::quic_core::scope::NetworkScope::loopback(),
                             )
                             .await
                         }
@@ -668,7 +671,7 @@ impl H3Client {
                 } else {
                     VersionPolicy::both()
                 };
-                dial::connect(self.remote, name, tls, None, policy, self.connect_timeout)
+                dial::connect_config(self.remote, tls, None, policy, self.connect_timeout)
                     .await
                     .map_err(dial_error)?
                     .1
@@ -1315,8 +1318,6 @@ async fn send<S: quic::SendStream<Bytes>>(
 #[cfg(test)]
 mod probe_tests {
     use super::*;
-    use crate::security_profile::CertificatePin;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
     #[test]
     fn early_resource_rejection_preserves_status_without_accepting_failed_fin() {
@@ -1338,59 +1339,4 @@ mod probe_tests {
         assert!(check_resource_status(StatusCode::OK, true).is_ok());
     }
 
-    async fn check_no_application_streams(server: &quinn::Endpoint) {
-        let incoming = server.accept().await.unwrap();
-        // A credential-free probe may close immediately after the verified
-        // client handshake, before the server confirms its final flight.
-        if let Ok(Ok(connection)) = timeout(Duration::from_secs(3), incoming).await {
-            assert!(!matches!(
-                timeout(Duration::from_millis(250), connection.accept_bi()).await,
-                Ok(Ok(_))
-            ));
-            assert!(!matches!(
-                timeout(Duration::from_millis(250), connection.accept_uni()).await,
-                Ok(Ok(_))
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn background_probe_preserves_pki_hostname_and_pin() {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let server = crate::quinn_reference::server_endpoint(
-            "127.0.0.1:0".parse().unwrap(),
-            vec![der.clone()],
-            key.into(),
-        )
-        .unwrap();
-        let remote = server.local_addr().unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(der.clone()).unwrap();
-        let mut wrong_roots = RootCertStore::empty();
-        wrong_roots.add(other.cert.der().clone()).unwrap();
-        let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
-        let pin = CertificatePin::from_der(der.as_ref());
-        let wrong_pin = CertificatePin::from_der(other.cert.der().as_ref());
-        let cases = [
-            ("localhost", roots.clone(), pin, Ok(())),
-            ("localhost", roots.clone(), wrong_pin, Err(ClientError::Tls)),
-            ("localhost", wrong_roots, pin, Err(ClientError::Tls)),
-            ("wrong.invalid", roots, pin, Err(ClientError::Tls)),
-        ];
-        for (name, roots, pin, expected) in cases {
-            let client = H3Client::new(remote, name, &token, roots)
-                .unwrap()
-                .with_certificate_pin(Some(pin))
-                .unwrap();
-            let (result, ()) = timeout(Duration::from_secs(15), async {
-                tokio::join!(client.probe(), check_no_application_streams(&server))
-            })
-            .await
-            .expect("bounded native handshake probe");
-            assert_eq!(result, expected);
-        }
-    }
 }

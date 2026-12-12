@@ -10,7 +10,8 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeRequest},
     quic_core::{dial, negotiation::VersionPolicy, wire::Version},
 };
-use rustls::{pki_types::ServerName, RootCertStore};
+use crate::pki::TrustRoots;
+use rustls_pki_types::ServerName;
 use std::{
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
@@ -53,14 +54,14 @@ fn map_error(error: dial::Error) -> H3ProbeError {
 }
 
 /// Actively negotiate QUIC/TLS1.3 ALPN=h3 with one explicitly approved exact
-/// UDP socket address. Uses Theia's native QUIC/rustls H3 verifier:
+/// UDP socket address. Uses Theia's native QUIC/BoringSSL H3 verifier:
 /// authentic CA chain, SNI/SAN/expiry, TLS1.3, negotiated h3 and BBR.
 /// No HTTP request, arbitrary DNS, application retry, redirect or transport fallback.
 /// Deadline includes queue wait, UDP bind and handshake; max 5 seconds.
 /// Return zero evidence on any failure.
 pub async fn probe_quic_h3(
     request: ProbeRequest,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: ProbeApproval,
 ) -> Result<H3ProbeReport, H3ProbeError> {
     if !approval.allows(request.address) {
@@ -88,13 +89,11 @@ pub async fn probe_quic_h3(
             .map_err(|_| H3ProbeError::BindFailed)?;
         let name = ServerName::try_from(request.server_name)
             .map_err(|_| H3ProbeError::InvalidServerName)?;
-        let tls = crate::transport_policy::Carrier::H3
-            .client_tls(roots)
+        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
             .map_err(|_| H3ProbeError::HandshakeRejected)?;
-        let (_, session) = dial::connect(
+        let (_, session) = dial::connect_config(
             request.address,
-            name,
-            std::sync::Arc::new(tls),
+            tls,
             None,
             VersionPolicy::exact(Version::V1),
             deadline,
@@ -140,7 +139,7 @@ pub struct NativeH3ProbeReport {
 /// also pins the source address and selected wire version explicitly.
 pub async fn probe_quic_h3_native(
     request: ProbeRequest,
-    roots: RootCertStore,
+    roots: TrustRoots,
     approval: ProbeApproval,
     source: IpAddr,
     version: crate::quic_core::wire::Version,
@@ -165,13 +164,11 @@ pub async fn probe_quic_h3_native(
             .acquire()
             .await
             .map_err(|_| H3ProbeError::BindFailed)?;
-        let tls = crate::transport_policy::Carrier::H3
-            .client_tls(roots)
+        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
             .map_err(|_| H3ProbeError::HandshakeRejected)?;
-        let (actual, session) = dial::connect(
+        let (actual, session) = dial::connect_config(
             request.address,
-            name,
-            std::sync::Arc::new(tls),
+            tls,
             Some(SocketAddr::new(source, 0)),
             VersionPolicy::exact(version),
             request.deadline.min(MAX_HANDSHAKE_DEADLINE),

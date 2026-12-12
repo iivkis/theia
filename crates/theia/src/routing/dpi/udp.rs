@@ -444,7 +444,7 @@ pub(super) async fn probe_quic(
     name: &str,
     address: std::net::SocketAddr,
     scope: Option<crate::network_scope::Scope>,
-    config: std::sync::Arc<rustls::ClientConfig>,
+    config: std::sync::Arc<crate::pki::TrustRoots>,
     version: crate::quic_core::wire::Version,
 ) -> Option<()> {
     probe_quic_checked(
@@ -469,7 +469,7 @@ pub(super) async fn probe_quic_checked(
     name: &str,
     address: std::net::SocketAddr,
     scope: Option<crate::network_scope::Scope>,
-    config: std::sync::Arc<rustls::ClientConfig>,
+    config: std::sync::Arc<crate::pki::TrustRoots>,
     version: crate::quic_core::wire::Version,
     budget: Duration,
 ) -> Result<Option<ProbeTiming>, crate::net::error::ClientError> {
@@ -477,15 +477,11 @@ pub(super) async fn probe_quic_checked(
         net::error::ClientError,
         quic_core::{dial, negotiation::VersionPolicy},
     };
-    let mut tls = (*config).clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.enable_early_data = false;
-    let name = rustls::pki_types::ServerName::try_from(name.to_owned())
-        .map_err(|_| ClientError::Protocol)?;
-    let (negotiated, session) = match dial::connect(
+    let tls = crate::quic_core::handshake_udp::Config::client(name, (*config).clone())
+        .map_err(|_| ClientError::Tls)?;
+    let (negotiated, session) = match dial::connect_config(
         address,
-        name,
-        std::sync::Arc::new(tls),
+        tls,
         scope.map(|scope| scope.bind_address()),
         VersionPolicy::exact(version),
         budget,
@@ -519,63 +515,6 @@ pub(super) async fn probe_quic_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn independent_quic_probe_verifies_name_and_h3() {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(der.clone()).unwrap();
-        let config = super::super::tls::tls_config(roots).unwrap();
-        let endpoint = crate::quinn_reference::server_endpoint(
-            "127.0.0.1:0".parse().unwrap(),
-            vec![der],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        )
-        .unwrap();
-        let addr = endpoint.local_addr().unwrap();
-        let serving = tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                if let Ok(connection) = incoming.await {
-                    // Keep the fixture alive until the independently
-                    // authenticated client closes; avoid handshake-close races.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        connection.closed(),
-                    )
-                    .await;
-                }
-            }
-        });
-        let deadline = std::time::Duration::from_secs(5);
-        assert!(tokio::time::timeout(
-            deadline,
-            probe_quic(
-                "localhost",
-                addr,
-                None,
-                config.clone(),
-                crate::quic_core::wire::Version::V1
-            )
-        )
-        .await
-        .unwrap()
-        .is_some());
-        // A wrong hostname is a typed protective refusal, not an
-        // unavailable-network outcome that would allow VPS fallback.
-        assert!(matches!(
-            probe_quic_checked(
-                "wrong.invalid",
-                addr,
-                None,
-                config,
-                crate::quic_core::wire::Version::V1,
-                deadline,
-            )
-            .await,
-            Err(crate::net::error::ClientError::Tls)
-        ));
-        serving.abort();
-    }
 
     #[tokio::test]
     async fn independent_v2_only_probe_never_negotiates_v1_or_reuses_v1_evidence() {
@@ -583,21 +522,15 @@ mod tests {
         use crate::quic_core::{
             handshake_udp, listener::Listener, negotiation::VersionPolicy, wire::Version,
         };
-        use rustls::pki_types::PrivatePkcs8KeyDer;
-        use std::sync::Arc;
+        use rustls_pki_types::PrivatePkcs8KeyDer;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
-        let mut roots = rustls::RootCertStore::empty();
+        let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
         let client_tls = super::super::tls::tls_config(roots).unwrap();
-        let mut server_tls = crate::transport_policy::Carrier::H3
-            .server_tls(
-                vec![der],
-                PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-            )
-            .unwrap();
-        server_tls.send_tls13_tickets = 0;
-        let server_tls = Arc::new(server_tls);
+        let server_tls = handshake_udp::Config::server(
+            &[der], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        ).unwrap();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let mut listener =

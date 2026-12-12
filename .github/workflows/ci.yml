@@ -73,11 +73,12 @@ jobs:
         run: python3 -m unittest discover -s tests/ci -p 'test_ci_timing.py' -v
       - name: Test same-run BoringSSL bundle provenance and digest contract
         run: python3 -m unittest discover -s tests/ci -p 'test_ci_boringssl.py'
+      - name: Test exact native dependency cache contract
+        run: python3 -m unittest discover -s tests/ci -p 'test_ci_boringssl_cache.py'
       - name: Test coverage evidence parser and threshold
         run: |
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_tui.py' -v
-          python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_rustls_cache.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage_interop.py' -v
           python3 -m unittest discover -s tests/ci -p 'test_axiom_evidence.py' -v
       - name: Require full native CI for every merge
@@ -208,19 +209,29 @@ jobs:
           CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
           CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
         run: python scripts/ci-rust-toolchain.py prepare
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
           cache-workspace-crates: false
           cache-bin: false
           save-if: false
-      - name: Verify native product graph has no Quinn packages
+      - name: Verify full native graph has no retired QUIC or TLS engines
         if: matrix.lane == 'native'
         shell: bash
         run: |
-          cargo tree --locked -p theia -e normal,build --all-features --prefix none > normal-dependencies.txt
-          if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn) v' normal-dependencies.txt; then
-            echo "::error::Quinn leaked into product dependencies"
+          cargo tree --locked -p theia -e normal,build,dev --all-features --target all --prefix none > normal-dependencies.txt
+          if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' normal-dependencies.txt; then
+            echo "::error::Retired QUIC/TLS engine leaked into native or test dependencies"
             exit 1
           fi
       - name: Verify isolated dependency profiles on Linux and Windows
@@ -232,10 +243,13 @@ jobs:
             for role in server client; do
               graph="$role-$target-dependencies.txt"
               cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
-              if grep -E '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v' "$graph"; then
+              if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' "$graph"; then
                 echo "::error::Excluded dependency in $role $target graph"
                 exit 1
               fi
+              for dep in btls btls-sys tokio-btls; do
+                grep -q "^$dep v" "$graph"
+              done
               if [ "$role" = server ]; then
                 if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
                   echo "::error::Client dependency in server $target graph"
@@ -423,42 +437,24 @@ jobs:
         if: runner.os == 'Windows'
         id: coverage-profile
         run: python scripts/ci-coverage-tui.py --prepare-windows-coverage-profile
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan coverage
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          # The TUI cargo-test dependency units must come from the same
-          # producer variant as its exact vendored rustls family, not the
-          # shared lib/nextest lane. Cargo still validates every fingerprint.
           key: native-coverage-dependencies-v2${{ runner.os == 'Windows' && matrix.shard == 3 && '-tui-test-v2' || '' }}
           workspaces: ". -> target/llvm-cov-target"
           cache-targets: true
           cache-workspace-crates: false
           save-if: ${{ matrix.shard == 1 || (runner.os == 'Windows' && matrix.shard == 3) }}
-      # rust-cache excludes path dependencies inside the checkout. Restore
-      # the six-crate reverse family as a separate exact-content cache, never
-      # a restore-prefix match or workspace/test artifact. Keep the TUI
-      # cargo test variant separate from the shared nextest/lib producer:
-      # exact cache hits must not substitute a different build-unit family.
-      - name: Plan exact vendored rustls dependency cache
-        if: runner.os == 'Windows'
-        id: coverage-rustls-plan
-        run: python scripts/ci-coverage-rustls-cache.py plan
-      - name: Restore exact instrumented rustls dependency family
-        if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true'
-        id: coverage-rustls
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ steps.coverage-rustls-plan.outputs.paths }}
-          key: windows-instrumented-rustls-v2-llvm-cov-0.9.1-${{ runner.arch }}-${{ needs.specification.outputs.rust_commit }}-${{ steps.coverage-rustls-plan.outputs.source_digest }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/theia/Cargo.toml', '.cargo/config.toml', 'scripts/ci-coverage-rustls-cache.py', 'scripts/ci-coverage-tui.py') }}${{ matrix.shard == 3 && '-tui-test-v2' || '' }}
-      - name: Discard non-exact rustls family cache restore
-        if: runner.os == 'Windows' && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
-        run: python scripts/ci-coverage-rustls-cache.py discard
-      - name: Activate exact vendored dependency freshness
-        if: runner.os == 'Windows' && steps.coverage-rustls.outputs.cache-hit == 'true'
-        env:
-          CI_RUSTLS_CACHE_HIT: ${{ steps.coverage-rustls.outputs.cache-hit }}
-          CI_RUSTLS_SOURCE_DIGEST: ${{ steps.coverage-rustls-plan.outputs.source_digest }}
-        run: python scripts/ci-coverage-rustls-cache.py activate
       # Swatinem deliberately discards the sparse registry index. Preserve
       # only public registry metadata separately; no sources, credentials,
       # executable artifacts or profile counters. The lockfile pins packages.
@@ -513,9 +509,7 @@ jobs:
         if: matrix.shard == 3
         shell: pwsh
         env:
-          # Exact-cache hits still rebuild rustls. The info trace alone did
-          # not expose dirty reasons. Cargo's verbose status includes them;
-          # this is a per-step setting after cache restore, not a build flag.
+          # Diagnose dependency rebuilds without changing build flags.
           CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
           CARGO_TERM_VERBOSE: ${{ runner.os == 'Windows' && 'true' || 'false' }}
         run: |
@@ -567,15 +561,16 @@ jobs:
           path: coverage.json
           if-no-files-found: error
           retention-days: 7
-      - name: Stage validated instrumented rustls dependency bundle
-        if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
-        run: python scripts/ci-coverage-rustls-cache.py stage
-      - name: Save exact instrumented rustls family from trusted coverage producer
-        if: success() && runner.os == 'Windows' && (matrix.shard == 1 || matrix.shard == 3) && steps.coverage-rustls-plan.outputs.enabled == 'true' && steps.coverage-rustls.outputs.cache-hit != 'true'
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ steps.coverage-rustls-plan.outputs.paths }}
-          key: ${{ steps.coverage-rustls.outputs.cache-primary-key }}
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Save public registry index from trusted coverage dependency producer
         if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -633,6 +628,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
@@ -657,6 +662,16 @@ jobs:
       - name: Linux all-feature Clippy
         if: matrix.shard == 1
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -703,6 +718,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
@@ -725,6 +750,16 @@ jobs:
         if: matrix.shard == 1
         shell: pwsh
         run: ./scripts/windows-cross-sid-ci.ps1
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -801,6 +836,7 @@ jobs:
         if: matrix.check == 'windows-clippy'
         env:
           BORING_BSSL_PATH: ${{ runner.temp }}/theia-boringssl
+          THEIA_CI_BORINGSSL_BUNDLE: verified
         run: cargo clippy --workspace --all-targets --features experimental-btls-h2 --locked -- -D warnings
 
 

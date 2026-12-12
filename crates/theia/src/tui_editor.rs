@@ -120,9 +120,7 @@ impl RecordReview {
 
 pub(crate) fn generated_id(prefix: &str) -> Result<String, &'static str> {
     let mut random = [0u8; 8];
-    rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut random)
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
         .map_err(|_| "Secure random generator unavailable")?;
     Ok(format!("{prefix}-{:016x}", u64::from_be_bytes(random)))
 }

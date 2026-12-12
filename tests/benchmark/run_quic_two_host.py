@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--role", choices=("server", "client"), required=True)
-    parser.add_argument("--backend", choices=("quinn", "native-v1", "native-v2", "native-cubic-v1", "native-cubic-v2"), required=True)
+    parser.add_argument("--backend", choices=("native-v1", "native-v2", "native-cubic-v1", "native-cubic-v2"), required=True)
     parser.add_argument("--bind", required=True)
     parser.add_argument("--peer", required=True)
     parser.add_argument("--samples", type=int, default=30)

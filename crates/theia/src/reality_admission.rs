@@ -36,6 +36,126 @@ pub enum Error {
     Indeterminate,
 }
 
+/// Connection-local admission input, derived exclusively from a verified
+/// descriptor and independently provisioned secret. Debug must not print
+/// either secret material or the admission field.
+pub(crate) struct HandshakeAdmission {
+    pub(crate) scope: Scope,
+    pub(crate) public: [u8; 32],
+    pub(crate) reference: String,
+    branch: Branch,
+    not_before: u64,
+    not_after: u64,
+    secret: std::sync::Arc<Secret>,
+}
+
+impl std::fmt::Debug for HandshakeAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeAdmission")
+            .field("branch", &self.branch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HandshakeAdmission {
+    pub(crate) fn new(
+        value: &crate::descriptor::Verified,
+        branch: Branch,
+        secret: std::sync::Arc<Secret>,
+    ) -> Result<Self, crate::identity_tls::Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| crate::identity_tls::Error::Clock)?;
+        value.check_time(now).map_err(|_| crate::identity_tls::Error::Descriptor)?;
+        Self::for_reference(
+            value,
+            branch,
+            secret,
+            usize::from(value.descriptor().active_reference),
+        )
+    }
+
+    pub(crate) fn for_reference(
+        value: &crate::descriptor::Verified,
+        branch: Branch,
+        secret: std::sync::Arc<Secret>,
+        index: usize,
+    ) -> Result<Self, crate::identity_tls::Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| crate::identity_tls::Error::Clock)?;
+        value.check_time(now).map_err(|_| crate::identity_tls::Error::Descriptor)?;
+        let d = value.descriptor();
+        let reference = d.references.get(index).ok_or(crate::identity_tls::Error::Descriptor)?;
+        if branch == Branch::H3 && (!d.h3 || !reference.h3 || !value.effective_modes().h3) {
+            return Err(crate::identity_tls::Error::Descriptor);
+        }
+        if branch == Branch::H2 && !value.effective_modes().h2 {
+            return Err(crate::identity_tls::Error::Descriptor);
+        }
+        Ok(Self {
+            scope: d.scope.clone(),
+            public: value.signer(),
+            reference: reference.server_name.clone(),
+            branch,
+            not_before: d.not_before,
+            not_after: d.not_after,
+            secret,
+        })
+    }
+
+    #[cfg(any(feature = "server-runtime", feature = "client-runtime", test))]
+    pub(crate) fn branch(&self) -> Branch {
+        self.branch
+    }
+
+    fn now(&self) -> Result<u64, Error> {
+        let now = crate::reference_health::unix_now().map_err(|_| Error::Clock)?;
+        if now < self.not_before || now >= self.not_after {
+            return Err(Error::Clock);
+        }
+        Ok(now)
+    }
+
+    fn context(&self) -> Context<'_> {
+        Context {
+            scope: &self.scope,
+            identity: self.public,
+            reference: &self.reference,
+            branch: self.branch,
+        }
+    }
+
+    /// Backend must pass the final, complete ClientHello before committing
+    /// its transcript. This method never rewrites emitted bytes.
+    pub(crate) fn before_transcript(&self, hello: &[u8]) -> Result<[u8; 32], Error> {
+        if !(RANDOM_END..=MAX_HELLO).contains(&hello.len()) {
+            return Err(Error::Format);
+        }
+        let mut candidate = hello.to_vec();
+        seal(&self.secret, &self.context(), &mut candidate, self.now()?)?;
+        candidate[RANDOM_START..RANDOM_END].try_into().map_err(|_| Error::Format)
+    }
+
+    /// The original handshake bytes and the same replay guard must be
+    /// passed exactly once for each admission decision.
+    pub(crate) fn verify(&self, guard: &ReplayGuard, hello: &[u8]) -> Result<(), Error> {
+        guard.admit(&self.secret, &self.context(), hello, self.now()?)
+    }
+
+    /// BoringSSL's early certificate callback supplies the reassembled TLS
+    /// ClientHello body, not the four-byte TLS handshake header. Restore only
+    /// the canonical header; do not normalize or rewrite any body bytes.
+    #[cfg(any(feature = "server-runtime", test))]
+    pub(crate) fn verify_client_hello_body(&self, guard: &ReplayGuard, body: &[u8]) -> Result<(), Error> {
+        if !(RANDOM_END - 4..=MAX_HELLO - 4).contains(&body.len()) {
+            return Err(Error::Format);
+        }
+        let length = (body.len() as u32).to_be_bytes();
+        let mut message = Vec::with_capacity(body.len() + 4);
+        message.push(1);
+        message.extend_from_slice(&length[1..]);
+        message.extend_from_slice(body);
+        self.verify(guard, &message)
+    }
+}
+
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
@@ -528,6 +648,158 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(Secret::load(&scope, &path).is_err());
+        }
+    }
+
+    #[test]
+    fn common_pre_transcript_contract_preserves_input_and_checks_expiry_and_replay() {
+        let now = crate::reference_health::unix_now().unwrap();
+        for branch in [Branch::H2, Branch::H3] {
+            let mut input = HandshakeAdmission {
+                scope: scope(),
+                public: [3; 32],
+                reference: "ref.example.org".into(),
+                branch,
+                not_before: now - 60,
+                not_after: now + 60,
+                secret: std::sync::Arc::new(Secret::new([4; 32]).unwrap()),
+            };
+            let original = hello(&input.reference, branch);
+            let mut wire = original.clone();
+            let marker = input.before_transcript(&original).unwrap();
+            wire[RANDOM_START..RANDOM_END].copy_from_slice(&marker);
+            assert_eq!(original[..RANDOM_START], wire[..RANDOM_START]);
+            assert_eq!(original[RANDOM_END..], wire[RANDOM_END..]);
+            assert_eq!(original, hello(&input.reference, branch));
+            let guard = ReplayGuard::new(4, now - 1000).unwrap();
+            let mut changed = wire.clone();
+            *changed.last_mut().unwrap() ^= 1;
+            assert!(input.verify(&guard, &changed).is_err());
+            assert_eq!(input.verify(&guard, &wire), Ok(()));
+            assert_eq!(input.verify(&guard, &wire), Err(Error::Replay));
+
+            // Independently initialized TLS-boundary replay window checks
+            // exactly the same bytes as the routing admission.
+            let tls_guard = ReplayGuard::new(4, now - 1000).unwrap();
+            assert!(input.verify_client_hello_body(&tls_guard, &changed[4..]).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &wire).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &[]).is_err());
+            assert!(input.verify_client_hello_body(&tls_guard, &vec![0; MAX_HELLO]).is_err());
+            assert_eq!(input.verify_client_hello_body(&tls_guard, &wire[4..]), Ok(()));
+            assert_eq!(input.verify_client_hello_body(&tls_guard, &wire[4..]), Err(Error::Replay));
+            assert_eq!(input.before_transcript(&vec![0; MAX_HELLO + 1]), Err(Error::Format));
+            input.not_after = now;
+            assert_eq!(input.before_transcript(&original), Err(Error::Clock));
+            assert_eq!(input.verify(&guard, &wire), Err(Error::Clock));
+        }
+    }
+
+    /// Exercise the real early-certificate callback with an independently
+    /// implemented TLS handshake. Retain the Rustls producer as an independent
+    /// reference while the native client has its own end-to-end regressions.
+    #[cfg(feature = "server-runtime")]
+    #[tokio::test]
+    async fn native_boringssl_reality_h2_requires_admission_and_agrees_on_exporter() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::{net::{TcpListener, TcpStream}, time::timeout};
+        use crate::{h2_btls::Client, net::boringssl, transport_policy::Carrier};
+        let identity = crate::identity_tls::Identity::generate(scope()).unwrap();
+        let now = crate::reference_health::unix_now().unwrap();
+        let name = "ref.example.org";
+        let input = |secret, not_after| HandshakeAdmission {
+            scope: scope(),
+            public: identity.public_key(),
+            reference: name.to_owned(),
+            branch: Branch::H2,
+            not_before: now - 60,
+            not_after,
+            secret,
+        };
+        let secret = Arc::new(Secret::new([4; 32]).unwrap());
+        let guard = Arc::new(ReplayGuard::new(32, now - 1000).unwrap());
+        let server = crate::identity_tls::checked_boring_server(
+            &identity, input(secret.clone(), now + 60), guard,
+        ).unwrap();
+        let trust = crate::identity_tls::boring_trust(&scope(), identity.public_key(), Branch::H2).unwrap();
+        for (client, accepted) in [
+            (Client::from_trust(name, &trust).unwrap(), false),
+            (Client::for_admission(Arc::new(input(Arc::new(Secret::new([5; 32]).unwrap()), now + 60))).unwrap(), false),
+            (Client::for_admission(Arc::new(input(secret.clone(), now))).unwrap(), false),
+            (Client::for_admission(Arc::new(input(secret.clone(), now + 60))).unwrap(), true),
+            (Client::for_admission(Arc::new(input(secret.clone(), now + 60))).unwrap(), true),
+        ] {
+            let acceptor = server.certificate_at(time::OffsetDateTime::now_utc()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = listener.local_addr().unwrap();
+            let (client, server_result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async { client.connect(TcpStream::connect(peer).await.unwrap()).await },
+                    async { acceptor.accept(listener.accept().await.unwrap().0).await },
+                )
+            }).await.unwrap();
+            if accepted {
+                let client = client.unwrap();
+                let server = server_result.unwrap();
+                assert_eq!(
+                    &boringssl::exporter(client.ssl(), Carrier::H2).unwrap()[..],
+                    &boringssl::exporter(server.ssl(), Carrier::H2).unwrap()[..],
+                );
+            } else {
+                assert!(client.is_err());
+                assert!(server_result.is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "server-runtime")]
+    #[tokio::test]
+    async fn native_boringssl_reality_quic_v1_v2_agree_on_exporter() {
+        use crate::quic_core::{handshake_udp, listener::Listener, negotiation::VersionPolicy, scope::NetworkScope, wire::Version};
+        use std::{sync::Arc, time::Duration};
+        use tokio::{net::UdpSocket, time::timeout};
+        let identity = crate::identity_tls::Identity::generate(scope()).unwrap();
+        let now = crate::reference_health::unix_now().unwrap();
+        let secret = Arc::new(Secret::new([4; 32]).unwrap());
+        let input = || HandshakeAdmission {
+            scope: scope(),
+            public: identity.public_key(),
+            reference: "ref.example.org".into(),
+            branch: Branch::H3,
+            not_before: now - 60,
+            not_after: now + 60,
+            secret: secret.clone(),
+        };
+        let guard = Arc::new(ReplayGuard::new(16, now - 1000).unwrap());
+        let server = crate::identity_tls::checked_boring_server(&identity, input(), guard).unwrap();
+        for version in [Version::V1, Version::V2] {
+            let client = crate::h2_btls::Client::for_admission(Arc::new(input())).unwrap();
+            let cc = handshake_udp::Config::Boring {
+                server: false,
+                factory: Arc::new(move || client.ssl().map_err(|_| ())),
+            };
+            let cache = server.clone();
+            let sc = handshake_udp::Config::Boring {
+                server: true,
+                factory: Arc::new(move || cache.certificate_at(time::OffsetDateTime::now_utc())
+                    .map_err(|_| ())?.ssl().map_err(|_| ())),
+            };
+            let mut listener = Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 2).unwrap();
+            let addr = listener.local_addr();
+            let (client, server) = timeout(Duration::from_secs(15), async {
+                tokio::join!(
+                    handshake_udp::connect_config_scoped(
+                        "127.0.0.1:0".parse().unwrap(), addr,
+                        VersionPolicy::exact(version), cc, NetworkScope::loopback(),
+                    ),
+                    async { handshake_udp::accept_config(
+                        listener.accept().await.unwrap(), sc, handshake_udp::Congestion::Bbr,
+                    ).await },
+                )
+            }).await.unwrap();
+            let (negotiated, mut client) = client.unwrap();
+            assert_eq!(negotiated, version);
+            let mut server = server.unwrap();
+            assert_eq!(&client.take_channel_binding().unwrap()[..], &server.take_channel_binding().unwrap()[..]);
         }
     }
 

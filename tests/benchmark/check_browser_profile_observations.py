@@ -11,9 +11,6 @@ SCHEMAS = {
                "grease", "alps", "sni_present", "tls13", "alpn_h2"},
     "h2-http": {"settings", "frames_before_headers", "connection_window_updates",
                 "pseudo_headers", "ordinary_fields", "request_end_stream"},
-    "h3-initial": {"version", "destination_cid_len", "source_cid_len", "token_len",
-                   "packet_len", "datagram_len"},
-    "h3-session": {"alpn_h3", "sni_present", "ordinary_fields"},
 }
 PLAYWRIGHT = "1.65.2"
 CHROMIUM = "159.0.8154.6"
@@ -80,16 +77,6 @@ def validate(observation, schema):
                 and vector(observation["connection_window_updates"], 1, 2**31-1, 1024)
                 and integer(observation["ordinary_fields"], 0, 65536)
                 and type(observation["request_end_stream"]) is bool, "invalid H2 frame observation")
-    elif schema == "h3-initial":
-        require(integer(observation["version"], 1, 1)
-                and integer(observation["destination_cid_len"], 0, 20)
-                and integer(observation["source_cid_len"], 0, 20)
-                and integer(observation["datagram_len"], 1200, 65536)
-                and integer(observation["packet_len"], 1, observation["datagram_len"])
-                and integer(observation["token_len"], 0, observation["packet_len"]), "invalid visible QUIC Initial")
-    else:
-        require(observation["alpn_h3"] is True and type(observation["sni_present"]) is bool
-                and integer(observation["ordinary_fields"], 0, 65536), "invalid negotiated H3 session")
 
 
 def compare(directory):
@@ -139,7 +126,7 @@ def compare_run(directory, expected_revision, expected_platform):
                                                     for k in sorted(keys)}))
     return dict(revision=expected_revision, platform=manifest["platform"], manifest_sha256=manifest_sha,
                 acceptance="not_evaluated", full_parity="not_established",
-                limitations=["QUIC encrypted handshake/control stream not decoded",
+                limitations=["HTTP/2 observations only; no HTTP/3 parity claim",
                              "controlled loopback and ephemeral browser SPKI exception",
                              "browser GET and tunnel POST are different workloads",
                              "run metadata is not independent provenance"],
