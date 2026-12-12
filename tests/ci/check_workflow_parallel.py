@@ -213,6 +213,22 @@ for name in mandatory - {"specification"}:
         contains(payload, "shared-key: native-default-deps-v4",
                  'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
                  'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
+# Native BoringSSL cache is exact-only, independent of Rust and test artifacts.
+for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke"):
+    payload = job(name)
+    profile = "coverage" if name == "coverage-native" else "native"
+    contains(payload, f"ci-boringssl-cache.py plan {profile}",
+             "id: boringssl-native-key", "id: boringssl-native-cache",
+             "path: ${{ steps.boringssl-native-key.outputs.path }}",
+             "key: ${{ steps.boringssl-native-key.outputs.key }}")
+    require("restore-keys:" not in payload, "native dependency cache must never restore a prefix")
+    if name == "access-key-build":
+        require("ci-boringssl-cache.py ready" not in payload, "access-key lanes are read-only")
+    else:
+        contains(payload, "ci-boringssl-cache.py ready",
+                 "success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true'",
+                 "if: success() && steps.boringssl-native-ready.outputs.ready == 'true'")
+contains(job("specification"), "test_ci_boringssl_cache.py")
 require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must not change")
 for name in ("rust-tests", "windows-smoke"):
     payload = job(name)
