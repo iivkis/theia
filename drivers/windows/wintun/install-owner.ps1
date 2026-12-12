@@ -126,6 +126,41 @@ function Assert-ExactNames([string]$Path, [string[]]$Names) {
         if ($actual -cnotcontains $name) { throw 'Unexpected installation entry.' }
     }
 }
+# Validate the complete current stage before deleting any entry. An unexpected
+# file, ACL, reparse point, or retained repair backup preserves the whole stage.
+# Never recurse and never use this helper to sweep arbitrary old directories.
+function Remove-SetupStage([string]$Path, [string[]]$GeoNames) {
+    Assert-ProtectedEntry $Path $true
+    $allowed = @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml','setup-pending','stage-owner')
+    $files = @()
+    $dirs = @()
+    foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force)) {
+        if ($allowed -ccontains $item.Name) {
+            Assert-ProtectedEntry $item.FullName $false
+            $files += $item.FullName
+        } elseif ($item.Name -ceq 'ledger') {
+            Assert-ProtectedEntry $item.FullName $true
+            Assert-ExactNames $item.FullName @()
+            $dirs += $item.FullName
+        } elseif ($item.Name -ceq 'geodata' -and $GeoNames.Count -gt 0) {
+            Assert-ProtectedEntry $item.FullName $true
+            foreach ($geo in @(Get-ChildItem -LiteralPath $item.FullName -Force)) {
+                if ($GeoNames -cnotcontains $geo.Name) { throw 'Unexpected staged GeoData.' }
+                Assert-ProtectedEntry $geo.FullName $false
+                $files += $geo.FullName
+            }
+            $dirs += $item.FullName
+        } else {
+            throw 'Unexpected setup stage entry; retained without cleanup.'
+        }
+    }
+    $ownerMarker = Join-Path $Path 'stage-owner'
+    foreach ($file in $files) { if ($file -cne $ownerMarker) { [IO.File]::Delete($file) } }
+    foreach ($dir in $dirs) { [IO.Directory]::Delete($dir,$false) }
+    if ($files -ccontains $ownerMarker) { [IO.File]::Delete($ownerMarker) }
+    [IO.Directory]::Delete($Path,$false)
+}
+
 # Do not let Windows PowerShell convert native stderr into a terminating
 # NativeCommandError before the actual process exit code is observed.
 function Invoke-SetupNative([string]$Image, [string]$Arguments, [int]$Phase) {
@@ -306,6 +341,13 @@ if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
 [void][IO.Directory]::CreateDirectory($stage, (New-ProtectedAcl $true))
 $published = $false
 try {
+    # Only the native owner, holding a machine lease and a kill-on-close
+    # job, creates a durable identity for subsequent orphan cleanup.
+    if ($NativeReplace -and $DeferFinalize -and $env:THEIA_SETUP_OWNER_PID -cmatch '^[1-9][0-9]{0,9}$') {
+        $stageId = $stage.Substring($root.Length + 7)
+        $ownerMarker = "theia-setup-stage-v1 $stageId $($env:THEIA_SETUP_OWNER_PID) $PID"
+        Write-Protected (Join-Path $stage 'stage-owner') ([Text.Encoding]::ASCII.GetBytes($ownerMarker))
+    }
     $image = Join-Path $stage 'theia-client.exe'
     $backupImage = Join-Path $stage 'previous-theia-client.exe'
     $dll = Join-Path $stage 'wintun.dll'
@@ -432,6 +474,13 @@ try {
         }
         $phase = 37
         try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
+        # Bind every native repair mutation to the current transaction,
+        # after checking the original pending inventory and stopped owner.
+        $stagedOwner = Join-Path $stage 'stage-owner'
+        if (Test-Path -LiteralPath $stagedOwner) {
+            Assert-ProtectedEntry $stagedOwner $false
+            Write-Protected (Join-Path $root 'stage-owner') (Read-Bounded $stagedOwner 128)
+        }
         $repairStep = 1
         try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
         $oldImageHash = (Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash
@@ -450,6 +499,8 @@ try {
                     $repairStep = 3
                     try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                     $stageId = $stage.Substring($root.Length + 7)
+                    $swapRecord = "theia-repair-swap-v1 $($oldImageHash.ToLowerInvariant()) $($TheiaSha256.ToLowerInvariant())"
+                    Write-Protected (Join-Path $stage 'repair-swap') ([Text.Encoding]::ASCII.GetBytes($swapRecord))
                     [Console]::WriteLine("THEIA_SETUP_SWAP $stageId $($oldImageHash.ToLowerInvariant()) $($TheiaSha256.ToLowerInvariant())")
                     $response = [Console]::In.ReadLine()
                     if ($response -cmatch '^THEIA_SETUP_SWAP_RESULT (-1|[0-9]{1,5})$') {
@@ -487,12 +538,16 @@ try {
             }
             $repairStep = 7
             try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
-            [IO.File]::Delete($backupImage)
+            # Native Repair keeps the verified backup and swap record until
+            # the enclosing helper has verified the entire installed package.
+            if (!$NativeReplace) { [IO.File]::Delete($backupImage) }
             try { [Console]::WriteLine("THEIA_SETUP_NATIVE 37 0") } catch { }
         }
     } else {
         [IO.Directory]::Move($stage, $root)
         $published = $true
+        # The native finalizer removes stage-owner only after the whole job
+        # has exited and exact installed readback succeeds.
     }
     $phase = 25
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
@@ -535,29 +590,11 @@ try {
     # After publication, SCM state may be uncertain: retain exact installation.
     if (!$published -and (Test-Path -LiteralPath $stage)) {
         try {
-            $stageItem = Get-Item -LiteralPath $stage -Force
-            if ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected stage reparse point.' }
-            foreach ($name in @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml',$markerName)) {
-                $leaf = Join-Path $stage $name
-                if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
+            $geoNames = @()
+            if ($hasGeoBytes) {
+                $geoNames = @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))
             }
-            $geoRoot = Join-Path $stage 'geodata'
-            if ($hasGeoBytes -and (Test-Path -LiteralPath $geoRoot)) {
-                $geoItem = Get-Item -LiteralPath $geoRoot -Force
-                if ($geoItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected GeoData reparse point.' }
-                foreach ($name in @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))) {
-                    $leaf = Join-Path $geoRoot $name
-                    if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
-                }
-                [IO.Directory]::Delete($geoRoot,$false)
-            }
-            $ledger = Join-Path $stage 'ledger'
-            if (Test-Path -LiteralPath $ledger) {
-                $item = Get-Item -LiteralPath $ledger -Force
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected ledger reparse point.' }
-                [IO.Directory]::Delete($ledger,$false)
-            }
-            [IO.Directory]::Delete($stage,$false)
+            Remove-SetupStage $stage $geoNames
         } catch { }
     }
 }

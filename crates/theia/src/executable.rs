@@ -18,6 +18,8 @@ pub fn main(product: theia::product::Product) {
                     || arg == "tun-setup-open"
                     || arg == "tun-setup-scm-security"
                     || arg == "tun-ui-session"
+                    || arg == "tun-maintenance-preview"
+                    || arg == "tun-maintenance-commit"
             })
         {
             let args = args

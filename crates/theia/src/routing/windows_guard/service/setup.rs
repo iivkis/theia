@@ -3,7 +3,11 @@
 //! The fixed elevated entry copies a pinned snapshot and installs only the
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
 mod broker;
+mod job;
+mod maintenance;
+mod staging;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
+pub(crate) use maintenance::Operation as MaintenanceOperation;
 
 use super::super::identity::{INSTALLED_CLIENT_EXE, PREVIOUS_CLIENT_EXE};
 use super::{
@@ -34,6 +38,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -64,6 +69,10 @@ const EXIT_CHANGED: u32 = 10;
 const EXIT_CONFLICT: u32 = 11;
 const EXIT_INSTALL: u32 = 12;
 const EXIT_OPEN: u32 = 13;
+const HELPER_WAIT_MS: u32 = 240_000;
+const EXIT_TIMEOUT: u32 = 43;
+const EXIT_CANCELLED: u32 = 42;
+const INSTALLER_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
@@ -206,6 +215,7 @@ impl Plan {
         match code {
             0 => Ok("TUN готов. Откройте защищённую панель и нажмите «Подключить».".into()),
             EXIT_CHANGED => Err(changed()),
+            EXIT_TIMEOUT => Err("Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.".into()),
             EXIT_CONFLICT => Err("Установка не начата: обнаружен другой владелец, установка или журнал восстановления.".into()),
             EXIT_OPEN => Err("Установка завершена, но окно TUN не открылось. Выберите «Открыть панель TUN».".into()),
             EXIT_INSTALL => Err("Не удалось подтвердить установленный профиль или службу. Проверьте состояние TUN; Guard не снимался.".into()),
@@ -408,8 +418,9 @@ fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
 
 fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     let process = spawn_elevated(image, args)?;
-    // Keep the operation pending until the elevated helper exits.
-    if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
+    // Do not kill an in-flight privileged transaction. A timeout is an
+    // unknown result, never permission to repeat setup or remove its Guard.
+    if unsafe { WaitForSingleObject(process.0, HELPER_WAIT_MS) } != WAIT_OBJECT_0 {
         return Err(
             "Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into(),
         );
@@ -649,7 +660,7 @@ fn swap_request(line: &[u8]) -> Option<(&str, [u8; 32], [u8; 32])> {
 }
 
 fn protected_image_hash(path: &Path) -> io::Result<[u8; 32]> {
-    let file = installation::protected(path, false)?;
+    let file = staging::protected_file(path)?;
     let len = file.metadata()?.len();
     if len == 0 || len > MAX_IMAGE {
         return Err(denied());
@@ -663,6 +674,10 @@ fn protected_image_hash(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
+    rename_component(source, destination, true)
+}
+
+fn rename_component(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: NUL-terminated paths live throughout the call. No COPY_ALLOWED:
@@ -671,7 +686,7 @@ fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 },
         )
     } == 0
     {
@@ -686,12 +701,15 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     }
     setup_allowed(true)?;
     let root = installation::root()?;
+    let stage_id = stage;
     let stage = root.parent().ok_or_else(denied)?.join(format!(
-        "{}.setup-{stage}",
+        "{}.setup-{stage_id}",
         crate::windows_paths::MACHINE_DIR
     ));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
+    staging::verify_swap_marker(&root, &stage, stage_id)?;
+    staging::verify_swap_record(&stage, old, new)?;
     let ledger = root.join("ledger");
     let _ledger = installation::protected(&ledger, true)?;
     if std::fs::read_dir(&ledger)?.next().is_some() {
@@ -775,6 +793,7 @@ fn read_installer_output(
     mut stdout: impl Read,
     input_receiver: std::sync::mpsc::Receiver<impl Write>,
     mut swap: impl FnMut(&str, [u8; 32], [u8; 32]) -> io::Result<()>,
+    mut progress: impl FnMut(u32),
 ) -> RepairEvidence {
     let mut evidence = RepairEvidence::default();
     let mut swap_attempted = false;
@@ -825,6 +844,9 @@ fn read_installer_output(
                         // cannot authorize another mutation and read EOF.
                     }
                 } else if !oversized {
+                    if let Some(SetupTrace::Phase(phase)) = std::str::from_utf8(&line).ok().and_then(setup_trace) {
+                        progress(phase);
+                    }
                     evidence.observe(&line);
                     record_setup_trace(&line);
                 } else if line.starts_with(b"THEIA_SETUP_SWAP") && !swap_attempted {
@@ -851,7 +873,7 @@ fn read_installer_output(
     evidence
 }
 
-fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
+fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
@@ -913,6 +935,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("ProgramFiles", root.parent().ok_or_else(denied)?)
         .env("THEIA_SETUP_ROOT", &root)
+        .env("THEIA_SETUP_OWNER_PID", std::process::id().to_string())
         .env("THEIA_SETUP_REPAIR", if repair { "1" } else { "0" })
         .env("PSModulePath", modules)
         .env("TEMP", windows.join("Temp"))
@@ -945,7 +968,19 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         "installer_spawn",
         "repair" = Value::Flag(repair)
     );
+    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
+    }
+    let job = job::InstallerJob::new()?;
     let mut child = command.spawn()?;
+    // The fixed loader cannot execute the installer until it receives stdin.
+    // Attach before sending any script or policy; refuse uncontained execution.
+    if let Err(error) = job.attach(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let deadline = std::time::Instant::now() + INSTALLER_LIMIT;
     crate::diag!(
         Info,
         "tun_setup",
@@ -958,16 +993,22 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     // Keep the private stdin open until the single swap request. A channel
     // hands ownership to the reader only after all initial inputs were sent.
     let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
+    let swap_cancelled = cancelled.clone();
     let reader = std::thread::spawn(move || {
         read_installer_output(stdout, input_receiver, |stage, old, new| {
-            if !repair {
+            if !repair || std::time::Instant::now() >= deadline
+                || swap_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(denied());
             }
             native_swap(stage, old, new, image_hash)
+        }, |phase| {
+            if let Some(progress) = &progress {
+                progress.store(phase, Ordering::Release);
+            }
         })
     });
-    let written = (|| -> io::Result<()> {
-        let mut input = child.stdin.take().ok_or_else(denied)?;
+    let mut input = child.stdin.take().ok_or_else(denied)?;
+    let writer = std::thread::spawn(move || -> io::Result<()> {
         writeln!(input, "{}", STANDARD.encode(SCRIPT.as_bytes()))?;
         writeln!(input, "{}", STANDARD.encode(config.as_bytes()))?;
         if let Some(pair) = &pair {
@@ -977,14 +1018,23 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         // A child that exits without requesting a swap needs no response.
         let _ = input_sender.send(input);
         Ok(())
-    })();
-    drop(input_sender);
-    let status = child.wait();
+    });
+    // Supervise independently of both pipes, including a blocked initial write.
+    let status = job.wait(&mut child, deadline, || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let written = writer.join().unwrap_or_else(|_| Err(denied()));
     let evidence = reader.join().unwrap_or_else(|_| {
         crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
         RepairEvidence::default()
     });
-    let status = status?;
+    let status = status.map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            io::Error::other(InstallFailure(EXIT_TIMEOUT))
+        } else if error.kind() == io::ErrorKind::Interrupted {
+            io::Error::other(InstallFailure(EXIT_CANCELLED))
+        } else {
+            error
+        }
+    })?;
     crate::diag!(
         Info,
         "tun_setup",
@@ -1001,6 +1051,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
+    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
+    }
     crate::diag!(Info, "tun_setup", "native_readback_started");
     verify_installed(Some(image_hash)).map_err(|_| io::Error::other(InstallFailure(29)))?;
     crate::diag!(Info, "tun_setup", "native_readback_completed");
@@ -1009,6 +1062,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     {
         return Err(denied());
     }
+    // Both child pipes have drained and SCM readback succeeded. Remove
+    // our exact transaction identity before publishing setup completion.
+    staging::finalize_owner_marker(&root, child.id())?;
     // Remove only the pinned setup marker, never the machine recovery
     // journal. The caller still holds the exclusive machine mode lease.
     let marker = root.join("setup-pending");
@@ -1022,24 +1078,43 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
     }
     std::fs::remove_file(marker)?;
     installation::layout_at(&root).map_err(|_| denied())?;
+    // Only successful installed readback may retire a pinned repair backup.
+    staging::cleanup_orphans(&root, Some((image_hash, child.id())));
     Ok(())
 }
 
 fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBuf)> {
+    verify_installed_layout(image_hash, false)
+}
+
+fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> io::Result<(PathBuf, PathBuf)> {
     fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         diagnostics::io_stage("tun_setup_readback", name, work)
     }
     let root = stage("root", installation::root)?;
     stage("layout", || {
-        if image_hash.is_some() {
+        if maintenance {
+            installation::layout_for_update(&root).map_err(|_| denied())
+        } else if image_hash.is_some() {
             installation::layout_for_setup(&root).map_err(|_| denied())
         } else {
             installation::layout_at(&root).map_err(|_| denied())
         }
     })?;
-    let _directory = stage("root_acl", || installation::protected(&root, true))?;
     let image = root.join(INSTALLED_CLIENT_EXE);
-    let mut file = stage("image_acl", || installation::protected(&image, false))?;
+    let policy = verify_package(&root, &image, &root.join("wintun.dll"), image_hash)?;
+    stage("scm", ServiceHandle::open_for_status)?;
+    Ok((image, policy))
+}
+
+// Offline package verification is independent of SCM registration. All
+// callers use fixed protected paths; the retirement marker gates runtime.
+fn verify_package(root: &Path, image: &Path, driver: &Path, image_hash: Option<[u8; 32]>) -> io::Result<PathBuf> {
+    fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        diagnostics::io_stage("tun_setup_readback", name, work)
+    }
+    let _directory = stage("root_acl", || installation::protected(root, true))?;
+    let mut file = stage("image_acl", || staging::protected_file(image))?;
     stage("image_digest", || {
         let mut bytes = Vec::new();
         (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
@@ -1052,7 +1127,7 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         Ok(())
     })?;
     let mut dll = stage("driver_acl", || {
-        installation::protected(&root.join("wintun.dll"), false)
+        staging::protected_file(driver)
     })?;
     let mut manifest = stage("manifest_acl", || {
         installation::protected(&root.join("install.toml"), false)
@@ -1111,8 +1186,7 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     stage("policy_candidate", || {
         crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())
     })?;
-    stage("scm", ServiceHandle::open_for_status)?;
-    Ok((image, policy))
+    Ok(policy)
 }
 
 fn open_panel() -> io::Result<()> {
@@ -1145,7 +1219,7 @@ pub fn dispatch(args: &[String]) -> u32 {
         "elevated_helper_started",
         "repair" = Value::Flag(args.first().is_some_and(|verb| verb == "tun-setup-repair"))
     );
-    let code = dispatch_inner(args);
+    let code = dispatch_inner(args, None, None);
     crate::diag!(
         Info,
         "tun_setup",
@@ -1157,7 +1231,7 @@ pub fn dispatch(args: &[String]) -> u32 {
     code
 }
 
-fn dispatch_inner(args: &[String]) -> u32 {
+fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> u32 {
     if args.first().is_some_and(|verb| verb == "tun-ui-session") {
         return broker::dispatch(&args[1..]);
     }
@@ -1185,6 +1259,17 @@ fn dispatch_inner(args: &[String]) -> u32 {
     };
     let actual = hash(&bytes);
     match args {
+        [verb, operation] if verb == "tun-maintenance-preview" => {
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
+            maintenance::dispatch(operation, None, actual, &bytes)
+        }
+        [verb, operation, confirmation] if verb == "tun-maintenance-commit" => {
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
+            let Some(pin) = digest(confirmation) else { return EXIT_CHANGED; };
+            maintenance::dispatch(operation, Some(pin), actual, &bytes)
+        }
         [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) => {
             if open_panel().is_ok() {
                 0
@@ -1224,11 +1309,18 @@ fn dispatch_inner(args: &[String]) -> u32 {
                     .map_or(EXIT_CONFLICT, |failure| failure.0);
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
+            let root = match installation::root() {
+                Ok(root) => root,
+                Err(_) => return EXIT_INSTALL,
+            };
+            if repair && staging::clear_published_marker(&root).is_err() {
+                return 31;
+            }
+            // Only native transactions with an exact owner marker and no
+            // surviving owner/child process may be cleaned. Foreign and
+            // backup-containing stages remain untouched.
+            staging::cleanup_orphans(&root, None);
             let doc = if repair {
-                let root = match installation::root() {
-                    Ok(root) => root,
-                    Err(_) => return EXIT_INSTALL,
-                };
                 let original = (|| -> io::Result<Document> {
                     let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;
                     let mut bytes = Vec::new();
@@ -1271,7 +1363,7 @@ fn dispatch_inner(args: &[String]) -> u32 {
             } else {
                 doc
             };
-            if let Err(error) = install(&image, actual, doc, repair) {
+            if let Err(error) = install(&image, actual, doc, repair, progress, cancelled) {
                 crate::diag!(
                     Error,
                     "tun_setup",
@@ -1573,6 +1665,46 @@ try {
     } finally { $locked.Dispose() }
     if ([IO.File]::ReadAllText($old) -cne 'new') { throw 'Locked image changed.' }
     foreach ($leaf in @($old,$new,$backup)) { [IO.File]::Delete($leaf) }
+    # The cleanup function's inventory contract is tested on disposable
+    # paths. The actual ACL verifier is exercised independently above.
+    $cleanup = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-SetupStage'}, $true)
+    if ($null -eq $cleanup) { throw 'Missing setup stage cleanup.' }
+    . ([ScriptBlock]::Create($cleanup.Extent.Text))
+    function Assert-ProtectedEntry([string]$Path, [bool]$Directory) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if ([bool]$item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected fixture object.'
+        }
+    }
+    $stage = Join-Path $dir 'stage'
+    [void][IO.Directory]::CreateDirectory($stage)
+    $known = Join-Path $stage 'theia-client.exe'
+    [IO.File]::WriteAllText($known, 'fixture')
+    try {
+        foreach ($name in @('foreign','previous-theia-client.exe')) {
+            $unknown = Join-Path $stage $name
+            [IO.File]::WriteAllText($unknown, 'retain')
+            $refused = $false
+            try { Remove-SetupStage $stage @() } catch { $refused = $true }
+            if (!$refused -or !(Test-Path -LiteralPath $known) -or !(Test-Path -LiteralPath $unknown)) {
+                throw 'Cleanup mutated an unverified stage.'
+            }
+            [IO.File]::Delete($unknown)
+        }
+        $ledger = Join-Path $stage 'ledger'
+        [void][IO.Directory]::CreateDirectory($ledger)
+        Remove-SetupStage $stage @()
+        if (Test-Path -LiteralPath $stage) { throw 'Owned stage was not removed.' }
+    } finally {
+        if (Test-Path -LiteralPath $stage) {
+            foreach ($name in @('foreign','previous-theia-client.exe','theia-client.exe')) {
+                [IO.File]::Delete((Join-Path $stage $name))
+            }
+            $ledger = Join-Path $stage 'ledger'
+            if (Test-Path -LiteralPath $ledger) { [IO.Directory]::Delete($ledger,$false) }
+            [IO.Directory]::Delete($stage,$false)
+        }
+    }
     [IO.File]::WriteAllText((Join-Path $dir 'owned'), 'fixture')
     Assert-ExactNames $dir @('owned')
     foreach ($names in @(@{values=@()}, @{values=@('foreign')}, @{values=@('owned','missing')})) {
@@ -1752,7 +1884,7 @@ throw $e
                 assert_eq!(old, [0x11; 32]);
                 assert_eq!(new, [0x22; 32]);
                 Err(io::Error::from_raw_os_error(32))
-            });
+            }, |phase| assert_eq!(phase, 37));
             assert_eq!(calls, 1);
             evidence
         });

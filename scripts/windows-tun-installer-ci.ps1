@@ -36,6 +36,125 @@ function Invoke-Helper([string]$Executable, [string]$Verb, [string]$ConfigDigest
         return $proc.ExitCode
     } finally { $proc.Dispose() }
 }
+# Native reviewed maintenance uses the same fixed executable entry, no
+# interactive UAC and no additional build on the disposable elevated runner.
+function Invoke-Maintenance([string]$Executable, [string]$Operation, [string]$Pin = '') {
+    $verb = if ($Pin) { 'tun-maintenance-commit' } else { 'tun-maintenance-preview' }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi $verb $Operation $Pin"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(30000) -or !$output.Wait(5000)) { throw 'Maintenance helper timeout.' }
+        return @{ Code = $proc.ExitCode; Output = $output.Result }
+    } finally {
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
+function Get-MaintenancePin([string]$Executable, [string]$Operation) {
+    $preview = Invoke-Maintenance $Executable $Operation
+    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Confirm maintenance SHA256=([0-9a-f]{64})\s*$') {
+        throw "Maintenance preview failed: $Operation ($($preview.Code))."
+    }
+    return $Matches[1]
+}
+# Exercise the exact IPC path used by Maintenance TUI (not merely the
+# private CLI command). The hosted runner is already elevated; no UI
+# automation or additional native build is required.
+function Invoke-MaintenanceSession([string]$Executable, [string]$Operation, [string]$ExpectedPin, [switch]$Commit) {
+    $nonce = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $zero = '0' * 64
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi tun-ui-session $Operation - $zero $(Hash $Executable) $nonce $PID $sid"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    $pipe = $null
+    $reader = $null
+    $writer = $null
+    try {
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.',('theia-anti-dpi-ui-'+$nonce),[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $pipe.Connect(10000)
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $reader = [IO.StreamReader]::new($pipe,$utf8,$false,1024,$true)
+        $writer = [IO.StreamWriter]::new($pipe,$utf8,1024,$true)
+        $writer.NewLine = "`n"
+        $writer.AutoFlush = $true
+        function MaintenanceExchange([string]$Request, [string]$Expected) {
+            $writer.WriteLine($Request)
+            $response = $reader.ReadLineAsync()
+            if (!$response.Wait(30000) -or $response.Result -cne $Expected) {
+                throw "Maintenance IPC exchange failed: $Operation / $($Request.Split(' ')[0])."
+            }
+        }
+        MaintenanceExchange 'begin' 'prepared'
+        MaintenanceExchange 'activate' "maintenance $ExpectedPin"
+        MaintenanceExchange 'status' "maintenance $ExpectedPin"
+        if ($Commit) { MaintenanceExchange "commit $ExpectedPin" 'maintenance done' }
+        $pipe.Dispose()
+        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) { throw 'Maintenance IPC helper failed to exit.' }
+    } finally {
+        if ($null -ne $writer) { try { $writer.Dispose() } catch {} }
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $pipe) { $pipe.Dispose() }
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
+# Real elevated helper, kernel-pinned named pipe, stopped service.
+# No interactive UAC is needed on this disposable already-elevated runner.
+function Assert-ManagementSession([string]$Executable) {
+    $nonce = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $zero = '0' * 64
+    $pin = '1' * 64
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi tun-ui-session manage - $zero $(Hash $Executable) $nonce $PID $sid"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    $pipe = $null
+    $reader = $null
+    $writer = $null
+    try {
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.',('theia-anti-dpi-ui-'+$nonce),[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $pipe.Connect(10000)
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $reader = [IO.StreamReader]::new($pipe,$utf8,$false,1024,$true)
+        $writer = [IO.StreamWriter]::new($pipe,$utf8,1024,$true)
+        $writer.NewLine = "`n"
+        $writer.AutoFlush = $true
+        function Exchange([string]$Request, [string]$Expected) {
+            $writer.WriteLine($Request)
+            $response = $reader.ReadLineAsync()
+            if (!$response.Wait(10000) -or $response.Result -cne $Expected) {
+                throw "Management exchange failed for $($Request.Split(' ')[0])."
+            }
+        }
+        Exchange 'begin' 'prepared'
+        Exchange 'activate' 'state disconnected'
+        Exchange "apply $pin $pin" 'error 41'
+        Exchange "release $pin" 'error 40'
+        Exchange "recover $pin" 'error 40'
+        Exchange 'status' 'state disconnected'
+        $pipe.Dispose()
+        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) { throw 'Management helper did not exit after disconnect.' }
+    } finally {
+        if ($null -ne $writer) { try { $writer.Dispose() } catch {} }
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $pipe) { $pipe.Dispose() }
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
 # Read OS state independently of the embedded installer's finalizer.
 function Assert-AdminDacl([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [int[]]$Masks, [string]$Label) {
     $present = [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent
@@ -132,7 +251,7 @@ function Assert-MachineStateInventory {
     }
 }
 function Assert-Complete([string]$Expected) {
-    if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
+    if ((Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath (Join-Path $root 'stage-owner')) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
     }
     # Preserve the protected service image filename for existing repair/recovery contracts.
@@ -182,9 +301,11 @@ function Invoke-InstalledCli([string]$Arguments) {
         return [pscustomobject]@{ Code = $proc.ExitCode; Output = $stdoutText }
     } finally { $proc.Dispose() }
 }
-function Assert-NoCapture {
+function Assert-NoCapture([switch]$Unregistered) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
-    if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
+    if ($Unregistered) {
+        if ($null -ne $svc) { throw 'Expected no native owner registration.' }
+    } elseif ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
         throw 'Expected a stopped native owner.'
     }
     if ((Test-Path -LiteralPath $journal) -and
@@ -222,15 +343,35 @@ function Assert-NoInstallation {
         throw 'Rejected setup mutated the machine.'
     }
 }
-function Write-PendingMarker([string]$Contents = 'theia-anti-dpi-setup-v1') {
+function Write-ProtectedFixtureFile([string]$Path, [string]$Contents) {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
-    $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
+    $file = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
     try {
         $bytes = [Text.Encoding]::ASCII.GetBytes($Contents)
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
+}
+function Write-PendingMarker([string]$Contents = 'theia-anti-dpi-setup-v1') {
+    Write-ProtectedFixtureFile $marker $Contents
+}
+function New-StageFixture([uint32]$HelperPid, [uint32]$ChildPid, [string]$Kind) {
+    $id = [Guid]::NewGuid().ToString('N')
+    $path = $root + '.setup-' + $id
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($path,$acl)
+    $identity = if ($Kind -eq 'invalid') { 'invalid-owner' } else { "theia-setup-stage-v1 $id $HelperPid $ChildPid" }
+    Write-ProtectedFixtureFile (Join-Path $path 'stage-owner') $identity
+    if ($Kind -eq 'hardlink') {
+        New-Item -ItemType HardLink -Path (Join-Path $path 'theia-client.exe') -Value $linkSource | Out-Null
+    } else {
+        Write-ProtectedFixtureFile (Join-Path $path 'theia-client.exe') 'partial image'
+    }
+    if ($Kind -eq 'foreign') { Write-ProtectedFixtureFile (Join-Path $path 'foreign') 'retain' }
+    if ($Kind -eq 'backup') { Write-ProtectedFixtureFile (Join-Path $path 'previous-theia-client.exe') 'retain backup' }
+    return $path
 }
 $primaryError = $null
 $cleanupErrors = [Collections.Generic.List[string]]::new()
@@ -260,6 +401,20 @@ try {
     Assert-NoInstallation
     [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
 
+    Write-Host 'Native installer E2E: abandoned and foreign staging inventory'
+    $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+    $deadA = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
+    $deadB = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
+    if (!$deadA.WaitForExit(5000) -or !$deadB.WaitForExit(5000) -or $deadA.Id -eq $deadB.Id) { throw 'Could not establish exited process identities.' }
+    $abandoned = New-StageFixture $deadA.Id $deadB.Id 'owned'
+    $retained = @{}
+    $retained['live'] = New-StageFixture $PID $deadB.Id 'live'
+    # Hardlinks must remain on the same volume; RUNNER_TEMP may be elsewhere.
+    $linkSource = Join-Path $retained['live'] 'theia-client.exe'
+    foreach ($kind in @('foreign','backup','invalid','hardlink')) {
+        $retained[$kind] = New-StageFixture $deadA.Id $deadB.Id $kind
+    }
+
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
     $code = Invoke-Helper $old 'tun-setup'
     if ($code -ne 0) {
@@ -281,6 +436,18 @@ try {
         throw "Clean install failed: $code"
     }
     Assert-Complete $old
+    if (Test-Path -LiteralPath $abandoned) { throw 'Verified abandoned stage was not removed.' }
+    foreach ($kind in $retained.Keys) {
+        $stage = $retained[$kind]
+        if (!(Test-Path -LiteralPath (Join-Path $stage 'stage-owner')) -or !(Test-Path -LiteralPath (Join-Path $stage 'theia-client.exe'))) {
+            throw "Unverified stage was mutated: $kind"
+        }
+    }
+    if ([IO.File]::ReadAllText($linkSource) -cne 'partial image' -or
+        [IO.File]::ReadAllText((Join-Path $retained['foreign'] 'foreign')) -cne 'retain' -or
+        [IO.File]::ReadAllText((Join-Path $retained['backup'] 'previous-theia-client.exe')) -cne 'retain backup') {
+        throw 'Staging cleanup modified foreign or retained bytes.'
+    }
     Assert-ProtectedTraceFiles $bootstrap
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
@@ -319,9 +486,32 @@ try {
     Remove-Item -LiteralPath $foreign
 
     Write-Host 'Native installer E2E: repair with actual native EXE replacement'
+    # Simulate the durable root identity left by a dead installer during
+    # the partial SCM transaction. The original policy and driver survive.
+    $staleId = [Guid]::NewGuid().ToString('N')
+    $rootOwner = Join-Path $root 'stage-owner'
+    Write-ProtectedFixtureFile $rootOwner "theia-setup-stage-v1 $staleId $PID $($deadB.Id)"
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 31 -or !(Test-Path -LiteralPath $rootOwner)) { throw "Live root transaction did not block repair: $code" }
+    [IO.File]::Delete($rootOwner)
+    Write-ProtectedFixtureFile $rootOwner "theia-setup-stage-v1 $staleId $($deadA.Id) $($deadB.Id)"
+    # The swap record must match both the backup and the subsequently
+    # verified installed image; an unrecorded or altered backup is retained.
+    $verifiedBackup = New-StageFixture $deadA.Id $deadB.Id 'backup'
+    $alteredBackup = New-StageFixture $deadA.Id $deadB.Id 'backup'
+    foreach ($stage in @($verifiedBackup,$alteredBackup)) {
+        [IO.File]::Delete((Join-Path $stage 'theia-client.exe'))
+        $backupHash = Hash (Join-Path $stage 'previous-theia-client.exe')
+        Write-ProtectedFixtureFile (Join-Path $stage 'repair-swap') "theia-repair-swap-v1 $backupHash $(Hash $Image)"
+    }
+    [IO.File]::AppendAllText((Join-Path $alteredBackup 'previous-theia-client.exe'), 'changed')
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 0) { throw "Repair failed: $code" }
     Assert-Complete $Image
+    if (Test-Path -LiteralPath $verifiedBackup) { throw 'Verified interrupted swap backup was not retired.' }
+    foreach ($stage in @($alteredBackup,$retained['backup'])) {
+        if (!(Test-Path -LiteralPath (Join-Path $stage 'previous-theia-client.exe'))) { throw 'Unverified backup was discarded.' }
+    }
     $version = Invoke-InstalledCli '--version'
     if ($version.Code -ne 0 -or $version.Output -cnotmatch '^theia-client ') { throw 'Installed SCM image is not the client product.' }
     if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
@@ -329,6 +519,8 @@ try {
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Repair mutated original policy, lineage or driver.'
     }
+    $deadA.Dispose()
+    $deadB.Dispose()
     # Completed-installation rejection checks run last: the helper opens
     # protected installed logs for a completed installation, unlike pending setup.
     Write-Host 'Native installer E2E: completed installation cannot be repaired'
@@ -342,6 +534,15 @@ try {
     $result = Invoke-InstalledCli 'anti-dpi tun-setup-scm-security'
     if ($result.Code -eq 0) { throw 'SCM finalizer accepted a completed installation.' }
     Assert-Complete $Image
+
+    Write-Host 'Native installer E2E: management-only IPC without selected policy'
+    Assert-ManagementSession $Image
+    Assert-Complete $Image
+    if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
+        (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Management-only session changed installed state.'
+    }
 
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E: verify actual Wintun ABI'
@@ -417,6 +618,105 @@ try {
     if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
     Assert-NoCapture
     Assert-MachineStateInventory
+
+    Write-Host 'Native maintenance E2E: update an enrolled owner without resetting its state'
+    $updatePin = Get-MaintenancePin $old 'update'
+    $stale = Invoke-Maintenance $old 'update' ('1'*64)
+    if ($stale.Code -ne 10 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image) -or
+        (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
+        throw 'Stale update confirmation mutated the installed package.'
+    }
+    $wrongOperation = Invoke-Maintenance $old 'uninstall' $updatePin
+    if ($wrongOperation.Code -ne 10) { throw 'Update approval authorized unregistration.' }
+    $result = Invoke-Maintenance $old 'update' $updatePin
+    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
+        throw "Native enrolled update failed: $($result.Code)"
+    }
+    foreach ($name in @('update-pending','update-new.exe','update-previous.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Unfinalized update artifact: $name" }
+    }
+    Assert-NoCapture
+    $result = Invoke-InstalledCli ('anti-dpi status '+$arg)
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'TUN disconnected; no recorded machine protection') {
+        throw 'Update did not preserve the stopped owner.'
+    }
+    # Simulate interruption after the durable marker but before the file
+    # copies. Only the exact reviewed new image can resume this operation.
+    $preview = Invoke-Maintenance $Image 'update'
+    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Machine state SHA256=([0-9a-f]{64})\s*$') {
+        throw 'Update preview did not bind machine state.'
+    }
+    $stateHash = $Matches[1]
+    if ($preview.Output -cnotmatch '(?m)^Confirm maintenance SHA256=([0-9a-f]{64})\s*$') {
+        throw 'Update preview did not provide confirmation.'
+    }
+    $resumePin = $Matches[1]
+    Write-ProtectedFixtureFile (Join-Path $root 'update-pending') "theia-update-v1 $(Hash $old) $(Hash $Image) $stateHash"
+    if ((Invoke-Maintenance $old 'update').Code -eq 0 -or (Invoke-Maintenance $Image 'uninstall').Code -eq 0) {
+        throw 'Pending update accepted wrong image or unregistration.'
+    }
+    if ((Get-MaintenancePin $Image 'update') -cne $resumePin) { throw 'Update review drifted after interruption.' }
+    # The marker owns these exact staging filenames; a crash during a
+    # write leaves a prefix that can be reconstructed without guessing.
+    $partial = Join-Path $root 'update-new.exe'
+    $sourceStream = [IO.File]::OpenRead($Image)
+    try {
+        $prefix = [byte[]]::new(64)
+        if ($sourceStream.Read($prefix,0,$prefix.Length) -ne $prefix.Length) { throw 'Fixture image too short.' }
+    } finally { $sourceStream.Dispose() }
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    $partialStream = [IO.FileStream]::new($partial,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,$acl)
+    try { $partialStream.Write($prefix,0,$prefix.Length); $partialStream.Flush($true) } finally { $partialStream.Dispose() }
+    $result = Invoke-Maintenance $Image 'update' $resumePin
+    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
+        throw "Second exact update failed: $($result.Code)"
+    }
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Update changed durable machine state.'
+    }
+    Assert-NoCapture
+    Assert-MachineStateInventory
+
+    Write-Host 'Native maintenance E2E: uninstall and reinstall the exact enrolled package'
+    $uninstallPin = Get-MaintenancePin $Image 'uninstall'
+    if ((Invoke-Maintenance $Image 'uninstall' ('1'*64)).Code -ne 10) { throw 'Stale uninstall was accepted.' }
+    Invoke-MaintenanceSession $Image 'uninstall' $uninstallPin
+    if ((Test-Path -LiteralPath (Join-Path $root 'uninstall-state')) -or
+        !(Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
+        throw 'Declined maintenance IPC mutated installed state.'
+    }
+    Invoke-MaintenanceSession $Image 'uninstall' $uninstallPin -Commit
+    Assert-NoCapture -Unregistered
+    foreach ($name in @('theia-client.exe','wintun.dll')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Active runtime file survived uninstall: $name" }
+    }
+    $retiredExe = Join-Path $root 'retained-client.exe'
+    $retiredDll = Join-Path $root 'retained-wintun.dll'
+    if ((Hash $retiredExe) -ne (Hash $Image) -or (Hash $retiredDll) -ne $dllHash) { throw 'Retired package is not exact.' }
+    if ((Invoke-Maintenance $Image 'uninstall' $uninstallPin).Code -ne 10) { throw 'Completed uninstall reused a stale confirmation.' }
+    $restorePin = Get-MaintenancePin $Image 'reinstall'
+    # Resume after an interruption between restoring the two components.
+    [IO.File]::Move($retiredExe, (Join-Path $root 'theia-client.exe'))
+    if ((Invoke-Maintenance $Image 'reinstall' $restorePin).Code -ne 10) { throw 'Reinstall accepted an obsolete layout confirmation.' }
+    Invoke-MaintenanceSession $Image 'reinstall' (Get-MaintenancePin $Image 'reinstall') -Commit
+    Assert-Complete $Image
+    Assert-NoCapture
+    foreach ($name in @('uninstall-state','retained-client.exe','retained-wintun.dll')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Reinstall left retirement state: $name" }
+    }
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Uninstall/reinstall changed durable machine state.'
+    }
+    Assert-MachineStateInventory
+
+    if ((Invoke-Maintenance $Image 'unregister').Code -ne 10) { throw 'Obsolete partial removal entry was accepted.' }
+    Assert-NoCapture
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E passed.'
 } catch {

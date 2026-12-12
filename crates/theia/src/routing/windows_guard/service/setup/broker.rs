@@ -8,15 +8,16 @@ use super::{
     spawn_elevated, verify_installed, Plan, Process, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL,
     MAX_CONFIG, MAX_IMAGE,
 };
+use super::maintenance::{self, Operation as MaintenanceOperation};
 use crate::anti_dpi::session::Binding;
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     io,
     os::windows::io::AsRawHandle,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -28,7 +29,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use windows_sys::Win32::{
-    Foundation::{LocalFree, WAIT_OBJECT_0},
+    Foundation::{LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
     },
@@ -47,11 +48,30 @@ const OP_WAIT: Duration = Duration::from_secs(240);
 const POLL: Duration = Duration::from_millis(750);
 const IO_WAIT: Duration = Duration::from_secs(5);
 
+// The UI may cancel preparation, but it cannot claim to cancel a committed
+// activation or interrupt a privileged filesystem/SCM transaction.
+#[derive(Default)]
+struct ActivationGate(AtomicU8);
+
+impl ActivationGate {
+    fn cancel(&self) -> bool {
+        self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+    fn commit(&self) -> bool {
+        self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Install,
     Repair,
     Existing,
+    Manage,
+    Maintenance(MaintenanceOperation),
 }
 impl Mode {
     fn token(self) -> &'static str {
@@ -59,6 +79,8 @@ impl Mode {
             Self::Install => "install",
             Self::Repair => "repair",
             Self::Existing => "existing",
+            Self::Manage => "manage",
+            Self::Maintenance(op) => op.name(),
         }
     }
     fn parse(value: &str) -> Option<Self> {
@@ -66,22 +88,26 @@ impl Mode {
             "install" => Some(Self::Install),
             "repair" => Some(Self::Repair),
             "existing" => Some(Self::Existing),
+            "manage" => Some(Self::Manage),
+            "update" | "uninstall" | "reinstall" => MaintenanceOperation::parse(value).map(Self::Maintenance),
             _ => None,
         }
     }
 }
 
 pub(crate) struct BrokerPlan {
-    plan: Plan,
+    plan: Option<Plan>,
+    image: PathBuf,
+    image_hash: [u8; 32],
     mode: Mode,
-    document: Document,
+    document: Option<Document>,
 }
 impl BrokerPlan {
     pub(crate) fn prepare(path: &Path, issue: Option<SetupIssue>) -> io::Result<Self> {
         let mode = match issue {
             Some(SetupIssue::MissingInstallation) => Mode::Install,
             Some(SetupIssue::IncompleteInstallation) => Mode::Repair,
-            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService) => {
+            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService | SetupIssue::MaintenancePending | SetupIssue::RetirementPending) => {
                 return Err(denied())
             }
             _ => {
@@ -109,10 +135,31 @@ impl BrokerPlan {
             return Err(denied());
         }
         Ok(Self {
-            plan,
+            image: plan.image.clone(),
+            image_hash: plan.image_hash,
+            plan: Some(plan),
             mode,
-            document,
+            document: Some(document),
         })
+    }
+    pub(crate) fn prepare_management() -> io::Result<Self> {
+        let image = std::env::current_exe()?;
+        let (_, bytes) = read_pinned(&image, MAX_IMAGE)?;
+        Ok(Self { plan: None, image, image_hash: hash(&bytes), mode: Mode::Manage, document: None })
+    }
+    pub(crate) fn prepare_maintenance(op: MaintenanceOperation) -> io::Result<Self> {
+        let mut plan = Self::prepare_management()?;
+        let root = installation::root()?;
+        // Never try to replace or retire the executable hosting this UI.
+        if plan.image.starts_with(&root) { return Err(denied()); }
+        plan.mode = Mode::Maintenance(op);
+        Ok(plan)
+    }
+    pub(crate) fn maintenance_operation(&self) -> Option<MaintenanceOperation> {
+        match self.mode { Mode::Maintenance(op) => Some(op), _ => None }
+    }
+    pub(crate) fn manages(&self) -> bool {
+        matches!(self.mode, Mode::Manage | Mode::Maintenance(_))
     }
     pub(crate) fn installs(&self) -> bool {
         self.mode == Mode::Install
@@ -120,8 +167,8 @@ impl BrokerPlan {
     pub(crate) fn repairs(&self) -> bool {
         self.mode == Mode::Repair
     }
-    pub(crate) fn document(&self) -> &Document {
-        &self.document
+    pub(crate) fn document(&self) -> Option<&Document> {
+        self.document.as_ref()
     }
 }
 
@@ -149,11 +196,15 @@ enum Request {
     Release([u8; 32]),
     Apply([u8; 32], [u8; 32]),
     Recover([u8; 32]),
+    Maintenance([u8; 32]),
 }
 pub(crate) struct Broker {
     view: Arc<Mutex<BrokerView>>,
     requests: mpsc::SyncSender<Request>,
     pending: Arc<AtomicBool>,
+    activation: Arc<ActivationGate>,
+    management: bool,
+    maintenance: Option<MaintenanceOperation>,
     thread: thread::JoinHandle<()>,
 }
 impl Broker {
@@ -163,10 +214,14 @@ impl Broker {
         let (requests, receiver) = mpsc::sync_channel(1);
         let pending = Arc::new(AtomicBool::new(false));
         let in_flight = pending.clone();
+        let activation = Arc::new(ActivationGate::default());
+        let gate = activation.clone();
+        let management = plan.manages();
+        let maintenance = plan.maintenance_operation();
         let thread = thread::Builder::new()
             .name("theia-tun-ui-broker".into())
             .spawn(move || {
-                let result = parent(plan, &target, receiver, &in_flight);
+                let result = parent(plan, &target, receiver, &in_flight, &gate);
                 in_flight.store(false, Ordering::Release);
                 if let Err(error) = result {
                     set_view(&target, UiState::Unknown, None, None, Some(error));
@@ -177,6 +232,9 @@ impl Broker {
             view,
             requests,
             pending,
+            activation,
+            management,
+            maintenance,
             thread,
         })
     }
@@ -195,8 +253,23 @@ impl Broker {
         }
         view
     }
+    pub(crate) fn management_only(&self) -> bool { self.management }
+    pub(crate) fn maintenance_operation(&self) -> Option<MaintenanceOperation> { self.maintenance }
+    pub(crate) fn commit_maintenance(&self, op: MaintenanceOperation, pin: [u8; 32]) -> Result<(), String> {
+        if self.maintenance != Some(op) || self.snapshot().release != Some(pin)
+            || self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        { return Err("Проверка обслуживания устарела.".into()); }
+        if self.requests.try_send(Request::Maintenance(pin)).is_err() {
+            self.pending.store(false, Ordering::Release);
+            return Err("Управление TUN недоступно.".into());
+        }
+        Ok(())
+    }
     pub(crate) fn finished(&self) -> bool {
         self.thread.is_finished()
+    }
+    pub(crate) fn cancel_preparation(&self) -> bool {
+        self.activation.cancel()
     }
     fn request(&self, pin: [u8; 32], request: Request) -> Result<(), String> {
         let state = self.snapshot();
@@ -232,6 +305,9 @@ impl Broker {
         path: &Path,
         reviewed: &Document,
     ) -> Result<(), String> {
+        if self.management {
+            return Err("Сначала отключите внешнюю сессию TUN; её профиль не изменяется.".into());
+        }
         let (_, bytes) = read_pinned(path, MAX_CONFIG)
             .map_err(|_| "Не удалось проверить сохранённые настройки.".to_owned())?;
         let expected = reviewed
@@ -290,6 +366,71 @@ async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> io::R
     stream.write_all(b"\n").await?;
     stream.flush().await
 }
+async fn initial_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    receiver: &mpsc::Receiver<Request>,
+    activation: &ActivationGate,
+    mut progress: impl FnMut(u32),
+) -> io::Result<String> {
+    let (mut reader, mut writer) = tokio::io::split(&mut *stream);
+    let mut cancel_sent = false;
+    let first = loop {
+        let line = {
+            let read = read_line(&mut reader);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    line = &mut read => break line?,
+                    _ = sleep(Duration::from_millis(100)), if !cancel_sent => {
+                        if activation.cancelled() {
+                            write_line(&mut writer, "cancel").await?;
+                            cancel_sent = true;
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(raw) = line.strip_prefix("progress ") {
+            let phase = raw.parse::<u32>().ok().filter(|v| (20..=37).contains(v)).ok_or_else(denied)?;
+            if raw != phase.to_string() { return Err(denied()); }
+            progress(phase);
+        } else {
+            break line;
+        }
+    };
+    if first != "prepared" {
+        // Initial failures are legitimate, but a connected state
+        // without the activation exchange is never authoritative.
+        if first.starts_with("error ") {
+            return Ok(first);
+        }
+        return Err(denied());
+    }
+    if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) || !activation.commit() {
+        return Ok("error 42".to_owned());
+    }
+    write_line(&mut writer, "activate").await?;
+    read_line(&mut reader).await
+}
+
+async fn wait_for_activation(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    parent_alive: impl Fn() -> bool,
+) -> io::Result<()> {
+    if !parent_alive() {
+        return Err(denied());
+    }
+    timeout(IO_WAIT, write_line(stream, "prepared"))
+        .await
+        .map_err(|_| denied())??;
+    if !matches!(timeout(IO_WAIT, read_line(stream)).await, Ok(Ok(line)) if line == "activate")
+        || !parent_alive()
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 fn create_server(name: &str, sid: &str) -> io::Result<NamedPipeServer> {
     // A SID returned by the operating system is numeric. No arbitrary SDDL.
     if !sid.starts_with("S-1-")
@@ -336,6 +477,64 @@ fn create_server(name: &str, sid: &str) -> io::Result<NamedPipeServer> {
     }
     result
 }
+fn phase_notice(phase: u32) -> &'static str {
+    match phase {
+        20 | 30 => "Проверка компонентов и состояния установки…",
+        21 => "Получение официального Wintun…",
+        22 => "Проверка контрольной суммы Wintun…",
+        23 => "Подготовка защищённых файлов…",
+        24 => "Проверка цифровой подписи драйвера…",
+        25 => "Проверка конфигурации…",
+        26..=28 => "Настройка системной службы…",
+        29 => "Проверка результата установки…",
+        31..=36 => "Проверка незавершённой установки…",
+        37 => "Восстановление исполняемого файла…",
+        _ => "Подготовка TUN…",
+    }
+}
+
+async fn install_with_progress(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    args: Vec<String>,
+) -> Result<u32, u32> {
+    let phase = Arc::new(AtomicU32::new(20));
+    let observed = phase.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move || dispatch_inner(&args, Some(observed), Some(worker_cancelled)));
+    let (mut reader, mut writer) = tokio::io::split(&mut *stream);
+    let mut early = [0u8; 1];
+    let mut last = 0;
+    let mut connected = true;
+    loop {
+        tokio::select! {
+            result = &mut worker => {
+                let code = result.map_err(|_| EXIT_INSTALL)?;
+                return if cancelled.load(Ordering::Acquire) { Err(42) } else { Ok(code) };
+            }
+            // Before "prepared", no input can authorize a mutation.
+            // Any early byte (including cancel) or EOF revokes preparation.
+            // Read of a single byte is cancellation-safe across progress polls.
+            _ = reader.read(&mut early), if connected => {
+                cancelled.store(true, Ordering::Release);
+                connected = false;
+            }
+            _ = sleep(Duration::from_millis(150)), if connected => {
+                let next = phase.load(Ordering::Acquire);
+                if next != last {
+                    if !matches!(timeout(IO_WAIT, write_line(&mut writer, &format!("progress {next}"))).await, Ok(Ok(()))) {
+                        // Never abandon the blocking transaction or drop its
+                        // machine lease while it may still be mutating state.
+                        cancelled.store(true, Ordering::Release);
+                        connected = false;
+                    }
+                    last = next;
+                }
+            }
+        }
+    }
+}
+
 fn operation_error(code: u32) -> String {
     match code {
         10 => "Настройки или программа изменились после подтверждения.".into(),
@@ -345,6 +544,8 @@ fn operation_error(code: u32) -> String {
         39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
         40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
         41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
+        42 => "Подготовка отменена до активации. Незавершённая установка может потребовать восстановления.".into(),
+        43 => "Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.".into(),
         code if super::install_status(code).is_some() => {
             super::install_status_message(code).unwrap_or_default()
         }
@@ -382,13 +583,17 @@ fn parent(
     view: &Mutex<BrokerView>,
     receiver: mpsc::Receiver<Request>,
     pending: &AtomicBool,
+    activation: &ActivationGate,
 ) -> Result<(), String> {
-    let p = plan.plan;
-    let (_source, bytes) = read_pinned(&p.path, MAX_CONFIG).map_err(|_| operation_error(10))?;
-    let (_image, executable) = read_pinned(&p.image, MAX_IMAGE).map_err(|_| operation_error(10))?;
-    if hash(&bytes) != p.policy || hash(&executable) != p.image_hash {
-        return Err(operation_error(10));
-    }
+    let (_source, source_token, policy_hash) = if let Some(p) = &plan.plan {
+        let (source, bytes) = read_pinned(&p.path, MAX_CONFIG).map_err(|_| operation_error(10))?;
+        if hash(&bytes) != p.policy { return Err(operation_error(10)); }
+        (Some(source), encode_path(&p.path).map_err(|_| operation_error(10))?, p.policy)
+    } else if plan.manages() {
+        (None, "-".into(), [0; 32])
+    } else { return Err(operation_error(10)); };
+    let (_image, executable) = read_pinned(&plan.image, MAX_IMAGE).map_err(|_| operation_error(10))?;
+    if hash(&executable) != plan.image_hash { return Err(operation_error(10)); }
     let sid = crate::windows_control::current_user_sid().map_err(|_| operation_error(12))?;
     let mut nonce = [0; 32];
     SystemRandom::new()
@@ -397,14 +602,20 @@ fn parent(
     let args = format!(
         "anti-dpi tun-ui-session {} {} {} {} {} {} {}",
         plan.mode.token(),
-        encode_path(&p.path).map_err(|_| operation_error(10))?,
-        hex(p.policy),
-        hex(p.image_hash),
+        source_token,
+        hex(policy_hash),
+        hex(plan.image_hash),
         hex(nonce),
         std::process::id(),
         sid
     );
-    let helper = spawn_elevated(&p.image, &args)?;
+    if activation.cancelled() {
+        return Err(operation_error(42));
+    }
+    let helper = spawn_elevated(&plan.image, &args)?;
+    if activation.cancelled() {
+        return Err(operation_error(42));
+    }
     let helper_pid = unsafe { GetProcessId(helper.0) };
     if helper_pid == 0 {
         return Err(operation_error(12));
@@ -436,8 +647,15 @@ fn parent(
         })
         .await
         .map_err(|_| denied())??;
-        write_line(&mut client, "begin").await?;
-        let initial = timeout(OP_WAIT, read_line(&mut client))
+        if activation.cancelled() || !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Ok::<_, io::Error>(Some(operation_error(42)));
+        }
+        timeout(IO_WAIT, write_line(&mut client, "begin")).await.map_err(|_| denied())??;
+        let initial = timeout(OP_WAIT, initial_response(&mut client, &receiver, activation, |phase| {
+            if !activation.cancelled() {
+                set_view(view, UiState::Preparing, None, None, Some(phase_notice(phase).into()));
+            }
+        }))
             .await
             .map_err(|_| denied())??;
         if let Some(code) = initial
@@ -446,16 +664,49 @@ fn parent(
         {
             return Ok::<_, io::Error>(Some(operation_error(code)));
         }
+        if let Some(op) = plan.maintenance_operation() {
+            let pin = initial.strip_prefix("maintenance ").and_then(digest).ok_or_else(denied)?;
+            set_view(view, UiState::Unknown, Some(pin), None, Some("Проверка обслуживания готова; подтвердите операцию.".into()));
+            loop {
+                match receiver.try_recv() {
+                    Ok(Request::Maintenance(expected)) if expected == pin => {
+                        set_view(view, UiState::Preparing, None, None, Some("Выполняется обслуживание TUN…".into()));
+                        timeout(IO_WAIT, write_line(&mut client, &format!("commit {}", hex(pin)))).await.map_err(|_| denied())??;
+                        let response = timeout(OP_WAIT, read_line(&mut client)).await.map_err(|_| denied())??;
+                        if response == "maintenance done" {
+                            let notice = match op {
+                                MaintenanceOperation::Update => "Компоненты TUN обновлены.",
+                                MaintenanceOperation::Uninstall => "Рабочие компоненты TUN удалены; защищённые данные сохранены.",
+                                MaintenanceOperation::Reinstall => "Компоненты TUN восстановлены; служба остановлена.",
+                            };
+                            set_view(view, UiState::Unknown, None, None, Some(notice.into()));
+                            return Ok(None);
+                        }
+                        let code = response.strip_prefix("error ").and_then(|v| v.parse::<u32>().ok()).ok_or_else(denied)?;
+                        return Ok(Some(operation_error(code)));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        timeout(IO_WAIT, write_line(&mut client, "status")).await.map_err(|_| denied())??;
+                        if timeout(IO_WAIT, read_line(&mut client)).await.map_err(|_| denied())?? != initial { return Err(denied()); }
+                    }
+                    _ => return Err(denied()),
+                }
+                sleep(POLL).await;
+            }
+        }
         let (state, pin, revision) = parse_state(&initial)?;
         set_view(
             view,
             state,
             pin,
             revision,
-            Some(if state == UiState::Connected {
-                "TUN подключён.".into()
-            } else {
-                "Состояние TUN требует проверки.".into()
+            Some(match (plan.manages(), state) {
+                (true, UiState::Connected) => "Подтверждена существующая сессия TUN. Можно отключить её отдельным действием.".into(),
+                (true, UiState::Recovery) => "Требуется восстановление сети. Подтвердите отдельное действие.".into(),
+                (true, UiState::Disconnected) => "Активная сессия TUN не обнаружена.".into(),
+                (_, UiState::Connected) => "TUN подключён.".into(),
+                _ => "Состояние TUN требует проверки.".into(),
             }),
         );
         // Release source pin after initial setup, so the UI can edit its file.
@@ -467,6 +718,7 @@ fn parent(
                     (format!("apply {} {}", hex(pin), hex(policy)), OP_WAIT)
                 }
                 Ok(Request::Recover(pin)) => (format!("recover {}", hex(pin)), OP_WAIT),
+                Ok(Request::Maintenance(_)) => return Err(denied()),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
                 Err(mpsc::TryRecvError::Empty) => ("status".into(), IO_WAIT),
             };
@@ -569,6 +821,64 @@ async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
         _ => "state unknown".into(),
     }
 }
+// No installation, policy publication or activation is reachable in this mode.
+async fn management_binding() -> Option<Binding> {
+    let (_, policy) = verify_installed(None).ok()?;
+    if service::ui_state(&policy).await != UiState::Connected { return None; }
+    let candidate = Candidate::read(&policy).ok()?;
+    let binding = live_binding().await.ok()?;
+    let confirmation = service::release_preview().await.ok()?;
+    verified_attachment(candidate.digest(), binding, confirmation)
+}
+
+fn verified_attachment(installed: [u8; 32], observed: Binding, confirmation: [u8; 32]) -> Option<Binding> {
+    (observed.digest == installed && pipe::confirm(observed) == confirmation).then_some(observed)
+}
+
+fn attached_state(owned: Option<Binding>, live: Option<Binding>) -> Option<String> {
+    let binding = owned.filter(|binding| Some(*binding) == live)?;
+    Some(format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision))
+}
+
+async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String {
+    if owned.is_some() {
+        // Initial attachment verifies the complete package. Polling only
+        // checks the exact same live binding through verified SCM/IPC,
+        // never reattaches to a new generation or rehashes the EXE each tick.
+        if let Some(line) = attached_state(owned, live_binding().await.ok()) {
+            return line;
+        }
+    }
+    // Recovery must work without the installed policy or a running service.
+    // The existing journal review owns all proof and exclusive lease checks.
+    match crate::routing::windows_guard::recovery::review_or_release(None) {
+        Ok(preview) => {
+            if let Some(pin) = service::recovery_confirmation(&preview) {
+                return format!("state recovery {}", hex(pin));
+            }
+        }
+        Err(_) => return if matches!(crate::windows_mode::recovery_pending(), Ok(true)) {
+            "state recovery".into()
+        } else { "state unknown".into() },
+    }
+    if service::ui_state(policy).await == UiState::Disconnected {
+        "state disconnected".into()
+    } else { "state unknown".into() }
+}
+
+async fn observed_state(mode: Mode, policy: &Path, owned: Option<Binding>) -> String {
+    if mode == Mode::Manage { management_state_line(policy, owned).await }
+    else { state_line(policy, owned).await }
+}
+
+fn reviewed_source(mode: Mode, token: &str, expected: [u8; 32]) -> io::Result<Option<PathBuf>> {
+    if matches!(mode, Mode::Manage | Mode::Maintenance(_)) {
+        return if token == "-" && expected == [0; 32] { Ok(None) } else { Err(denied()) };
+    }
+    if token == "-" || expected == [0; 32] { return Err(denied()); }
+    decode_path(token).map(Some)
+}
+
 async fn start_installed(path: &Path) -> io::Result<()> {
     let candidate = Candidate::read(path).map_err(|_| denied())?;
     let digest = candidate.digest();
@@ -629,16 +939,17 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
     let [mode, source, expected, image_hash, nonce, pid, sid] = args else {
         return EXIT_CHANGED;
     };
-    let (Some(mode), Ok(source), Some(expected), Some(image_hash), Some(nonce), Ok(pid)) = (
+    let (Some(mode), Some(expected), Some(image_hash), Some(nonce), Ok(pid)) = (
         Mode::parse(mode),
-        decode_path(source),
-        digest(expected),
+        // The zero sentinel is legal only for the management form.
+        if expected == &"0".repeat(64) { Some([0; 32]) } else { digest(expected) },
         digest(image_hash),
         digest(nonce),
         pid.parse::<u32>(),
     ) else {
         return EXIT_CHANGED;
     };
+    let Ok(source) = reviewed_source(mode, source, expected) else { return EXIT_CHANGED; };
     if pid == 0 {
         return EXIT_CHANGED;
     }
@@ -671,14 +982,50 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         let mut actual = 0;
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
         if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
+        if let Mode::Maintenance(op) = mode {
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
+            if wait_for_activation(&mut server, || unsafe { WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT }).await.is_err() { return 42; }
+            let pin = match maintenance::preview(op, image_hash) {
+                Ok(pin) => pin,
+                Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; }
+            };
+            let review = format!("maintenance {}", hex(pin));
+            if write_line(&mut server, &review).await.is_err() { return EXIT_CHANGED; }
+            loop {
+                if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT { return 0; }
+                let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await {
+                    Ok(Ok(line)) => line, _ => return 0,
+                };
+                if line == "status" {
+                    if write_line(&mut server, &review).await.is_err() { return 0; }
+                    continue;
+                }
+                if line.strip_prefix("commit ").and_then(digest) != Some(pin)
+                    || unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT
+                { return EXIT_CHANGED; }
+                let code = maintenance::commit(op, pin, image_hash, &executable);
+                let response = if code == 0 { "maintenance done".into() } else { format!("error {code}") };
+                let _ = write_line(&mut server, &response).await;
+                return code;
+            }
+        }
         let initial = async {
-            let (_, bytes) = read_pinned(&source, MAX_CONFIG).map_err(|_| EXIT_CHANGED)?;
+            if mode == Mode::Manage {
+                let policy = installation::root().map_err(|_| EXIT_INSTALL)?.join("anti-dpi.toml");
+                wait_for_activation(&mut server, || unsafe {
+                    WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
+                }).await.map_err(|_| 42u32)?;
+                return Ok((policy, management_binding().await));
+            }
+            let source = source.as_ref().ok_or(EXIT_CHANGED)?;
+            let (_, bytes) = read_pinned(source, MAX_CONFIG).map_err(|_| EXIT_CHANGED)?;
             if hash(&bytes) != expected { return Err(EXIT_CHANGED); }
             let doc = parse_policy(&bytes).map_err(|_| EXIT_CHANGED)?;
             if !doc.anti_dpi.consent.direct_egress || doc.anti_dpi.resolver.is_none() { return Err(EXIT_CHANGED); }
             if mode != Mode::Existing {
                 let verb = if mode == Mode::Repair { "tun-setup-repair" } else { "tun-setup" };
-                let code = dispatch_inner(&[verb.into(), encode_path(&source).map_err(|_| EXIT_CHANGED)?, hex(expected), hex(image_hash)]);
+                let code = install_with_progress(&mut server, vec![verb.into(), encode_path(source).map_err(|_| EXIT_CHANGED)?, hex(expected), hex(image_hash)]).await?;
                 if code != 0 { return Err(code); }
             }
             let (_, policy) = verify_installed(None).map_err(|_| EXIT_INSTALL)?;
@@ -693,6 +1040,12 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             };
             let normalized = protected_source(&doc, &installed, policy.parent().ok_or(EXIT_INSTALL)?).map_err(|_| 38u32)?;
             let state = service::ui_state(&policy).await;
+            // Setup may have taken a long time. Require the exact live UI
+            // session to authorize continuation before any policy write or
+            // activation. A closed pipe, dead parent, or timeout is not consent.
+            wait_for_activation(&mut server, || unsafe {
+                WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
+            }).await.map_err(|_| 42u32)?;
             if state == UiState::Recovery {
                 return Ok((policy, None));
             }
@@ -705,6 +1058,9 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                     || normalized.prepare().is_err()
                     || normalized.save(&policy, Some(&prior_bytes)).is_err()
                 { return Err(38); }
+            }
+            if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
+                return Err(42u32);
             }
             if state == UiState::Disconnected {
                 start_installed(&policy).await.map_err(|_| 39u32)?;
@@ -720,41 +1076,46 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         }.await;
         let (policy, binding) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
         let mut owned = binding;
-        if write_line(&mut server, &state_line(&policy, owned).await).await.is_err() { return EXIT_CHANGED; }
+        if write_line(&mut server, &observed_state(mode, &policy, owned).await).await.is_err() { return EXIT_CHANGED; }
         loop {
             if unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return 0; }
             let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await { Ok(Ok(line)) => line, _ => return 0 };
             let fields: Vec<_> = line.split(' ').collect();
             let response = match fields.as_slice() {
-                ["status"] => state_line(&policy, owned).await,
+                ["status"] => observed_state(mode, &policy, owned).await,
                 ["release", pin] => match digest(pin) {
                     Some(pin) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
                         if service::disconnect(Some(pin)).await.is_ok() {
                             owned = None;
-                            state_line(&policy, owned).await
+                            observed_state(mode, &policy, owned).await
                         } else { "error 40".into() }
                     }
                     _ => "error 40".into(),
                 },
                 ["recover", pin] => match digest(pin) {
-                    Some(pin) if service::ui_state(&policy).await == UiState::Recovery => {
+                    Some(pin) if observed_state(mode, &policy, owned).await == format!("state recovery {}", hex(pin)) => {
                         if crate::routing::windows_guard::recovery::review_or_release(Some(pin)).is_ok() {
                             owned = None;
-                            state_line(&policy, owned).await
+                            // Exact native recovery is complete, even when
+                            // the original service or policy is missing.
+                            // The parent closes the management session and
+                            // separately re-observes installation readiness.
+                            "state disconnected".into()
                         } else { "error 40".into() }
                     }
                     _ => "error 40".into(),
                 },
                 ["apply", pin, expected] => match (digest(pin), digest(expected)) {
-                    (Some(pin), Some(expected)) if owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
-                        if apply_saved(&source, &policy, pin, expected).await.is_ok() {
+                    (Some(pin), Some(expected)) if mode != Mode::Manage && owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
+                        let Some(source) = source.as_ref() else { return EXIT_CHANGED; };
+                        if apply_saved(source, &policy, pin, expected).await.is_ok() {
                             // Only a new verified binding for the exact published
                             // policy may replace the broker's previous authority.
                             owned = match (Candidate::read(&policy), live_binding().await) {
                                 (Ok(candidate), Ok(binding)) if candidate.digest() == binding.digest => Some(binding),
                                 _ => None,
                             };
-                            state_line(&policy, owned).await
+                            observed_state(mode, &policy, owned).await
                         } else { "error 41".into() }
                     }
                     _ => "error 41".into(),
@@ -769,6 +1130,142 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn external_attachment_requires_exact_policy_and_generation() {
+        let binding = Binding { instance: [1; 32], revision: 3, digest: [2; 32] };
+        let confirmation = pipe::confirm(binding);
+        assert_eq!(verified_attachment(binding.digest, binding, confirmation), Some(binding));
+        assert_eq!(verified_attachment([9; 32], binding, confirmation), None);
+        assert_eq!(verified_attachment(binding.digest, binding, [9; 32]), None);
+        let line = attached_state(Some(binding), Some(binding)).unwrap();
+        assert_eq!(parse_state(&line).unwrap(), (UiState::Connected, Some(confirmation), Some(3)));
+        for replacement in [
+            Binding { instance: [4; 32], ..binding },
+            Binding { revision: 4, ..binding },
+            Binding { digest: [4; 32], ..binding },
+        ] {
+            assert!(attached_state(Some(binding), Some(replacement)).is_none());
+        }
+        assert!(attached_state(None, Some(binding)).is_none());
+        assert!(attached_state(Some(binding), None).is_none());
+    }
+
+    #[test]
+    fn maintenance_modes_are_separate_from_activation_and_management() {
+        for op in [MaintenanceOperation::Update, MaintenanceOperation::Uninstall, MaintenanceOperation::Reinstall] {
+            let mode = Mode::Maintenance(op);
+            assert!(Mode::parse(mode.token()) == Some(mode));
+            assert!(reviewed_source(mode, "-", [0;32]).unwrap().is_none());
+            assert!(reviewed_source(mode, "-", [1;32]).is_err());
+            assert!(reviewed_source(mode, "YQ", [0;32]).is_err());
+        }
+        assert!(Mode::parse("unregister").is_none());
+    }
+    #[test]
+    fn management_wire_form_cannot_carry_a_connect_policy() {
+        assert!(matches!(Mode::parse("manage"), Some(Mode::Manage)));
+        assert!(reviewed_source(Mode::Manage, "-", [0; 32]).unwrap().is_none());
+        assert!(reviewed_source(Mode::Manage, "-", [1; 32]).is_err());
+        assert!(reviewed_source(Mode::Manage, "YQ", [0; 32]).is_err());
+        for mode in [Mode::Install, Mode::Repair, Mode::Existing] {
+            assert!(reviewed_source(mode, "-", [0; 32]).is_err());
+            assert!(reviewed_source(mode, "-", [1; 32]).is_err());
+        }
+    }
+
+    #[test]
+    fn cancellation_and_activation_are_mutually_exclusive() {
+        let cancelled = ActivationGate::default();
+        assert!(cancelled.cancel());
+        assert!(cancelled.cancelled());
+        assert!(!cancelled.commit());
+        assert!(!cancelled.cancel());
+
+        let committed = ActivationGate::default();
+        assert!(committed.commit());
+        assert!(!committed.cancel());
+        assert!(!committed.cancelled());
+        assert!(!committed.commit());
+    }
+
+    #[test]
+    fn initial_exchange_requires_live_ui_and_exact_activation() {
+        runtime().unwrap().block_on(async {
+            for (cancel, disconnected, expected) in [
+                (false, false, "state disconnected"),
+                (true, false, "error 42"),
+                (false, true, "error 42"),
+            ] {
+                let (client, server) = tokio::io::duplex(128);
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let sender = if disconnected { drop(sender); None } else { Some(sender) };
+                let gate = ActivationGate::default();
+                if cancel {
+                    assert!(gate.cancel());
+                }
+                let (response, authorized) = tokio::join!(
+                    async {
+                        let mut client = client;
+                        initial_response(&mut client, &receiver, &gate, |_| {}).await
+                    },
+                    async {
+                        let mut server = server;
+                        let allowed = wait_for_activation(&mut server, || true).await.is_ok();
+                        if allowed {
+                            write_line(&mut server, "state disconnected").await.unwrap();
+                        }
+                        allowed
+                    }
+                );
+                assert_eq!(response.unwrap(), expected);
+                assert_eq!(authorized, !cancel && !disconnected);
+                drop(sender);
+            }
+        });
+    }
+
+    #[test]
+    fn progress_is_typed_and_does_not_authorize_activation() {
+        runtime().unwrap().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let (_sender, receiver) = mpsc::sync_channel(1);
+            let gate = ActivationGate::default();
+            write_line(&mut server, "progress 21").await.unwrap();
+            write_line(&mut server, "progress 37").await.unwrap();
+            write_line(&mut server, "progress 99").await.unwrap();
+            let mut phases = Vec::new();
+            assert!(initial_response(&mut client, &receiver, &gate, |phase| phases.push(phase)).await.is_err());
+            assert_eq!(phases, vec![21, 37]);
+            assert!(gate.cancel());
+        });
+    }
+
+    #[test]
+    fn initial_exchange_rejects_unsolicited_state_and_dead_parent() {
+        runtime().unwrap().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let (_sender, receiver) = mpsc::sync_channel(1);
+            let gate = ActivationGate::default();
+            write_line(&mut server, "state disconnected").await.unwrap();
+            assert!(initial_response(&mut client, &receiver, &gate, |_| {}).await.is_err());
+            assert!(gate.cancel());
+
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let checks = std::cell::Cell::new(0);
+            let ((), result) = tokio::join!(
+                async {
+                    assert_eq!(read_line(&mut client).await.unwrap(), "prepared");
+                    write_line(&mut client, "activate").await.unwrap();
+                },
+                wait_for_activation(&mut server, || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 1
+                })
+            );
+            assert!(result.is_err());
+        });
+    }
+
     #[test]
     fn broker_status_is_strict_and_never_promotes_unknown() {
         assert_eq!(parse_state("state unknown").unwrap().0, UiState::Unknown);
