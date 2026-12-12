@@ -660,13 +660,15 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             match self.stack.ingest(&frame[..n], true) {
                 Ok(Ingress::New(id, tuple)) => {
-                    if self.new_job(id, tuple).is_err() {
-                        #[cfg(all(windows, target_arch = "x86_64"))]
-                        { self.counters.rejected = self.counters.rejected.saturating_add(1); }
-                        self.retire(id).await?;
+                    let result = self.new_job(id, tuple);
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if result.is_ok() {
+                        self.counters.created = self.counters.created.saturating_add(1);
                     } else {
-                        #[cfg(all(windows, target_arch = "x86_64"))]
-                        { self.counters.created = self.counters.created.saturating_add(1); }
+                        self.counters.rejected = self.counters.rejected.saturating_add(1);
+                    }
+                    if result.is_err() {
+                        self.retire(id).await?;
                     }
                 }
                 Ok(Ingress::Existing(id)) => {

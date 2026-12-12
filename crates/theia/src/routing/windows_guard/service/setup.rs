@@ -1306,19 +1306,13 @@ fn dispatch_inner(
     let actual = hash(&bytes);
     match args {
         [verb, operation] if verb == "tun-maintenance-preview" => {
-            let Ok(root) = installation::root() else {
-                return EXIT_INSTALL;
-            };
-            if image.starts_with(root) {
+            if crate::windows_paths::reject_machine_path(&image).is_err() {
                 return EXIT_CHANGED;
             }
             maintenance::dispatch(operation, None, actual, &bytes)
         }
         [verb, operation, confirmation] if verb == "tun-maintenance-commit" => {
-            let Ok(root) = installation::root() else {
-                return EXIT_INSTALL;
-            };
-            if image.starts_with(root) {
+            if crate::windows_paths::reject_machine_path(&image).is_err() {
                 return EXIT_CHANGED;
             }
             let Some(pin) = digest(confirmation) else {

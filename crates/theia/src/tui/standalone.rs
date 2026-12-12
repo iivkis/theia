@@ -1346,6 +1346,7 @@ struct Panel {
     confirm_selected: bool,
     help: bool,
     details: bool,
+    details_viewport: super::Viewport,
     group: usize,
     column: usize,
     report_context: Option<ReportContext>,
@@ -1446,6 +1447,7 @@ impl Panel {
             confirm_selected: false,
             help: false,
             details: false,
+            details_viewport: super::Viewport::default(),
             group: 0,
             column: 0,
             report_context: None,
@@ -3371,8 +3373,18 @@ impl Panel {
             return Ok(false);
         }
         if self.details {
-            if matches!(code, KeyCode::Esc | KeyCode::F(7)) {
-                self.details = false;
+            match code {
+                KeyCode::Esc | KeyCode::F(7) => {
+                    self.details = false;
+                    self.details_viewport.reset();
+                }
+                KeyCode::Up => self.details_viewport.move_by(-1),
+                KeyCode::Down => self.details_viewport.move_by(1),
+                KeyCode::PageUp => self.details_viewport.move_by(-(self.details_viewport.page.get() as isize)),
+                KeyCode::PageDown => self.details_viewport.move_by(self.details_viewport.page.get() as isize),
+                KeyCode::Home => self.details_viewport.move_by(isize::MIN),
+                KeyCode::End => self.details_viewport.move_by(isize::MAX),
+                _ => {}
             }
             return Ok(false);
         }
@@ -3488,7 +3500,10 @@ impl Panel {
                 }
             }
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
-            KeyCode::Char('j') if self.page == CONNECTION => self.details = true,
+            KeyCode::Char('j') if self.page == CONNECTION => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Char('o') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.notice = crate::diagnostics::open_log_directory().map_or_else(
                     |error| format!("Не удалось открыть папку журналов: {:?}", error.kind()),
@@ -3780,7 +3795,10 @@ impl Panel {
                 self.group = (self.group + 1).min(Protocol::ALL.len() - 1);
                 self.column = 0;
             }
-            KeyCode::F(7) | KeyCode::Char('j') if self.page == DIAGNOSTICS => self.details = true,
+            KeyCode::F(7) | KeyCode::Char('j') if self.page == DIAGNOSTICS => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Char('z') if self.page == DIAGNOSTICS => self.begin_export(),
             KeyCode::Char('u') if self.page == DIAGNOSTICS => self.recommend_route(),
             KeyCode::Char('b') if self.page == DIAGNOSTICS => {
@@ -3884,7 +3902,10 @@ impl Panel {
                     self.set_overlay(next);
                 }
             }
-            KeyCode::Enter if self.page == DIAGNOSTICS && self.report_only => self.details = true,
+            KeyCode::Enter if self.page == DIAGNOSTICS && self.report_only => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Enter | KeyCode::Char('k')
                 if self.page == DIAGNOSTICS && !self.report_only =>
             {
@@ -4837,7 +4858,8 @@ impl Panel {
         let modal = self.draft.is_some()
             || self.catalogue_draft.is_some()
             || self.review.is_some()
-            || self.trace_result.is_some();
+            || self.trace_result.is_some()
+            || self.details;
         let body = if modal {
             parts[1]
         } else if let Some([nav, _, details]) = workspace_columns(parts[1]) {
@@ -4988,7 +5010,7 @@ impl Panel {
                 "↑ ↓ выбор · Tab действия · Enter открыть · s сохранить · Esc назад · F6 GeoData"
                     .into();
         } else if self.details {
-            super::panel(
+            super::panel_at(
                 frame,
                 body,
                 if self.page == CONNECTION {
@@ -5002,8 +5024,9 @@ impl Panel {
                     self.detail_text()
                 },
                 true,
+                Some(&self.details_viewport),
             );
-            footer = "Esc назад · F7 закрыть".into();
+            footer = "↑↓ просмотр · PgUp/PgDn · Esc назад".into();
         } else if self.page == DIAGNOSTICS && self.diagnostic_menu {
             let items = self.diagnostic_actions();
             let host = self
@@ -5597,6 +5620,34 @@ mod tests {
         assert!(text.contains("F8"));
         assert!(!text.contains("SECRET_PROVIDER_DETAIL"));
         assert!(tun_error_text(&io::Error::from_raw_os_error(5)).contains("Windows: 5"));
+    }
+
+    #[test]
+    fn compact_details_are_scrollable_and_do_not_dispatch_actions() {
+        let root = std::env::temp_dir().join(format!("theia-compact-details-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("anti-dpi.toml");
+        let bytes = format!("{}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n", include_str!("../../../../examples/anti-dpi.toml"));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.open_page(CONNECTION);
+        panel.key(KeyCode::Char('j')).unwrap();
+        assert!(panel.details);
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert!(panel.details_viewport.max.get() > 0);
+        panel.key(KeyCode::End).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert_eq!(panel.details_viewport.offset.get(), panel.details_viewport.max.get());
+        panel.key(KeyCode::Home).unwrap();
+        assert_eq!(panel.details_viewport.offset.get(), 0);
+        panel.key(KeyCode::Enter).unwrap();
+        assert!(panel.review.is_none());
+        assert!(panel.worker.is_none());
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(!panel.details);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
