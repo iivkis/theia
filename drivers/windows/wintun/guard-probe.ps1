@@ -12,7 +12,8 @@ param(
     [Parameter(Mandatory=$true)][int]$Port,
     [Parameter(Mandatory=$true)][int]$SourcePortBase,
     [Parameter(Mandatory=$true)][long]$StartTicks,
-    [Parameter(Mandatory=$true)][ValidateSet('allow','block')][string]$Expect
+    [Parameter(Mandatory=$true)][ValidateSet('allow','block')][string]$Expect,
+    [string]$RetainSignal
 )
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -40,12 +41,28 @@ if ($Source4.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
     $Peer6.AddressFamily -ne $Source6.AddressFamily -or
     $Source6.IsIPv6LinkLocal -or $Peer6.IsIPv6LinkLocal -or
     $Source6.IsIPv4MappedToIPv6 -or $Peer6.IsIPv4MappedToIPv6) { throw 'Invalid dual-stack addresses.' }
+if ($RetainSignal -and ($Expect -ne 'allow' -or (Test-Path -LiteralPath $RetainSignal))) { throw 'Retained sockets require fresh signal and positive initial exchange.' }
+function Invoke-Echo([Net.Sockets.Socket]$Socket,[byte[]]$Nonce,[bool]$Udp) {
+    if ($Socket.Send($Nonce) -ne 16) { throw 'Partial probe send.' }
+    $reply = [byte[]]::new(17)
+    $count = 0
+    do {
+        $n = $Socket.Receive($reply,$count,$reply.Length-$count,[Net.Sockets.SocketFlags]::None)
+        if ($n -eq 0) { break }
+        $count += $n
+    } while (!$Udp -and $count -lt 16)
+    if ($count -eq 0) { return $false }
+    if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count) -cne [BitConverter]::ToString($Nonce)) { throw 'Echo mismatch.' }
+    return $true
+}
 # All children are started before a shared future deadline. A missed barrier
 # invalidates the run rather than turning a sequential run into concurrency.
 if ([DateTime]::UtcNow.Ticks -ge $StartTicks) { throw 'Missed concurrency barrier.' }
 while ([DateTime]::UtcNow.Ticks -lt $StartTicks) { Start-Sleep -Milliseconds 10 }
 Emit @{kind='worker-start'; integrity='medium'; ticks=[DateTime]::UtcNow.Ticks}
 $offset = 0
+$retained = @()
+try {
 foreach ($family in @(4,6)) {
     $source = if ($family -eq 4) { $Source4 } else { $Source6 }
     $peer = if ($family -eq 4) { $Peer4 } else { $Peer6 }
@@ -60,6 +77,7 @@ foreach ($family in @(4,6)) {
         $nonce = [Guid]::NewGuid().ToByteArray()
         $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
         $received = $false
+        $keep = $false
         try {
             $socket.SendTimeout = 1500
             $socket.ReceiveTimeout = 1500
@@ -77,27 +95,46 @@ foreach ($family in @(4,6)) {
                 try {
                     if ($pending.AsyncWaitHandle.WaitOne(1500)) {
                         $socket.EndConnect($pending)
-                        if ($socket.Send($nonce) -ne 16) { throw 'Partial probe send.' }
-                        $reply = [byte[]]::new(17)
-                        $count = 0
-                        do {
-                            $n = $socket.Receive($reply,$count,$reply.Length-$count,[Net.Sockets.SocketFlags]::None)
-                            if ($n -eq 0) { break }
-                            $count += $n
-                        } while (!$udp -and $count -lt 16)
-                        if ($count -gt 0) {
-                            if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count).Replace('-','').ToLowerInvariant() -cne $hex) { throw 'Echo mismatch.' }
-                            $received = $true
-                        }
+                        $received = Invoke-Echo $socket $nonce $udp
                     }
                 } finally { $pending.AsyncWaitHandle.Close() }
             } catch {
                 if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
             }
-        } finally { $socket.Dispose() }
+            if ($RetainSignal -and $received) {
+                $retained += @{socket=$socket;family=$family;protocol=$protocol;port=$sourcePort;source=$source.ToString();udp=$udp}
+                $keep = $true
+            }
+        } finally { if (!$keep) { $socket.Dispose() } }
         Emit @{kind='result';nonce=$hex;received=$received;ticks=[DateTime]::UtcNow.Ticks}
         if ($received -ne ($Expect -eq 'allow')) { throw 'Unexpected probe result.' }
     }
+}
+if ($RetainSignal) {
+    if ($retained.Count -ne 4) { throw 'Missing pre-existing socket.' }
+    Emit @{kind='retained-ready';ticks=[DateTime]::UtcNow.Ticks}
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while (!(Test-Path -LiteralPath $RetainSignal)) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'Missing Guard activation barrier.' }
+        Start-Sleep -Milliseconds 20
+    }
+    foreach ($item in $retained) {
+        $nonce = [Guid]::NewGuid().ToByteArray()
+        $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
+        $received = $false
+        Emit @{kind='retained-attempt';family=$item.family;protocol=$item.protocol;nonce=$hex;source_port=$item.port;source_ip=$item.source;ticks=[DateTime]::UtcNow.Ticks}
+        # Use the SAME socket object. No re-connect, re-bind, new handle or
+        # replay is allowed. A reset/disconnected socket is still attempted.
+        try { $received = Invoke-Echo $item.socket $nonce $item.udp }
+        catch {
+            if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
+        }
+        Emit @{kind='result';nonce=$hex;received=$received;ticks=[DateTime]::UtcNow.Ticks}
+        if ($received) { throw 'Pre-existing socket retained unauthorized egress.' }
+    }
+}
+} finally {
+    foreach ($item in $retained) { $item.socket.Dispose() }
 }
 # Actual per-probe timestamps are independently checked for concurrency.
 Emit @{kind='worker-complete';ticks=[DateTime]::UtcNow.Ticks}
