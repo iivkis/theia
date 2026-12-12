@@ -837,6 +837,15 @@ def verify_case(directory, sha256):
     return application, origin[0]
 
 
+def check_guest_release(application, capture, policy_sha256=None):
+    if (application.get("owner_released") is not True
+            or not re.fullmatch(r"[0-9a-f]{32}", capture or "")
+            or application.get("peer_capture") != capture
+            or (policy_sha256 is not None
+                and application.get("policy_sha256") != policy_sha256)):
+        raise ValueError("missing exact guest lifecycle or reviewed policy evidence")
+
+
 def verify_matrix(directory, sha256):
     seen_runs, seen_captures, seen_names = set(), set(), set()
     count = 0
@@ -846,6 +855,7 @@ def verify_matrix(directory, sha256):
                 comparison = None
                 for phase in ("direct","modify"):
                     app, peer = verify_case(directory/f"{ingress}-{strategy}-v{family}-{phase}",sha256)
+                    check_guest_release(app, peer["capture"])
                     if (app["ingress"],app["strategy"],app["family"],app["phase"])!=(ingress,strategy,family,phase):
                         raise ValueError("mislabelled matrix case")
                     if app["run"] in seen_runs or app["name"] in seen_names or peer["capture"] in seen_captures:
@@ -912,6 +922,7 @@ def peer_matrix(args):
                 "phase","strategy","family","resolver","resolver_bind","capture_interface")}
         fields.update({k:Path(case[k]) for k in ("cert","key","resolver_cert","resolver_key")})
         peer_suite(argparse.Namespace(**fields,sha256=sha,seconds=args.seconds,
+                                       policy_sha256=case["policy_sha256"],
                                        directory=args.directory/name))
     count=verify_matrix(args.directory,sha)
     temporary=args.directory/"matrix-complete.pending"
@@ -1010,9 +1021,8 @@ def peer_suite(args):
             if len(application)!=1 or any(application[0].get(key)!=getattr(args,key)
                     for key in ("run","phase","ingress","strategy","family","name","sha256")):
                 raise ValueError("unexpected Windows case evidence")
-            if (application[0].get("peer_capture") != ready_row.get("capture")
-                    or application[0].get("owner_released") is not True):
-                raise ValueError("missing exact guest lifecycle evidence")
+            check_guest_release(application[0], ready_row.get("capture"),
+                                getattr(args, "policy_sha256", None))
             if any(process.poll() is not None for process in processes):
                 raise RuntimeError("observer exited before explicit stop")
             stop_file.touch(exist_ok=False)
