@@ -33,7 +33,7 @@ async fn fixture_with_group(alpn: &[u8], group: &str) -> Fixture {
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
     let acceptor =
-        tls_fixture::Acceptor::with_group(&[cert.clone()], &key.into(), alpn, Some(group));
+        tls_fixture::Acceptor::with_group(std::slice::from_ref(&cert), &key.into(), alpn, Some(group));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
