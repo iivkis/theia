@@ -559,7 +559,61 @@ fn run_command(command: &mut Command) -> io::Result<Output> {
     Ok(out)
 }
 
+// The trusted CI cache contains native dependency outputs only. Cargo still
+// builds the wrapper, generates bindings and executes every product test.
+static CI_NATIVE_RESTORED: OnceLock<PathBuf> = OnceLock::new();
+
+fn ci_native_cache_enabled(config: &Config) -> bool {
+    println!("cargo:rerun-if-env-changed=THEIA_CI_NATIVE_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=THEIA_CI_NATIVE_CACHE_KEY");
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var_os("THEIA_CI_NATIVE_CACHE_DIR").is_some()
+        && std::env::var_os("THEIA_CI_NATIVE_CACHE_KEY").is_some()
+        && config.host == config.target
+        && matches!(config.target.as_str(), "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu")
+        && config.env.path.is_none()
+        && !config.env.docs_rs
+        && !config.features.fips
+        && !config.features.prefix_symbols
+}
+
+fn native_cache_command(config: &Config) -> Command {
+    let mut command = Command::new("python");
+    command.arg(config.manifest_dir.join("../../scripts/ci-boringssl-cache.py"));
+    command
+}
+
+fn restore_ci_native_cache(config: &Config) -> io::Result<bool> {
+    let output = native_cache_command(config)
+        .arg("restore")
+        .arg(&config.out_dir)
+        .output()?;
+    std::io::stdout().write_all(&output.stdout)?;
+    std::io::stderr().write_all(&output.stderr)?;
+    match output.status.code() {
+        Some(0) => {
+            CI_NATIVE_RESTORED.set(config.out_dir.join("theia-ci-native"))
+                .map_err(|_| io::Error::other("native cache restored twice"))?;
+            Ok(true)
+        }
+        Some(3) => Ok(false),
+        _ => Err(io::Error::other("BoringSSL native cache verification failed")),
+    }
+}
+
+fn stage_ci_native_cache(config: &Config) -> io::Result<()> {
+    let build = build_boringssl_or_get_prebuilt(config);
+    let include = get_include_path(config).map_err(io::Error::other)?;
+    run_command(native_cache_command(config)
+        .arg("stage").arg(build).arg(include)
+        .arg(msvc_lib_subdir(config).unwrap_or("")))?;
+    Ok(())
+}
+
 fn build_boringssl_or_get_prebuilt(config: &Config) -> &Path {
+    if let Some(path) = CI_NATIVE_RESTORED.get() {
+        return path;
+    }
     static BUILD_SOURCE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
     BUILD_SOURCE_PATH.get_or_init(|| {
@@ -692,7 +746,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for path in ["Cargo.toml", "BORINGSSL_REVISION", "build", "patches", "cmake", "src"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    ensure_patches_applied(&config)?;
+    let cache_enabled = ci_native_cache_enabled(&config);
+    let cache_restored = cache_enabled && restore_ci_native_cache(&config)?;
+    if !cache_restored {
+        ensure_patches_applied(&config)?;
+    }
     if !config.env.docs_rs {
         emit_link_directives(&config);
     }
@@ -715,6 +773,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     generate_bindings(&config).map_err(|e| format!("could not generate bindings: {e}"))?;
+    if cache_enabled && !cache_restored {
+        stage_ci_native_cache(&config)?;
+    }
     if let Some(install_dir) = &config.env.export_to_install_dir {
         install_artifacts(&config, install_dir)
             .map_err(|e| format!("install artifacts failed: {e}"))?;
@@ -771,6 +832,9 @@ fn check_include_path(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn get_include_path(config: &Config) -> Result<PathBuf, String> {
+    if let Some(path) = CI_NATIVE_RESTORED.get() {
+        return check_include_path(path.join("include"));
+    }
     if let Some(path) = &config.env.include_path {
         return check_include_path(path.to_owned());
     }
