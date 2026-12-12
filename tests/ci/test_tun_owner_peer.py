@@ -306,6 +306,40 @@ def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment
 
 
 class OwnerPeerTests(unittest.TestCase):
+    def test_observer_network_handoff(self):
+        spec = importlib.util.spec_from_file_location(
+            "observer_network", SOURCE.with_name("configure-observer-network.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        row = dict(schema=1, run="a"*32,
+                   observer_vm="11111111-2222-3333-4444-555555555555",
+                   network_plan_sha256="b"*64, infrastructure_sha256="c"*64,
+                   windows_network_sha256="d"*64, data_mac="00155D000001",
+                   mirror_mac="00155D000002",
+                   addresses=["192.0.2.10/24", "2001:db8::10/64"], native_tested=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"handoff.json"
+
+            def write(doc):
+                data = json.dumps(doc).encode()
+                path.write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            self.assertEqual(module.load_handoff(path, write(row)), row)
+            for bad in (
+                dict(row, native_tested=True), dict(row, run="bad"),
+                dict(row, observer_vm="-"*36), dict(row, mirror_mac=row["data_mac"]),
+                dict(row, addresses=["192.0.2.10/24", "192.0.2.11/24"]),
+                dict(row, addresses=["192.0.2.10/24", "::1/128"]),
+                dict(row, windows_network_sha256="bad"),
+                dict(row, addresses=row["addresses"]+[row["addresses"][1]]),
+            ):
+                with self.assertRaises(ValueError):
+                    module.load_handoff(path, write(bad))
+            write(row)
+            with self.assertRaises(ValueError):
+                module.load_handoff(path, "0"*64)
+
     def test_exact_matrix_passes(self):
         self.assertEqual(PEER.verify(*fixture()), 28)
 
