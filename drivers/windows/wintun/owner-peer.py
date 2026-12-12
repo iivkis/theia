@@ -169,6 +169,11 @@ class PacketCapture:
         self.id = secrets.token_hex(16)
         self.records = 0
         self.seen = 0
+        if self.guest_macs:
+            # Per-socket promiscuous membership for a dedicated mirror port;
+            # Linux removes it with this socket, not a global link mutation.
+            membership = struct.pack("=IHH8s", socket.if_nametoindex(interface), 1, 0, b"")
+            self.socket.setsockopt(263, 1, membership)
         self.scope = (dict(scope="guest-mac-tcp-udp", macs=sorted(self.guest_macs),
                            interface=interface) if self.guest_macs else {})
         self.record(kind="ready", capture=self.id, port=port, **self.scope)

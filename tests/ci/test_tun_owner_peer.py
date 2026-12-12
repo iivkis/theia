@@ -622,6 +622,61 @@ class OwnerPeerTests(unittest.TestCase):
                 PEER.verify_system_dns(g, obs, d, "b"*64)
 
 
+    def test_mirrored_link_rejects_other_destinations_and_ports(self):
+        mac = "00155D123456"
+        for family, source, target, foreign in (
+                (4, "192.0.2.10", "192.0.2.2", "192.0.2.99"),
+                (6, "2001:db8::10", "2001:db8::2", "2001:db8::99")):
+            src, dst = ipaddress.ip_address(source), ipaddress.ip_address(target)
+            for protocol in (6, 17):
+                frame = bytearray(ethernet_ip(family, protocol, src, dst, 49003, syn=protocol==6))
+                frame[6:12] = bytes.fromhex(mac)
+                observed, meta = PEER.observe_frame(bytes(frame), {family: dst.packed}, 49003, {mac})
+                self.assertEqual(observed[:4], (family, "tcp" if protocol==6 else "udp", 26000, protocol==6))
+                self.assertEqual(meta, dict(source_mac=mac, destination=target, destination_port=49003))
+                for mutation in ("other-address", "other-port"):
+                    bad = bytearray(frame)
+                    if mutation == "other-address":
+                        offset = 30 if family==4 else 38
+                        bad[offset:offset+len(dst.packed)] = ipaddress.ip_address(foreign).packed
+                    else:
+                        offset = 36 if family==4 else 56
+                        bad[offset:offset+2] = struct.pack("!H", 53)
+                    with self.subTest(family=family,protocol=protocol,mutation=mutation), self.assertRaises(ValueError):
+                        PEER.observe_frame(bytes(bad), {family: dst.packed}, 49003, {mac})
+                self.assertEqual(PEER.observe_frame(bytes(frame), {family: dst.packed}, 49003,
+                                                   {"00155D123457"}), (None, {}))
+
+    def test_mirrored_guard_inventory_is_bound_to_guest_paths(self):
+        guest, peer, packets = guard_fixture("hotplug")
+        macs = ["00155D123450","00155D123451","00155D123456"]
+        sources = {}
+        for row, mac in zip(guest[0]["interfaces"],macs):
+            row["mac"] = mac
+            sources.update({row["source4"]:mac,row["source6"]:mac})
+        event = next(row for row in guest if row["kind"]=="transition")
+        sources.update({event["source4"]:event["mac"],event["source6"]:event["mac"]})
+        for row in (peer[0],packets[0]):
+            row.update(scope="guest-mac-tcp-udp",macs=macs,interface="mirror0")
+        for row in packets[1:-1]:
+            row.update(source_mac=sources[row["source_ip"]],
+                       destination=guest[0][f"peer{row['family']}"],destination_port=49003)
+        self.assertEqual(PEER.verify_guard(guest,peer,packets,"b"*64,require_link_scope=True),40)
+        for mutation in ("wrong-mac","other-port","other-address","missing-scope"):
+            g,p,c=copy.deepcopy((guest,peer,packets))
+            if mutation=="wrong-mac":
+                c[1]["source_mac"]=macs[1]
+            elif mutation=="other-port":
+                c[1]["destination_port"]=53
+            elif mutation=="other-address":
+                c[1]["destination"]="192.0.2.99"
+            else:
+                for row in (p[0],c[0]):
+                    for field in ("scope","macs","interface"):
+                        del row[field]
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):
+                PEER.verify_guard(g,p,c,"b"*64,require_link_scope=True)
+
     def test_hotplug_requires_a_new_third_path_and_recovery_controls(self):
         guest, peer, packets = guard_fixture("hotplug")
         self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
