@@ -159,7 +159,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("pub mod camouflage_probe;", read("crates/theia/src/lib.rs"))
         for token in ("pub fn route_selected_local_ip", "pub async fn probe_tls_h2",
                       "ProbeApproval", "IsolatedLoopbackFixture", "PublicHttpsIp",
-                      "TlsConnector", "RootCertStore", "REFERENCE_PROBES",
+                      "boringssl::connector", "TrustRoots", "REFERENCE_PROBES",
                       "MAX_HANDSHAKE_DEADLINE", "Observation::Unknown"):
             with self.subTest(token=token):
                 self.assertIn(token, code)
@@ -402,8 +402,8 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn('"--ignored", "--exact", "--nocapture"', interop)
         self.assertIn("len(passed) != 1", interop)
         self.assertIn("len(tui.SUCCESS.findall(output)) != 1", interop)
-        self.assertIn("production_h3_client_refuses_incompatible_alpn_before_application_data",
-                      read("crates/theia/tests/h3_server.rs"))
+        self.assertIn("native_clients_require_pki_and_exact_alpn",
+                      read("crates/theia/tests/independent_native_tls.rs"))
         self.assertIn("browser bypassed the Theia SOCKS5 path", read("tests/e2e/chromium_socks.py"))
 
     def test_shared_flow_revocation_wakes_waiters_and_keeps_external_checks(self):
@@ -621,7 +621,7 @@ class SpecContractTests(unittest.TestCase):
         client = read("crates/theia/src/h3_client.rs")
         # Production H3 now uses the native QUIC dialer; retain the
         # transport observation and fail-closed handshake contract.
-        self.assertIn("dial::connect(self.remote", client)
+        self.assertIn("dial::connect_config(self.remote", client)
         self.assertIn("self.native_connection().await?", client)
         self.assertIn("dial::close_probe(session)", client)
         dialer = read("crates/theia/src/quic_core/dial.rs")
@@ -768,7 +768,7 @@ class SpecContractTests(unittest.TestCase):
                       read("crates/theia/src/local_proxy/auto.rs"))
         server = read("crates/theia/src/server.rs")
         self.assertIn("tasks.spawn(endpoint.serve(context))", server)
-        self.assertIn("tasks.spawn(serve(listener, acceptor, context.clone()))", server)
+        self.assertIn("tasks.spawn(serve_owned(listener, acceptor, context.clone()))", server)
         self.assertIn("h3_server_and_client_binaries_curl_both_local_proxies",
                       read("crates/theia/tests/client_h2.rs"))
 
