@@ -31,6 +31,9 @@ use windows_sys::Win32::{
 
 pub(super) use super::super::identity::{SERVICE_NAME, SETUP_PENDING_MARKER};
 pub(super) const SETUP_STAGE_OWNER: &str = "stage-owner";
+pub(super) const UPDATE_PENDING: &str = "update-pending";
+pub(super) const UPDATE_NEW: &str = "update-new.exe";
+pub(super) const UPDATE_BACKUP: &str = "update-previous.exe";
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -54,12 +57,15 @@ pub(super) fn root() -> io::Result<PathBuf> {
 /// Read-only setup inventory. This is not a permission grant or readiness
 /// check: the protected service still independently pins every component.
 pub(super) fn layout_at(root: &Path) -> Result<(), super::SetupIssue> {
-    layout(root, false)
+    layout(root, false, false)
 }
 pub(super) fn layout_for_setup(root: &Path) -> Result<(), super::SetupIssue> {
-    layout(root, true)
+    layout(root, true, false)
 }
-fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
+pub(super) fn layout_for_update(root: &Path) -> Result<(), super::SetupIssue> {
+    layout(root, false, true)
+}
+fn layout(root: &Path, pending: bool, update: bool) -> Result<(), super::SetupIssue> {
     use super::SetupIssue;
     fn entry(path: &Path, directory: bool, missing: SetupIssue) -> Result<(), SetupIssue> {
         let meta = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
@@ -82,6 +88,17 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     } else {
         for marker in [&marker, &root.join(SETUP_STAGE_OWNER)] {
             match std::fs::symlink_metadata(marker) {
+                Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(SetupIssue::from_layout_error(error)),
+            }
+        }
+    }
+    if update {
+        entry(&root.join(UPDATE_PENDING), false, SetupIssue::IncompleteInstallation)?;
+    } else {
+        for name in [UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP] {
+            match std::fs::symlink_metadata(root.join(name)) {
                 Ok(_) => return Err(SetupIssue::IncompleteInstallation),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(SetupIssue::from_layout_error(error)),
@@ -396,6 +413,32 @@ impl ServiceHandle {
             return Err(io::Error::last_os_error());
         }
         service.verify(&image)
+    }
+
+    // Remove only the fixed, verified, stopped service registration.
+    // The caller holds the machine mode lease and has checked recovery intent.
+    pub(super) fn delete_stopped() -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::DELETE;
+        let service = Self::open(DELETE)?;
+        let state = service.status()?;
+        if state.dwCurrentState != SERVICE_STOPPED || state.dwProcessId != 0
+            || crate::windows_mode::recovery_pending()?
+        {
+            return Err(denied());
+        }
+        if unsafe { DeleteService(service.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(service);
+        // A service marked for deletion is not proof of completed removal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match Self::open_for_status() {
+                Err(error) if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST as i32) => return Ok(()),
+                _ if std::time::Instant::now() >= deadline => return Err(denied()),
+                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
     }
 
     pub(super) fn status(&self) -> io::Result<SERVICE_STATUS_PROCESS> {

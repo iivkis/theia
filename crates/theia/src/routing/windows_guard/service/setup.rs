@@ -4,6 +4,7 @@
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
 mod broker;
 mod job;
+mod maintenance;
 mod staging;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
 
@@ -1078,12 +1079,18 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
 }
 
 fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBuf)> {
+    verify_installed_layout(image_hash, false)
+}
+
+fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> io::Result<(PathBuf, PathBuf)> {
     fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         diagnostics::io_stage("tun_setup_readback", name, work)
     }
     let root = stage("root", installation::root)?;
     stage("layout", || {
-        if image_hash.is_some() {
+        if maintenance {
+            installation::layout_for_update(&root).map_err(|_| denied())
+        } else if image_hash.is_some() {
             installation::layout_for_setup(&root).map_err(|_| denied())
         } else {
             installation::layout_at(&root).map_err(|_| denied())
@@ -1237,6 +1244,13 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: 
     };
     let actual = hash(&bytes);
     match args {
+        [verb, operation] if verb == "tun-maintenance-preview" => {
+            maintenance::dispatch(operation, None, actual, &bytes)
+        }
+        [verb, operation, confirmation] if verb == "tun-maintenance-commit" => {
+            let Some(pin) = digest(confirmation) else { return EXIT_CHANGED; };
+            maintenance::dispatch(operation, Some(pin), actual, &bytes)
+        }
         [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) => {
             if open_panel().is_ok() {
                 0
