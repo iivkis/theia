@@ -16,8 +16,8 @@ import sys
 
 FORMATS = (
     ("cargo", "fmt", "--all"),
-    ("cargo", "fmt", "--manifest-path", "spikes/transport-feasibility/Cargo.toml", "--all"),
-    ("cargo", "fmt", "--manifest-path", "spikes/btls-h2-feasibility/Cargo.toml", "--all"),
+    ("cargo", "fmt", "--manifest-path", "spikes/wintun-stack/Cargo.toml", "--all"),
+    ("cargo", "fmt", "--manifest-path", "vendor/btls-sys/Cargo.toml", "--all"),
 )
 
 
