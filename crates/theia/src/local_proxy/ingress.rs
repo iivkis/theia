@@ -609,31 +609,29 @@ async fn udp_association(
         tx: mpsc::Sender<Vec<u8>>,
         observer: Observer,
         classification: tokio::sync::watch::Sender<Candidate>,
-        finished: Arc<std::sync::atomic::AtomicBool>,
-    }
-    struct Completion(Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for Completion {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
-        }
+        lifetime: udp_relay::FlowLifetime,
     }
     let mut flows = std::collections::HashMap::<(Address, u16), Flow>::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = vec![0; 65536];
     let mut control_byte = [0; 1];
-    loop {
+    let result = loop {
         tokio::select! {
+            biased;
             result=control.read(&mut control_byte)=>{
-                return match result { Ok(0)=>Ok(()), Ok(_)=>Err(ClientError::Protocol), Err(_)=>Err(ClientError::Io) };
+                break match result { Ok(0)=>Ok(()), Ok(_)=>Err(ClientError::Protocol), Err(_)=>Err(ClientError::Io) };
             }
-            _=tasks.join_next(), if !tasks.is_empty()=>{ flows.retain(|_,flow|!flow.finished.load(std::sync::atomic::Ordering::Acquire)); }
+            _=tasks.join_next(), if !tasks.is_empty()=>{ flows.retain(|_,flow|!flow.lifetime.finished()); }
             result=socket.recv_from(&mut buf)=>{
-                let (n,source)=result.map_err(|_|ClientError::Io)?;
+                let (n,source)=match result {
+                    Ok(value) => value,
+                    Err(_) => break Err(ClientError::Io),
+                };
                 if source.ip()!=peer.ip() || pinned.is_some_and(|old|old!=source) { continue; }
                 let Some((address,port,data))=udp_relay::parse_socks(&buf[..n]) else { continue; };
                 if pinned.is_none() { pinned=Some(source); }
                 let key=(address,port);
-                flows.retain(|_,flow|!flow.finished.load(std::sync::atomic::Ordering::Acquire));
+                flows.retain(|_,flow|!flow.lifetime.finished());
                 if let Some(flow)=flows.get(&key) {
                     // Full queue drops the datagram, never replays it.
                     if !flow.tx.is_closed() {
@@ -667,9 +665,8 @@ async fn udp_association(
                     (candidate, observer.classification_deadline())
                 };
                 let (classification,classified)=tokio::sync::watch::channel(candidate);
-                let finished=Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let completion=Completion(finished.clone());
-                flows.insert(key.clone(),Flow { tx, observer: observer.clone(), classification, finished });
+                let (lifetime, completion)=udp_relay::FlowLifetime::new();
+                flows.insert(key.clone(),Flow { tx, observer: observer.clone(), classification, lifetime });
                 let socket=socket.clone();
                 let proxy=(*client).clone();
                 tasks.spawn(async move {
@@ -711,5 +708,9 @@ async fn udp_association(
                 });
             }
         }
-    }
+    };
+    // Control EOF/error owns cancellation of every downstream worker.
+    // Join before releasing the association's shared UDP socket.
+    tasks.shutdown().await;
+    result
 }

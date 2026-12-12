@@ -70,6 +70,18 @@ impl Capture {
 }
 
 type Worker<T> = JoinHandle<Result<T, ClientError>>;
+
+fn spawn_scoped<T: Send + 'static>(
+    registrar: &Arc<dyn carrier_socket::Registrar>,
+    cancellation: &FlowCancellation,
+    operation: impl std::future::Future<Output = Result<T, ClientError>> + Send + 'static,
+) -> Worker<T> {
+    let registrar = registrar.clone();
+    let cancellation = cancellation.clone();
+    tokio::spawn(async move {
+        cancellation.guard(carrier_socket::scope(Some(registrar), operation)).await
+    })
+}
 fn stack_error(_: StackError) -> ClientError {
     ClientError::Protocol
 }
@@ -81,12 +93,19 @@ async fn completed<T>(task: &mut Option<Worker<T>>) -> Result<Option<T>, ClientE
     let task = task.take().ok_or_else(denied)?;
     task.await.map_err(|_| ClientError::Io)?.map(Some)
 }
-async fn cancel<T>(task: &mut Option<Worker<T>>) -> Result<(), ClientError> {
-    if let Some(task) = task.take() {
-        task.abort();
-        let _ = timeout(Duration::from_secs(2), task)
+// Keep ownership across timeout/cancellation of the cleanup future.
+// Only a successful join (including confirmed task cancellation) consumes
+// the handle. A failed cleanup must never authorize platform release.
+async fn cancel<T>(task: &mut Option<JoinHandle<T>>) -> Result<(), ClientError> {
+    if let Some(worker) = task.as_mut() {
+        worker.abort();
+        let result = timeout(Duration::from_secs(2), worker)
             .await
             .map_err(|_| ClientError::Timeout)?;
+        task.take();
+        if result.is_err_and(|error| !error.is_cancelled()) {
+            return Err(ClientError::Io);
+        }
     }
     Ok(())
 }
@@ -195,10 +214,17 @@ struct UdpJob {
 }
 impl Drop for UdpJob {
     fn drop(&mut self) {
+        self.revoke_receipt();
         abort(&self.task);
     }
 }
 impl UdpJob {
+    fn revoke_receipt(&self) {
+        if let Some(reply) = &self.pending {
+            reply.flow.retire();
+        }
+    }
+
     fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
         // The relay needs the first datagram for classification; no output
         // is admitted until it has an actual committed flow receipt.
@@ -268,6 +294,7 @@ impl DnsJob {
         store: &mut Store,
         id: FlowId,
         key: FlowKey,
+        cancellation: &FlowCancellation,
     ) -> Result<(), ClientError> {
         if let Some(prepared) = completed(&mut self.task).await? {
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
@@ -319,17 +346,19 @@ impl DnsJob {
             Err(error) => return Err(stack_error(error)),
         };
         if let Some(query) = query {
-            self.task = Some(tokio::spawn(carrier_socket::scope(
-                Some(registrar.clone()),
+            self.task = Some(spawn_scoped(
+                registrar,
+                cancellation,
                 prepare_virtual_dns(
                     runtime.clone(),
                     key,
                     id.incarnation(),
                     self.resolver,
                     query,
+                    cancellation.clone(),
                     self.diagnostic.clone(),
                 ),
-            )));
+            ));
         }
         Ok(())
     }
@@ -343,13 +372,21 @@ enum Kind {
 struct Job {
     key: FlowKey,
     active: Arc<Active>,
+    cancellation: FlowCancellation,
     last: Instant,
     kind: Kind,
     diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancellation.retire();
+    }
+}
+
 impl Job {
     fn live(&self, runtime: &Runtime) -> bool {
-        runtime.live()
+        self.cancellation.live()
+            && runtime.live()
             && self.active.live()
             && self.diagnostic.as_ref().is_none_or(|lease| lease.live())
             && runtime
@@ -407,6 +444,7 @@ impl Job {
         }
     }
     async fn stop(&mut self) -> Result<(), ClientError> {
+        self.cancellation.retire();
         match &mut self.kind {
             Kind::Tcp(job) => {
                 if let Some(permit) = &job.permit {
@@ -414,7 +452,10 @@ impl Job {
                 }
                 cancel(&mut job.task).await
             }
-            Kind::Udp(job) => cancel(&mut job.task).await,
+            Kind::Udp(job) => {
+                job.revoke_receipt();
+                cancel(&mut job.task).await
+            }
             Kind::Dns(job) => cancel(&mut job.task).await,
         }
     }
@@ -440,11 +481,11 @@ struct Actor<'a, R> {
 // are dropped. Persistent Guard ownership remains with the platform owner.
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
+        self.runtime.revoke();
         self.diagnostic_registry.retire();
         if let Some(worker) = &self.diagnostic_worker {
             worker.abort();
         }
-        self.runtime.revoke();
         if !self.retired {
             let _ = self.registrar.retire();
         }
@@ -460,6 +501,7 @@ impl<R: PacketRing> Actor<'_, R> {
         if !active.live() || !active.document().anti_dpi.consent.direct_egress {
             return Err(denied());
         }
+        let cancellation = FlowCancellation::default();
         let diagnostic;
         let kind = if key.destination.port() == 53 {
             diagnostic = self
@@ -481,7 +523,7 @@ impl<R: PacketRing> Actor<'_, R> {
             if [self.capture.dns4, self.capture.dns6].contains(&key.destination.ip()) {
                 return Err(denied());
             }
-            let mut target = NativeTarget::resolve(self.store, key, id.incarnation())?;
+            let mut target = NativeTarget::resolve(self.store, key, id.incarnation(), cancellation.clone())?;
             let name = match &target.address {
                 Address::Dns(name) => Some(name.as_str()),
                 _ => None,
@@ -494,10 +536,11 @@ impl<R: PacketRing> Actor<'_, R> {
                 Transport::Tcp => {
                     let (pipe, relay) = tokio::io::duplex(PIPE);
                     let (ready_tx, ready) = oneshot::channel();
-                    let task = tokio::spawn(carrier_socket::scope(
-                        Some(self.registrar.clone()),
+                    let task = spawn_scoped(
+                        &self.registrar,
+                        &cancellation,
                         relay_tun_tcp(self.runtime.clone(), target, relay, ready_tx),
-                    ));
+                    );
                     Kind::Tcp(Box::new(TcpJob {
                         task: Some(task),
                         ready,
@@ -514,10 +557,11 @@ impl<R: PacketRing> Actor<'_, R> {
                     let (upload, queued) = mpsc::channel(8);
                     let (output, download) = mpsc::channel(1);
                     self.stack.admit(id).map_err(stack_error)?;
-                    let task = tokio::spawn(carrier_socket::scope(
-                        Some(self.registrar.clone()),
+                    let task = spawn_scoped(
+                        &self.registrar,
+                        &cancellation,
                         relay_tun_udp(self.runtime.clone(), target, queued, output),
-                    ));
+                    );
                     Kind::Udp(UdpJob {
                         task: Some(task),
                         upload,
@@ -533,6 +577,7 @@ impl<R: PacketRing> Actor<'_, R> {
             Job {
                 key,
                 active,
+                cancellation,
                 last: Instant::now(),
                 kind,
                 diagnostic,
@@ -542,12 +587,20 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn retire(&mut self, id: FlowId) -> Result<(), ClientError> {
-        // Revoke queued ring tickets BEFORE cancellation or tuple reuse.
+        // Close per-incarnation authority even before a receipt exists,
+        // then revoke queued ring tickets before joining or tuple reuse.
+        if let Some(job) = self.jobs.get(&id) {
+            job.cancellation.retire();
+        }
         self.stack.revoke(id).map_err(stack_error)?;
-        if let Some(mut job) = self.jobs.remove(&id) {
+        if let Some(job) = self.jobs.get_mut(&id) {
             job.stop().await?;
         }
-        self.stack.reap(id).map_err(stack_error)
+        // Keep the job and its tuple reserved on a timed-out/cancelled
+        // join. Actor shutdown can retry cleanup, not reuse the tuple.
+        self.stack.reap(id).map_err(stack_error)?;
+        self.jobs.remove(&id);
+        Ok(())
     }
 
     fn diagnostics(&mut self) {
@@ -659,6 +712,7 @@ impl<R: PacketRing> Actor<'_, R> {
                             self.store,
                             id,
                             job.key,
+                            &job.cancellation,
                         )
                         .await
                     }
@@ -748,23 +802,20 @@ impl<R: PacketRing> Actor<'_, R> {
                 break Err(error);
             }
         };
-        self.diagnostic_registry.retire();
-        let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
-            worker.abort();
-            timeout(Duration::from_secs(2), worker)
-                .await
-                .map(|_| ())
-                .map_err(|_| ClientError::Timeout)
-        } else {
-            Ok(())
-        };
+        // Close all authority before the first cleanup await. A stalled
+        // diagnostic must never keep production carrier permits alive.
         self.runtime.revoke();
+        self.diagnostic_registry.retire();
         let revoked = self.registrar.retire().map_err(|_| denied());
         self.retired = revoked.is_ok();
+        if let Some(worker) = &self.diagnostic_worker {
+            worker.abort();
+        }
         let mut cleanup = Ok(());
         // Stop every worker first, then join; a single unresponsive
         // worker must not leave the others sending on an old scope.
         for job in self.jobs.values() {
+            job.cancellation.retire();
             match &job.kind {
                 Kind::Tcp(tcp) => {
                     if let Some(permit) = &tcp.permit {
@@ -772,10 +823,14 @@ impl<R: PacketRing> Actor<'_, R> {
                     }
                     abort(&tcp.task);
                 }
-                Kind::Udp(udp) => abort(&udp.task),
+                Kind::Udp(udp) => {
+                    udp.revoke_receipt();
+                    abort(&udp.task);
+                }
                 Kind::Dns(dns) => abort(&dns.task),
             }
         }
+        let diagnostic_cleanup = cancel(&mut self.diagnostic_worker).await;
         let deadline = Instant::now() + Duration::from_secs(2);
         for id in self.stack.ids() {
             match tokio::time::timeout_at(deadline, self.retire(id)).await {
@@ -924,4 +979,41 @@ pub(super) async fn serve_owned<R: PacketRing>(
         Phase::Failed
     });
     result
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_cleanup_retains_worker_handle_until_join() {
+        let (entered, entered_rx) = oneshot::channel();
+        let (leave, leave_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            leave_rx.recv().unwrap();
+        });
+        let mut task = Some(worker);
+        entered_rx.await.unwrap();
+        // Blocking tasks cannot be interrupted after starting. Dropping
+        // the cleanup future must not detach the still-running worker.
+        let result = timeout(Duration::from_millis(10), cancel(&mut task)).await;
+        assert!(result.is_err());
+        assert!(task.as_ref().is_some_and(|worker| !worker.is_finished()));
+        leave.send(()).unwrap();
+        cancel(&mut task).await.unwrap();
+        assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    async fn panicked_worker_is_not_successful_cleanup() {
+        let mut task: Option<JoinHandle<()>> =
+            Some(tokio::spawn(async { panic!("worker failure") }));
+        // Observe the actual panic, not a race with abort before first poll.
+        while !task.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cancel(&mut task).await, Err(ClientError::Io));
+        assert!(task.is_none());
+    }
 }

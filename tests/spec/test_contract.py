@@ -459,7 +459,20 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("super::flow::poll_io_checked(", tcp)
         self.assertIn("flow::write_once_checked(", read(prefix + "routing/dpi/tcp.rs"))
         self.assertIn("udp_relay::send_checked(", standalone)
-        self.assertIn("udp_relay::send_checked(", read(prefix + "local_proxy/ingress.rs"))
+        ingress = read(prefix + "local_proxy/ingress.rs")
+        self.assertIn("udp_relay::send_checked(", ingress)
+        for association in (ingress, standalone):
+            self.assertIn("udp_relay::FlowLifetime::new()", association)
+            self.assertIn("lifetime.finished()", association)
+            self.assertIn("tasks.shutdown().await;", association)
+        self.assertIn("association_target_stays_owned_until_reverse_delivery_finishes", relay)
+        self.assertIn("cancelled_association_worker_releases_target_only_on_drop", relay)
+        actor = read(prefix + "local_proxy/standalone/tun_actor.rs")
+        shutdown = actor[actor.index("async fn run(mut self"):]
+        first_join = shutdown.index("let diagnostic_cleanup")
+        self.assertLess(shutdown.index("self.runtime.revoke()"), first_join)
+        self.assertLess(shutdown.index("self.registrar.retire()"), first_join)
+        self.assertLess(shutdown.index("for job in self.jobs.values()"), first_join)
         self.assertIn("udp_relay::send_checked(", read(prefix + "routing/dpi/udp.rs"))
         self.assertIn("checked_udp_send_refuses_revoked_connected_and_addressed_delivery", read(prefix + "udp_relay.rs"))
         self.assertEqual(standalone.count("tokio::io::copy_bidirectional("), 1)
@@ -468,6 +481,48 @@ class SpecContractTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"flow\s*\.guard\(\s*supervise_native_udp\(", native)), 3)
         self.assertRegex(standalone, r"flow\s*\.guard\(\s*connected_udp_loop\(")
         self.assertRegex(diagnostic, r"flow\s*\.guard\(\s*connected_udp_loop\(")
+
+    def test_machine_reservation_spans_policy_publication_and_capture_owner(self):
+        prefix = "crates/theia/src/routing/windows_guard/"
+        owner = read(prefix + "owner.rs")
+        service = read(prefix + "service.rs")
+        operation = service[service.index("fn run_operation("):service.index("fn machine_state_parent(")]
+        self.assertEqual(operation.count("MachineReservation::acquire()"), 1)
+        self.assertNotIn("ModeLease::machine()", operation)
+        self.assertNotIn("MachineJournal::acquire()", operation)
+        reservation = operation.index("MachineReservation::acquire()")
+        self.assertLess(reservation, operation.index("candidate.enroll("))
+        self.assertLess(reservation, operation.index("candidate.apply("))
+        self.assertLess(reservation, operation.index("candidate.activate()"))
+        self.assertRegex(operation, r"MachineOwner::prepare\(\s*reservation,")
+        self.assertIn("native_mode_sharing_excludes_machine_until_last_proxy_and_reverse",
+                      read("crates/theia/src/windows_mode.rs"))
+        prepare = owner[owner.index("unsafe fn prepare("):owner.index("fn parts(")]
+        self.assertNotIn("ModeLease::machine", prepare)
+        self.assertNotIn("MachineJournal::acquire", prepare)
+        self.assertIn("let journal = &reservation.journal;", prepare)
+        self.assertLess(prepare.index("preparing()?;"), prepare.index("journal.begin(expected)"))
+        self.assertLess(prepare.index("install(record.guard())"), prepare.index("driver.create_adapter("))
+        self.assertIn("!cancelled() && registrar.verify_live().is_ok()", prepare)
+        self.assertIn("if cancelled()", prepare)
+        self.assertRegex(operation, r"run_owned_tun\([\s\S]*?STOP\.load\(Ordering::Acquire\)")
+        standalone = read("crates/theia/src/local_proxy/standalone.rs")
+        self.assertIn("!stop_requested() && monitor.verify_live().is_ok()", standalone)
+        self.assertIn("explicit_release && !stop_requested()", standalone)
+        owned = standalone[standalone.index("async fn run_owned_tun("):]
+        self.assertRegex(owned, r"tokio::join!\(\s*&mut serving,\s*timeout\(Duration::from_secs\(1\), ack\),")
+        self.assertIn("preflight_retirement_cancels_pending_work_and_rejects_late_success",
+                      read("crates/theia/src/routing/flow.rs"))
+        release = owner[owner.index("fn release(mut self"):]
+        self.assertIn("!cancelled()", release)
+        self.assertIn("Some(&authorized)", release)
+        actor = read("crates/theia/src/local_proxy/standalone/tun_actor.rs")
+        self.assertIn("cancelled_cleanup_retains_worker_handle_until_join", actor)
+        self.assertIn("panicked_worker_is_not_successful_cleanup", actor)
+        retire = actor[actor.index("async fn retire(&mut self"):actor.index("fn diagnostics(")]
+        self.assertLess(retire.index("job.stop().await?"), retire.index("self.jobs.remove(&id)"))
+        fields = owner[owner.index("pub struct MachineOwner {"):owner.index("impl MachineOwner")]
+        self.assertLess(fields.index("ring: Option<Ring>"), fields.index("reservation: MachineReservation"))
 
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"

@@ -8,7 +8,10 @@ use crate::{
 };
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -19,6 +22,69 @@ use tokio::{
 
 pub(crate) const MAX_FLOWS: usize = 8;
 pub(crate) const QUEUE: usize = 8;
+
+/// Association map ownership outlives the upload receiver: a relay may
+/// still be draining accepted reverse datagrams after upload has closed.
+/// Only the worker's terminal drop releases the logical target key.
+pub(crate) struct FlowLifetime(Arc<AtomicBool>);
+
+pub(crate) struct FlowCompletion(Arc<AtomicBool>);
+
+impl FlowLifetime {
+    pub(crate) fn new() -> (Self, FlowCompletion) {
+        let finished = Arc::new(AtomicBool::new(false));
+        (Self(finished.clone()), FlowCompletion(finished))
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FlowCompletion {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod flow_lifetime_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn association_target_stays_owned_until_reverse_delivery_finishes() {
+        let (lifetime, completion) = FlowLifetime::new();
+        let (upload, receiver) = mpsc::channel::<Vec<u8>>(QUEUE);
+        let (closed, observed) = oneshot::channel();
+        let (release, drain) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _completion = completion;
+            drop(receiver);
+            closed.send(()).unwrap();
+            drain.await.unwrap();
+        });
+        observed.await.unwrap();
+        assert!(upload.is_closed());
+        assert!(!lifetime.finished());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert!(lifetime.finished());
+    }
+
+    #[tokio::test]
+    async fn cancelled_association_worker_releases_target_only_on_drop() {
+        let (lifetime, completion) = FlowLifetime::new();
+        let worker = tokio::spawn(async move {
+            let _completion = completion;
+            std::future::pending::<()>().await;
+        });
+        assert!(!lifetime.finished());
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(lifetime.finished());
+    }
+}
 
 pub(crate) async fn direct(
     address: Address,

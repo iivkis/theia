@@ -12,7 +12,10 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 pub(crate) use super::MAX_CLIENT_FLOWS as MAX_FLOWS;
@@ -262,6 +265,7 @@ impl FlowTable {
             identity,
             policy,
             modify_witness,
+            cancellation: FlowCancellation::default(),
         })
     }
 }
@@ -270,6 +274,59 @@ pub(crate) use super::client_flow_summary as summary;
 
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
+}
+
+/// Irreversible revocation shared by an ingress owner and its handoffs.
+#[derive(Clone, Default)]
+pub(crate) struct FlowCancellation(Arc<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+    retired: AtomicBool,
+    retirement: tokio::sync::Notify,
+}
+
+impl FlowCancellation {
+    pub(crate) fn live(&self) -> bool {
+        !self.0.retired.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) fn retire(&self) {
+        if !self.0.retired.swap(true, Ordering::AcqRel) {
+            self.0.retirement.notify_waiters();
+        }
+    }
+
+    async fn wait_retired(&self) {
+        loop {
+            let notified = self.0.retirement.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.live() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) async fn guard<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        tokio::select! {
+            biased;
+            _ = self.wait_retired() => Err(denied()),
+            result = operation => {
+                let value = result?;
+                if !self.live() {
+                    return Err(denied());
+                }
+                Ok(value)
+            }
+        }
+    }
 }
 
 /// Kept by the actual relay until completion, error or cancellation.
@@ -281,6 +338,10 @@ pub(crate) struct FlowLease {
     // Standalone pins at admission; SmartTheia pins at Modify commitment.
     // Once set, no consent transition may reauthorize this flow.
     modify_witness: OnceLock<u64>,
+    // The ingress owner may revoke this incarnation while downstream
+    // receipts still hold references. Quota/tuple ownership remains
+    // reserved until the last reference drops.
+    cancellation: FlowCancellation,
 }
 
 impl FlowLease {
@@ -291,7 +352,16 @@ impl FlowLease {
     /// Every ingress, including explicit proxy requests, pins the same
     /// policy generation. A reaccepted digest cannot revive revoked flows.
     pub(crate) fn check_pending(&self) -> Result<(), ClientError> {
+        if !self.cancellation.live() {
+            return Err(denied());
+        }
         self.policy.check()
+    }
+
+    /// Retire only this flow, not its policy generation or siblings.
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) fn retire(&self) {
+        self.cancellation.retire();
     }
 
     pub(crate) fn check_live(&self, action: PacketAction) -> Result<(), ClientError> {
@@ -339,7 +409,11 @@ impl FlowLease {
     /// Idle flows must close on expiry, digest/consent revocation or runtime
     /// retirement even when neither side is sending application bytes.
     pub(crate) async fn wait_revoked(&self) -> ClientError {
-        self.policy.wait_revoked(|| self.check_guard()).await
+        tokio::select! {
+            biased;
+            _ = self.cancellation.wait_retired() => denied(),
+            error = self.policy.wait_revoked(|| self.check_guard()) => error,
+        }
     }
 
     /// Cancel owned egress work or an idle relay on revocation. A pending
@@ -1267,6 +1341,64 @@ mod tests {
         assert_eq!(result, Err(denied()));
         assert!(up_closed.await.is_err());
         assert!(down_closed.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn preflight_retirement_cancels_pending_work_and_rejects_late_success() {
+        let life = FlowCancellation::default();
+        let other = FlowCancellation::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                life.guard(async {
+                    let _held = held;
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), ClientError>>().await
+                }),
+                async {
+                    ready.await.unwrap();
+                    life.retire();
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(released.await.is_err());
+        let never = std::future::poll_fn(|_| -> std::task::Poll<Result<(), ClientError>> {
+            panic!("retired work polled")
+        });
+        assert_eq!(life.guard(never).await, Err(denied()));
+        assert!(other.live());
+        assert_eq!(other.guard(async { other.retire(); Ok(()) }).await, Err(denied()));
+    }
+
+    #[tokio::test]
+    async fn ingress_retirement_revokes_only_owned_flow_and_wakes_pending_relay() {
+        let (table, engine) = setup();
+        let flow = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        let sibling = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        flow.commit(PacketAction::Redirect).unwrap();
+        sibling.commit(PacketAction::Redirect).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                flow.guard(async {
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), ClientError>>().await
+                }),
+                async {
+                    ready.await.unwrap();
+                    flow.retire();
+                    flow.retire();
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(flow.check_pending().is_err());
+        assert!(flow.commit(PacketAction::Redirect).is_err());
+        assert!(flow.check_delivery().is_err());
+        assert!(sibling.check_delivery().is_ok());
+        assert_eq!(table.counts().unwrap().iter().sum::<u16>(), 2);
     }
 
     #[test]
