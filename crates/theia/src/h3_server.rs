@@ -4,7 +4,7 @@ use crate::{
     diagnostics::{self, Value},
     protocol::{self, Frame},
     server::{self, GenerationPhase, ServerContext, ServerError},
-    xhttp::frame_reader::FrameQueue,
+    xhttp::frame_reader::{FrameQueue, H3ReadError},
 };
 use bytes::Bytes;
 use h3::{error::Code, quic, server::RequestStream};
@@ -828,26 +828,19 @@ impl Incoming {
         &mut self,
         stream: &mut RequestStream<S, Bytes>,
     ) -> Result<Option<Frame>, ServerError> {
-        loop {
-            if let Some(frame) = self.frames.pop() {
-                return Ok(Some(frame));
-            }
-            let data = stream.recv_data().await.map_err(|_| ServerError::Io)?;
-            let Some(data) = data else {
-                self.frames.finish().map_err(|_| ServerError::Protocol)?;
-                let trailers = timeout(CLOSE_TIMEOUT, stream.recv_trailers())
-                    .await
-                    .map_err(|_| ServerError::TimedOut)?
-                    .map_err(|_| ServerError::Io)?;
-                if trailers.is_some() {
-                    return Err(ServerError::Protocol);
-                }
-                return Ok(None);
-            };
-            self.frames
-                .feed_buf(data)
-                .map_err(|_| ServerError::Protocol)?;
-        }
+        self.frames
+            .next_h3(
+                stream,
+                |stream, cx| stream.poll_recv_data(cx),
+                |stream, cx| stream.poll_recv_trailers(cx),
+                CLOSE_TIMEOUT,
+            )
+            .await
+            .map_err(|error| match error {
+                H3ReadError::Protocol => ServerError::Protocol,
+                H3ReadError::Transport => ServerError::Io,
+                H3ReadError::Timeout => ServerError::TimedOut,
+            })
     }
 }
 
