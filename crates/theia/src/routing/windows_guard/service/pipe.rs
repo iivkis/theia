@@ -2,7 +2,7 @@
 //! releases the exact live scope after a separate digest confirmation.
 use super::super::identity::MACHINE_CONTROL_PIPE;
 use super::{denied, digest, hex, installation::ServiceHandle};
-use crate::anti_dpi::session::{Binding, Control, Phase};
+use crate::anti_dpi::session::{Binding, Control, Phase, TunCounters};
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -159,6 +159,11 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await
         }
+        ["metrics", instance, revision, policy] => {
+            let binding = parse_binding(instance, revision, policy).ok_or_else(denied)?;
+            let counters = control.tun_counters(binding).ok_or_else(denied)?;
+            write_line(&mut stream, &format!("theia-anti-dpi-machine-v1 metrics {} {} {} {}", hex(binding.instance), binding.revision, hex(binding.digest), counters.wire())).await
+        }
         ["release", instance, revision, policy, pin] => {
             let binding = parse_binding(instance, revision, policy).ok_or_else(denied)?;
             if digest(pin) != Some(confirm(binding)) || !control.matches(binding) {
@@ -219,6 +224,15 @@ pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<
     })
     .await
     .map_err(|_| io::ErrorKind::TimedOut)?
+}
+pub(super) fn parse_metrics(response: &str, expected: Binding) -> Option<TunCounters> {
+    let (header, counters) = response.rsplit_once(' ')?;
+    let (header, created) = header.rsplit_once(' ')?;
+    let (header, active) = header.rsplit_once(' ')?;
+    let fields = header.split(' ').collect::<Vec<_>>();
+    let ["theia-anti-dpi-machine-v1", "metrics", instance, revision, policy] = fields.as_slice() else { return None; };
+    if parse_binding(instance, revision, policy)? != expected { return None; }
+    TunCounters::parse(&format!("{active} {created} {counters}"))
 }
 pub(super) fn connected_binding(response: &str) -> Option<Binding> {
     let fields = response.split(' ').collect::<Vec<_>>();
@@ -311,6 +325,26 @@ mod tests {
         timeout(TIMEOUT, async { tokio::join!(server, client) })
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_metrics_query_is_read_only_and_exact_owner_bound() {
+        let (control, mut commands) = Control::channel().unwrap();
+        control.set_phase(Phase::Connected);
+        control.publication(7, [2;32], true);
+        let binding = control.status().binding;
+        let counters = TunCounters { active: 1, created: 3, rejected: 2 };
+        control.publish_tun_counters(counters);
+        let request = format!("metrics {} {} {}", hex(binding.instance), binding.revision, hex(binding.digest));
+        let (server, response) = exchange(&control, &request).await;
+        server.unwrap();
+        let response = response.unwrap();
+        assert_eq!(parse_metrics(&response, binding), Some(counters));
+        assert_eq!(parse_metrics(&response, Binding { revision: 8, ..binding }), None);
+        assert!(commands.try_recv().is_err());
+        control.publication(8, [2;32], true);
+        let (server, _) = exchange(&control, &request).await;
+        assert!(server.is_err());
     }
 
     #[tokio::test]

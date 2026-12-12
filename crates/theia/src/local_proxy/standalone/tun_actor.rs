@@ -473,6 +473,8 @@ struct Actor<'a, R> {
     capture_live: &'a dyn Fn() -> bool,
     capture_checked: Instant,
     jobs: HashMap<FlowId, Job>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    counters: crate::anti_dpi::session::TunCounters,
     started: Instant,
     retired: bool,
     diagnostic_rx: mpsc::Receiver<crate::anti_dpi::session::Job>,
@@ -484,6 +486,8 @@ struct Actor<'a, R> {
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
         self.runtime.revoke();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.runtime.control.clear_tun_counters();
         self.diagnostic_registry.retire();
         if let Some(worker) = &self.diagnostic_worker {
             worker.abort();
@@ -657,7 +661,12 @@ impl<R: PacketRing> Actor<'_, R> {
             match self.stack.ingest(&frame[..n], true) {
                 Ok(Ingress::New(id, tuple)) => {
                     if self.new_job(id, tuple).is_err() {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        { self.counters.rejected = self.counters.rejected.saturating_add(1); }
                         self.retire(id).await?;
+                    } else {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        { self.counters.created = self.counters.created.saturating_add(1); }
                     }
                 }
                 Ok(Ingress::Existing(id)) => {
@@ -789,6 +798,11 @@ impl<R: PacketRing> Actor<'_, R> {
             if done && self.stack.reap(id).is_ok() {
                 self.jobs.remove(&id);
             }
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            self.counters.active = self.jobs.len() as u64;
+            self.runtime.control.publish_tun_counters(self.counters);
         }
         Ok(())
     }
@@ -968,6 +982,8 @@ pub(super) async fn serve_owned<R: PacketRing>(
         capture_live,
         capture_checked: Instant::now(),
         jobs: HashMap::new(),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        counters: Default::default(),
         started: Instant::now(),
         retired: false,
         diagnostic_rx,

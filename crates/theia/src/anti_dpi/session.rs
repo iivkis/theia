@@ -47,6 +47,36 @@ pub(crate) struct Status {
     pub downloaded: u64,
 }
 
+/// Observed native actor jobs, including DNS and pending transport jobs.
+/// Counts are not peer deliveries or the system-proxy relay counters.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TunCounters {
+    pub active: u64,
+    pub created: u64,
+    pub rejected: u64,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl TunCounters {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        fn count(raw: &str) -> Option<u64> {
+            let value: u64 = raw.parse().ok()?;
+            (value.to_string() == raw).then_some(value)
+        }
+        let mut fields = text.split(' ');
+        let result = Self {
+            active: count(fields.next()?)?,
+            created: count(fields.next()?)?,
+            rejected: count(fields.next()?)?,
+        };
+        (fields.next().is_none() && result.active <= result.created && result.active <= 4096).then_some(result)
+    }
+    pub(crate) fn wire(self) -> String {
+        format!("{} {} {}", self.active, self.created, self.rejected)
+    }
+}
+
 pub(crate) enum DiagnosticUpdate {
     Cells(Vec<CellResult>),
     Done(Result<Report, String>),
@@ -86,6 +116,8 @@ pub(crate) struct Control {
     commands: async_mpsc::Sender<Command>,
     instance: [u8; 32],
     publication: Mutex<Publication>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    tun_snapshot: Mutex<Option<(Binding, TunCounters, std::time::Instant)>>,
     accepted: AtomicU64,
     active: AtomicU64,
     errors: AtomicU64,
@@ -109,6 +141,8 @@ impl Control {
                 commands,
                 instance,
                 publication: Mutex::new(Publication::default()),
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                tun_snapshot: Mutex::new(None),
                 accepted: AtomicU64::new(0),
                 active: AtomicU64::new(0),
                 errors: AtomicU64::new(0),
@@ -179,6 +213,31 @@ impl Control {
                 .load(Ordering::Relaxed)
                 .saturating_add(modify.download),
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn publish_tun_counters(&self, counters: TunCounters) {
+        let status = self.status();
+        if let Ok(mut snapshot) = self.tun_snapshot.lock() {
+            *snapshot = status.admitting.then_some((status.binding, counters, std::time::Instant::now()));
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn clear_tun_counters(&self) {
+        if let Ok(mut snapshot) = self.tun_snapshot.lock() {
+            *snapshot = None;
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn tun_counters(&self, binding: Binding) -> Option<TunCounters> {
+        let status = self.status();
+        if !status.admitting || status.binding != binding { return None; }
+        let (owner, counters, at) = (*self.tun_snapshot.lock().ok()?)?;
+        if owner != binding || at.elapsed() > std::time::Duration::from_secs(2) { return None; }
+        let after = self.status();
+        (after.admitting && after.binding == binding).then_some(counters)
     }
 
     pub(crate) fn diagnose(
@@ -300,6 +359,31 @@ impl Drop for Connection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn native_counter_snapshot_is_bound_and_expires() {
+        let (control, _) = Control::channel().unwrap();
+        control.set_phase(Phase::Connected);
+        control.publication(1, [1;32], true);
+        let binding = control.status().binding;
+        let counters = TunCounters { active: 2, created: 3, rejected: 4 };
+        assert_eq!(control.tun_counters(binding), None);
+        control.publish_tun_counters(counters);
+        assert_eq!(control.tun_counters(binding), Some(counters));
+        assert_eq!(TunCounters::parse(&counters.wire()), Some(counters));
+        for malformed in ["2 1 4", "4097 4097 0", "01 2 3", "+1 2 3", "0 0 0 extra", "0 0"] {
+            assert_eq!(TunCounters::parse(malformed), None);
+        }
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        *control.tun_snapshot.lock().unwrap() = Some((binding, counters, expired));
+        assert_eq!(control.tun_counters(binding), None);
+        control.publish_tun_counters(counters);
+        control.publication(2, [2;32], true);
+        assert_eq!(control.tun_counters(binding), None);
+        assert_eq!(control.tun_counters(control.status().binding), None);
+        control.clear_tun_counters();
+    }
+
     #[test]
     fn owner_state_and_counters_are_local() {
         let (first, _) = Control::channel().unwrap();

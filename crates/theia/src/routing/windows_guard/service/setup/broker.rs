@@ -9,7 +9,7 @@ use super::{
     spawn_elevated, verify_installed, Plan, Process, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL,
     MAX_CONFIG, MAX_IMAGE,
 };
-use crate::anti_dpi::session::Binding;
+use crate::anti_dpi::session::{Binding, TunCounters};
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
@@ -199,6 +199,13 @@ pub(crate) struct BrokerView {
     pub revision: Option<u64>,
     pub notice: String,
     pub generation: u64,
+    metrics: Option<(TunCounters, std::time::Instant)>,
+}
+impl BrokerView {
+    pub(crate) fn counters(&self) -> Option<TunCounters> {
+        let (metrics, at) = self.metrics?;
+        (self.state == UiState::Connected && at.elapsed() <= Duration::from_secs(2)).then_some(metrics)
+    }
 }
 impl Default for BrokerView {
     fn default() -> Self {
@@ -208,6 +215,7 @@ impl Default for BrokerView {
             revision: None,
             notice: "Подключение TUN · подтверждение Windows…".into(),
             generation: 0,
+            metrics: None,
         }
     }
 }
@@ -364,10 +372,16 @@ fn set_view(
         view.state = state;
         view.release = release;
         view.revision = revision;
+        view.metrics = None;
         if let Some(notice) = notice {
             view.notice = notice;
             view.generation = view.generation.saturating_add(1);
         }
+    }
+}
+fn set_observation_metrics(view: &Mutex<BrokerView>, metrics: Option<TunCounters>) {
+    if let Ok(mut view) = view.lock() {
+        view.metrics = metrics.map(|sample| (sample, std::time::Instant::now()));
     }
 }
 fn broker_pipe_name(nonce: [u8; 32]) -> String {
@@ -621,6 +635,16 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         _ => Err(denied()),
     }
 }
+fn observation(line: &str) -> io::Result<(UiState, Option<[u8;32]>, Option<u64>, Option<TunCounters>)> {
+    let (base, metrics) = match line.split_once(" metrics ") {
+        Some((base, raw)) => (base, Some(TunCounters::parse(raw).ok_or_else(denied)?)),
+        None => (line, None),
+    };
+    let (state, pin, revision) = parse_state(base)?;
+    if metrics.is_some() && state != UiState::Connected { return Err(denied()); }
+    Ok((state, pin, revision, metrics))
+}
+
 fn parent(
     plan: BrokerPlan,
     view: &Mutex<BrokerView>,
@@ -798,7 +822,7 @@ fn parent(
                 sleep(POLL).await;
             }
         }
-        let (state, pin, revision) = parse_state(&initial)?;
+        let (state, pin, revision, metrics) = observation(&initial)?;
         set_view(
             view,
             state,
@@ -817,6 +841,7 @@ fn parent(
                 _ => "Состояние TUN требует проверки.".into(),
             }),
         );
+        set_observation_metrics(view, metrics);
         // Release source pin after initial setup, so the UI can edit its file.
         drop(_source);
         loop {
@@ -858,7 +883,7 @@ fn parent(
                     Some(operation_error(code)),
                 );
             } else {
-                let (state, pin, revision) = parse_state(&response)?;
+                let (state, pin, revision, metrics) = observation(&response)?;
                 set_view(
                     view,
                     state,
@@ -870,6 +895,7 @@ fn parent(
                         _ => "Результат операции требует проверки.".into(),
                     }),
                 );
+                set_observation_metrics(view, metrics);
                 if mutation && state == UiState::Disconnected {
                     pending.store(false, Ordering::Release);
                     return Ok(None);
@@ -900,16 +926,31 @@ async fn live_binding() -> io::Result<Binding> {
     let status = pipe::query(&handle, "status").await?;
     pipe::connected_binding(&status).ok_or_else(denied)
 }
+async fn with_metrics(mut line: String, binding: Binding) -> String {
+    // An unavailable or stale snapshot is not a connection failure. Keep
+    // this optional read well inside the normal broker observation budget.
+    let sample = timeout(Duration::from_millis(400), async {
+        let handle = installation::ServiceHandle::open_for_status().ok()?;
+        let response = pipe::query(&handle, &format!("metrics {} {} {}", hex(binding.instance), binding.revision, hex(binding.digest))).await.ok()?;
+        pipe::parse_metrics(&response, binding)
+    }).await.ok().flatten();
+    if let Some(sample) = sample {
+        line.push_str(" metrics ");
+        line.push_str(&sample.wire());
+    }
+    line
+}
+
 async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
     match service::ui_state(policy).await {
         UiState::Connected => {
             if let Ok(binding) = live_binding().await {
                 if Some(binding) == owned {
-                    return format!(
+                    return with_metrics(format!(
                         "state connected {} {}",
                         hex(pipe::confirm(binding)),
                         binding.revision
-                    );
+                    ), binding).await;
                 }
             }
             "state unknown".into()
@@ -963,8 +1004,9 @@ async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String 
         // Initial attachment verifies the complete package. Polling only
         // checks the exact same live binding through verified SCM/IPC,
         // never reattaches to a new generation or rehashes the EXE each tick.
-        if let Some(line) = attached_state(owned, live_binding().await.ok()) {
-            return line;
+        let live = live_binding().await.ok();
+        if let (Some(line), Some(binding)) = (attached_state(owned, live), live) {
+            return with_metrics(line, binding).await;
         }
     }
     // Recovery must work without the installed policy or a running service.
@@ -1306,6 +1348,22 @@ mod tests {
         }
         assert!(attached_state(None, Some(binding)).is_none());
         assert!(attached_state(Some(binding), None).is_none());
+    }
+
+    #[test]
+    fn optional_metrics_never_claim_disconnected_or_invalid_counts() {
+        let connected = format!("state connected {} 2", hex([1;32]));
+        assert!(observation(&connected).unwrap().3.is_none());
+        assert_eq!(observation(&format!("{connected} metrics 2 4 1")).unwrap().3, Some(TunCounters { active: 2, created: 4, rejected: 1 }));
+        for bad in ["state disconnected metrics 0 0 0".into(), format!("{connected} metrics 4 2 1"), format!("{connected} metrics 0 0 0 extra")] {
+            assert!(observation(&bad).is_err());
+        }
+        let view = Mutex::new(BrokerView::default());
+        set_view(&view, UiState::Connected, Some([1;32]), Some(2), None);
+        set_observation_metrics(&view, Some(TunCounters::default()));
+        assert!(view.lock().unwrap().counters().is_some());
+        set_view(&view, UiState::Recovery, None, None, None);
+        assert!(view.lock().unwrap().counters().is_none());
     }
 
     #[test]

@@ -4008,6 +4008,15 @@ impl Panel {
                 s.accepted, s.errors, s.uploaded, s.downloaded
             );
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.selected_tun() || self.broker.as_ref().is_some_and(|broker| broker.management_only()) {
+            let view = self.broker.as_ref().filter(|broker| !broker.finished()).map(|broker| broker.snapshot());
+            if let Some(counters) = view.as_ref().and_then(|view| view.counters()) {
+                let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}", counters.active, counters.created, counters.rejected);
+            } else {
+                text.push_str("\n\nСчётчики TUN: неизвестны (нет свежего снимка владельца).");
+            }
+        }
         text
     }
 
