@@ -1257,6 +1257,42 @@ async fn auto_falls_back_only_after_udp_silence_and_uses_negative_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_wrong_h3_certificate_never_retries_working_h2() {
+    timeout(Duration::from_secs(20), async {
+        // H2 is trusted by the CLI fixture. H3 uses a different certificate
+        // with the same SAN, so only chain validation distinguishes it.
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let (udp, tcp) = shared_async_listeners();
+        let mut udp = theia::quic_core::listener::Listener::new(udp, 4).unwrap();
+        let tls = theia::quic_core::handshake_udp::Config::server(&[der], &key.into()).unwrap();
+        let (endpoint, _roots, pem, server) = listener_with_pem_bound(true, tcp);
+        let quic = tokio::spawn(async move {
+            let incoming = udp.accept().await.unwrap();
+            assert!(theia::quic_core::handshake_udp::accept(incoming, tls).await.is_err());
+        });
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_dir, _child, _http, _socks) = launch_client_with_profile_expected(
+            endpoint,
+            pem,
+            "auto-untrusted",
+            theia::config::Transport::Auto,
+            theia::security_profile::SecurityMode::Plain,
+            false,
+        )
+        .await;
+        quic.await.unwrap();
+        assert!(timeout(Duration::from_millis(250), target.accept())
+            .await
+            .is_err());
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_denied_h3_bearer_never_retries_working_h2() {
     timeout(Duration::from_secs(20), async {
         // One certificate trusted by both transports, with different test
