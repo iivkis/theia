@@ -39,8 +39,8 @@ class FormatRepairTests(unittest.TestCase):
         root = SOURCE.parents[1]
         self.assertEqual(repair.FORMATS, (
             ("cargo", "fmt", "--all"),
-            ("cargo", "fmt", "--manifest-path", "spikes/transport-feasibility/Cargo.toml", "--all"),
-            ("cargo", "fmt", "--manifest-path", "spikes/btls-h2-feasibility/Cargo.toml", "--all"),
+            ("cargo", "fmt", "--manifest-path", "spikes/wintun-stack/Cargo.toml", "--all"),
+            ("cargo", "fmt", "--manifest-path", "vendor/btls-sys/Cargo.toml", "--all"),
         ))
         self.assertTrue((root / "Cargo.toml").is_file())
         for command in repair.FORMATS[1:]:
@@ -48,14 +48,13 @@ class FormatRepairTests(unittest.TestCase):
 
     def test_shared_client_hello_fixture_paths_resolve(self):
         root = SOURCE.parents[1]
-        fixture = root / "spikes/transport-feasibility/src/client_hello.rs"
+        fixture = root / "crates/theia/tests/support/client_hello.rs"
         self.assertTrue(fixture.is_file())
         harnesses = (
             "crates/theia/tests/chromium_h2_reference.rs",
             "crates/theia/tests/client_btls_h2.rs",
             "crates/theia/tests/fingerprint_h2.rs",
             "crates/theia/tests/h2_wire_fingerprint.rs",
-            "spikes/btls-h2-feasibility/tests/btls_h2.rs",
         )
         for harness in harnesses:
             with self.subTest(harness=harness):
