@@ -109,12 +109,34 @@ fn state_digest(root: &Path) -> io::Result<[u8; 32]> {
     Ok(hash(&bytes))
 }
 
+fn compatible_state(root: &Path, policy: &Path) -> io::Result<()> {
+    use crate::anti_dpi::authority::Candidate;
+    use crate::routing::tun_ledger::store::Store;
+    let candidate = Candidate::read(policy).map_err(|_| denied())?;
+    let ledger = root.join("ledger");
+    let empty = fs::read_dir(&ledger)?.next().is_none();
+    let floor_absent = crate::anti_dpi::authority::tun_floor_absent(policy).map_err(|_| denied())?;
+    match (empty, floor_absent) {
+        (true, true) => Ok(()), // installed, not yet enrolled
+        (false, false) => {
+            let raw = read(&root.join("install.toml"), 4096)?;
+            let (_, lineage) = installation::parse_manifest(std::str::from_utf8(&raw).map_err(|_| denied())?)?;
+            Store::verify_snapshot(&ledger, lineage).map_err(|_| denied())?;
+            // Validate the existing floor without publishing or connecting.
+            candidate.activate().map_err(|_| denied())?;
+            Ok(())
+        }
+        _ => Err(denied()),
+    }
+}
+
 fn reviewed(root: &Path, operation: Operation, source: [u8; 32]) -> io::Result<(Pending, bool)> {
     stopped()?;
     let marker = root.join(UPDATE_PENDING);
     let pending = exists(&marker)?;
     if pending && operation != Operation::Update { return Err(denied()); }
-    let (installed, _) = verify_installed_layout(None, pending)?;
+    let (installed, policy) = verify_installed_layout(None, pending)?;
+    compatible_state(root, &policy)?;
     let old = protected_image_hash(&installed)?;
     let state = state_digest(root)?;
     let review = if pending {
@@ -151,7 +173,8 @@ fn update(root: &Path, review: Pending, pending: bool, image: &[u8]) -> io::Resu
     // Any mismatched leftover, including an incomplete write, remains intact.
     if exists(&source)? && protected_image_hash(&source)? != review.new { return Err(denied()); }
     if exists(&backup)? && protected_image_hash(&backup)? != review.old { return Err(denied()); }
-    verify_installed_layout(Some(review.new), true)?;
+    let (_, policy) = verify_installed_layout(Some(review.new), true)?;
+    compatible_state(root, &policy)?;
     stopped()?;
     if state_digest(root)? != review.state { return Err(denied()); }
     if exists(&source)? { fs::remove_file(&source)?; }
@@ -176,7 +199,11 @@ pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: 
     if confirmation != expected { return EXIT_CHANGED; }
     let result = match operation {
         Operation::Update => update(&root, review, pending, image),
-        Operation::Unregister => ServiceHandle::delete_stopped(),
+        Operation::Unregister => (|| {
+            stopped()?;
+            if state_digest(&root)? != review.state || protected_image_hash(&root.join(super::INSTALLED_CLIENT_EXE))? != review.old { return Err(denied()); }
+            ServiceHandle::delete_stopped()
+        })(),
     };
     match result {
         Ok(()) => 0,

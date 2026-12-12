@@ -36,6 +36,33 @@ function Invoke-Helper([string]$Executable, [string]$Verb, [string]$ConfigDigest
         return $proc.ExitCode
     } finally { $proc.Dispose() }
 }
+# Native reviewed maintenance uses the same fixed executable entry, no
+# interactive UAC and no additional build on the disposable elevated runner.
+function Invoke-Maintenance([string]$Executable, [string]$Operation, [string]$Pin = '') {
+    $verb = if ($Pin) { 'tun-maintenance-commit' } else { 'tun-maintenance-preview' }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi $verb $Operation $Pin"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(30000) -or !$output.Wait(5000)) { throw 'Maintenance helper timeout.' }
+        return @{ Code = $proc.ExitCode; Output = $output.Result }
+    } finally {
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
+function Get-MaintenancePin([string]$Executable, [string]$Operation) {
+    $preview = Invoke-Maintenance $Executable $Operation
+    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Confirm maintenance SHA256=([0-9a-f]{64})\s*$') {
+        throw "Maintenance preview failed: $Operation ($($preview.Code))."
+    }
+    return $Matches[1]
+}
 # Real elevated helper, kernel-pinned named pipe, stopped service.
 # No interactive UAC is needed on this disposable already-elevated runner.
 function Assert-ManagementSession([string]$Executable) {
@@ -542,6 +569,58 @@ try {
     }
     $result = Invoke-InstalledCli ('anti-dpi tun-recover --confirm '+('0'*64))
     if ($result.Code -eq 0) { throw 'Unbound recovery confirmation succeeded.' }
+    Assert-NoCapture
+    Assert-MachineStateInventory
+
+    Write-Host 'Native maintenance E2E: update an enrolled owner without resetting its state'
+    $updatePin = Get-MaintenancePin $old 'update'
+    $stale = Invoke-Maintenance $old 'update' ('1'*64)
+    if ($stale.Code -ne 10 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image) -or
+        (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
+        throw 'Stale update confirmation mutated the installed package.'
+    }
+    $wrongOperation = Invoke-Maintenance $old 'unregister' $updatePin
+    if ($wrongOperation.Code -ne 10) { throw 'Update approval authorized unregistration.' }
+    $result = Invoke-Maintenance $old 'update' $updatePin
+    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
+        throw "Native enrolled update failed: $($result.Code)"
+    }
+    foreach ($name in @('update-pending','update-new.exe','update-previous.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Unfinalized update artifact: $name" }
+    }
+    Assert-NoCapture
+    $result = Invoke-InstalledCli ('anti-dpi status '+$arg)
+    if ($result.Code -ne 0 -or $result.Output -notmatch 'TUN disconnected; no recorded machine protection') {
+        throw 'Update did not preserve the stopped owner.'
+    }
+    $result = Invoke-Maintenance $Image 'update' (Get-MaintenancePin $Image 'update')
+    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
+        throw "Second exact update failed: $($result.Code)"
+    }
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Update changed durable machine state.'
+    }
+    Assert-NoCapture
+    Assert-MachineStateInventory
+
+    Write-Host 'Native maintenance E2E: unregister exact stopped service, retain machine data'
+    $unregisterPin = Get-MaintenancePin $Image 'unregister'
+    $stale = Invoke-Maintenance $Image 'unregister' ('1'*64)
+    if ($stale.Code -ne 10 -or !(Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+        throw 'Stale unregistration approval changed SCM.'
+    }
+    $result = Invoke-Maintenance $Image 'unregister' $unregisterPin
+    if ($result.Code -ne 0 -or (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+        throw "Exact service unregistration failed: $($result.Code)"
+    }
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash -or
+        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
+        throw 'Unregistration changed retained package or machine data.'
+    }
     Assert-NoCapture
     Assert-MachineStateInventory
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')

@@ -122,6 +122,17 @@ pub struct Store {
     failed: bool,
 }
 impl Store {
+    /// Offline compatibility check under the caller's exclusive machine
+    /// lease. Does not create locks, enroll, advance the floor or write slots.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn verify_snapshot(root: &Path, lineage: [u8; 32]) -> Result<(), StoreError> {
+        let paths = Paths {
+            floor: root.join("ledger-floor.toml"),
+            slots: [root.join("ledger-0.toml"), root.join("ledger-1.toml")],
+        };
+        paths.load(lineage).map(|_| ())
+    }
+
     /// Explicit new lineage; any prior or partial state prevents enrollment.
     pub fn enroll(root: &Path, lineage: [u8; 32]) -> Result<Self, StoreError> {
         let (paths, owner) = Paths::lock(root)?;
