@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Independent application/origin fixture for real Windows F-20 ingress.
+
+One isolated case per invocation, never a public destination. No product
+test hooks, cached evidence injection, local relay shim or TLS bypass.
+The synthetic filter is identical for Direct/Modify. Origin records the
+actual received first-flight shape and reassembled transcript digest;
+application records its original digest and exact reply. Native execution,
+policy review and packet traces remain separately required.
+"""
+import argparse
+import contextlib
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import struct
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+STRATEGIES = ("tcp_header", "tcp_middle", "tcp_balanced",
+              "quic_v1_initial_split", "quic_v2_initial_split", "stun_fingerprint")
+VIRTUAL = {4: ipaddress.ip_network("198.18.0.0/17"),
+           6: ipaddress.ip_network("fd54:6865:6961::/64")}
+CAPTURE_SOURCE = {4: "198.18.127.1", 6: "fd54:6865:6961:0:ffff::1"}
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def exact(sock, size):
+    result = bytearray()
+    while len(result) < size:
+        data = sock.recv(size-len(result))
+        if not data:
+            raise EOFError("unexpected stream EOF")
+        result.extend(data)
+    return bytes(result)
+
+
+def tls_shape(wire):
+    at, lengths, hello = 0, [], bytearray()
+    while at < len(wire):
+        if at+5 > len(wire) or wire[at] != 22 or wire[at+1] != 3:
+            raise ValueError("invalid TLS first record")
+        n = int.from_bytes(wire[at+3:at+5], "big")
+        at += 5
+        if not 0 < n <= 16384 or at+n > len(wire):
+            raise ValueError("invalid TLS record length")
+        lengths.append(n)
+        hello.extend(wire[at:at+n])
+        at += n
+    total = len(hello)
+    if total < 8 or hello[0] != 1 or 4+int.from_bytes(hello[1:4], "big") != total:
+        raise ValueError("invalid ClientHello transcript")
+    shapes = {
+        (total,): "direct",
+        (4, total-4): "tcp_header",
+        (total//2, total-total//2): "tcp_middle",
+        (total//4, total//2-total//4, total*3//4-total//2,
+         total-total*3//4): "tcp_balanced",
+    }
+    return shapes.get(tuple(lengths), "other"), digest(hello)
+
+
+def quic_shape(data, version):
+    from aioquic.buffer import Buffer
+    from aioquic.quic.crypto import CryptoPair
+    from aioquic.quic.packet import QuicPacketType, pull_quic_header
+    buf = Buffer(data=data)
+    item = pull_quic_header(buf, host_cid_length=12)
+    if (item.version != version or item.packet_type != QuicPacketType.INITIAL
+            or item.packet_length != len(data) or item.token or len(data) < 1200):
+        raise ValueError("not a fresh exact-version QUIC Initial")
+    keys = CryptoPair()
+    keys.setup_initial(cid=item.destination_cid, is_client=False, version=version)
+    _, payload, pn = keys.decrypt_packet(data, buf.tell(), expected_packet_number=0)
+    if pn != 0:
+        raise ValueError("not first QUIC packet")
+    frames, body = [], bytearray()
+    source = Buffer(data=payload)
+    while not source.eof():
+        kind = source.pull_uint_var()
+        if kind == 0:
+            continue
+        if kind != 6:
+            raise ValueError("unexpected first Initial frame")
+        offset, size = source.pull_uint_var(), source.pull_uint_var()
+        if offset != len(body) or not size or len(frames) >= 2:
+            raise ValueError("noncontiguous first Initial CRYPTO")
+        body.extend(source.pull_bytes(size))
+        frames.append(size)
+    if len(body) < 8 or body[0] != 1 or int.from_bytes(body[1:4], "big")+4 != len(body):
+        raise ValueError("invalid QUIC ClientHello transcript")
+    shape = ("direct" if frames == [len(body)] else
+             "split" if frames == [len(body)//2, len(body)-len(body)//2] else "other")
+    return shape, digest(body), item
+
+
+def alias(name, family):
+    af = socket.AF_INET if family == 4 else socket.AF_INET6
+    addresses = {ipaddress.ip_address(row[4][0]) for row in
+                 socket.getaddrinfo(name, None, af, socket.SOCK_STREAM)}
+    if len(addresses) != 1:
+        raise ValueError("expected one native virtual address")
+    address = addresses.pop()
+    if address not in VIRTUAL[family] or not 1 <= int(address)-int(VIRTUAL[family].network_address) <= 4096:
+        raise ValueError("native resolver did not return a mapped alias")
+    return str(address)
+
+
+def check_tun_source(sock, family):
+    if ipaddress.ip_address(sock.getsockname()[0]) != ipaddress.ip_address(CAPTURE_SOURCE[family]):
+        raise ValueError("application socket did not use Wintun source")
+
+
+def loopback_proxy(args):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
+        if winreg.QueryValueEx(key, "ProxyEnable")[0] != 1:
+            raise ValueError("WinINet proxy not enabled")
+        value = winreg.QueryValueEx(key, "ProxyServer")[0]
+        if value != f"127.0.0.1:{args.http_port}":
+            raise ValueError("WinINet HTTP proxy differs from fixture")
+        try:
+            if winreg.QueryValueEx(key, "AutoConfigURL")[0]:
+                raise ValueError("PAC is outside fixture")
+        except FileNotFoundError:
+            pass
+    return ("127.0.0.1", args.http_port)
+
+
+def tcp_application(args, stack):
+    if args.ingress == "tun":
+        target = alias(args.name, args.family)
+        sock = stack.enter_context(socket.socket(socket.AF_INET if args.family == 4 else socket.AF_INET6))
+        sock.settimeout(12)
+        sock.connect((target, 443))
+        check_tun_source(sock, args.family)
+    else:
+        sock = stack.enter_context(socket.create_connection(loopback_proxy(args), timeout=12))
+        sock.sendall(f"CONNECT {args.name}:443 HTTP/1.1\r\nHost: {args.name}:443\r\n\r\n".encode("ascii"))
+        response = bytearray()
+        while not response.endswith(b"\r\n\r\n") and len(response) < 8192:
+            response.extend(exact(sock, 1))
+        if not re.match(rb"HTTP/1\.[01] 200(?: |\\r)", response):
+            raise ValueError("CONNECT did not reach actual proxy ingress")
+    context = ssl.create_default_context(cafile=str(args.ca))
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["http/1.1"])
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context.wrap_bio(incoming, outgoing, server_hostname=args.name)
+    first = None
+
+    def flush():
+        nonlocal first
+        while outgoing.pending:
+            data = outgoing.read()
+            if first is None:
+                shape, first = tls_shape(data)
+                if shape != "direct":
+                    raise ValueError("application originated modified TLS")
+            sock.sendall(data)
+
+    def drive(operation):
+        while True:
+            try:
+                result = operation()
+                flush()
+                return result
+            except ssl.SSLWantReadError:
+                flush()
+                data = sock.recv(16384)
+                if not data:
+                    raise EOFError("peer closed TLS")
+                incoming.write(data)
+            except ssl.SSLWantWriteError:
+                flush()
+
+    try:
+        drive(tls.do_handshake)
+        if args.phase == "direct":
+            raise ValueError("unmodified control completed TLS")
+        payload = bytes.fromhex(args.run)
+        if drive(lambda: tls.write(payload)) != len(payload):
+            raise ValueError("short TLS application write")
+        reply = bytearray()
+        while len(reply) < 32:
+            part = drive(lambda: tls.read(32-len(reply)))
+            if not part:
+                raise EOFError("short application reply")
+            reply.extend(part)
+        if bytes(reply) != hashlib.sha256(payload).digest():
+            raise ValueError("TLS application integrity failed")
+        return first, True
+    except (EOFError, ConnectionResetError, BrokenPipeError, TimeoutError):
+        if args.phase != "direct" or first is None:
+            raise
+        return first, False
+
+
+class DatagramIngress:
+    def __init__(self, args, stack, port):
+        self.header = b""
+        self.sock = stack.enter_context(socket.socket(
+            socket.AF_INET6 if args.ingress == "tun" and args.family == 6 else socket.AF_INET,
+            socket.SOCK_DGRAM))
+        if args.ingress == "tun":
+            self.logical = (alias(args.name, args.family), port)
+            self.sock.connect(self.logical)
+            check_tun_source(self.sock, args.family)
+        else:
+            loopback_proxy(args)  # real WinINet owner is active, SOCKS UDP is separate
+            self.logical = (str(ipaddress.ip_address(args.origin)), port)
+            control = stack.enter_context(socket.create_connection(("127.0.0.1", args.socks_port), timeout=12))
+            self.sock.bind(("127.0.0.1", 0))
+            control.sendall(b"\x05\x01\x00")
+            if exact(control, 2) != b"\x05\x00":
+                raise ValueError("SOCKS negotiation refused")
+            control.sendall(b"\x05\x03\x00\x01\x7f\x00\x00\x01"+struct.pack("!H", self.sock.getsockname()[1]))
+            if exact(control, 4) != b"\x05\x00\x00\x01":
+                raise ValueError("SOCKS UDP ASSOCIATE refused")
+            address = socket.inet_ntoa(exact(control, 4))
+            relay_port = int.from_bytes(exact(control, 2), "big")
+            if address != "127.0.0.1" or not relay_port:
+                raise ValueError("wrong SOCKS relay")
+            self.sock.connect((address, relay_port))
+            raw = args.name.encode("ascii")
+            self.header = b"\x00\x00\x00\x03"+bytes([len(raw)])+raw+struct.pack("!H", port)
+
+    def send(self, payload):
+        wire = self.header+payload
+        if self.sock.send(wire) != len(wire):
+            raise ValueError("short datagram")
+
+    def recv(self, timeout):
+        self.sock.settimeout(timeout)
+        wire = self.sock.recv(65535)
+        if not wire.startswith(self.header):
+            raise ValueError("wrong logical reply from SOCKS")
+        return wire[len(self.header):]
+
+
+def stun_application(args, stack):
+    stun = load_module("stun_fixture", "tests/e2e/independent_stun_live_modify.py")
+    ingress = DatagramIngress(args, stack, 3478)
+    tx = bytes.fromhex(args.run)[:12]
+    packet = stun.request(tx)
+    ingress.send(packet)
+    try:
+        result = ingress.recv(12 if args.phase == "modify" else 3)
+    except (TimeoutError, ConnectionResetError):
+        if args.phase != "direct":
+            raise
+        return digest(packet), False
+    if args.phase == "direct":
+        raise ValueError("Direct STUN unexpectedly received response")
+    if len(result) not in (32, 44) or result[:2] != b"\x01\x01" or result[4:20] != packet[4:20]:
+        raise ValueError("STUN response identity mismatch")
+    if int.from_bytes(result[2:4], "big") != len(result)-20 or result[20:22] != b"\x00\x20":
+        raise ValueError("wrong STUN response attribute")
+    if result[24] != 0 or result[25] != (1 if args.family == 4 else 2) or int.from_bytes(result[26:28], "big") ^ (stun.COOKIE >> 16) == 0:
+        raise ValueError("invalid XOR-MAPPED-ADDRESS")
+    if int.from_bytes(result[22:24], "big") != len(result)-24:
+        raise ValueError("invalid STUN attribute length")
+    decoded = bytes(a ^ b for a,b in zip(result[28:], packet[4:20]))
+    if ipaddress.ip_address(decoded) != ipaddress.ip_address(args.guest_source):
+        raise ValueError("STUN mapped source differs from independent physical path")
+    try:
+        ingress.recv(.2)
+        raise ValueError("duplicate or unrelated STUN response")
+    except TimeoutError:
+        pass
+    return digest(packet), True
+
+
+def quic_version(strategy):
+    from aioquic.quic.packet import QuicProtocolVersion
+    return (QuicProtocolVersion.VERSION_1 if strategy == "quic_v1_initial_split"
+            else QuicProtocolVersion.VERSION_2)
+
+
+def quic_application(args, stack):
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived, DataReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+    from aioquic.quic.events import HandshakeCompleted, ConnectionTerminated
+    from aioquic.quic.packet import QuicPacketType
+    fixture = load_module("quic_fixture", "tests/e2e/independent_quic_live_modify.py")
+    version = quic_version(args.strategy)
+    ingress = DatagramIngress(args, stack, 443)
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name=args.name,
+                               supported_versions=[version], max_datagram_size=1200, connection_id_length=12)
+    config.load_verify_locations(cafile=str(args.ca))
+    conn = QuicConnection(configuration=config)
+    conn.connect(ingress.logical, now=time.monotonic())
+    h3 = H3Connection(conn)
+    stream = conn.get_next_available_stream_id()
+    h3.send_headers(stream, [(b":method",b"GET"),(b":scheme",b"https"),
+                             (b":authority",args.name.encode()),(b":path",("/"+args.run).encode())],end_stream=True)
+    first, authenticated, status, body = None, False, None, bytearray()
+    deadline = time.monotonic() + (18 if args.phase == "modify" else 3)
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        timer = conn.get_timer()
+        if timer is not None and timer <= now:
+            conn.handle_timer(now=now)
+        for data, _ in conn.datagrams_to_send(now=now):
+            if first is None:
+                item, offset = fixture.header(data)
+                if item.packet_type != QuicPacketType.INITIAL or any(data[item.packet_length:]):
+                    raise ValueError("fixture expected fresh Initial only")
+                # Originate authenticated padding before first transmission,
+                # not a product transform or a replay.
+                data = fixture.padded_origin_initial(data[:item.packet_length], item, offset, version)
+                shape, first, _ = quic_shape(data, version)
+                if shape != "direct":
+                    raise ValueError("application originated modified QUIC")
+            ingress.send(data)
+        try:
+            data = ingress.recv(.05)
+        except TimeoutError:
+            continue
+        if args.phase == "direct":
+            raise ValueError("Direct QUIC received unexpected response")
+        conn.receive_datagram(data, ingress.logical, now=time.monotonic())
+        while (event := conn.next_event()) is not None:
+            if isinstance(event, ConnectionTerminated):
+                raise ValueError("QUIC connection terminated")
+            if isinstance(event, HandshakeCompleted):
+                if event.alpn_protocol != "h3" or event.session_resumed:
+                    raise ValueError("unexpected QUIC handshake")
+                authenticated = True
+            for item in h3.handle_event(event):
+                if isinstance(item, HeadersReceived):
+                    if item.stream_id != stream:
+                        raise ValueError("unexpected H3 stream")
+                    status = dict(item.headers).get(b":status")
+                elif isinstance(item, DataReceived):
+                    if item.stream_id != stream:
+                        raise ValueError("unexpected H3 data stream")
+                    body.extend(item.data)
+                    if len(body) > 32:
+                        raise ValueError("unexpected H3 body length")
+                    if item.stream_ended:
+                        if not authenticated or status != b"200" or bytes(body) != hashlib.sha256(bytes.fromhex(args.run)).digest():
+                            raise ValueError("H3 application integrity failed")
+                        return first, True
+    if args.phase == "direct" and first is not None:
+        return first, False
+    raise TimeoutError("H3 exchange timed out")
+
+
+def app(args):
+    if sys.platform != "win32":
+        raise ValueError("native ingress application must run on Windows")
+    if digest(args.image.read_bytes()) != args.sha256:
+        raise ValueError("unexpected product image digest")
+    if args.strategy.startswith("tcp_"):
+        operation = tcp_application
+    elif args.strategy.startswith("quic_"):
+        operation = quic_application
+    else:
+        operation = stun_application
+    with contextlib.ExitStack() as stack:
+        first, success = operation(args, stack)
+    if success != (args.phase == "modify") or not first:
+        raise ValueError("wrong application outcome")
+    with args.log.open("x", encoding="utf-8") as out:
+        json.dump(dict(kind="application", run=args.run, phase=args.phase, ingress=args.ingress,
+                       strategy=args.strategy, family=args.family, name=args.name, sha256=args.sha256,
+                       transcript=first, success=success), out)
+        out.write("\n")
+
+
+def tls_peer(sock, args, record):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    helper = load_module("tls_fixture", "scripts/anti-dpi-tls-peer.py")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.num_tickets = 0
+    context.set_alpn_protocols(["http/1.1"])
+    context.load_cert_chain(args.cert, args.key)
+    sock.listen(16)
+    sock.settimeout(.1)
+    errors, lock = [], threading.Lock()
+    count = 0
+
+    def handler(child, addr):
+        with child:
+            try:
+                check_source(args, addr)
+                child.settimeout(8)
+                wire, _ = helper.first_flight(child)
+                shape, transcript = tls_shape(wire)
+                allow = shape == args.strategy
+                record(kind="flight", shape=shape, transcript=transcript, allowed=allow)
+                if not allow:
+                    return
+                incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+                tls = context.wrap_bio(incoming, outgoing, server_side=True)
+                incoming.write(wire)
+
+                def flush():
+                    while outgoing.pending:
+                        child.sendall(outgoing.read())
+
+                def drive(operation):
+                    while True:
+                        try:
+                            result = operation()
+                            flush()
+                            return result
+                        except ssl.SSLWantReadError:
+                            flush()
+                            data = child.recv(16384)
+                            if not data:
+                                raise EOFError
+                            incoming.write(data)
+                        except ssl.SSLWantWriteError:
+                            flush()
+
+                drive(tls.do_handshake)
+                record(kind="handshake", transcript=transcript)
+                data = bytearray()
+                while len(data) < 16:
+                    block = drive(lambda: tls.read(16-len(data)))
+                    if not block:
+                        return  # authenticated capability probe, not application
+                    data.extend(block)
+                if bytes(data) != bytes.fromhex(args.run):
+                    raise ValueError("unexpected TLS application payload")
+                reply = hashlib.sha256(data).digest()
+                if drive(lambda: tls.write(reply)) != len(reply):
+                    raise ValueError("short TLS peer response")
+                record(kind="receipt", transcript=transcript, run=args.run)
+            except (EOFError, ConnectionResetError, BrokenPipeError, TimeoutError, ssl.SSLEOFError):
+                return
+            except Exception as error:
+                with lock:
+                    errors.append(type(error).__name__)
+
+    deadline = time.monotonic()+args.seconds
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while not args.stop_file.exists():
+            if errors or time.monotonic() >= deadline:
+                raise ValueError("TLS fixture errors or deadline")
+            try:
+                child, addr = sock.accept()
+            except TimeoutError:
+                continue
+            count += 1
+            if count > 64:
+                child.close()
+                raise ValueError("TLS fixture connection cap")
+            pool.submit(handler, child, addr)
+    if errors:
+        raise ValueError("TLS fixture handler failed")
+
+
+def check_source(args, addr):
+    if ipaddress.ip_address(addr[0]) != ipaddress.ip_address(args.guest_source):
+        raise ValueError("unexpected physical source")
+
+
+def stun_peer(sock, args, record):
+    stun = load_module("stun_fixture", "tests/e2e/independent_stun_live_modify.py")
+    app_tx = bytes.fromhex(args.run)[:12]
+    deadline = time.monotonic()+args.seconds
+    count = 0
+    while not args.stop_file.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("STUN fixture deadline")
+        try:
+            data, addr = sock.recvfrom(1024)
+        except TimeoutError:
+            continue
+        check_source(args, addr)
+        count += 1
+        if count > 64 or len(data) not in (20, 28):
+            raise ValueError("STUN fixture request cap or shape")
+        original = stun.request(data[8:20])
+        shape = "direct" if data == original else "stun_fingerprint" if stun.fingerprint_ok(data, original) else "other"
+        transcript = digest(original)
+        allowed = shape == args.strategy
+        record(kind="flight", shape=shape, transcript=transcript, allowed=allowed)
+        if not allowed:
+            continue
+        if data[8:20] == app_tx:
+            # Valid but unrelated transaction must be discarded by the relay.
+            other = bytes([app_tx[0]^1])+app_tx[1:]
+            sock.sendto(stun.response(other, addr), addr)
+        sock.sendto(stun.response(data[8:20], addr), addr)
+        if data[8:20] == app_tx:
+            record(kind="receipt", transcript=transcript, run=args.run)
+
+
+def quic_peer(sock, args, record):
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived, DataReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+    from aioquic.quic.events import HandshakeCompleted, ConnectionTerminated
+    version = quic_version(args.strategy)
+    config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN,
+                               supported_versions=[version], connection_id_length=12)
+    config.load_cert_chain(str(args.cert), str(args.key))
+    sessions, denied = {}, set()
+    deadline = time.monotonic()+args.seconds
+    while not args.stop_file.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("QUIC fixture deadline")
+        now = time.monotonic()
+        try:
+            data, addr = sock.recvfrom(65535)
+        except TimeoutError:
+            data, addr = None, None
+        if data is not None:
+            check_source(args, addr)
+            if addr not in sessions and addr not in denied:
+                if len(sessions)+len(denied) >= 64:
+                    raise ValueError("QUIC fixture connection cap")
+                shape, transcript, item = quic_shape(data, version)
+                allow = shape == "split"
+                record(kind="flight", shape=args.strategy if allow else shape,
+                       transcript=transcript, allowed=allow)
+                if not allow:
+                    denied.add(addr)
+                else:
+                    conn = QuicConnection(configuration=config,
+                                          original_destination_connection_id=item.destination_cid)
+                    sessions[addr] = (conn, H3Connection(conn), transcript)
+            if addr in sessions:
+                sessions[addr][0].receive_datagram(data, addr, now=now)
+        for address, (conn, h3, transcript) in list(sessions.items()):
+            timer = conn.get_timer()
+            if timer is not None and timer <= now:
+                conn.handle_timer(now=now)
+            while (event := conn.next_event()) is not None:
+                if isinstance(event, ConnectionTerminated):
+                    break
+                if isinstance(event, HandshakeCompleted):
+                    if event.alpn_protocol != "h3" or event.session_resumed:
+                        raise ValueError("unexpected QUIC peer handshake")
+                    record(kind="handshake", transcript=transcript)
+                for item in h3.handle_event(event):
+                    if isinstance(item, HeadersReceived):
+                        headers = dict(item.headers)
+                        if not item.stream_ended or headers.get(b":authority") != args.name.encode():
+                            raise ValueError("wrong H3 request authority")
+                        if headers.get(b":method") == b"HEAD" and headers.get(b":path") == b"/":
+                            h3.send_headers(item.stream_id, [(b":status",b"200")],end_stream=True)
+                        elif headers.get(b":method") == b"GET" and headers.get(b":path") == ("/"+args.run).encode():
+                            h3.send_headers(item.stream_id, [(b":status",b"200")])
+                            h3.send_data(item.stream_id, hashlib.sha256(bytes.fromhex(args.run)).digest(),end_stream=True)
+                            record(kind="receipt", transcript=transcript, run=args.run)
+                        else:
+                            raise ValueError("unexpected H3 request")
+                    elif isinstance(item, DataReceived) and item.data:
+                        raise ValueError("unexpected H3 request body")
+            for outgoing, target in conn.datagrams_to_send(now=now):
+                if target != address or sock.sendto(outgoing, target) != len(outgoing):
+                    raise ValueError("wrong QUIC reply")
+
+
+def peer(args):
+    import threading
+    lock = threading.Lock()
+    port = 3478 if args.strategy == "stun_fingerprint" else 443
+    af = socket.AF_INET if args.family == 4 else socket.AF_INET6
+    stream = args.strategy.startswith("tcp_")
+    with args.log.open("x", encoding="utf-8", buffering=1) as log, socket.socket(
+            af, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM) as sock:
+        def record(**fields):
+            with lock:
+                log.write(json.dumps(fields,separators=(",",":"))+"\n")
+                log.flush()
+        if af == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((args.origin,port))
+        sock.settimeout(.05)
+        record(kind="ready", run=args.run, strategy=args.strategy, family=args.family,
+               phase=args.phase, ingress=args.ingress, name=args.name,
+               origin=args.origin, guest_source=args.guest_source)
+        print("NATIVE_STRATEGY_PEER_READY",flush=True)
+        if stream:
+            tls_peer(sock,args,record)
+        elif args.strategy.startswith("quic_"):
+            quic_peer(sock,args,record)
+        else:
+            stun_peer(sock,args,record)
+        record(kind="complete")
+
+
+def verify(application, origin, sha256):
+    if (not origin or origin[0].get("kind") != "ready" or origin[-1].get("kind") != "complete"
+            or application.get("kind") != "application" or application.get("sha256") != sha256):
+        raise ValueError("incomplete or wrong image evidence")
+    start = origin[0]
+    for key in ("run","phase","ingress","strategy","family","name"):
+        if application.get(key) != start.get(key):
+            raise ValueError("mixed native ingress evidence")
+    phase, strategy, transcript = application["phase"], application["strategy"], application["transcript"]
+    if (phase not in ("direct","modify") or strategy not in STRATEGIES
+            or application["ingress"] not in ("proxy","tun") or application["family"] not in (4,6)
+            or not re.fullmatch(r"[0-9a-f]{32}", application["run"])
+            or not re.fullmatch(r"[0-9a-f]{64}", transcript)
+            or application.get("success") is not (phase == "modify")):
+        raise ValueError("invalid application outcome")
+    flights, receipts, handshakes = [], [], set()
+    for row in origin[1:-1]:
+        if not re.fullmatch(r"[0-9a-f]{64}",row.get("transcript","")):
+            raise ValueError("invalid origin transcript")
+        if row.get("kind") == "flight":
+            if row.get("allowed") is not (row.get("shape") == strategy):
+                raise ValueError("inconsistent independent filter")
+            flights.append(row)
+        elif row.get("kind") == "handshake":
+            handshakes.add(row["transcript"])
+        elif row.get("kind") == "receipt":
+            receipts.append(row)
+        else:
+            raise ValueError("unexpected origin evidence")
+    matching = [row for row in flights if row["transcript"] == transcript]
+    wanted = strategy if phase == "modify" else "direct"
+    if not matching or any(row["shape"] != wanted for row in matching):
+        raise ValueError("application original transcript not observed in expected wire shape")
+    if phase == "modify":
+        if receipts != [dict(kind="receipt", transcript=transcript, run=application["run"])]:
+            raise ValueError("missing or duplicate application receipt")
+        if strategy != "stun_fingerprint" and transcript not in handshakes:
+            raise ValueError("missing authenticated origin handshake")
+    elif receipts or handshakes or any(row["allowed"] for row in flights):
+        raise ValueError("Direct control unexpectedly admitted")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command",required=True)
+    for command in ("app","peer"):
+        item = sub.add_parser(command)
+        item.add_argument("--isolated-fixture",required=True,action="store_true")
+        item.add_argument("--run",required=True)
+        item.add_argument("--phase",choices=("direct","modify"),required=True)
+        item.add_argument("--ingress",choices=("proxy","tun"),required=True)
+        item.add_argument("--strategy",choices=STRATEGIES,required=True)
+        item.add_argument("--family",choices=(4,6),type=int,required=True)
+        for key in ("name","origin","guest-source"):
+            item.add_argument("--"+key,required=True)
+        item.add_argument("--log",type=Path,required=True)
+        if command == "app":
+            item.add_argument("--image",type=Path,required=True)
+            item.add_argument("--sha256",required=True)
+            item.add_argument("--ca",type=Path,required=True)
+            item.add_argument("--http-port",type=int,default=8080)
+            item.add_argument("--socks-port",type=int,default=1080)
+        else:
+            for key in ("cert","key","stop-file"):
+                item.add_argument("--"+key,type=Path,required=True)
+            item.add_argument("--seconds",type=int,default=120)
+    item = sub.add_parser("verify")
+    item.add_argument("--app",type=Path,required=True)
+    item.add_argument("--peer",type=Path,required=True)
+    item.add_argument("--sha256",required=True)
+    args = parser.parse_args()
+    if args.command == "verify":
+        if not re.fullmatch(r"[0-9a-f]{64}",args.sha256) or any(p.stat().st_size>1024*1024 for p in (args.app,args.peer)):
+            raise ValueError("invalid evidence")
+        verify(json.loads(args.app.read_text()),[json.loads(line) for line in args.peer.read_text().splitlines()],args.sha256)
+        print("NATIVE_STRATEGY_APPLICATION_PEER_OK")
+        return
+    if (not re.fullmatch(r"[0-9a-f]{32}",args.run) or args.run not in args.name.split(".")
+            or len(args.name)>253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label) for label in args.name.split("."))
+            or any(ipaddress.ip_address(raw).version != args.family or ipaddress.ip_address(raw).is_loopback
+                   or ipaddress.ip_address(raw).is_multicast or ipaddress.ip_address(raw).is_unspecified
+                   for raw in (args.origin,args.guest_source))):
+        raise ValueError("invalid isolated case identity")
+    if args.command == "app":
+        app(args)
+    else:
+        if not 1 <= args.seconds <= 900 or args.stop_file.exists():
+            raise ValueError("invalid fixture deadline or stale stop file")
+        peer(args)
+
+
+if __name__ == "__main__":
+    main()
