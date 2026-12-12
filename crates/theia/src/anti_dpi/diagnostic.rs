@@ -20,7 +20,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    sync::Arc,
     time::Duration,
 };
 use tokio::time::Instant;
