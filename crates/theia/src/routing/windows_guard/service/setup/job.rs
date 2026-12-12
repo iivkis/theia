@@ -99,7 +99,7 @@ mod tests {
         let job = InstallerJob::new().unwrap();
         let mut child = Command::new(powershell)
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference='Stop'; $null=[Console]::In.ReadLine(); $p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30' -PassThru; $p.WaitForExit()"])
+                "$ErrorActionPreference='Stop'; $null=[Console]::In.ReadLine(); $s=[Diagnostics.ProcessStartInfo]::new(); $s.FileName=Join-Path $PSHOME 'powershell.exe'; $s.Arguments='-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'; $s.UseShellExecute=$false; $s.CreateNoWindow=$true; $p=[Diagnostics.Process]::Start($s); $p.WaitForExit()"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

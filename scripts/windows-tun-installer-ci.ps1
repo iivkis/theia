@@ -285,13 +285,13 @@ try {
     $deadA = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
     $deadB = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
     if (!$deadA.WaitForExit(5000) -or !$deadB.WaitForExit(5000) -or $deadA.Id -eq $deadB.Id) { throw 'Could not establish exited process identities.' }
-    $linkSource = Join-Path $work 'protected-link-source'
-    Write-ProtectedFixtureFile $linkSource 'retain linked file'
     $abandoned = New-StageFixture $deadA.Id $deadB.Id 'owned'
     $retained = @{}
-    foreach ($kind in @('foreign','backup','invalid','hardlink','live')) {
-        $helper = if ($kind -eq 'live') { $PID } else { $deadA.Id }
-        $retained[$kind] = New-StageFixture $helper $deadB.Id $kind
+    $retained['live'] = New-StageFixture $PID $deadB.Id 'live'
+    # Hardlinks must remain on the same volume; RUNNER_TEMP may be elsewhere.
+    $linkSource = Join-Path $retained['live'] 'theia-client.exe'
+    foreach ($kind in @('foreign','backup','invalid','hardlink')) {
+        $retained[$kind] = New-StageFixture $deadA.Id $deadB.Id $kind
     }
 
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
@@ -322,7 +322,7 @@ try {
             throw "Unverified stage was mutated: $kind"
         }
     }
-    if ([IO.File]::ReadAllText($linkSource) -cne 'retain linked file' -or
+    if ([IO.File]::ReadAllText($linkSource) -cne 'partial image' -or
         [IO.File]::ReadAllText((Join-Path $retained['foreign'] 'foreign')) -cne 'retain' -or
         [IO.File]::ReadAllText((Join-Path $retained['backup'] 'previous-theia-client.exe')) -cne 'retain backup') {
         throw 'Staging cleanup modified foreign or retained bytes.'
