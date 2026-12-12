@@ -5,12 +5,10 @@ use super::{denied, digest, hash, installation, Process};
 use std::{
     fs,
     io::{self, Read},
-    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-    Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
     System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
@@ -65,14 +63,7 @@ fn gone(pid: u32) -> bool {
 }
 
 pub(super) fn protected_file(path: &Path) -> io::Result<fs::File> {
-    let file = installation::protected(path, false)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.nNumberOfLinks != 1
-    {
-        return Err(denied());
-    }
-    Ok(file)
+    installation::protected(path, false)
 }
 
 fn marker_text(path: &Path) -> io::Result<String> {

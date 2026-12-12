@@ -257,7 +257,7 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
         Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
             CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
         },
     };
     let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
@@ -273,7 +273,7 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_WRITE | if lock { GENERIC_READ } else { 0 },
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | if lock { GENERIC_READ } else { 0 },
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &attrs,
             if lock { OPEN_ALWAYS } else { CREATE_NEW },
@@ -289,6 +289,7 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
         return Err(denied());
     }
     installation::verify_file_acl(&file)?;
+    installation::verify_single_link(&file)?;
     Ok(file)
 }
 
@@ -583,10 +584,17 @@ pub(crate) fn machine_policy_lease(
     if crate::windows_mode::recovery_pending()? {
         return Err(denied());
     }
-    let directory = installation::protected(&root, true)?;
-    // Refuse an unexpected existing leaf before the CAS writer.
-    if path.exists() {
-        let _ = installation::protected(path, false)?;
+    // Pin the caller's actual ancestry, not merely the canonical root.
+    // In particular, a junction resolving to our root is not permission
+    // to write through that junction, even if the leaf does not yet exist.
+    let directory = installation::protected(&std::path::absolute(parent)?, true)?;
+    if std::fs::canonicalize(parent)? != std::fs::canonicalize(&root)? {
+        return Err(denied());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => { installation::protected(&std::path::absolute(path)?, false)?; }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     Ok(Some((lease, directory)))
 }

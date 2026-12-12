@@ -649,6 +649,28 @@ try {
     # Capture the complete enrolled state before any maintenance. Unlike
     # first-install Repair, update and reinstall must retain every entry.
     $maintenanceState = @(Get-MachineStateSnapshot)
+    Write-Host 'Native maintenance E2E: protected file aliases are refused'
+    # Hardlinks share the exact same ACL; ACL validation alone cannot
+    # distinguish a single protected pathname from an aliased object.
+    foreach ($target in @($installedPolicy, $ledgerFloor, (Join-Path $root 'install.toml'))) {
+        $alias = Join-Path $root 'fixture-maintenance-hardlink'
+        $original = Hash $target
+        try {
+            [void](New-Item -ItemType HardLink -Path $alias -Target $target)
+            if ((Invoke-Maintenance $old 'update').Code -eq 0) {
+                throw 'Maintenance approved an aliased protected file.'
+            }
+            if ((Hash $target) -ne $original -or (Hash $alias) -ne $original -or
+                (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
+                throw 'Rejected alias mutated protected state.'
+            }
+        } finally {
+            # Remove only this disposable fixture's own alias, not its target.
+            if (Test-Path -LiteralPath $alias) { [IO.File]::Delete($alias) }
+        }
+        Assert-NoCapture
+    }
+    Assert-MachineStateSnapshot $maintenanceState 'Hardlink refusal'
     Write-Host 'Native maintenance E2E: update an enrolled owner without resetting its state'
     $updatePin = Get-MaintenancePin $old 'update'
     $stale = Invoke-Maintenance $old 'update' ('1'*64)
