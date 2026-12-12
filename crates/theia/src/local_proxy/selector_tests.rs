@@ -250,7 +250,7 @@ async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
         }
     });
     async fn drive(session: &mut LabSession) {
-        while session.flush(tokio::time::Instant::now()).await.unwrap() {}
+        while session.flush(std::time::Instant::now()).await.unwrap() {}
         session.recv(Duration::from_millis(20)).await.unwrap();
     }
     async fn read_stream(session: &mut LabSession, id: u64) -> Vec<u8> {
@@ -1239,7 +1239,7 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
                 }
             }
             if session.shutdown_phase() == crate::quic_core::lifecycle::ShutdownPhase::Open {
-                while session.flush(tokio::time::Instant::now()).await.unwrap() {}
+                while session.flush(std::time::Instant::now()).await.unwrap() {}
                 session.recv(Duration::from_millis(10)).await.unwrap();
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
