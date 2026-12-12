@@ -541,7 +541,10 @@ impl LabSession {
         let result = Self::send_before_idle(
             self.idle.deadline(self.scheduler.base_pto()),
             async {
-                self.socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
+                self.socket
+                    .send_to(&packet, peer)
+                    .await
+                    .map(|n| (n, super::ecn::Mark::NotEct))
             },
             gate,
             false,
@@ -550,7 +553,9 @@ impl LabSession {
         let now = Instant::now().max(now);
         let Some(result) = result else {
             // Path reservations stay charged; the packet was never sent.
-            self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+            self.scheduler
+                .burn_unsent(number, now)
+                .map_err(Error::Schedule)?;
             return Ok(());
         };
         match result {
@@ -1015,9 +1020,12 @@ impl LabSession {
                 payload.resize(size - overhead, 0);
                 let (number, packet) = self.seal(&payload)?;
                 let result = Self::send_before_idle(
-            self.idle.deadline(self.scheduler.base_pto()),
+                    self.idle.deadline(self.scheduler.base_pto()),
                     async {
-                        self.socket.send_to(&packet, self.paths.active()).await.map(|n| (n, super::ecn::Mark::NotEct))
+                        self.socket
+                            .send_to(&packet, self.paths.active())
+                            .await
+                            .map(|n| (n, super::ecn::Mark::NotEct))
                     },
                     gate,
                     false,
@@ -1025,7 +1033,9 @@ impl LabSession {
                 .await?;
                 let now = Instant::now().max(now);
                 let Some(result) = result else {
-                    self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+                    self.scheduler
+                        .burn_unsent(number, now)
+                        .map_err(Error::Schedule)?;
                     return Ok(true);
                 };
                 match result {
@@ -1339,7 +1349,8 @@ impl LabSession {
                         if let Some(size) = size {
                             let mut frame = vec![0x1b];
                             frame.extend_from_slice(value);
-                            self.send_path_sized(source, &frame, size, now, gate).await?;
+                            self.send_path_sized(source, &frame, size, now, gate)
+                                .await?;
                         }
                     }
                 }
@@ -1544,7 +1555,8 @@ impl LabSession {
             }
             let mut response = vec![0x1b];
             response.extend_from_slice(&value);
-            self.send_path(source, &response, Instant::now(), gate).await?;
+            self.send_path(source, &response, Instant::now(), gate)
+                .await?;
         }
         Ok(true)
     }
@@ -1668,21 +1680,36 @@ mod tests {
             let local = socket.local_addr().unwrap();
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let local_keys = super::super::key_material::initial_pair(
-                super::super::wire::Version::V1, &[7; 8], false,
-            ).unwrap();
+                super::super::wire::Version::V1,
+                &[7; 8],
+                false,
+            )
+            .unwrap();
             let peer_keys = super::super::key_material::initial_pair(
-                super::super::wire::Version::V1, &[7; 8], true,
-            ).unwrap();
+                super::super::wire::Version::V1,
+                &[7; 8],
+                true,
+            )
+            .unwrap();
             let mut session = LabSession::connect(
-                socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], local_keys,
-            ).await.unwrap();
+                socket,
+                peer.local_addr().unwrap(),
+                false,
+                [1; 8],
+                [2; 8],
+                local_keys,
+            )
+            .await
+            .unwrap();
             session.confirmed = true;
             let stream = session.open_uni().unwrap();
             session.queue(stream, b"x", false).unwrap();
             assert!(session.flush(Instant::now()).await.unwrap());
             let mut buffer = [0; MTU];
             tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
-                .await.unwrap().unwrap();
+                .await
+                .unwrap()
+                .unwrap();
 
             let mut writer = Writer::new(peer_keys.local);
             let mut header = vec![0x43];
@@ -1696,13 +1723,22 @@ mod tests {
             peer.send_to(&packet, local).await.unwrap();
             let result = session.recv(Duration::from_secs(1)).await;
             if forged {
-                assert!(matches!(result, Err(Error::Schedule(super::super::scheduler::Error::Ledger))));
-                assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
-                    .await.is_err());
+                assert!(matches!(
+                    result,
+                    Err(Error::Schedule(super::super::scheduler::Error::Ledger))
+                ));
+                assert!(tokio::time::timeout(
+                    Duration::from_millis(40),
+                    peer.recv_from(&mut buffer)
+                )
+                .await
+                .is_err());
             } else {
                 assert!(result.unwrap());
                 tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
-                    .await.unwrap().unwrap();
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(session.pending(), 0);
             }
         }
@@ -1748,14 +1784,27 @@ mod tests {
         let local = socket.local_addr().unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_keys = super::super::key_material::initial_pair(
-            super::super::wire::Version::V1, &[7; 8], false,
-        ).unwrap();
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
         let peer_keys = super::super::key_material::initial_pair(
-            super::super::wire::Version::V1, &[7; 8], true,
-        ).unwrap();
+            super::super::wire::Version::V1,
+            &[7; 8],
+            true,
+        )
+        .unwrap();
         let mut session = LabSession::connect(
-            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], local_keys,
-        ).await.unwrap();
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            local_keys,
+        )
+        .await
+        .unwrap();
         session.confirmed = true;
         let stream = session.open_bidi().unwrap();
         assert_eq!(stream, 0);
@@ -1785,11 +1834,16 @@ mod tests {
                     gate.ready.notify_one();
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(received.unwrap());
         let mut buffer = [0; MTU];
-        assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
-            .await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1797,19 +1851,32 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let keys = super::super::key_material::initial_pair(
-            super::super::wire::Version::V1, &[7; 8], false,
-        ).unwrap();
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
         let mut session = LabSession::connect(
-            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
-        ).await.unwrap();
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
         let start = Instant::now();
         // Expire the original idle policy without extending the deadline
         // or waiting thirty seconds in the mandatory native suite.
         session.idle = Idle::new(start - Duration::from_secs(40), Duration::from_secs(30));
         let result = LabSession::send_before_idle(
             session.idle.deadline(session.scheduler.base_pto()),
-            std::future::pending::<MarkedSend>(), None, true,
-        ).await;
+            std::future::pending::<MarkedSend>(),
+            None,
+            true,
+        )
+        .await;
         assert!(matches!(result, Err(Error::Closed)));
     }
 
@@ -1894,7 +1961,10 @@ mod tests {
             cancelled: AtomicBool::new(true),
             ready: Notify::new(),
         };
-        assert!(session.flush_checked(first, Some(&cancelled)).await.unwrap());
+        assert!(session
+            .flush_checked(first, Some(&cancelled))
+            .await
+            .unwrap());
         assert_eq!(session.scheduler.pto_deadline(), Some(first));
         assert_eq!(session.pending(), 1);
         assert!(session.flush(first).await.unwrap());

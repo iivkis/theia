@@ -407,9 +407,10 @@ impl PacketGate for DriverPacketGate<'_> {
         if stream_sensitive && reset_pending {
             return Poll::Ready(None);
         }
-        let stop_pending = state.streams.values().any(|s| {
-            s.rx && !s.eof && s.stop.is_some() && !s.stop_sent
-        });
+        let stop_pending = state
+            .streams
+            .values()
+            .any(|s| s.rx && !s.eof && s.stop.is_some() && !s.stop_sent);
         // Receive STOP does not revoke the independent send half. Allow
         // an immediately writable packet, but yield a pending socket
         // poll to the driver so either terminal half can progress.
@@ -516,7 +517,11 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
             })
         };
         burst = 0;
-        if session.recv_with_wake(wait, Some(&ready), Some(&gate)).await.is_err() {
+        if session
+            .recv_with_wake(wait, Some(&ready), Some(&gate))
+            .await
+            .is_err()
+        {
             fail(&weak, internal());
             return;
         }
@@ -1265,7 +1270,10 @@ mod tests {
         assert_eq!(polls, 1);
         // A ready control can commit even while a stream RESET is pending.
         assert!(matches!(
-            gate.poll_send(false, &mut || Poll::Ready(Ok((1, super::super::ecn::Mark::NotEct)))),
+            gate.poll_send(false, &mut || Poll::Ready(Ok((
+                1,
+                super::super::ecn::Mark::NotEct
+            )))),
             Poll::Ready(Some(Ok((1, _))))
         ));
         // A blocked control must yield so RESET can be processed.
@@ -1289,7 +1297,11 @@ mod tests {
             state: Mutex::new(State::default()),
             ready: Arc::new(Notify::new()),
         });
-        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        shared
+            .lock()
+            .unwrap()
+            .streams
+            .insert(0, StreamState::new(true, true));
         let weak = Arc::downgrade(&shared);
         let gate = DriverPacketGate {
             weak: &weak,
@@ -1303,7 +1315,10 @@ mod tests {
                 Poll::Ready(None)
             ));
             assert!(matches!(
-                gate.poll_send(stream_sensitive, &mut || Poll::Ready(Ok((1, super::super::ecn::Mark::NotEct)))),
+                gate.poll_send(stream_sensitive, &mut || Poll::Ready(Ok((
+                    1,
+                    super::super::ecn::Mark::NotEct
+                )))),
                 Poll::Ready(Some(Ok((1, _))))
             ));
         }
@@ -1350,8 +1365,11 @@ mod tests {
         .unwrap();
         assert!(result.is_none());
         let mut bytes = [0; 32];
-        assert!(tokio::time::timeout(Duration::from_millis(40), receiver.recv_from(&mut bytes))
-            .await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), receiver.recv_from(&mut bytes))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1377,11 +1395,14 @@ mod tests {
                 ready: &shared.ready,
             };
             // Establish that the actual native socket and destination work.
-            let baseline =
-                guarded_packet_send(socket.send_marked(b"committed", target, false), Some(&gate), true)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let baseline = guarded_packet_send(
+                socket.send_marked(b"committed", target, false),
+                Some(&gate),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(baseline.0, 9);
             let mut received = [0; 32];
             let (n, _) =
@@ -1567,8 +1588,15 @@ mod tests {
         let keys = initial_pair(Version::V1, &[7; 8], false).unwrap();
         let peer_keys = initial_pair(Version::V1, &[7; 8], true).unwrap();
         let mut session = LabSession::connect(
-            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
-        ).await.unwrap();
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
         let receive_id = session.open_bidi().unwrap();
         let send_id = session.open_bidi().unwrap();
         assert_eq!((receive_id, send_id), (0, 4));
@@ -1597,7 +1625,10 @@ mod tests {
         header.extend_from_slice(&[0; 4]);
         let (_, packet) = writer.seal(&header, &[4, 0, 17, 8, 5, 4, 18]).unwrap();
         peer.send_to(&packet, local).await.unwrap();
-        assert!(session.recv_with_wake(Duration::from_secs(1), None, Some(&gate)).await.unwrap());
+        assert!(session
+            .recv_with_wake(Duration::from_secs(1), None, Some(&gate))
+            .await
+            .unwrap());
         // Do not call progress: publication belongs to the authenticated
         // receive boundary, not the next driver iteration.
         let mut recv = RecvSide::new(shared.clone(), receive_id);
@@ -1609,7 +1640,9 @@ mod tests {
             quic::RecvStream::poll_data(&mut recv, &mut cx),
             Poll::Ready(Err(SE::StreamTerminated { error_code: 17 }))
         ));
-        unaffected_send.put(Bytes::from_static(b"independent upload")).unwrap();
+        unaffected_send
+            .put(Bytes::from_static(b"independent upload"))
+            .unwrap();
         let mut data = Bytes::from_static(b"must remain");
         let len = data.len();
         assert!(send.put_buf(&mut data, len).is_err());

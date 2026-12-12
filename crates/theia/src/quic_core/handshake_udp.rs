@@ -327,7 +327,10 @@ impl HandshakeTail {
             tokio::time::Instant::from_std(self.expires),
             guarded_packet_send(
                 async {
-                    socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
+                    socket
+                        .send_to(&packet, peer)
+                        .await
+                        .map(|n| (n, super::ecn::Mark::NotEct))
                 },
                 gate,
                 false,
@@ -337,7 +340,10 @@ impl HandshakeTail {
         .map_err(|_| Error::Timeout)?;
         let at = Instant::now().max(now);
         let Some(result) = result else {
-            self.epoch.schedule.burn_unsent(number, at).map_err(Error::Schedule)?;
+            self.epoch
+                .schedule
+                .burn_unsent(number, at)
+                .map_err(Error::Schedule)?;
             return Ok(TailFlush::Cancelled);
         };
         if result.map_err(Error::Io)?.0 != packet.len() {
@@ -350,7 +356,10 @@ impl HandshakeTail {
         if frame.is_none() {
             self.epoch.ack.sent();
         }
-        Ok(TailFlush::Sent { eliciting: frame.is_some(), at })
+        Ok(TailFlush::Sent {
+            eliciting: frame.is_some(),
+            at,
+        })
     }
 
     pub(crate) fn receive(&mut self, packet: &[u8], now: Instant) -> Result<TailEvent, Error> {
@@ -528,7 +537,13 @@ impl Handshake {
                 .writer
                 .seal(&packet.header, &packet.payload)
                 .map_err(Error::Packet)?;
-            committed.push((packet.index, packet.padded_ack, packet.frame, number, protected.len()));
+            committed.push((
+                packet.index,
+                packet.padded_ack,
+                packet.frame,
+                number,
+                protected.len(),
+            ));
             datagram.extend_from_slice(&protected);
             discard_initial |= !self.server && packet.index == 1;
         }
@@ -541,9 +556,15 @@ impl Handshake {
         for (index, padded_ack, frame, number, bytes) in committed {
             let epoch = self.epochs[index].as_mut().ok_or(Error::Protocol)?;
             if padded_ack {
-                epoch.schedule.record_padded_ack(number, bytes, at).map_err(Error::Schedule)?;
+                epoch
+                    .schedule
+                    .record_padded_ack(number, bytes, at)
+                    .map_err(Error::Schedule)?;
             } else {
-                epoch.schedule.record(number, bytes, frame, at).map_err(Error::Schedule)?;
+                epoch
+                    .schedule
+                    .record(number, bytes, frame, at)
+                    .map_err(Error::Schedule)?;
             }
             if frame.is_none() {
                 epoch.ack.sent();
@@ -669,7 +690,9 @@ impl Handshake {
             self.pad_initial(&mut packet, MTU)?;
             // A previous standalone datagram may have advanced the shared
             // pacing clock and PTO backoff while its socket was pending.
-            sent |= self.emit(socket, peer, vec![packet], Instant::now()).await?;
+            sent |= self
+                .emit(socket, peer, vec![packet], Instant::now())
+                .await?;
         }
         Ok(sent)
     }
@@ -1566,24 +1589,46 @@ mod coalescing_tests {
                 consumed: 0,
                 expires: now + DEADLINE,
             };
-            tail.epoch.schedule.enqueue(crypto_frame(0, b"finished").unwrap()).unwrap();
+            tail.epoch
+                .schedule
+                .enqueue(crypto_frame(0, b"finished").unwrap())
+                .unwrap();
             let socket = SessionIo::from(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = peer.local_addr().unwrap();
             let gate = CancelGate(tokio::sync::Notify::new());
-            assert_eq!(tail.flush(&socket, addr, now, Some(&gate)).await.unwrap(), TailFlush::Cancelled);
+            assert_eq!(
+                tail.flush(&socket, addr, now, Some(&gate)).await.unwrap(),
+                TailFlush::Cancelled
+            );
             assert_eq!(tail.epoch.schedule.pending(), 1);
             assert!(tail.epoch.schedule.pto_deadline().is_none());
             let mut buffer = [0; MTU];
-            assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer)).await.is_err());
-            assert!(matches!(tail.flush(&socket, addr, Instant::now(), None).await.unwrap(),
-                TailFlush::Sent { eliciting: true, .. }));
-            let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer)).await.unwrap().unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                tail.flush(&socket, addr, Instant::now(), None)
+                    .await
+                    .unwrap(),
+                TailFlush::Sent {
+                    eliciting: true,
+                    ..
+                }
+            ));
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
             let (_, offset) = parse_header(&buffer[..n], version, &server, &client, &[]).unwrap();
             let opened = reader.open(&buffer[..n], offset).unwrap();
             assert_eq!(opened.number, 1);
-            assert!(matches!(frames::decode(&opened.payload, Space::Handshake).unwrap().as_slice(),
-                [Frame::Crypto { offset: 0, data }] if *data == b"finished"));
+            assert!(
+                matches!(frames::decode(&opened.payload, Space::Handshake).unwrap().as_slice(),
+                [Frame::Crypto { offset: 0, data }] if *data == b"finished")
+            );
             assert!(tail.epoch.schedule.pto_deadline().is_some());
         }
     }
@@ -1617,8 +1662,13 @@ mod coalescing_tests {
             let addr = peer.local_addr().unwrap();
             let mut buf = [0; MTU];
             for (pn, at) in [(0, now), (1, now + Duration::from_secs(2))] {
-                assert!(matches!(tail.flush(&socket, addr, at, None).await.unwrap(),
-                    TailFlush::Sent { eliciting: true, .. }));
+                assert!(matches!(
+                    tail.flush(&socket, addr, at, None).await.unwrap(),
+                    TailFlush::Sent {
+                        eliciting: true,
+                        ..
+                    }
+                ));
                 let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
                     .await
                     .unwrap()
@@ -1650,8 +1700,13 @@ mod coalescing_tests {
                 tail.receive(&retransmitted, at),
                 Ok(TailEvent::Authenticated)
             ));
-            assert!(matches!(tail.flush(&socket, addr, at, None).await.unwrap(),
-                TailFlush::Sent { eliciting: false, .. }));
+            assert!(matches!(
+                tail.flush(&socket, addr, at, None).await.unwrap(),
+                TailFlush::Sent {
+                    eliciting: false,
+                    ..
+                }
+            ));
             let mut extra = crypto_frame(8, b"x").unwrap();
             let h = header(version, 1, &server, &client, &[], &mut extra, 0).unwrap();
             let (_, extra) = writer.seal(&h, &extra).unwrap();
