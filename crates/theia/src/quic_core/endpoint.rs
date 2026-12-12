@@ -657,8 +657,9 @@ impl LabSession {
         if !self.scheduler.can_queue_n(slots) {
             return Ok(false);
         }
-        let committed = self.receive.retire(id);
-        debug_assert_eq!(committed, Some((grant, data)));
+        let Some((grant, data)) = self.receive.retire(id) else {
+            return Err(Error::Protocol);
+        };
         if let Some(limit) = grant {
             let bidi = id & 2 == 0;
             if bidi {
@@ -1481,7 +1482,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let keys = super::super::key_material::initial_pair(
-            super::super::packet::Version::V1, &[7; 8], false,
+            super::super::wire::Version::V1, &[7; 8], false,
         ).unwrap();
         let mut session = LabSession::connect(
             socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
