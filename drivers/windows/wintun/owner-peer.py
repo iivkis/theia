@@ -24,7 +24,8 @@ import time
 from pathlib import Path
 
 
-def packet_tuple(frame, destinations, port, include_source=False, include_payload=False):
+def packet_tuple(frame, destinations, port, include_source=False, include_payload=False,
+                 include_destination=False):
     """Parse only the fixture's inbound Ethernet/IP/TCP/UDP envelope.
 
     No packet payload is retained. The test uses tiny, unfragmented frames;
@@ -49,8 +50,9 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
         family = 4
         if len(data) < 20 or data[0] >> 4 != 4:
             raise ValueError("truncated IPv4 capture")
-        if data[16:20] != destinations.get(4):
+        if destinations is not None and data[16:20] != destinations.get(4):
             return None
+        destination_ip = str(ipaddress.IPv4Address(data[16:20]))
         source_ip = str(ipaddress.IPv4Address(data[12:16]))
         offset = (data[0] & 15) * 4
         end = int.from_bytes(data[2:4], "big")
@@ -65,8 +67,9 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
         family = 6
         if len(data) < 40 or data[0] >> 4 != 6:
             raise ValueError("truncated IPv6 capture")
-        if data[24:40] != destinations.get(6):
+        if destinations is not None and data[24:40] != destinations.get(6):
             return None
+        destination_ip = str(ipaddress.IPv6Address(data[24:40]))
         source_ip = str(ipaddress.IPv6Address(data[8:24]))
         end = 40 + int.from_bytes(data[4:6], "big")
         offset, protocol = 40, data[6]
@@ -94,7 +97,7 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
     if end - offset < 4:
         raise ValueError("truncated transport ports")
     source, destination = struct.unpack_from("!HH", data, offset)
-    if destination != port:
+    if port is not None and destination != port:
         return None
     if protocol == 6:
         if end - offset < 20 or not 20 <= (data[offset + 12] >> 4) * 4 <= end - offset:
@@ -105,6 +108,8 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
             result = (*result, source_ip)
         if include_payload:
             result = (*result, end - offset - (data[offset + 12] >> 4) * 4)
+        if include_destination:
+            result = (*result, destination_ip, destination)
         return result
     if end - offset < 8:
         raise ValueError("truncated UDP capture")
@@ -116,13 +121,37 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
         result = (*result, source_ip)
     if include_payload:
         result = (*result, length - 8)
+    if include_destination:
+        result = (*result, destination_ip, destination)
     return result
+
+
+def observe_frame(frame, destinations, port, guest_macs=()):
+    if not guest_macs:
+        return packet_tuple(frame, destinations, port, include_source=True, include_payload=True), {}
+    if len(frame) < 14:
+        raise ValueError("truncated mirrored Ethernet frame")
+    mac = frame[6:12].hex().upper()
+    if mac not in guest_macs:
+        return None, {}
+    # Inspect before filtering by destination. Unexpected TCP/UDP anywhere
+    # on this mirrored guest link invalidates the run, including other DNS
+    # servers and ports. No broad control-plane exception is inferred.
+    full = packet_tuple(frame, None, None, include_source=True,
+                        include_payload=True, include_destination=True)
+    if full is None:
+        return None, {}
+    destination, target_port = full[-2:]
+    address = ipaddress.ip_address(destination)
+    if destinations.get(address.version) != address.packed or target_port != port:
+        raise ValueError("unexpected physical TCP/UDP destination on isolated link")
+    return full[:-2], dict(source_mac=mac, destination=destination, destination_port=target_port)
 
 
 class PacketCapture:
     """Linux peer-side packet capture; never opens a socket on the test guest."""
 
-    def __init__(self, stack, interface, log_path, addresses, port):
+    def __init__(self, stack, interface, log_path, addresses, port, guest_macs=()):
         if not hasattr(socket, "AF_PACKET"):
             raise ValueError("packet capture requires an isolated Linux peer")
         self.socket = stack.enter_context(socket.socket(
@@ -133,10 +162,16 @@ class PacketCapture:
         self.log = stack.enter_context(log_path.open("x", encoding="utf-8", buffering=1))
         self.destinations = {address.version: address.packed for address in addresses}
         self.port = port
+        self.guest_macs = frozenset(guest_macs)
+        if self.guest_macs and (len(self.guest_macs) not in (2, 3) or
+                any(not re.fullmatch(r"[0-9A-F]{12}", mac) for mac in self.guest_macs)):
+            raise ValueError("invalid isolated link MAC inventory")
         self.id = secrets.token_hex(16)
         self.records = 0
         self.seen = 0
-        self.record(kind="ready", capture=self.id, port=port)
+        self.scope = (dict(scope="guest-mac-tcp-udp", macs=sorted(self.guest_macs),
+                           interface=interface) if self.guest_macs else {})
+        self.record(kind="ready", capture=self.id, port=port, **self.scope)
 
     def record(self, **fields):
         self.log.write(json.dumps(fields, separators=(",", ":")) + "\n")
@@ -153,7 +188,7 @@ class PacketCapture:
             self.seen += 1
             if address[2] == 4:  # Linux PACKET_OUTGOING
                 continue
-            observed = packet_tuple(frame, self.destinations, self.port, include_source=True, include_payload=True)
+            observed, extra = observe_frame(frame, self.destinations, self.port, self.guest_macs)
             if observed is None:
                 continue
             self.records += 1
@@ -162,7 +197,7 @@ class PacketCapture:
             family, protocol, source_port, syn, source_ip, payload_bytes = observed
             self.record(kind="packet", family=family, protocol=protocol,
                         source_port=source_port, syn=syn, source_ip=source_ip,
-                        payload_bytes=payload_bytes)
+                        payload_bytes=payload_bytes, **extra)
         return count
 
     def finish(self):
@@ -272,7 +307,7 @@ def serve(args):
         capture = None
         if args.capture_interface:
             capture = PacketCapture(stack, args.capture_interface, args.packet_log,
-                                    addresses, args.port)
+                                    addresses, args.port, args.strict_guest_mac or ())
             selector.register(capture.socket, selectors.EVENT_READ, ("capture", 0))
         def record(**fields):
             log.write(json.dumps(fields, separators=(",", ":")) + "\n")
@@ -312,7 +347,8 @@ def serve(args):
                     selector.register(sock, selectors.EVENT_READ, (protocol, address.version))
             if capture:
                 record(kind="ready", port=args.port, capture=capture.id,
-                       ipv4=str(addresses[0]), ipv6=str(addresses[1]), domain=system_dns)
+                       ipv4=str(addresses[0]), ipv6=str(addresses[1]), domain=system_dns,
+                       **capture.scope)
             else:
                 record(kind="ready", port=args.port, ipv4=str(addresses[0]), ipv6=str(addresses[1]), domain=system_dns)
             print("OWNER_PEER_READY", flush=True)
@@ -368,6 +404,8 @@ def serve(args):
                             if sock.send(reply) != len(reply):
                                 raise RuntimeError("short fixture TCP reply")
                             pending.clear()
+            if args.stop_file and not args.stop_file.exists():
+                raise TimeoutError("peer deadline elapsed before explicit stop")
             if any(pending for pending, _, _ in clients.values()):
                 raise RuntimeError("incomplete TCP fixture frames")
             if capture:
@@ -536,7 +574,7 @@ def verify_lifecycle(echo_guest, echo_peer, echo_packets,
     return echo_count + dns_count
 
 
-def verify_guard(guest, peer, capture, sha256):
+def verify_guard(guest, peer, capture, sha256, require_link_scope=False):
     """Two standard-user workers, native reboot or continuity transition.
 
     The external peer must observe both physical source addresses before
@@ -588,8 +626,23 @@ def verify_guard(guest, peer, capture, sha256):
             or ipaddress.IPv6Address(peer[0].get("ipv6", "")) != ipaddress.IPv6Address(start["peer6"])):
         raise ValueError("incomplete or wrong peer evidence")
     identity = peer[0].get("capture", "")
+    scope = {k: peer[0][k] for k in ("scope", "macs", "interface") if k in peer[0]}
+    if require_link_scope and not scope:
+        raise ValueError("mirrored guest-link evidence required")
+    if scope and (set(scope) != {"scope", "macs", "interface"}
+                  or scope["scope"] != "guest-mac-tcp-udp" or not scope["interface"]
+                  or not isinstance(scope["macs"], list)
+                  or len(scope["macs"]) != (3 if scenario == "hotplug" else 2)
+                  or scope["macs"] != sorted(set(scope["macs"]))
+                  or any(not re.fullmatch(r"[0-9A-F]{12}", mac) for mac in scope["macs"])):
+        raise ValueError("invalid mirrored guest-link inventory")
+    mac_by_ip = {}
+    if scope:
+        for row in start["interfaces"]:
+            for address in interfaces[row["index"]].values():
+                mac_by_ip[address] = row.get("mac")
     if (not re.fullmatch(r"[0-9a-f]{32}", identity) or len(capture) < 2
-            or capture[0] != {"kind": "ready", "capture": identity, "port": start["port"]}
+            or capture[0] != {"kind": "ready", "capture": identity, "port": start["port"], **scope}
             or capture[-1].get("kind") != "complete"
             or capture[-1].get("capture") != identity
             or type(capture[-1].get("drops")) is not int or capture[-1]["drops"] != 0
@@ -654,6 +707,8 @@ def verify_guard(guest, peer, capture, sha256):
                            new[f] in {v[f] for v in interfaces.values()} for f in (4, 6)):
                     raise ValueError("invalid new physical source")
                 interfaces[index] = new
+                if scope:
+                    mac_by_ip.update({address: mac for address in new.values()})
         if phase == "post-event":
             marker = guest[cursor]
             cursor += 1
@@ -735,6 +790,8 @@ def verify_guard(guest, peer, capture, sha256):
     end = guest[-1]
     if cursor != len(guest)-1 or end.get("boot") != boot or end.get("pending") is not False or end.get("owner") != "stopped":
         raise ValueError("incomplete recovery")
+    if scope and set(mac_by_ip.values()) != set(scope["macs"]):
+        raise ValueError("guest link inventory does not match observed interfaces")
     if len(probes) != 8*len(phases) + (8 if scenario == "hotplug" else 0):
         raise ValueError("incomplete guard probe matrix")
 
@@ -762,6 +819,11 @@ def verify_guard(guest, peer, capture, sha256):
         if row.get("kind") != "packet" or type(row.get("syn")) is not bool:
             raise ValueError("invalid guard packet record")
         key = packet_key(row)
+        if scope and (row.get("source_mac") != mac_by_ip.get(key[3])
+                      or row.get("destination_port") != start["port"]
+                      or ipaddress.ip_address(row.get("destination", "")) !=
+                         ipaddress.ip_address(start[f"peer{key[0]}"])):
+            raise ValueError("physical link packet does not match exact guest path and destination")
         if key in blocked:
             raise ValueError("blocked standard-user physical packet reached peer")
         if key not in positive or (key[1] == "udp" and row["syn"]):
@@ -965,6 +1027,7 @@ def main():
     listen.add_argument("--stop-file", type=Path)
     listen.add_argument("--capture-interface")
     listen.add_argument("--packet-log", type=Path)
+    listen.add_argument("--strict-guest-mac", action="append", help="inventory of isolated mirrored guest NIC MACs")
     listen.add_argument("--system-dns-domain", help="isolated Windows DNS client test domain")
     listen.add_argument("--answer4")
     listen.add_argument("--answer6")
@@ -981,6 +1044,7 @@ def main():
     for key in ("guest", "peer", "packets"):
         guard.add_argument("--" + key, type=Path, required=True)
     guard.add_argument("--sha256", required=True)
+    guard.add_argument("--require-link-scope", action="store_true")
     system = sub.add_parser("verify-system-dns", help="require both physical DNS packet logs and protected DoH")
     system.add_argument("--guest", type=Path, required=True)
     system.add_argument("--doh", type=Path, required=True)
@@ -994,7 +1058,8 @@ def main():
                                   (load(args.peer1), load(args.packets1))], load(args.doh), args.sha256)
         print(f"OWNER_SYSTEM_DNS_MATRIX_OK: {count} queries")
     elif args.command == "verify-guard":
-        count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256)
+        count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256,
+                             require_link_scope=args.require_link_scope)
         print(f"OWNER_STANDARD_USER_GUARD_PACKET_MATRIX_OK: {count} probes")
     elif args.command == "verify-lifecycle":
         count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
@@ -1008,6 +1073,10 @@ def main():
             parser.error("stop file must not already exist")
         if bool(args.capture_interface) != bool(args.packet_log):
             parser.error("capture interface and packet log must be specified together")
+        if args.strict_guest_mac and (not args.capture_interface or not args.stop_file or args.port < 1024
+                or len(args.strict_guest_mac) not in (2, 3) or len(set(args.strict_guest_mac)) != len(args.strict_guest_mac)
+                or any(not re.fullmatch(r"[0-9A-F]{12}", mac) for mac in args.strict_guest_mac)):
+            parser.error("strict link mode requires two/three distinct MACs, capture, explicit stop and echo port")
         if args.system_dns_domain:
             if args.port != 53 or not args.answer4 or not args.answer6 or not args.capture_interface:
                 parser.error("system DNS requires port 53, both fixed answers and packet capture")

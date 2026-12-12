@@ -95,7 +95,7 @@ function Settings {
         $routes = @(Get-NetRoute -InterfaceIndex $InterfaceIndex[$i] -PolicyStore ActiveStore |
             Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
             ForEach-Object { "$($_.DestinationPrefix)|$($_.NextHop)|$($_.RouteMetric)" } | Sort-Object)
-        $rows += [ordered]@{index=$InterfaceIndex[$i];guid=$adapter.InterfaceGuid.ToString();source4=$Source4[$i].ToString();source6=$Source6[$i].ToString();dns=$dns;defaults=$routes}
+        $rows += [ordered]@{index=$InterfaceIndex[$i];guid=$adapter.InterfaceGuid.ToString();mac=($adapter.MacAddress -replace '-','').ToUpperInvariant();source4=$Source4[$i].ToString();source6=$Source6[$i].ToString();dns=$dns;defaults=$routes}
     }
     ConvertTo-Json -InputObject $rows -Depth 5 -Compress
 }
