@@ -698,10 +698,32 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("gate.ready().notified()", endpoint)
         self.assertIn("cancellation_wakes_pending_packet_without_socket_readiness", endpoint)
         compact = re.sub(r"\s+", "", endpoint)
-        self.assertIn("self.scheduler.burn_unsent(number,now)", compact)
-        self.assertLess(compact.index("guarded_packet_send(self.socket.send_marked("),
-                        compact.index("self.scheduler.burn_unsent(number,now)",
-                                      compact.index("guarded_packet_send(self.socket.send_marked(")))
+        # Scope the check to the production send path, not a fixture or
+        # an unrelated PATH/PMTUD send. The idle wrapper must still poll
+        # through the cancellation gate and enforce the original deadline.
+        helper = compact[compact.index("asyncfnsend_before_idle("):
+                         compact.index("asyncfnsend_path(", compact.index("asyncfnsend_before_idle("))]
+        self.assertIn("guarded_packet_send(send,gate,stream_sensitive)", helper)
+        self.assertIn("biased;", helper)
+        self.assertIn("sleep_until(tokio::time::Instant::from_std(deadline))=>Err(Error::Closed)", helper)
+        self.assertLess(helper.index("sleep_until("), helper.index("result=operation"))
+        flush = compact[compact.index("asyncfnflush_inner("):
+                        compact.index("pubasyncfnrecv(", compact.index("asyncfnflush_inner("))]
+        selected = flush.index("Self::send_before_idle(self.idle.deadline(self.scheduler.base_pto()),"
+                               "self.socket.send_marked(&packet,self.paths.active(),ect),gate,!ids.is_empty(),)")
+        committed_at = flush.index("letnow=Instant::now().max(now);", selected)
+        cancelled = flush.index("letSome(result)=resultelse{", committed_at)
+        burn = flush.index("self.scheduler.burn_unsent(number,now)", cancelled)
+        returned = flush.index("returnOk(true);", burn)
+        record = flush.index("self.scheduler.record_batch(number,n,&ids,probe,now)", returned)
+        self.assertLess(selected, committed_at)
+        self.assertLess(committed_at, cancelled)
+        self.assertLess(cancelled, burn)
+        self.assertLess(burn, returned)
+        self.assertLess(returned, record)
+        self.assertIn("Ok((n,mark))ifn==packet.len()=>{", flush[returned:record])
+        self.assertIn("delayed_socket_commit_arms_pto_and_cancelled_probe_keeps_backoff", endpoint)
+        self.assertIn("authenticated_terminal_state_published_before_blocked_path_response", endpoint)
         bridge = read(prefix + "h3_adapter.rs")
         self.assertIn("impl PacketGate for DriverPacketGate", bridge)
         self.assertIn("selected_packet_gate_never_polls_socket_after_published_reset", bridge)
