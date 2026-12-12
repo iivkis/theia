@@ -5,7 +5,7 @@ use crate::client::ClientError;
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -87,6 +87,15 @@ pub(crate) struct Pool<C> {
     policy: RotationPolicy,
     lifetime: watch::Sender<()>,
 }
+// The first retirement cause is authoritative. A local cancellation,
+// scope change or rotation must never manufacture remote GOAWAY evidence.
+#[repr(u8)]
+enum Retirement {
+    Active,
+    Local,
+    RemoteDrain,
+}
+
 struct Entry<C> {
     connection: C,
     route: Option<crate::network_scope::Scope>,
@@ -95,22 +104,39 @@ struct Entry<C> {
     bytes: AtomicU64,
     active: AtomicUsize,
     next_id: AtomicUsize,
-    retired: AtomicBool,
+    retirement: AtomicU8,
     wake_cleanup: Arc<Notify>,
     _permit: OwnedSemaphorePermit,
     _profile_permit: OwnedSemaphorePermit,
 }
 impl<C> Entry<C> {
     fn accepting_new_streams(&self) -> bool {
-        !self.retired.load(Ordering::Acquire)
+        !self.retired()
             && Instant::now() < self.deadline
             && self.bytes.load(Ordering::Acquire) < self.byte_limit
     }
 
-    fn retire(&self) {
-        if !self.retired.swap(true, Ordering::AcqRel) {
+    fn retired(&self) -> bool {
+        self.retirement.load(Ordering::Acquire) != Retirement::Active as u8
+    }
+
+    fn retire_as(&self, cause: Retirement) {
+        if self
+            .retirement
+            .compare_exchange(
+                Retirement::Active as u8,
+                cause as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
             self.wake_cleanup.notify_one();
         }
+    }
+
+    fn retire(&self) {
+        self.retire_as(Retirement::Local);
     }
 }
 pub(crate) struct Lease<C> {
@@ -127,6 +153,12 @@ impl<C> Lease<C> {
     }
     pub(crate) fn retire(&self) {
         self.entry.retire();
+    }
+    pub(crate) fn retire_graceful(&self) {
+        self.entry.retire_as(Retirement::RemoteDrain);
+    }
+    pub(crate) fn gracefully_retired(&self) -> bool {
+        self.entry.retirement.load(Ordering::Acquire) == Retirement::RemoteDrain as u8
     }
     pub(crate) fn accepting_new_streams(&self) -> bool {
         self.entry.accepting_new_streams()
@@ -406,7 +438,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             bytes: AtomicU64::new(0),
             active: AtomicUsize::new(1),
             next_id: AtomicUsize::new(2),
-            retired: AtomicBool::new(false),
+            retirement: AtomicU8::new(Retirement::Active as u8),
             wake_cleanup: Arc::new(Notify::new()),
             _permit: permit,
             _profile_permit: profile_permit,
@@ -459,6 +491,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     #[tokio::test]
     async fn canceled_pre_admission_never_retires_healthy_carrier_or_dials() {
         let pool = Pool::default();
@@ -537,7 +570,7 @@ mod tests {
             .lock()
             .await
             .iter()
-            .all(|e| e.retired.load(Ordering::Acquire)));
+            .all(|e| e.retired()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -620,9 +653,9 @@ mod tests {
         assert!(first.shares_connection(&second));
         first.record_data(4);
         second.record_data(5);
-        assert!(!first.entry.retired.load(Ordering::Acquire));
+        assert!(!first.entry.retired());
         first.record_data(1);
-        assert!(first.entry.retired.load(Ordering::Acquire));
+        assert!(first.entry.retired());
         second.record_data(usize::MAX);
         assert_eq!(first.entry.bytes.load(Ordering::Acquire), u64::MAX);
         let mut fresh = pool
@@ -846,7 +879,7 @@ mod tests {
             .await
             .unwrap();
         fresh.admitted();
-        assert!(old.entry.retired.load(Ordering::Acquire));
+        assert!(old.entry.retired());
         assert_eq!(*old.connection(), 1);
         assert_eq!(*fresh.connection(), 2);
         assert!(!old.shares_connection(&fresh));

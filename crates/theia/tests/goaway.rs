@@ -263,7 +263,7 @@ async fn h2_peer(
     let mut connections = JoinSet::new();
     let mut drain = Some(drain);
     // Exactly two physical connections: two admitted streams on the first,
-    // then one on the replacement. Unexpected requests fail the assertion.
+    // then three concurrent opens on the replacement.
     for index in 0..2 {
         let (tcp, _) = listener.accept().await.unwrap();
         let acceptor = acceptor.clone();
@@ -275,7 +275,7 @@ async fn h2_peer(
             let mut handlers = JoinSet::new();
             let mut pending = HashMap::new();
             let mut accepted = 0;
-            let expected = if index == 0 { 2 } else { 1 };
+            let expected = if index == 0 { 2 } else { 3 };
             loop {
                 tokio::select! {
                     biased;
@@ -353,7 +353,7 @@ async fn h3_peer(
             let mut handlers = JoinSet::new();
             let mut pending = HashMap::new();
             let mut accepted = 0;
-            let expected = if index == 0 { 2 } else { 1 };
+            let expected = if index == 0 { 2 } else { 3 };
             loop {
                 tokio::select! {
                     biased;
@@ -461,20 +461,40 @@ macro_rules! assert_drain {
         exchange(&mut left, b"after goaway").await;
         exchange(&mut right, b"second live stream").await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let replacement = client
-            .open(address, TARGET, fixture_digest())
-            .await
-            .unwrap();
-        assert_eq!($requests.recv().await, Some(1));
-        let (mut fresh, fresh_io) = tokio::io::duplex(4096);
-        let fresh_relay = tokio::spawn(replacement.relay(fresh_io));
-        exchange(&mut fresh, b"new verified connection").await;
-        exchange(&mut left, b"old still live").await;
-        exchange(&mut right, b"parallel old still live").await;
+        // Race three replacement admissions against real traffic on both
+        // old tunnels. All replacements must reuse one fresh carrier.
+        let (a, b, c, (), ()) = tokio::join!(
+            client.open(address.clone(), TARGET, fixture_digest()),
+            client.open(address.clone(), TARGET, fixture_digest()),
+            client.open(address, TARGET, fixture_digest()),
+            exchange(&mut left, b"old still live"),
+            exchange(&mut right, b"parallel old still live")
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        let c = c.unwrap();
+        assert!(a.shares_transport_with(&b));
+        assert!(b.shares_transport_with(&c));
+        for _ in 0..3 {
+            assert_eq!($requests.recv().await, Some(1));
+        }
+        let (mut fresh_a, io_a) = tokio::io::duplex(4096);
+        let (mut fresh_b, io_b) = tokio::io::duplex(4096);
+        let (mut fresh_c, io_c) = tokio::io::duplex(4096);
+        let relay_a = tokio::spawn(a.relay(io_a));
+        let relay_b = tokio::spawn(b.relay(io_b));
+        let relay_c = tokio::spawn(c.relay(io_c));
+        tokio::join!(
+            exchange(&mut fresh_a, b"new verified connection a"),
+            exchange(&mut fresh_b, b"new verified connection b"),
+            exchange(&mut fresh_c, b"new verified connection c")
+        );
         tokio::join!(
             finish(left, first_relay),
             finish(right, second_relay),
-            finish(fresh, fresh_relay)
+            finish(fresh_a, relay_a),
+            finish(fresh_b, relay_b),
+            finish(fresh_c, relay_c)
         );
         drop(client);
     }};
