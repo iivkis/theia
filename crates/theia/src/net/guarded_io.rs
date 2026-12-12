@@ -106,8 +106,13 @@ impl<T: AsyncRead + Unpin> AsyncRead for GuardedIo<'_, T> {
         if let Err(error) = this.check() {
             return Poll::Ready(Err(error));
         }
+        let filled = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Err(error) = this.check() {
+            // The transport may have completed while authority was lost.
+            // Do not publish those bytes in the caller's ReadBuf, even if a
+            // caller inspects it after the error. Preserve any prior prefix.
+            buf.set_filled(filled);
             return Poll::Ready(Err(error));
         }
         result
@@ -134,6 +139,11 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GuardedIo<'_, T> {
                     return Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
                 }
             }
+        }
+        // First-send commitment is not a new grant. Its validation may
+        // itself cross an asynchronous OS/policy observation boundary.
+        if let Err(error) = this.check() {
+            return Poll::Ready(Err(error));
         }
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &result {
@@ -188,6 +198,70 @@ mod tests {
     }
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn revocation_during_read_does_not_publish_new_bytes() {
+        use std::task::Waker;
+
+        struct RevokingReader<'a>(&'a AtomicBool);
+        impl AsyncRead for RevokingReader<'_> {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                buf.put_slice(b"late");
+                self.0.store(false, Ordering::Release);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let allowed = AtomicBool::new(true);
+        let live = || allowed.load(Ordering::Acquire);
+        let mut guarded = GuardedIo::new(RevokingReader(&allowed), &live);
+        let mut storage = [0; 8];
+        let mut buf = ReadBuf::new(&mut storage);
+        buf.put_slice(b"old");
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_read(&mut cx, &mut buf)
+        else {
+            panic!("revoked read must fail");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(buf.filled(), b"old");
+    }
+
+    #[test]
+    fn revocation_between_admission_and_write_poll_never_calls_transport() {
+        use std::task::Waker;
+
+        struct ForbiddenWriter;
+        impl AsyncWrite for ForbiddenWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                panic!("revoked writer was polled")
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("unexpected flush")
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                panic!("unexpected shutdown")
+            }
+        }
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let live = || calls.fetch_add(1, Ordering::AcqRel) == 0;
+        let mut guarded = GuardedIo::new(ForbiddenWriter, &live);
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_write(&mut cx, b"late")
+        else {
+            panic!("revoked write must fail");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[tokio::test]
     async fn revoked_socket_refuses_next_write_and_read() {
