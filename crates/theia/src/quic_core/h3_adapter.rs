@@ -382,14 +382,23 @@ impl PacketGate for DriverPacketGate<'_> {
         // Same lock as SendSide::cancel and close publication. The socket
         // poll is nonblocking; release the lock even when it returns Pending.
         let state = shared.lock().expect("bridge mutex");
-        if state.error.is_some()
-            || state.close.is_some()
-            || (stream_sensitive
-                && state.streams.values().any(|s| s.tx && s.reset.is_some() && !s.reset_sent))
-        {
+        if state.error.is_some() || state.close.is_some() {
             return Poll::Ready(None);
         }
-        attempt().map(Some)
+        let reset_pending = state
+            .streams
+            .values()
+            .any(|s| s.tx && s.reset.is_some() && !s.reset_sent);
+        if stream_sensitive && reset_pending {
+            return Poll::Ready(None);
+        }
+        // Independent controls may still commit immediately, but an
+        // unwritable control socket must not stall processing a RESET.
+        // Returning None is safe only while the syscall is still pending.
+        match attempt() {
+            Poll::Pending if reset_pending => Poll::Ready(None),
+            other => other.map(Some),
+        }
     }
 
     fn ready(&self) -> &Notify {
@@ -1225,8 +1234,16 @@ mod tests {
             Poll::Ready(None)
         ));
         assert_eq!(polls, 1);
-        // ACK/path/Handshake controls remain independent of stream RESET.
-        assert!(gate.poll_send(false, &mut || Poll::Pending).is_pending());
+        // A ready control can commit even while a stream RESET is pending.
+        assert!(matches!(
+            gate.poll_send(false, &mut || Poll::Ready(Ok((1, super::super::ecn::Mark::NotEct)))),
+            Poll::Ready(Some(Ok((1, _))))
+        ));
+        // A blocked control must yield so RESET can be processed.
+        assert!(matches!(
+            gate.poll_send(false, &mut || Poll::Pending),
+            Poll::Ready(None)
+        ));
         shared
             .lock()
             .unwrap()

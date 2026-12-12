@@ -1032,10 +1032,10 @@ impl LabSession {
         };
         let (number, packet) = self.seal(&payload)?;
         let ect = self.confirmed && !ids.is_empty() && !probe && self.scheduler.should_mark_ecn();
-        // ACK-only, path and handshake traffic ignore stream cancellation,
-        // but all normal packets are fenced by connection close. A rejected
-        // socket poll is definitively unsent; burn the PN without flight
-        // accounting and let the next driver turn process terminal state.
+        // Independent control traffic may commit immediately during stream
+        // cancellation, but must yield if blocked. All normal packets are
+        // fenced by connection close. A rejected poll is definitively
+        // unsent: burn the PN without flight accounting.
         let result = guarded_packet_send(
             self.socket.send_marked(&packet, self.paths.active(), ect),
             gate,
@@ -1605,6 +1605,98 @@ mod tests {
         assert!(session.retire_stream(reset, false, true).unwrap());
         assert_eq!(session.pending(), pending);
         assert!(!session.retire_stream(reset, false, true).unwrap());
+    }
+
+    #[tokio::test]
+    async fn delayed_socket_commit_arms_pto_and_cancelled_probe_keeps_backoff() {
+        struct DelayedGate {
+            entered: Notify,
+            ready: Notify,
+            released: AtomicBool,
+        }
+        impl PacketGate for DelayedGate {
+            fn poll_send(
+                &self,
+                _stream_sensitive: bool,
+                attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+            ) -> Poll<Option<MarkedSend>> {
+                if self.released.load(Ordering::Acquire) {
+                    attempt().map(Some)
+                } else {
+                    self.entered.notify_one();
+                    Poll::Pending
+                }
+            }
+
+            fn ready(&self) -> &Notify {
+                &self.ready
+            }
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
+        let mut session = LabSession::connect(
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
+        let stream = session.open_uni().unwrap();
+        session.queue(stream, b"reliable", false).unwrap();
+        let gate = DelayedGate {
+            entered: Notify::new(),
+            ready: Notify::new(),
+            released: AtomicBool::new(false),
+        };
+        let selected = Instant::now();
+        let (sent, released_at) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(session.flush_checked(selected, Some(&gate)), async {
+                gate.entered.notified().await;
+                // Ensure a distinct monotonic time even on coarse clocks.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let at = Instant::now();
+                gate.released.store(true, Ordering::Release);
+                gate.ready.notify_one();
+                at
+            })
+        })
+        .await
+        .unwrap();
+        assert!(sent.unwrap());
+        let mut bytes = [0; MTU];
+        tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let pto = session.scheduler.base_pto();
+        let first = session.scheduler.pto_deadline().unwrap();
+        assert!(released_at > selected);
+        assert!(first >= released_at + pto);
+
+        // A selected but unsent PTO probe must not advance backoff, lose
+        // the original frame, or consume the next probe's flight budget.
+        let cancelled = TestGate {
+            cancelled: AtomicBool::new(true),
+            ready: Notify::new(),
+        };
+        assert!(session.flush_checked(first, Some(&cancelled)).await.unwrap());
+        assert_eq!(session.scheduler.pto_deadline(), Some(first));
+        assert_eq!(session.pending(), 1);
+        assert!(session.flush(first).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(session.scheduler.pto_deadline().unwrap() >= first + pto * 2);
     }
 
     #[tokio::test]

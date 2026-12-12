@@ -1298,7 +1298,7 @@ async fn send<S: quic::SendStream<Bytes>>(
     crate::xhttp::h3_write::send(
         frame,
         IO_TIMEOUT,
-        |bytes| stream.send_data(bytes),
+        move |bytes| async move { stream.send_data(bytes).await },
         ClientError::Protocol,
         ClientError::Timeout,
         ClientError::Http3,

@@ -36,7 +36,7 @@ mod tests {
                 send(
                     &frame,
                     Duration::from_secs(1),
-                    |bytes| async {
+                    |bytes| async move {
                         assert_eq!(bytes.as_ref(), expected.as_slice());
                         Ok::<(), ()>(())
                     },
