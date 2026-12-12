@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory=$true)][string[]]$MacAddresses,
     [switch]$StartGuests,
     [PSCredential]$GuestAdmin,
+    [string]$NetworkPlan,
     [ValidateRange(60,600)][int]$BootSeconds=240,
     [ValidateRange(4,32)][int]$WindowsMemoryGiB=4,
     [ValidateRange(2,16)][int]$ObserverMemoryGiB=2
@@ -19,6 +20,52 @@ if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable offline
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Elevated Hyper-V controller required.' }
 if ([bool]$StartGuests -ne [bool]$GuestAdmin) { throw 'Supply a guest admin credential only with StartGuests.' }
+if ($NetworkPlan -and !$StartGuests) { throw 'NetworkPlan requires StartGuests.' }
+$network=$null
+$networkHash=$null
+if ($NetworkPlan) {
+    $networkFile=Get-Item -LiteralPath $NetworkPlan
+    if ($networkFile.PSIsContainer -or $networkFile.Length -gt 16384) { throw 'Bounded network plan required.' }
+    $networkBytes=[IO.File]::ReadAllBytes($networkFile.FullName)
+    $hasher=[Security.Cryptography.SHA256]::Create()
+    try { $networkHash=[BitConverter]::ToString($hasher.ComputeHash($networkBytes)).Replace('-','').ToLowerInvariant() }
+    finally { $hasher.Dispose() }
+    $network=[Text.Encoding]::UTF8.GetString($networkBytes) | ConvertFrom-Json
+    if ($network.schema -ne 1 -or @($network.source4).Count -ne 2 -or @($network.source6).Count -ne 2 -or
+        @($network.observer_addresses).Count -lt 2 -or @($network.observer_addresses).Count -gt 16 -or
+        $network.prefix4 -notin (1..32) -or $network.prefix6 -notin (1..128) -or
+        (@($network.dns4).Count -notin @(0,2)) -or (@($network.dns6).Count -ne @($network.dns4).Count)) {
+        throw 'Invalid dual-stack network plan.'
+    }
+    $used=@{}
+    foreach ($pair in @(@{values=$network.source4;family='InterNetwork'},@{values=$network.source6;family='InterNetworkV6'})) {
+        foreach ($value in $pair.values) {
+            $address=[Net.IPAddress]::Parse([string]$value)
+            if ($address.AddressFamily.ToString() -ne $pair.family -or $used.ContainsKey($address.ToString())) {
+                throw 'Duplicate or wrong-family Windows address.'
+            }
+            $used[$address.ToString()]='windows'
+        }
+    }
+    foreach ($value in $network.observer_addresses) {
+        $parts=([string]$value).Split('/')
+        if ($parts.Count -ne 2 -or $parts[1] -notmatch '^[0-9]{1,3}$') { throw 'Invalid observer CIDR.' }
+        $address=[Net.IPAddress]::Parse($parts[0])
+        $prefix=[int]$parts[1]
+        $expected=if ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { [int]$network.prefix4 } else { [int]$network.prefix6 }
+        if ($prefix -ne $expected -or $used.ContainsKey($address.ToString())) { throw 'Duplicate address or prefix mismatch.' }
+        $used[$address.ToString()]='observer'
+    }
+    foreach ($pair in @(@{values=$network.dns4;family='InterNetwork'},@{values=$network.dns6;family='InterNetworkV6'})) {
+        foreach ($value in $pair.values) {
+            if ($null -eq $value) { continue }
+            $address=[Net.IPAddress]::Parse([string]$value)
+            if ($address.AddressFamily.ToString() -ne $pair.family -or $used[$address.ToString()] -ne 'observer') {
+                throw 'DNS must be assigned to the isolated observer.'
+            }
+        }
+    }
+}
 if ((Get-Service vmms).Status -ne 'Running') { throw 'Hyper-V unavailable.' }
 if ($MacAddresses.Count -ne 4 -or @($MacAddresses | Sort-Object -Unique).Count -ne 4 -or
     @($MacAddresses | Where-Object { $_ -cnotmatch '^00155D[0-9A-F]{6}$' }).Count) {
@@ -60,6 +107,7 @@ $report=[ordered]@{
     observer_sha256=$ObserverSha256; macs=$MacAddresses; topology_verified=$false
     guest_boot_verified=$false; powershell_direct_verified=$false; observer_running=$false
     windows_build=$null; windows_boot=$null; native_tested=$false
+    network_plan_sha256=$networkHash
 }
 function Save-Report {
     $temp="$reportPath.tmp"
@@ -195,3 +243,36 @@ try {
 if ($StartGuests) { Write-Host 'Windows boot and PowerShell Direct verified. Observer process readiness and native tests are not established.' }
 else { Write-Host 'Offline lab created; both guests remain OFF. No guest boot or native test claimed.' }
 Write-Host "Infrastructure manifest: $reportPath"
+if ($network) {
+    # Preserve the boot result even if network configuration fails. No automatic
+    # retry or recovery against a partially configured guest.
+    $networkEvidence=Join-Path $LabDirectory 'windows-network.json'
+    $handoffPath=Join-Path $LabDirectory 'observer-handoff.json'
+    $networkArgs=@{
+        IsolatedVm=$true; Infrastructure=$reportPath; GuestAdmin=$GuestAdmin
+        Source4=[string[]]$network.source4; Source6=[string[]]$network.source6
+        Prefix4=[int]$network.prefix4; Prefix6=[int]$network.prefix6; EvidencePath=$networkEvidence
+    }
+    if (@($network.dns4).Count -eq 2) {
+        $networkArgs.Dns4=[string[]]$network.dns4
+        $networkArgs.Dns6=[string[]]$network.dns6
+    }
+    & (Join-Path $PSScriptRoot 'configure-windows-lab-network.ps1') @networkArgs
+    $readback=Get-Content -LiteralPath $networkEvidence -Raw | ConvertFrom-Json
+    if ($readback.schema -ne 1 -or $readback.run -cne $run -or
+        $readback.vm -cne $report.windows_vm -or $readback.boot -cne $report.windows_boot -or
+        @($readback.interfaces).Count -ne 2 -or $readback.native_tested -ne $false) {
+        throw 'Unexpected Windows network evidence.'
+    }
+    $handoff=[ordered]@{
+        schema=1; run=$run; network_plan_sha256=$networkHash
+        infrastructure_sha256=(Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        windows_network_sha256=(Get-FileHash -LiteralPath $networkEvidence -Algorithm SHA256).Hash.ToLowerInvariant()
+        observer_vm=$report.observer_vm; data_mac=$MacAddresses[2]; mirror_mac=$MacAddresses[3]
+        addresses=$network.observer_addresses; native_tested=$false
+    }
+    $temp="$handoffPath.pending"
+    [IO.File]::WriteAllText($temp,($handoff | ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($temp,$handoffPath)
+    Write-Host "Transfer observer-handoff.json by offline console/media. SHA256=$((Get-FileHash -LiteralPath $handoffPath -Algorithm SHA256).Hash.ToLowerInvariant())"
+}
