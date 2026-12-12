@@ -102,6 +102,22 @@ class BoringSSLBundleTests(unittest.TestCase):
         self.assertEqual((bundle / "include/openssl/x509v3.h").read_bytes(),
                          self.header.read_bytes())
 
+    def test_stage_uses_headers_from_the_actually_linked_native_cache(self):
+        cache = self.out / "theia-ci-native"
+        native_lib = cache / "lib"
+        native_lib.mkdir(parents=True)
+        for name in ("crypto.lib", "ssl.lib"):
+            (native_lib / name).write_bytes(b"!<arch>\n" + name.encode())
+        header = cache / "include/openssl/x509v3.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"/* current cached headers */")
+        events = deepcopy(self.events)
+        events[1]["linked_paths"] = ["native=" + str(native_lib)]
+        bundle = self.stage(events)
+        self.assertEqual((bundle / "include/openssl/x509v3.h").read_bytes(),
+                         header.read_bytes())
+        self.assertNotEqual(header.read_bytes(), self.header.read_bytes())
+
     def test_stale_features_source_and_compiler_are_rejected(self):
         bundle = self.stage()
         for field in ("sha", "target", "rustc", "lock_sha256", "package",
