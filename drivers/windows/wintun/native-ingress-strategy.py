@@ -19,8 +19,10 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -369,11 +371,64 @@ def quic_application(args, stack):
     raise TimeoutError("H3 exchange timed out")
 
 
+def policy_scope(document, name, ingress, phase, strategy, http_port, socks_port):
+    settings = document["anti_dpi"]
+    wanted_mode = "tun" if ingress=="tun" else "system_proxy"
+    wanted_action = "direct_via_client_anti_dpi" if phase=="modify" else "direct_via_client"
+    rules = settings["rules"]
+    consent = settings["consent"]
+    revision = settings["revision"]
+    resolver = settings["resolver"]
+    if (document.get("schema_version")!=1 or settings.get("ingress_mode")!=wanted_mode
+            or type(revision) is not int or revision<=0 or len(rules)!=1
+            or rules[0].get("domains")!=["full:"+name] or rules[0].get("action")!=wanted_action
+            or rules[0].get("ips",[]) or rules[0].get("applications",[]) or settings.get("geodata")
+            or consent.get("direct_egress") is not True
+            or consent.get("direct_dpi") is not (phase=="modify")
+            or consent.get("direct_dpi_stun") is not (phase=="modify" and strategy=="stun_fingerprint")
+            or not resolver.get("hostname") or len(resolver.get("bootstrap",[]))!=1):
+        raise ValueError("fixture requires one exact reviewed target/action and explicit consent")
+    if (settings["proxy"].get("http_listen")!=f"127.0.0.1:{http_port}"
+            or settings["proxy"].get("socks5_listen")!=f"127.0.0.1:{socks_port}"):
+        raise ValueError("fixture listener differs from reviewed configuration")
+    return revision, resolver["hostname"]
+
+
+def owner_binding(status, ingress, revision, policy):
+    if ingress=="tun":
+        match = re.fullmatch(r"theia-anti-dpi-machine-v1 status ([0-9a-f]{64}) ([1-9][0-9]*) ([0-9a-f]{64}) connected 1",status.strip())
+        if match:
+            instance, actual_revision, actual_policy = match.groups()
+        else:
+            raise ValueError("native owner is not admitting")
+    else:
+        match = re.fullmatch(r"Theia Anti-DPI: connected revision=([1-9][0-9]*) admission=true\ninstance=([0-9a-f]{64}) policy-sha256=([0-9a-f]{64})\nconnections=[0-9]+ active=[0-9]+ errors=[0-9]+ up=[0-9]+ down=[0-9]+",status.strip())
+        if match:
+            actual_revision, instance, actual_policy = match.groups()
+        else:
+            raise ValueError("proxy owner is not admitting")
+    if int(actual_revision)!=revision or actual_policy!=policy:
+        raise ValueError("runtime does not own reviewed policy")
+    return instance
+
+
+def read_owner(args, revision):
+    result = subprocess.run([str(args.image),"anti-dpi","status","--config",str(args.config)],
+                            capture_output=True,text=True,timeout=10,check=True)
+    return owner_binding(result.stdout,args.ingress,revision,args.policy_sha256)
+
+
 def app(args):
     if sys.platform != "win32":
         raise ValueError("native ingress application must run on Windows")
     if digest(args.image.read_bytes()) != args.sha256:
         raise ValueError("unexpected product image digest")
+    if args.config.stat().st_size>1024*1024 or not re.fullmatch(r"[0-9a-f]{64}",args.policy_sha256):
+        raise ValueError("invalid reviewed config")
+    policy_bytes = args.config.read_bytes()
+    revision,resolver = policy_scope(tomllib.loads(policy_bytes.decode("utf-8")),args.name,args.ingress,
+                                     args.phase,args.strategy,args.http_port,args.socks_port)
+    instance = read_owner(args,revision)
     if args.strategy.startswith("tcp_"):
         operation = tcp_application
     elif args.strategy.startswith("quic_"):
@@ -384,10 +439,15 @@ def app(args):
         first, success = operation(args, stack)
     if success != (args.phase == "modify") or not first:
         raise ValueError("wrong application outcome")
+    if (args.config.read_bytes()!=policy_bytes or digest(args.image.read_bytes())!=args.sha256
+            or read_owner(args,revision)!=instance):
+        raise ValueError("owner, configuration or image changed during exchange")
     with args.log.open("x", encoding="utf-8") as out:
         json.dump(dict(kind="application", run=args.run, phase=args.phase, ingress=args.ingress,
                        strategy=args.strategy, family=args.family, name=args.name, sha256=args.sha256,
-                       transcript=first, success=success), out)
+                       transcript=first, success=success, config_sha256=digest(policy_bytes),
+                       policy_sha256=args.policy_sha256, revision=revision, instance=instance,
+                       resolver=resolver), out)
         out.write("\n")
 
 
@@ -652,6 +712,9 @@ def verify(application, origin, packets, doh, sha256):
             or not re.fullmatch(r"[0-9a-f]{32}", application["run"])
             or not re.fullmatch(r"[0-9a-f]{64}", transcript)
             or application["run"] not in application["name"].split(".")
+            or any(not re.fullmatch(r"[0-9a-f]{64}",application.get(field,""))
+                   for field in ("policy_sha256","config_sha256","instance"))
+            or type(application.get("revision")) is not int or application["revision"]<=0
             or application.get("success") is not (phase == "modify")):
         raise ValueError("invalid application outcome")
     flights, receipts, handshakes = [], [], set()
@@ -699,7 +762,7 @@ def verify(application, origin, packets, doh, sha256):
         raise ValueError("missing physical first-flight packet controls")
     family = application["family"]
     if (len(doh)<4 or doh[0].get("kind")!="ready" or doh[-1].get("kind")!="complete"
-            or doh[0].get("domain")!=application["name"]
+            or doh[0].get("domain")!=application["name"] or doh[0].get("resolver")!=application.get("resolver")
             or ipaddress.ip_address(doh[0].get(f"answer{family}") or "")!=ipaddress.ip_address(start["origin"])
             or doh[0].get("answer6" if family==4 else "answer4") is not None):
         raise ValueError("missing exact-family protected DoH")
@@ -774,6 +837,8 @@ def main():
         item.add_argument("--log",type=Path,required=True)
         if command == "app":
             item.add_argument("--image",type=Path,required=True)
+            item.add_argument("--config",type=Path,required=True)
+            item.add_argument("--policy-sha256",required=True)
             item.add_argument("--sha256",required=True)
             item.add_argument("--ca",type=Path,required=True)
             item.add_argument("--http-port",type=int,default=8080)

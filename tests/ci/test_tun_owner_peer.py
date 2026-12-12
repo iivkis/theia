@@ -240,7 +240,8 @@ def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", 
     name = f"{run}.fixture.example"
     app = dict(kind="application", run=run, phase=phase, ingress=ingress,
                strategy=strategy, family=family, name=name, sha256="b"*64,
-               transcript=transcript, success=phase=="modify")
+               transcript=transcript, success=phase=="modify", config_sha256="e"*64,
+               policy_sha256="f"*64, revision=1, instance="a"*64, resolver="resolver.fixture.example")
     source = "192.0.2.10" if family==4 else "2001:db8::10"
     address = "192.0.2.2" if family==4 else "2001:db8::2"
     peer = [dict(kind="ready", run=run, phase=phase, ingress=ingress, strategy=strategy,
@@ -665,6 +666,36 @@ class OwnerPeerTests(unittest.TestCase):
                 del cases[other]
                 with self.assertRaises(KeyError):
                     NATIVE.verify_matrix(Path(directory),"b"*64)
+
+
+
+    def test_native_case_policy_and_owner_binding(self):
+        name = "fixture.example"
+        policy = "b"*64
+        instance = "c"*64
+        document = {"schema_version":1,"anti_dpi":{"ingress_mode":"system_proxy","revision":2,
+                    "rules":[{"domains":["full:"+name],"action":"direct_via_client_anti_dpi"}],
+                    "consent":{"direct_egress":True,"direct_dpi":True,"direct_dpi_stun":False},
+                    "resolver":{"hostname":"resolver.fixture.example","bootstrap":["192.0.2.2"]},
+                    "proxy":{"http_listen":"127.0.0.1:8080","socks5_listen":"127.0.0.1:1080"}}}
+        self.assertEqual(NATIVE.policy_scope(document,name,"proxy","modify","tcp_header",8080,1080),
+                         (2,"resolver.fixture.example"))
+        for phase in ("direct", "modify"):
+            bad=copy.deepcopy(document)
+            bad["anti_dpi"]["consent"]["direct_egress"]=False
+            with self.assertRaises(ValueError):
+                NATIVE.policy_scope(bad,name,"proxy",phase,"tcp_header",8080,1080)
+        proxy = (f"Theia Anti-DPI: connected revision=2 admission=true\ninstance={instance} policy-sha256={policy}"
+                 "\nconnections=1 active=0 errors=0 up=16 down=32")
+        tun = f"theia-anti-dpi-machine-v1 status {instance} 2 {policy} connected 1"
+        for mode, status in (("proxy",proxy),("tun",tun)):
+            self.assertEqual(NATIVE.owner_binding(status,mode,2,policy),instance)
+            with self.assertRaises(ValueError):
+                NATIVE.owner_binding(status,mode,2,"d"*64)
+            with self.assertRaises(ValueError):
+                NATIVE.owner_binding(status,mode,3,policy)
+            with self.assertRaises(ValueError):
+                NATIVE.owner_binding(status.replace("connected","stopped"),mode,2,policy)
 
     def test_native_tls_shape_distinguishes_all_three_boundaries(self):
         hello = b"\x01\x00\x00\x10"+bytes(range(16))

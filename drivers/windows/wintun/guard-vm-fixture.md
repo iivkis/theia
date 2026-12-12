@@ -67,9 +67,44 @@ every allowed tuple, and no captured packet on denied tuples. It rejects
 mixed boot IDs, wrong SID/integrity, missing phases, sequential interface
 attempts, capture loss and unexpected packets. It observes one controlled
 peer endpoint and port; it does not establish all-interface arbitrary
-egress or pre-existing socket reauthorization. The reboot observation
+egress. The reboot observation
 starts with an explicit standard-user probe after BFE is running and
 before the owner starts. It is not proof of the earlier boot-time filter
-interval or boot-to-persistent handoff. BFE restart, sleep/resume and network
-change still require independently observed native scenarios. The existing
-abort-only WFP readback tests remain useful but do not replace packet evidence.
+interval or boot-to-persistent handoff. The existing abort-only WFP
+readback tests remain useful but do not replace packet evidence.
+
+
+## Additional transition scenarios
+
+Use a fresh enrolled/clean guest, new evidence and peer capture for each run.
+Instead of prepare/resume, select -Stage transition -Transition bfe, sleep,
+network, or retained. The other echo fixture parameters are unchanged.
+The verifier command is the same verify-guard.
+
+- bfe: 40 probes; attempts must run inside the observed stopped BFE
+  interval as well as after BFE restart, with the owner retired.
+- sleep: 32 probes; real native sleep and resume events in the same boot,
+  not a synthetic callback. Arrange waking through the isolated host.
+- network: 32 probes; disable and re-enable the second physical adapter
+  and confirm its GUID and assigned addresses. This checks reappearance,
+  not a newly enumerated third device.
+- retained: 40 attempts; each standard worker establishes four real
+  sockets before Connect, holds them across activation, then attempts
+  additional payload on those same sockets. The observer rejects extra
+  payload and reconnects even when a full application receipt is absent.
+
+For system DNS select -Transition dns with -Port 53, -SecondDnsPeer4,
+-SecondDnsPeer6, -DnsAnswer4, -DnsAnswer6, -DnsFixtureDomain, and
+-DnsResolverHost. Each physical adapter must already have exactly its
+own isolated resolver pair. The two Linux DNS observers use owner-peer.py
+serve --system-dns-domain with the same fresh domain and --answer4 and
+--answer6, distinct capture/log files and the respective peer IPs.
+The protected TLS/H2 owner-doh.py serves only connected.<domain>.
+Run verify-system-dns --guest <file> --peer0 <file> --packets0 <file>
+--peer1 <file> --packets1 <file> --doh <file> --sha256 <image-digest>.
+It requires 14 native DNS-client queries, physical positives before and
+after protection, and both protected DoH qtypes during Connect.
+
+These are isolated VM scenarios, not confirmed native results. None
+observes the pre-BFE boot-time interval, arbitrary physical traffic,
+or a newly enumerated third adapter.
