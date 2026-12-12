@@ -463,7 +463,11 @@ fn run_operation(
     runtime.block_on(async {
         let server = io_stage("tun_service", "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
         let diagnostics = io_stage("tun_service", "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
-        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(reservation, driver, &installed.image, physical, expected, &controls) })?;
+        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(reservation, driver, &installed.image, physical, expected, &controls, || STOP.load(Ordering::Acquire)) })?;
+        if STOP.load(Ordering::Acquire) {
+            // Drop retains durable Guard/intent; no admission after STOP.
+            return Err(denied());
+        }
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();

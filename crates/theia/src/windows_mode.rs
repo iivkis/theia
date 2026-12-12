@@ -85,6 +85,10 @@ impl ModeLease {
         // ProgramData is the OS-known machine folder, not a user-provided
         // configuration path. The file is never removed or written.
         let path = known_folder(&FOLDERID_ProgramData)?.join(INGRESS_LOCK_FILE);
+        Self::open_path(&path, machine)
+    }
+
+    fn open_path(path: &std::path::Path, machine: bool) -> io::Result<Self> {
         let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut sd = ptr::null_mut();
         let sddl = wide("D:P(A;;GR;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)");
@@ -157,6 +161,44 @@ impl ModeLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_mode_sharing_excludes_machine_until_last_proxy_and_reverse() {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "theia-mode-{:032x}", u128::from_le_bytes(nonce)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("ingress.lock");
+        // Pre-create only the isolated test file with the ordinary user ACL.
+        // Production still uses the fixed ProgramData path and its ACL.
+        std::fs::File::create(&path).unwrap();
+        let first = ModeLease::open_path(&path, false).unwrap();
+        let second = ModeLease::open_path(&path, false).unwrap();
+        let sharing_violation = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
+        let blocked = |machine| {
+            assert_eq!(ModeLease::open_path(&path, machine).err().unwrap().raw_os_error(),
+                       Some(sharing_violation));
+        };
+        blocked(true);
+        drop(first);
+        blocked(true);
+        drop(second);
+        let machine = ModeLease::open_path(&path, true).unwrap();
+        blocked(false);
+        blocked(true);
+        drop(machine);
+        drop(ModeLease::open_path(&path, false).unwrap());
+    }
+
     #[test]
     fn known_folder_is_absolute_and_not_a_config_path() {
         let path = known_folder(&FOLDERID_ProgramData).unwrap();

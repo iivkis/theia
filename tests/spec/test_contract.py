@@ -494,11 +494,17 @@ class SpecContractTests(unittest.TestCase):
         self.assertLess(reservation, operation.index("candidate.enroll("))
         self.assertLess(reservation, operation.index("candidate.apply("))
         self.assertLess(reservation, operation.index("candidate.activate()"))
-        self.assertIn("MachineOwner::prepare(reservation,", operation)
+        self.assertRegex(operation, r"MachineOwner::prepare\(\s*reservation,")
+        self.assertIn("native_mode_sharing_excludes_machine_until_last_proxy_and_reverse",
+                      read("crates/theia/src/windows_mode.rs"))
         prepare = owner[owner.index("unsafe fn prepare("):owner.index("fn parts(")]
         self.assertNotIn("ModeLease::machine", prepare)
         self.assertNotIn("MachineJournal::acquire", prepare)
         self.assertIn("let journal = &reservation.journal;", prepare)
+        self.assertLess(prepare.index("preparing()?;"), prepare.index("journal.begin(expected)"))
+        self.assertLess(prepare.index("install(record.guard())"), prepare.index("driver.create_adapter("))
+        self.assertIn("!cancelled() && registrar.verify_live().is_ok()", prepare)
+        self.assertIn("if cancelled()", prepare)
         fields = owner[owner.index("pub struct MachineOwner {"):owner.index("impl MachineOwner")]
         self.assertLess(fields.index("ring: Option<Ring>"), fields.index("reservation: MachineReservation"))
 

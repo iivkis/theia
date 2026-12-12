@@ -66,7 +66,10 @@ impl MachineOwner {
         physical: PhysicalInterface,
         expected: [u8; 32],
         control: &[SocketAddr],
+        cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
+        let preparing = || if cancelled() { Err(denied()) } else { Ok(()) };
+        preparing()?;
         io_stage("tun_owner", "continuity_arm", super::continuity::arm)?;
         io_stage("tun_owner", "service_image", || {
             WindowsRegistrar::check_service_image(image)
@@ -82,24 +85,31 @@ impl MachineOwner {
         if !super::continuity::live() {
             return Err(denied());
         }
+        preparing()?;
         let mut record = io_stage("tun_owner", "journal_begin", || journal.begin(expected))?;
+        // Once intent is durable, install the baseline before any capture
+        // change. On cancellation thereafter retain journal/Guard for recovery.
         io_stage("tun_owner", "wfp_install", || install(record.guard()))?;
+        preparing()?;
         let registrar = Arc::new(io_stage("tun_owner", "registrar_create", || unsafe {
             WindowsRegistrar::for_verified_service(record.guard().clone(), physical, image, control)
         })?);
+        preparing()?;
         io_stage("tun_owner", "authorize_link_control", || {
             registrar.authorize_link_control()
         })?;
+        preparing()?;
         let adapter = io_stage("tun_owner", "wintun_create_adapter", || {
             driver.create_adapter(record.adapter_guid())
         })?;
         record = io_stage("tun_owner", "journal_record_capture", || {
             journal.record_capture(&record)
         })?;
+        preparing()?;
         let capture = io_stage("tun_owner", "capture_identity", || {
             OwnedCapture::new(&adapter)
         })?;
-        let guarded = || registrar.verify_live().is_ok();
+        let guarded = || !cancelled() && registrar.verify_live().is_ok();
         io_stage("tun_owner", "install_addresses", || {
             capture.install_addresses(guarded)
         })?;
@@ -107,12 +117,14 @@ impl MachineOwner {
             capture.install_routes(guarded)
         })?;
         io_stage("tun_owner", "install_dns", || capture.install_dns(guarded))?;
+        preparing()?;
         let ring = io_stage("tun_owner", "wintun_start_ring", || adapter.start())?;
         io_stage("tun_owner", "verify_ring", || capture.verify_ring(&ring))?;
+        preparing()?;
         io_stage("tun_owner", "authorize_capture", || {
             registrar.authorize_capture(&record, &capture, &ring)
         })?;
-        if journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
+        if cancelled() || journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
             return Err(denied());
         }
         Ok(Self {
