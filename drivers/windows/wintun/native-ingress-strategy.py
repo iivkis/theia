@@ -135,7 +135,8 @@ def loopback_proxy(args):
         if winreg.QueryValueEx(key, "ProxyEnable")[0] != 1:
             raise ValueError("WinINet proxy not enabled")
         value = winreg.QueryValueEx(key, "ProxyServer")[0]
-        if value != f"127.0.0.1:{args.http_port}":
+        bind = f"127.0.0.1:{args.http_port}"
+        if value != f"http={bind};https={bind}":
             raise ValueError("WinINet HTTP proxy differs from fixture")
         try:
             if winreg.QueryValueEx(key, "AutoConfigURL")[0]:
@@ -650,6 +651,7 @@ def verify(application, origin, packets, doh, sha256):
             or application["ingress"] not in ("proxy","tun") or application["family"] not in (4,6)
             or not re.fullmatch(r"[0-9a-f]{32}", application["run"])
             or not re.fullmatch(r"[0-9a-f]{64}", transcript)
+            or application["run"] not in application["name"].split(".")
             or application.get("success") is not (phase == "modify")):
         raise ValueError("invalid application outcome")
     flights, receipts, handshakes = [], [], set()
@@ -710,7 +712,7 @@ def verify(application, origin, packets, doh, sha256):
         raise ValueError("incomplete protected DoH evidence")
     matching = [row for row in flights if row["transcript"] == transcript]
     wanted = strategy if phase == "modify" else "direct"
-    if not matching or any(row["shape"] != wanted for row in matching):
+    if len(matching) != 1 or any(row["shape"] != wanted for row in matching):
         raise ValueError("application original transcript not observed in expected wire shape")
     if phase == "modify":
         if receipts != [dict(kind="receipt", transcript=transcript, run=application["run"])]:

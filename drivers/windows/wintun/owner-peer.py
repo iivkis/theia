@@ -919,7 +919,9 @@ def verify_system_dns(guest, observations, doh, sha256):
         raise ValueError("missing independent physical DNS positive controls")
     if (len(doh) < 4 or doh[0].get("kind") != "ready" or doh[-1].get("kind") != "complete"
             or doh[0].get("resolver") != start["resolver"]
-            or doh[0].get("domain") != f"connected.{domain}"):
+            or doh[0].get("domain") != f"connected.{domain}"
+            or ipaddress.ip_address(doh[0].get("answer4") or "") != real[4]
+            or ipaddress.ip_address(doh[0].get("answer6") or "") != real[6]):
         raise ValueError("missing or mixed protected DoH evidence")
     kinds = collections.Counter()
     for row in doh[1:-1]:

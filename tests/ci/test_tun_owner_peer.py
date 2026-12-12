@@ -4,7 +4,9 @@ import copy
 import importlib.util
 import ipaddress
 import struct
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2] / "drivers/windows/wintun/owner-peer.py"
@@ -16,6 +18,10 @@ DOH_SOURCE = SOURCE.with_name("owner-doh.py")
 DOH_SPEC = importlib.util.spec_from_file_location("owner_doh", DOH_SOURCE)
 DOH = importlib.util.module_from_spec(DOH_SPEC)
 DOH_SPEC.loader.exec_module(DOH)
+NATIVE_SOURCE = SOURCE.with_name("native-ingress-strategy.py")
+NATIVE_SPEC = importlib.util.spec_from_file_location("native_ingress", NATIVE_SOURCE)
+NATIVE = importlib.util.module_from_spec(NATIVE_SPEC)
+NATIVE_SPEC.loader.exec_module(NATIVE)
 
 
 def fixture():
@@ -222,10 +228,41 @@ def system_dns_fixture():
         peer.append(dict(kind="complete"))
         packets.append(dict(kind="complete", capture=packets[0]["capture"], packets=len(packets)-1,
                             received=len(packets)-1, drops=0))
-    doh = [dict(kind="ready", resolver=resolver, domain=f"connected.{domain}"),
+    doh = [dict(kind="ready", resolver=resolver, domain=f"connected.{domain}", answer4=real[4], answer6=real[6]),
            dict(kind="query", qtype=1), dict(kind="query", qtype=28),
            dict(kind="complete", a=1, aaaa=1)]
     return guest, observations, doh
+
+
+def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", index=1):
+    run, capture = f"{index:032x}", f"{index+100:032x}"
+    transcript = "d"*64
+    name = f"{run}.fixture.example"
+    app = dict(kind="application", run=run, phase=phase, ingress=ingress,
+               strategy=strategy, family=family, name=name, sha256="b"*64,
+               transcript=transcript, success=phase=="modify")
+    source = "192.0.2.10" if family==4 else "2001:db8::10"
+    address = "192.0.2.2" if family==4 else "2001:db8::2"
+    peer = [dict(kind="ready", run=run, phase=phase, ingress=ingress, strategy=strategy,
+                 family=family, name=name, origin=address, guest_source=source, capture=capture)]
+    port = 3478 if strategy=="stun_fingerprint" else 443
+    protocol = "tcp" if strategy.startswith("tcp_") else "udp"
+    peer.append(dict(kind="flight", shape=strategy if phase=="modify" else "direct",
+                     transcript=transcript, allowed=phase=="modify", source_port=29000))
+    if phase=="modify":
+        if strategy!="stun_fingerprint":
+            peer.append(dict(kind="handshake", transcript=transcript))
+        peer.append(dict(kind="receipt", transcript=transcript, run=run))
+    peer.append(dict(kind="complete"))
+    packets = [dict(kind="ready", capture=capture, port=port),
+               dict(kind="packet", family=family, protocol=protocol, source_port=29000,
+                    source_ip=source, syn=protocol=="tcp", payload_bytes=100),
+               dict(kind="complete", capture=capture, drops=0, received=1, packets=1)]
+    doh = [dict(kind="ready", domain=name, resolver="resolver.fixture.example",
+                answer4=address if family==4 else None, answer6=address if family==6 else None),
+           dict(kind="query", qtype=1), dict(kind="query", qtype=28),
+           dict(kind="complete", a=1, aaaa=1)]
+    return app, peer, packets, doh
 
 
 def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
@@ -575,6 +612,70 @@ class OwnerPeerTests(unittest.TestCase):
                     row["server"] = g[0]["peers"][0]["ipv4"]
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 PEER.verify_system_dns(g, obs, d, "b"*64)
+
+
+    def test_native_ingress_evidence_requires_full_scope(self):
+        for strategy in NATIVE.STRATEGIES:
+            for family in (4,6):
+                for phase in ("direct","modify"):
+                    rows = native_case(strategy=strategy, family=family, phase=phase)
+                    NATIVE.verify(*rows, "b"*64)
+                    for mutation in ("wrong-image","wrong-shape","wrong-family","loss","no-doh",
+                                     "wrong-answer","replayed-flight","wrong-source"):
+                        a,p,c,d = copy.deepcopy(rows)
+                        if mutation=="wrong-image":
+                            a["sha256"]="a"*64
+                        elif mutation=="wrong-shape":
+                            p[1]["shape"]="other"
+                        elif mutation=="wrong-family":
+                            c[1]["family"]=6 if family==4 else 4
+                        elif mutation=="loss":
+                            c[-1]["drops"]=1
+                        elif mutation=="no-doh":
+                            del d[1]
+                        elif mutation=="wrong-answer":
+                            d[0]["answer4" if family==4 else "answer6"]="127.0.0.1" if family==4 else "::1"
+                        elif mutation=="replayed-flight":
+                            p.insert(2,dict(p[1]))
+                        else:
+                            c[1]["source_ip"]="127.0.0.1" if family==4 else "::1"
+                        with self.subTest(strategy=strategy,family=family,phase=phase,mutation=mutation), self.assertRaises(ValueError):
+                            NATIVE.verify(a,p,c,d,"b"*64)
+
+    def test_native_strategy_matrix_requires_all_48_unique_cases(self):
+        cases = {}
+        index = 0
+        for ingress in ("proxy","tun"):
+            for strategy in NATIVE.STRATEGIES:
+                for family in (4,6):
+                    for phase in ("direct","modify"):
+                        index+=1
+                        rows=native_case(ingress,strategy,family,phase,index)
+                        cases[f"{ingress}-{strategy}-v{family}-{phase}"]=(rows[0],rows[1][0])
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(NATIVE,"verify_case",side_effect=lambda path, _: cases[path.name]):
+                self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
+                key="proxy-tcp_header-v4-direct"
+                other="proxy-tcp_header-v4-modify"
+                original=cases[key]
+                cases[key]=cases[other]
+                with self.assertRaises(ValueError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                cases[key]=original
+                del cases[other]
+                with self.assertRaises(KeyError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64)
+
+    def test_native_tls_shape_distinguishes_all_three_boundaries(self):
+        hello = b"\x01\x00\x00\x10"+bytes(range(16))
+        for label, cuts in (("direct",()),("tcp_header",(4,)),("tcp_middle",(10,)),
+                            ("tcp_balanced",(5,10,15))):
+            points=(0,*cuts,len(hello))
+            wire=b"".join(b"\x16\x03\x01"+struct.pack("!H",end-start)+hello[start:end]
+                          for start,end in zip(points,points[1:]))
+            self.assertEqual(NATIVE.tls_shape(wire),(label,NATIVE.digest(hello)))
+            with self.assertRaises(ValueError):
+                NATIVE.tls_shape(wire[:-1])
 
 
 if __name__ == "__main__":

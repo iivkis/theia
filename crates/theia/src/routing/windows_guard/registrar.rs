@@ -176,8 +176,14 @@ impl State {
         self.check_observation(super::continuity::live(), crate::network_scope::generation)
     }
 
-    fn check_observation(&mut self, continuity: bool, generation: impl FnOnce() -> Option<u64>) -> io::Result<()> {
-        let network_live = self.network_epoch.is_none_or(|epoch| generation() == Some(epoch));
+    fn check_observation(
+        &mut self,
+        continuity: bool,
+        generation: impl FnOnce() -> Option<u64>,
+    ) -> io::Result<()> {
+        let network_live = self
+            .network_epoch
+            .is_none_or(|epoch| generation() == Some(epoch));
         self.require_continuity(continuity && network_live)
     }
 
@@ -617,7 +623,10 @@ mod continuity_tests {
                 retired: false,
                 next: 7,
                 live: HashMap::new(),
-                capture: Some(CapturePermits { luid: 42, keys: [[1; 16]; 8] }),
+                capture: Some(CapturePermits {
+                    luid: 42,
+                    keys: [[1; 16]; 8],
+                }),
                 link: None,
                 network_epoch: Some(19),
             };

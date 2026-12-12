@@ -167,7 +167,10 @@ pub(super) fn live() -> bool {
     }
     // Close the notification-delivery window: an unavailable SCM read or
     // a different BFE process invalidates this one-shot owner permanently.
-    if !BFE.get().is_some_and(|&(handle, pid)| running_pid(handle as SC_HANDLE) == Some(pid)) {
+    if !BFE
+        .get()
+        .is_some_and(|&(handle, pid)| running_pid(handle as SC_HANDLE) == Some(pid))
+    {
         FENCE.invalidate();
     }
     FENCE.live()
