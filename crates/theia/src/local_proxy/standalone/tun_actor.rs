@@ -440,11 +440,11 @@ struct Actor<'a, R> {
 // are dropped. Persistent Guard ownership remains with the platform owner.
 impl<R> Drop for Actor<'_, R> {
     fn drop(&mut self) {
+        self.runtime.revoke();
         self.diagnostic_registry.retire();
         if let Some(worker) = &self.diagnostic_worker {
             worker.abort();
         }
-        self.runtime.revoke();
         if !self.retired {
             let _ = self.registrar.retire();
         }
@@ -748,19 +748,15 @@ impl<R: PacketRing> Actor<'_, R> {
                 break Err(error);
             }
         };
-        self.diagnostic_registry.retire();
-        let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
-            worker.abort();
-            timeout(Duration::from_secs(2), worker)
-                .await
-                .map(|_| ())
-                .map_err(|_| ClientError::Timeout)
-        } else {
-            Ok(())
-        };
+        // Close all authority before the first cleanup await. A stalled
+        // diagnostic must never keep production carrier permits alive.
         self.runtime.revoke();
+        self.diagnostic_registry.retire();
         let revoked = self.registrar.retire().map_err(|_| denied());
         self.retired = revoked.is_ok();
+        if let Some(worker) = &self.diagnostic_worker {
+            worker.abort();
+        }
         let mut cleanup = Ok(());
         // Stop every worker first, then join; a single unresponsive
         // worker must not leave the others sending on an old scope.
@@ -776,6 +772,14 @@ impl<R: PacketRing> Actor<'_, R> {
                 Kind::Dns(dns) => abort(&dns.task),
             }
         }
+        let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
+            timeout(Duration::from_secs(2), worker)
+                .await
+                .map(|_| ())
+                .map_err(|_| ClientError::Timeout)
+        } else {
+            Ok(())
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
         for id in self.stack.ids() {
             match tokio::time::timeout_at(deadline, self.retire(id)).await {

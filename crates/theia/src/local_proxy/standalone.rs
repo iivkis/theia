@@ -1687,7 +1687,7 @@ async fn association(
     .await
     .map_err(|_| ClientError::Timeout)?
     .map_err(|_| ClientError::Io)?;
-    let mut flows = HashMap::<(Address, u16), mpsc::Sender<Vec<u8>>>::new();
+    let mut flows = HashMap::<(Address, u16), (mpsc::Sender<Vec<u8>>, udp_relay::FlowLifetime)>::new();
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; 65536];
     let mut control_byte = [0; 1];
@@ -1699,7 +1699,7 @@ async fn association(
                 Ok(0) => Ok(()), _ => Err(ClientError::Protocol),
             },
             _ = tasks.join_next(), if !tasks.is_empty() => {
-                flows.retain(|_, queue| !queue.is_closed());
+                flows.retain(|_, (_, lifetime)| !lifetime.finished());
             }
             received = socket.recv_from(&mut buffer) => {
                 let (count, source) = match received {
@@ -1712,8 +1712,8 @@ async fn association(
                 let Some((address, port, data)) = udp_relay::parse_socks(&buffer[..count]) else { continue };
                 pinned.get_or_insert(source);
                 let key = (address, port);
-                flows.retain(|_, queue| !queue.is_closed());
-                if let Some(queue) = flows.get(&key) {
+                flows.retain(|_, (_, lifetime)| !lifetime.finished());
+                if let Some((queue, _)) = flows.get(&key) {
                     // Congestion drops this datagram, never retries it.
                     let _ = queue.try_send(data.to_vec());
                     continue;
@@ -1721,9 +1721,13 @@ async fn association(
                 if tasks.len() >= udp_relay::MAX_FLOWS { continue; }
                 let (queue, receiver) = mpsc::channel(udp_relay::QUEUE);
                 if queue.try_send(data.to_vec()).is_err() { continue; }
-                flows.insert(key.clone(), queue);
-                tasks.spawn(crate::traffic::STANDALONE_METER.scope(runtime.control.modify_meter.clone(),
-                    udp_flow(runtime.clone(), active.clone(), socket.clone(), source, key.0, key.1, receiver)));
+                let (lifetime, completion) = udp_relay::FlowLifetime::new();
+                flows.insert(key.clone(), (queue, lifetime));
+                let relay = udp_flow(runtime.clone(), active.clone(), socket.clone(), source, key.0, key.1, receiver);
+                tasks.spawn(crate::traffic::STANDALONE_METER.scope(runtime.control.modify_meter.clone(), async move {
+                    let _completion = completion;
+                    relay.await
+                }));
             }
         }
     };
