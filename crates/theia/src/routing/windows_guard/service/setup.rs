@@ -1096,9 +1096,20 @@ fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> i
             installation::layout_at(&root).map_err(|_| denied())
         }
     })?;
-    let _directory = stage("root_acl", || installation::protected(&root, true))?;
     let image = root.join(INSTALLED_CLIENT_EXE);
-    let mut file = stage("image_acl", || installation::protected(&image, false))?;
+    let policy = verify_package(&root, &image, &root.join("wintun.dll"), image_hash)?;
+    stage("scm", ServiceHandle::open_for_status)?;
+    Ok((image, policy))
+}
+
+// Offline package verification is independent of SCM registration. All
+// callers use fixed protected paths; the retirement marker gates runtime.
+fn verify_package(root: &Path, image: &Path, driver: &Path, image_hash: Option<[u8; 32]>) -> io::Result<PathBuf> {
+    fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        diagnostics::io_stage("tun_setup_readback", name, work)
+    }
+    let _directory = stage("root_acl", || installation::protected(root, true))?;
+    let mut file = stage("image_acl", || staging::protected_file(image))?;
     stage("image_digest", || {
         let mut bytes = Vec::new();
         (&mut file).take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
@@ -1111,7 +1122,7 @@ fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> i
         Ok(())
     })?;
     let mut dll = stage("driver_acl", || {
-        installation::protected(&root.join("wintun.dll"), false)
+        staging::protected_file(driver)
     })?;
     let mut manifest = stage("manifest_acl", || {
         installation::protected(&root.join("install.toml"), false)
@@ -1170,8 +1181,7 @@ fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> i
     stage("policy_candidate", || {
         crate::anti_dpi::authority::Candidate::read(&policy).map_err(|_| denied())
     })?;
-    stage("scm", ServiceHandle::open_for_status)?;
-    Ok((image, policy))
+    Ok(policy)
 }
 
 fn open_panel() -> io::Result<()> {

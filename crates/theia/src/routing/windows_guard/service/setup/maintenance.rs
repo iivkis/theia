@@ -1,19 +1,19 @@
 //! Explicit local binary maintenance, separate from first-install Repair.
 //! The fixed service and protected machine data are never reset. The caller
 //! runs the exact reviewed client image; no downloader or arbitrary path.
-use super::{atomic_image_rename, denied, digest, hash, hex, installation, protected_image_hash, staging, verify_installed_layout, MAX_CONFIG, MAX_IMAGE, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL};
-use installation::{ServiceHandle, UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP};
-use std::{fs, io::{self, Read, Write}, path::Path};
+use super::{atomic_image_rename, denied, digest, hash, hex, installation, protected_image_hash, staging, verify_installed_layout, verify_package, MAX_CONFIG, MAX_IMAGE, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL};
+use installation::{ServiceHandle, UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP, RETIRED, RETIRED_IMAGE, RETIRED_DLL};
+use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 use windows_sys::Win32::System::Services::SERVICE_STOPPED;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Update, Unregister }
+pub(crate) enum Operation { Update, Unregister, Uninstall, Reinstall }
 impl Operation {
-    fn parse(value: &str) -> Option<Self> {
-        match value { "update" => Some(Self::Update), "unregister" => Some(Self::Unregister), _ => None }
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value { "update" => Some(Self::Update), "unregister" => Some(Self::Unregister), "uninstall" => Some(Self::Uninstall), "reinstall" => Some(Self::Reinstall), _ => None }
     }
-    fn name(self) -> &'static str {
-        match self { Self::Update => "update", Self::Unregister => "unregister" }
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Update => "update", Self::Unregister => "unregister", Self::Uninstall => "uninstall", Self::Reinstall => "reinstall" }
     }
 }
 
@@ -79,9 +79,13 @@ fn stopped() -> io::Result<()> {
 // Bind the exact saved machine state without opening a writer, resetting
 // enrollment, touching lock files, or interpreting unrelated root objects.
 fn state_digest(root: &Path) -> io::Result<[u8; 32]> {
+    state_digest_with_driver(root, &root.join("wintun.dll"))
+}
+fn state_digest_with_driver(root: &Path, driver: &Path) -> io::Result<[u8; 32]> {
     let mut entries = Vec::new();
     for (name, limit) in [("anti-dpi.toml", MAX_CONFIG), ("install.toml", 4096), ("wintun.dll", 16 * 1024 * 1024)] {
-        entries.push((name.to_owned(), hash(&read(&root.join(name), limit)?)));
+        let path = if name == "wintun.dll" { driver.to_owned() } else { root.join(name) };
+        entries.push((name.to_owned(), hash(&read(&path, limit)?)));
     }
     let ledger = root.join("ledger");
     let _ledger = installation::protected(&ledger, true)?;
@@ -185,8 +189,147 @@ fn update(root: &Path, review: Pending, pending: bool, image: &[u8]) -> io::Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Retirement { image: [u8; 32], state: [u8; 32] }
+impl Retirement {
+    fn encode(self) -> String { format!("theia-uninstall-v1 {} {}", hex(self.image), hex(self.state)) }
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(' ');
+        if fields.next()? != "theia-uninstall-v1" { return None; }
+        let result = Self { image: digest(fields.next()?)?, state: digest(fields.next()?)? };
+        (result.encode() == text).then_some(result)
+    }
+}
+
+fn service_present() -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    if crate::windows_mode::recovery_pending()? { return Err(denied()); }
+    match ServiceHandle::open_for_status() {
+        Ok(service) => {
+            let state = service.status()?;
+            if state.dwCurrentState != SERVICE_STOPPED || state.dwProcessId != 0 { return Err(denied()); }
+            Ok(true)
+        }
+        Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// Exactly one of each component's canonical or retained names may exist.
+// Unknown duplicates are a conflict, never overwritten or removed.
+fn component(root: &Path, active: &str, retained: &str) -> io::Result<PathBuf> {
+    let a = root.join(active);
+    let b = root.join(retained);
+    match (exists(&a)?, exists(&b)?) {
+        (true, false) => Ok(a),
+        (false, true) => Ok(b),
+        _ => Err(denied()),
+    }
+}
+
+fn retirement_review(root: &Path, op: Operation) -> io::Result<Retirement> {
+    for name in ["setup-pending", installation::SETUP_STAGE_OWNER, UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP] {
+        if exists(&root.join(name))? { return Err(denied()); }
+    }
+    let registered = service_present()?;
+    let marker = root.join(RETIRED);
+    let image = component(root, super::INSTALLED_CLIENT_EXE, RETIRED_IMAGE)?;
+    let driver = component(root, "wintun.dll", RETIRED_DLL)?;
+    let policy = verify_package(root, &image, &driver, None)?;
+    compatible_state(root, &policy)?;
+    let value = Retirement { image: protected_image_hash(&image)?, state: state_digest_with_driver(root, &driver)? };
+    if exists(&marker)? {
+        let raw = read(&marker, 256)?;
+        if Retirement::parse(std::str::from_utf8(&raw).map_err(|_| denied())?) != Some(value) { return Err(denied()); }
+    } else if op != Operation::Uninstall || !registered
+        || image != root.join(super::INSTALLED_CLIENT_EXE) || driver != root.join("wintun.dll")
+    {
+        return Err(denied());
+    }
+    // A verified registration must never refer to a retired executable.
+    if registered && (image != root.join(super::INSTALLED_CLIENT_EXE) || driver != root.join("wintun.dll")) { return Err(denied()); }
+    Ok(value)
+}
+
+fn move_component(root: &Path, active: &str, retained: &str, restoring: bool) -> io::Result<()> {
+    let source = component(root, active, retained)?;
+    let target = root.join(if restoring { active } else { retained });
+    if source != target {
+        let _pin = staging::protected_file(&source)?;
+        drop(_pin);
+        if exists(&target)? { return Err(denied()); }
+        fs::rename(source, target)?;
+    }
+    Ok(())
+}
+
+fn retire_or_restore(root: &Path, op: Operation, value: Retirement) -> io::Result<()> {
+    if retirement_review(root, op)? != value { return Err(denied()); }
+    let marker = root.join(RETIRED);
+    if op == Operation::Uninstall {
+        if !exists(&marker)? { create(&marker, value.encode().as_bytes())?; }
+        if service_present()? { ServiceHandle::delete_stopped()?; }
+        if service_present()? { return Err(denied()); }
+        move_component(root, super::INSTALLED_CLIENT_EXE, RETIRED_IMAGE, false)?;
+        move_component(root, "wintun.dll", RETIRED_DLL, false)?;
+        if retirement_review(root, op)? != value || service_present()? { return Err(denied()); }
+    } else {
+        // Restore the exact previous package, never silently enroll a new
+        // lineage or substitute a different image from the portable client.
+        move_component(root, super::INSTALLED_CLIENT_EXE, RETIRED_IMAGE, true)?;
+        move_component(root, "wintun.dll", RETIRED_DLL, true)?;
+        if retirement_review(root, op)? != value { return Err(denied()); }
+        if !service_present()? { ServiceHandle::restore_registration()?; }
+        if !service_present()? || retirement_review(root, op)? != value { return Err(denied()); }
+        fs::remove_file(marker)?;
+        installation::layout_at(root).map_err(|_| denied())?;
+    }
+    Ok(())
+}
+
+pub(super) fn preview(op: Operation, source: [u8; 32]) -> Result<[u8; 32], u32> {
+    let _lease = crate::windows_mode::ModeLease::machine().map_err(|_| EXIT_CONFLICT)?;
+    let root = installation::root().map_err(|_| EXIT_INSTALL)?;
+    let _root = installation::protected(&root, true).map_err(|_| EXIT_INSTALL)?;
+    review_pin(&root, op, source).map_err(|_| EXIT_CONFLICT)
+}
+fn review_pin(root: &Path, op: Operation, source: [u8; 32]) -> io::Result<[u8; 32]> {
+    if matches!(op, Operation::Uninstall | Operation::Reinstall) {
+        let value = retirement_review(root, op)?;
+        Ok(hash(format!("theia-maintenance-v1 {} {} {}", op.name(), value.encode(), hex(source)).as_bytes()))
+    } else {
+        Ok(reviewed(root, op, source)?.0.confirmation(op))
+    }
+}
+pub(super) fn commit(op: Operation, pin: [u8; 32], source: [u8; 32], image: &[u8]) -> u32 {
+    if hash(image) != source { return EXIT_CHANGED; }
+    let Ok(_lease) = crate::windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
+    let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+    let Ok(_root) = installation::protected(&root, true) else { return EXIT_INSTALL; };
+    if review_pin(&root, op, source).ok() != Some(pin) { return EXIT_CHANGED; }
+    let result = if matches!(op, Operation::Uninstall | Operation::Reinstall) {
+        retirement_review(&root, op).and_then(|value| retire_or_restore(&root, op, value))
+    } else {
+        reviewed(&root, op, source).and_then(|(review, pending)| match op {
+            Operation::Update => update(&root, review, pending, image),
+            Operation::Unregister => ServiceHandle::delete_stopped(),
+            _ => Err(denied()),
+        })
+    };
+    if result.is_ok() { 0 } else { EXIT_INSTALL }
+}
+
 pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: [u8; 32], image: &[u8]) -> u32 {
     let Some(operation) = Operation::parse(operation) else { return EXIT_CHANGED; };
+    if matches!(operation, Operation::Uninstall | Operation::Reinstall) {
+        return match confirmation {
+            Some(pin) => commit(operation, pin, source, image),
+            None => match preview(operation, source) {
+                Ok(pin) => { println!("Confirm maintenance SHA256={}", hex(pin)); 0 }
+                Err(code) => code,
+            }
+        };
+    }
     let Ok(_lease) = crate::windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
     let Ok(root) = installation::root() else { return EXIT_INSTALL; };
     let Ok(_root) = installation::protected(&root, true) else { return EXIT_INSTALL; };
@@ -209,6 +352,7 @@ pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: 
             if state_digest(&root)? != review.state || protected_image_hash(&root.join(super::INSTALLED_CLIENT_EXE))? != review.old { return Err(denied()); }
             ServiceHandle::delete_stopped()
         })(),
+        _ => Err(denied()),
     };
     match result {
         Ok(()) => 0,
