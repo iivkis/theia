@@ -574,7 +574,6 @@ pub(crate) async fn quic_https(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
