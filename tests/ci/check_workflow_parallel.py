@@ -22,6 +22,14 @@ def job(name, source=workflow):
     return matches[0]
 
 
+def required_step(payload, name):
+    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
+    require(match is not None, "missing isolated profile check: " + name)
+    step = match.group(1)
+    require("continue-on-error" not in step, "isolated profiles must be mandatory")
+    return step
+
+
 def needs(name, source=workflow):
     match = re.search(r"(?m)^    needs:\s*(.+)$", job(name, source))
     require(match is not None, f"{name} must declare prerequisites")
@@ -333,12 +341,6 @@ require(access_build.count("save-if: false") == 1 and "cache-mode: write" not in
 for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
     contains(access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
                   "        with:\n          name: " + artifact)
-def required_step(payload, name):
-    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
-    require(match is not None, "missing isolated profile check: " + name)
-    step = match.group(1)
-    require("continue-on-error" not in step, "isolated profiles must be mandatory")
-    return step
 
 
 linux_name = "Compile-check isolated Linux profiles"
