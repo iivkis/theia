@@ -865,7 +865,7 @@ def verify_host_guard(host, guest, guest_bytes, peer, capture, sha256):
     start = host[0]
     scenario = guest[0].get("scenario", "reboot")
     run = start.get("run", "")
-    if (scenario not in ("reboot", "hotplug", "bfe", "network", "retained")
+    if (scenario not in ("reboot", "hotplug", "bfe", "sleep", "network", "retained")
             or start.get("scenario") != scenario or start.get("sha256") != sha256
             or not re.fullmatch(r"[0-9a-f]{32}", run)
             or any(row.get("run") != run for row in host)
@@ -1075,6 +1075,45 @@ def verify_system_dns(guest, observations, doh, sha256):
     return 14
 
 
+def verify_host_system_dns(host, guest, guest_bytes, observations, doh, sha256):
+    """Bind the host transfer to the exact native DNS evidence.
+
+    The two physical DNS captures and protected DoH still supply the network
+    oracle. Unlike strict echo link mode, this does not establish arbitrary
+    mirrored-link egress isolation.
+    """
+    count = verify_system_dns(guest, observations, doh, sha256)
+    if [row.get("kind") for row in host] != [
+            "start", "script", "script", "script", "guest-complete", "host-complete"]:
+        raise ValueError("missing or reordered DNS host stage")
+    start = host[0]
+    run = start.get("run", "")
+    macs = sorted(row.get("mac", "") for row in guest[0]["interfaces"])
+    if (start.get("scenario") != "dns" or start.get("sha256") != sha256
+            or not re.fullmatch(r"[0-9a-f]{32}", run)
+            or any(row.get("run") != run for row in host)
+            or len(set(macs)) != 2 or any(not re.fullmatch(r"[0-9A-F]{12}", mac) for mac in macs)
+            or sorted(start.get("macs", [])) != macs
+            or any(not re.fullmatch(r"[0-9a-fA-F-]{36}", start.get(key, ""))
+                   for key in ("vm", "observer", "switch"))
+            or start["vm"] == start["observer"]):
+        raise ValueError("mixed DNS host topology or image evidence")
+    scripts = host[1:4]
+    if ([row.get("name") for row in scripts] !=
+            ["test-guard-vm.ps1", "guard-probe.ps1", "guard-system-dns.ps1"]
+            or any(not re.fullmatch(r"[0-9a-f]{64}", row.get("sha256", "")) for row in scripts)
+            or scripts[2]["sha256"] != guest[0]["worker_sha256"]):
+        raise ValueError("wrong pinned DNS worker")
+    result, end = host[-2:]
+    if (result.get("guest_run") != guest[0]["run"]
+            or result.get("guest_sha256") != hashlib.sha256(guest_bytes).hexdigest()
+            or end.get("guest_completed") is not True
+            or end.get("added_nic_removed") is not False
+            or end.get("packet_verification") is not False):
+        raise ValueError("incomplete or modified DNS guest evidence")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1112,6 +1151,7 @@ def main():
     host.add_argument("--sha256",required=True)
     system = sub.add_parser("verify-system-dns", help="require both physical DNS packet logs and protected DoH")
     system.add_argument("--guest", type=Path, required=True)
+    system.add_argument("--host", type=Path, help="bind Hyper-V host evidence to exact guest log")
     system.add_argument("--doh", type=Path, required=True)
     system.add_argument("--sha256", required=True)
     for i in range(2):
@@ -1123,9 +1163,16 @@ def main():
         count = verify_host_guard(load(args.host),guest,args.guest.read_bytes(),load(args.peer),load(args.packets),args.sha256)
         print(f"OWNER_HYPERV_GUARD_LINK_MATRIX_OK: {count} probes; pre-BFE attempts not established")
     elif args.command == "verify-system-dns":
-        count = verify_system_dns(load(args.guest), [(load(args.peer0), load(args.packets0)),
-                                  (load(args.peer1), load(args.packets1))], load(args.doh), args.sha256)
-        print(f"OWNER_SYSTEM_DNS_MATRIX_OK: {count} queries")
+        guest = load(args.guest)
+        observations = [(load(args.peer0), load(args.packets0)), (load(args.peer1), load(args.packets1))]
+        doh = load(args.doh)
+        if args.host:
+            count = verify_host_system_dns(load(args.host), guest, args.guest.read_bytes(),
+                                           observations, doh, args.sha256)
+            print(f"OWNER_HYPERV_SYSTEM_DNS_MATRIX_OK: {count} queries")
+        else:
+            count = verify_system_dns(guest, observations, doh, args.sha256)
+            print(f"OWNER_SYSTEM_DNS_MATRIX_OK: {count} queries")
     elif args.command == "verify-guard":
         count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256,
                              require_link_scope=args.require_link_scope)
