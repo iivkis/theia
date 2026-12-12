@@ -1,6 +1,7 @@
 //! M4.5e: two separate opt-in TLS1.3/h2 (TCP) and QUIC/TLS1.3/h3 (UDP)
 //! observations of one identical pinned local public IP in server TUI.
 //! Nothing scans a CIDR or resolves a seed domain; no probe runs on startup.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_batch::MAX_EXPLICIT_BATCH,
     camouflage_discovery::{
@@ -12,7 +13,6 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeError, ProbeRequest},
     camouflage_workflow::{build_preview, DiscoveryPreview, PreviewScope},
 };
-use crate::pki::TrustRoots;
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},

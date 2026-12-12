@@ -8,8 +8,8 @@ use super::{
     endpoint::LabSession,
     frames::{self, Frame},
     handshake::{ApplicationKeys, Driver, KeyChange, Level},
-    key_material::{self, KeyPair},
     initial::crypto_frame,
+    key_material::{self, KeyPair},
     negotiation::VersionPolicy,
     packet::{self, Reader, Writer},
     parameters::{self, Parameters, PeerContext},
@@ -78,8 +78,11 @@ impl Config {
         key: &rustls_pki_types::PrivateKeyDer<'_>,
     ) -> Result<Self, Error> {
         let acceptor = crate::h2_btls::Server::for_carrier(
-            certificates, key, crate::transport_policy::Carrier::H3,
-        ).map_err(|_| Error::Tls(()))?;
+            certificates,
+            key,
+            crate::transport_policy::Carrier::H3,
+        )
+        .map_err(|_| Error::Tls(()))?;
         Ok(Self::Boring {
             server: true,
             factory: Arc::new(move || acceptor.ssl().map_err(|_| ())),
@@ -975,15 +978,7 @@ pub async fn connect(
     }
     let local = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
     let original = super::negotiation::random_cid().map_err(|_| Error::Protocol)?;
-    establish(
-        socket,
-        peer,
-        version,
-        local,
-        original,
-        config,
-    )
-    .await
+    establish(socket, peer, version, local, original, config).await
 }
 
 /// Explicit version preference, one fresh retry only after a context-valid VN.
@@ -1013,15 +1008,8 @@ pub async fn connect_versions_scoped(
     config: Config,
     scope: super::scope::NetworkScope,
 ) -> Result<(Version, LabSession), Error> {
-    connect_versions_scoped_with_congestion(
-        local,
-        peer,
-        versions,
-        config,
-        scope,
-        Congestion::Bbr,
-    )
-    .await
+    connect_versions_scoped_with_congestion(local, peer, versions, config, scope, Congestion::Bbr)
+        .await
 }
 
 pub async fn connect_versions_scoped_with_congestion(
@@ -1044,7 +1032,15 @@ pub(crate) async fn connect_config_observed(
     scope: super::scope::NetworkScope,
     observation: &super::dial::Observation,
 ) -> Result<(Version, LabSession), Error> {
-    connect_scoped(local, peer, versions, config, scope, (Congestion::Bbr, Some(observation))).await
+    connect_scoped(
+        local,
+        peer,
+        versions,
+        config,
+        scope,
+        (Congestion::Bbr, Some(observation)),
+    )
+    .await
 }
 
 #[cfg(any(feature = "client-runtime", test))]
@@ -1055,7 +1051,15 @@ pub(crate) async fn connect_config_scoped(
     config: Config,
     scope: super::scope::NetworkScope,
 ) -> Result<(Version, LabSession), Error> {
-    connect_scoped(local, peer, versions, config, scope, (Congestion::Bbr, None)).await
+    connect_scoped(
+        local,
+        peer,
+        versions,
+        config,
+        scope,
+        (Congestion::Bbr, None),
+    )
+    .await
 }
 
 async fn connect_scoped(
@@ -1267,8 +1271,7 @@ pub(crate) async fn accept_config(
 }
 
 fn initial_keys(version: Version, destination: &[u8], server: bool) -> Result<KeyPair, Error> {
-    key_material::initial_pair(version, destination, server)
-        .map_err(|_| Error::Protocol)
+    key_material::initial_pair(version, destination, server).map_err(|_| Error::Protocol)
 }
 
 struct InitialRoute {

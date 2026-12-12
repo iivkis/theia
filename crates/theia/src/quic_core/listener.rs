@@ -518,8 +518,10 @@ mod wildcard_tests {
         roots.add(der.clone()).unwrap();
         let client_tls = handshake_udp::Config::client("localhost", roots).unwrap();
         let server_tls = handshake_udp::Config::server(
-            &[der], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        ).unwrap();
+            &[der],
+            &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
         for (bind, target) in [
             #[cfg(target_os = "linux")]
             ("0.0.0.0:0", "127.0.0.2:0"),

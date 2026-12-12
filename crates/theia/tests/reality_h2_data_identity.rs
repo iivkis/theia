@@ -44,7 +44,11 @@ fn nonce() -> [u8; 32] {
 fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
-    let server = TlsAcceptor::new(&[der.clone()], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(), b"h2");
+    let server = TlsAcceptor::new(
+        &[der.clone()],
+        &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        b"h2",
+    );
     (server, TlsConnector::new(&[der]))
 }
 
@@ -119,7 +123,8 @@ async fn verified_h2_data_proof_rejects_malformed_challenges_and_wrong_identity(
             let conn = tls.ssl();
             assert_eq!(conn.selected_alpn_protocol(), Some(&b"h2"[..]));
             let mut exporter = [0u8; 32];
-            conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT)).unwrap();
+            conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT))
+                .unwrap();
             let mut connection = h2::server::handshake(tls).await.unwrap();
             let mut handlers = JoinSet::new();
             let mut accepted = 0;
@@ -150,14 +155,12 @@ async fn verified_h2_data_proof_rejects_malformed_challenges_and_wrong_identity(
         });
 
         let socket = TcpStream::connect(remote).await.unwrap();
-        let tls = connector
-            .connect("localhost", socket)
-            .await
-            .unwrap();
+        let tls = connector.connect("localhost", socket).await.unwrap();
         let conn = tls.ssl();
         assert_eq!(conn.selected_alpn_protocol(), Some(&b"h2"[..]));
         let mut exporter = [0u8; 32];
-            conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT)).unwrap();
+        conn.export_keying_material(&mut exporter, LABEL, Some(CONTEXT))
+            .unwrap();
         let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
         let driver = tokio::spawn(async move {
             let _ = connection.await;

@@ -819,9 +819,15 @@ async fn application_head(
     tls: Arc<crate::pki::TrustRoots>,
 ) -> Result<u16, ClientError> {
     use crate::net::boringssl;
-    let connector = boringssl::connector(name, &crate::own_tls::Trust::Roots((*tls).clone()), boringssl::Profile::Application)?;
+    let connector = boringssl::connector(
+        name,
+        &crate::own_tls::Trust::Roots((*tls).clone()),
+        boringssl::Profile::Application,
+    )?;
     let ssl = boringssl::client_ssl(&connector, name)?;
-    let mut stream = boringssl::connect(ssl, local).await.map_err(|_| ClientError::Tls)?;
+    let mut stream = boringssl::connect(ssl, local)
+        .await
+        .map_err(|_| ClientError::Tls)?;
     stream
         .write_all(
             format!("HEAD / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -1297,16 +1303,20 @@ pub(super) async fn transport_fixture(
         let tls = crate::quic_core::handshake_udp::Config::server(
             &[cert.cert.der().clone()],
             &rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        ).unwrap();
+        )
+        .unwrap();
         let mut endpoint = crate::quic_core::listener::Listener::new(
-            tokio::net::UdpSocket::bind(bind).await.unwrap(), 4,
-        ).unwrap();
+            tokio::net::UdpSocket::bind(bind).await.unwrap(),
+            4,
+        )
+        .unwrap();
         let port = endpoint.local_addr().port();
         let (done, mut completed) = oneshot::channel::<()>();
         let origin = async {
-            let session = crate::quic_core::handshake_udp::accept(
-                endpoint.accept().await.unwrap(), tls,
-            ).await.unwrap();
+            let session =
+                crate::quic_core::handshake_udp::accept(endpoint.accept().await.unwrap(), tls)
+                    .await
+                    .unwrap();
             let (conn, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut driver = h3::server::builder()
                 .build::<_, bytes::Bytes>(conn)
@@ -1577,8 +1587,7 @@ mod tests {
             .unwrap();
         let worker = async {
             let (socket, _) = listener.accept().await.unwrap();
-            let Ok(mut stream) = server.accept(socket).await
-            else {
+            let Ok(mut stream) = server.accept(socket).await else {
                 return;
             };
             let mut request = Vec::new();

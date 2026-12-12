@@ -2700,8 +2700,11 @@ mod tests {
         ) -> std::io::Result<()> {
             use crate::net::boringssl;
             let connector = boringssl::connector(
-                "localhost", &crate::own_tls::Trust::Roots((*config).clone()), boringssl::Profile::Application,
-            ).map_err(|_| std::io::Error::other(boringssl::TlsFailure))?;
+                "localhost",
+                &crate::own_tls::Trust::Roots((*config).clone()),
+                boringssl::Profile::Application,
+            )
+            .map_err(|_| std::io::Error::other(boringssl::TlsFailure))?;
             let ssl = boringssl::client_ssl(&connector, "localhost")
                 .map_err(|_| std::io::Error::other(boringssl::TlsFailure))?;
             let mut tls = boringssl::connect(ssl, socket).await?;

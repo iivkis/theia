@@ -6,8 +6,8 @@ mod client_hello;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use client_hello::{parse_tls_records, ClientHelloSummary, ParseError};
-use theia::pki::TrustRoots as RootCertStore;
 use std::time::Duration;
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{client::H2Client, protocol::Address};
 use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 

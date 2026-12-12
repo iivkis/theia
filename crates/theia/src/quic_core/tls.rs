@@ -9,12 +9,20 @@ mod tests {
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
         let mut roots = crate::pki::TrustRoots::empty();
         roots.add(der.clone()).unwrap();
-        (Config::client("localhost", roots).unwrap(), Config::server(&[der], &key).unwrap())
+        (
+            Config::client("localhost", roots).unwrap(),
+            Config::server(&[der], &key).unwrap(),
+        )
     }
 
-    fn driver(config: Config, version: Version, params: &[u8]) -> crate::quic_core::handshake::Driver {
+    fn driver(
+        config: Config,
+        version: Version,
+        params: &[u8],
+    ) -> crate::quic_core::handshake::Driver {
         let Config::Boring { server, factory } = config;
-        crate::quic_core::handshake::Driver::new_boring(factory().unwrap(), server, version, params).unwrap()
+        crate::quic_core::handshake::Driver::new_boring(factory().unwrap(), server, version, params)
+            .unwrap()
     }
 
     #[test]
@@ -138,22 +146,8 @@ mod tests {
             let caddr = ca.local_addr().unwrap();
             let saddr = sa.local_addr().unwrap();
             let (c, s) = tokio::join!(
-                establish(
-                    ca,
-                    saddr,
-                    version,
-                    [1; 8],
-                    [2; 8],
-                    cc
-                ),
-                establish(
-                    sa,
-                    caddr,
-                    version,
-                    [2; 8],
-                    [1; 8],
-                    sc
-                ),
+                establish(ca, saddr, version, [1; 8], [2; 8], cc),
+                establish(sa, caddr, version, [2; 8], [1; 8], sc),
             );
             let mut c = c.unwrap();
             let mut s = s.unwrap();
@@ -258,18 +252,8 @@ mod tests {
         let b_addr = b.local_addr().unwrap();
         let (a, b, servers) = tokio::time::timeout(Duration::from_secs(12), async {
             tokio::join!(
-                handshake_udp::connect(
-                    a,
-                    addr,
-                    Version::V1,
-                    cc.clone()
-                ),
-                handshake_udp::connect(
-                    b,
-                    addr,
-                    Version::V2,
-                    cc.clone()
-                ),
+                handshake_udp::connect(a, addr, Version::V1, cc.clone()),
+                handshake_udp::connect(b, addr, Version::V2, cc.clone()),
                 async {
                     let x = listener.accept().await.unwrap();
                     let y = listener.accept().await.unwrap();
@@ -355,17 +339,9 @@ mod tests {
             let addr = listener.local_addr();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let old = socket.local_addr().unwrap();
-            let (c, s) = tokio::join!(
-                handshake_udp::connect(
-                    socket,
-                    addr,
-                    version,
-                    cc
-                ),
-                async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
-                },
-            );
+            let (c, s) = tokio::join!(handshake_udp::connect(socket, addr, version, cc), async {
+                handshake_udp::accept(listener.accept().await.unwrap(), sc).await
+            },);
             let (mut c, mut s) = (c.unwrap(), s.unwrap());
             pump(&mut s, &mut c).await; // HANDSHAKE_DONE
             pump(&mut c, &mut s).await;
@@ -454,9 +430,7 @@ mod tests {
                     VersionPolicy::new(&[Version::V2, Version::V1]).unwrap(),
                     cc
                 ),
-                async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
-                }
+                async { handshake_udp::accept(listener.accept().await.unwrap(), sc).await }
             )
         })
         .await
@@ -483,17 +457,10 @@ mod tests {
             let addr = listener.local_addr();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             tokio::time::timeout(Duration::from_secs(15), async {
-                let (client, server) = tokio::join!(
-                    handshake_udp::connect(
-                        socket,
-                        addr,
-                        version,
-                        cc
-                    ),
-                    async {
+                let (client, server) =
+                    tokio::join!(handshake_udp::connect(socket, addr, version, cc), async {
                         handshake_udp::accept(listener.accept().await.unwrap(), sc).await
-                    },
-                );
+                    },);
                 let (client, ck) = NativeConnection::start(client.unwrap()).unwrap();
                 let (server, sk) = NativeConnection::start(server.unwrap()).unwrap();
                 assert_eq!(&ck[..], &sk[..]);
@@ -567,15 +534,8 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
             let (client, server) = tokio::join!(
-                handshake_udp::connect(
-                    socket,
-                    addr,
-                    Version::V2,
-                    cc
-                ),
-                async {
-                    handshake_udp::accept(listener.accept().await.unwrap(), sc).await
-                }
+                handshake_udp::connect(socket, addr, Version::V2, cc),
+                async { handshake_udp::accept(listener.accept().await.unwrap(), sc).await }
             );
             let (client, _) = NativeConnection::start(client.unwrap()).unwrap();
             let (server, _) = NativeConnection::start(server.unwrap()).unwrap();
@@ -649,11 +609,11 @@ mod tests {
 
     #[test]
     fn application_key_update_retains_packet_numbers_and_reordered_old_keys() {
+        use crate::quic_core::key_material::{Suite, TrafficSecret};
         use crate::quic_core::{
             key_update::{Receiver, Sender},
             packet::Error,
         };
-        use crate::quic_core::key_material::{Suite, TrafficSecret};
         use std::time::{Duration, Instant};
 
         for version in [Version::V1, Version::V2] {

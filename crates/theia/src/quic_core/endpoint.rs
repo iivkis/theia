@@ -2,6 +2,8 @@
 //! packet protection, STREAM, ACK and retransmission. Raw key fixtures stay
 //! loopback-only; TLS sessions support explicitly pinned network trials.
 //! This is not a generally selectable production QUIC endpoint.
+use super::handshake::ApplicationKeys;
+use super::key_material::KeyPair;
 use super::listener::SessionIo;
 use super::{
     ack_tx::History,
@@ -18,8 +20,6 @@ use super::{
     lifecycle::{Idle, Shutdown, ShutdownPhase},
     path::{ConnectionId, Paths, PeerIds},
 };
-use super::key_material::KeyPair;
-use super::handshake::ApplicationKeys;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -187,7 +187,9 @@ impl LabSession {
         } = established;
         let ApplicationKeys { local, remote } = protection;
         let protection = Protection::Rotating {
-            reader: Box::new(key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?),
+            reader: Box::new(
+                key_update::Receiver::from_traffic_secret(remote).map_err(Error::Packet)?,
+            ),
             writer: key_update::Sender::from_traffic_secret(local).map_err(Error::Packet)?,
         };
         let mut session = Self::connect_inner(

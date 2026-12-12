@@ -2,9 +2,9 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::ClientError,
     config::{Inbound, ServerPolicy, User},
@@ -203,7 +203,8 @@ fn native_tls_fixture() -> (theia::quic_core::handshake_udp::Config, RootCertSto
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
-    let tls = theia::quic_core::handshake_udp::Config::server(std::slice::from_ref(&der), &key).unwrap();
+    let tls =
+        theia::quic_core::handshake_udp::Config::server(std::slice::from_ref(&der), &key).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
     (tls, roots)
@@ -467,7 +468,8 @@ async fn native_xhttp_version_comparison_samples() {
                             .with_native_lab(version)
                             .unwrap()
                     } else {
-                        H3Client::new(default_addr, "localhost", &token(), default_roots.clone()).unwrap()
+                        H3Client::new(default_addr, "localhost", &token(), default_roots.clone())
+                            .unwrap()
                     };
                     let client = client.with_stream_up(split).unwrap();
                     let (open, relay) = exact_relay_sample(&client, &payload).await;

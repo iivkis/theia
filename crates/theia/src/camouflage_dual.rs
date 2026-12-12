@@ -1,6 +1,7 @@
 //! M4.5e: one explicitly authorized exact-IP candidate gets independent
 //! TCP/TLS1.3/h2 AND UDP/QUIC/TLS1.3/h3 observations.
 //! No DNS, CIDR expansion, domain sweep, fallback or REALITY claim.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::{CandidateHost, CandidateSource, Observation},
     camouflage_h3_probe::{probe_quic_h3, H3ProbeError, H3ProbeReport},
@@ -8,7 +9,6 @@ use crate::{
     camouflage_workflow::DiscoveryPreview,
 };
 use rustls_pki_types::ServerName;
-use crate::pki::TrustRoots;
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},

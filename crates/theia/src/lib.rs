@@ -48,19 +48,19 @@ pub mod live_auth;
 pub mod local_proxy;
 pub mod management;
 mod net;
-#[cfg(test)]
-#[path = "../tests/support/tls.rs"]
-mod test_tls;
 mod network_scope;
 mod own_tls;
-pub mod pki;
 mod padding;
+pub mod pki;
 pub mod product;
 pub mod protocol;
 #[cfg(feature = "client-runtime")]
 mod qr_import;
 pub mod quic_core;
 pub mod quic_transport;
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
 #[cfg(test)]
 extern crate self as theia;
 #[cfg(feature = "server-runtime")]

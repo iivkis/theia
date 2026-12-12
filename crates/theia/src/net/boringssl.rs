@@ -4,7 +4,9 @@ use super::error::ClientError;
 use crate::transport_policy::Carrier;
 use btls::ssl::{SslContextBuilder, SslOptions, SslRef, SslSessionCacheMode, SslVersion};
 
-pub(crate) fn full_handshake(builder: &mut SslContextBuilder) -> Result<(), btls::error::ErrorStack> {
+pub(crate) fn full_handshake(
+    builder: &mut SslContextBuilder,
+) -> Result<(), btls::error::ErrorStack> {
     builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     builder.set_session_cache_mode(SslSessionCacheMode::OFF);
@@ -21,7 +23,10 @@ pub(crate) fn verified(ssl: &SslRef, carrier: Carrier) -> bool {
         && carrier.accepts_alpn(ssl.selected_alpn_protocol())
 }
 
-pub(crate) fn exporter(ssl: &SslRef, carrier: Carrier) -> Result<crate::channel_binding::Key, ClientError> {
+pub(crate) fn exporter(
+    ssl: &SslRef,
+    carrier: Carrier,
+) -> Result<crate::channel_binding::Key, ClientError> {
     if !verified(ssl, carrier) {
         return Err(ClientError::Tls);
     }
@@ -30,7 +35,8 @@ pub(crate) fn exporter(ssl: &SslRef, carrier: Carrier) -> Result<crate::channel_
         &mut key[..],
         crate::channel_binding::LABEL_TEXT,
         Some(carrier.alpn()),
-    ).map_err(|_| ClientError::Tls)?;
+    )
+    .map_err(|_| ClientError::Tls)?;
     Ok(key)
 }
 
@@ -58,13 +64,17 @@ pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientErro
     let mut total = 0usize;
     for index in 0..count {
         // SAFETY: index is within the immutable stack's reported length.
-        let buffer = unsafe { ffi::OPENSSL_sk_value(chain.cast(), index) }.cast::<ffi::CRYPTO_BUFFER>();
+        let buffer =
+            unsafe { ffi::OPENSSL_sk_value(chain.cast(), index) }.cast::<ffi::CRYPTO_BUFFER>();
         if buffer.is_null() {
             return Err(ClientError::Tls);
         }
         // SAFETY: non-null CRYPTO_BUFFER is borrowed from the live stack.
         let (length, data) = unsafe {
-            (ffi::CRYPTO_BUFFER_len(buffer), ffi::CRYPTO_BUFFER_data(buffer))
+            (
+                ffi::CRYPTO_BUFFER_len(buffer),
+                ffi::CRYPTO_BUFFER_data(buffer),
+            )
         };
         total = total.checked_add(length).ok_or(ClientError::Tls)?;
         if data.is_null() || length == 0 || total > MAX_BYTES {
@@ -76,7 +86,6 @@ pub(crate) fn peer_certificates(ssl: &SslRef) -> Result<Vec<Vec<u8>>, ClientErro
     }
     Ok(certificates)
 }
-
 
 /// Explicit probe/transport policy. Application TLS retains TLS 1.2/1.3;
 /// every carrier and reference witness requires a full TLS 1.3 handshake.
@@ -107,7 +116,10 @@ impl Profile {
     }
 
     fn application(self) -> bool {
-        matches!(self, Self::Application | Self::ApplicationH2 | Self::ApplicationHttp11)
+        matches!(
+            self,
+            Self::Application | Self::ApplicationH2 | Self::ApplicationHttp11
+        )
     }
 }
 
@@ -130,33 +142,52 @@ pub(crate) fn connector(
     let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
     full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
     if profile.application() {
-        builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|_| ClientError::Tls)?;
+        builder
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .map_err(|_| ClientError::Tls)?;
     }
     if matches!(profile, Profile::ReferenceH2) {
-        builder.set_curves_list("X25519").map_err(|_| ClientError::Tls)?;
+        builder
+            .set_curves_list("X25519")
+            .map_err(|_| ClientError::Tls)?;
     }
     #[cfg(any(feature = "client-runtime", test))]
     if matches!(profile, Profile::Reality(_)) {
-        builder.set_curves_list("X25519").map_err(|_| ClientError::Tls)?;
+        builder
+            .set_curves_list("X25519")
+            .map_err(|_| ClientError::Tls)?;
     }
     if !profile.alpn().is_empty() {
-        builder.set_alpn_protos(profile.alpn()).map_err(|_| ClientError::Tls)?;
+        builder
+            .set_alpn_protos(profile.alpn())
+            .map_err(|_| ClientError::Tls)?;
     }
-    builder.set_verify_cert_store(
-        X509StoreBuilder::new().map_err(|_| ClientError::Tls)?.build()
-    ).map_err(|_| ClientError::Tls)?;
+    builder
+        .set_verify_cert_store(
+            X509StoreBuilder::new()
+                .map_err(|_| ClientError::Tls)?
+                .build(),
+        )
+        .map_err(|_| ClientError::Tls)?;
     builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
         let refused = || SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE);
-        let certs = peer_certificates(ssl).map_err(|_| refused())?
-            .into_iter().map(CertificateDer::from).collect::<Vec<_>>();
+        let certs = peer_certificates(ssl)
+            .map_err(|_| refused())?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect::<Vec<_>>();
         let (leaf, intermediates) = certs.split_first().ok_or_else(refused)?;
-        trust.verify_chain(leaf, intermediates, &expected, UnixTime::now())
+        trust
+            .verify_chain(leaf, intermediates, &expected, UnixTime::now())
             .map_err(|_| refused())
     });
     Ok(builder.build())
 }
 
-pub(crate) fn client_ssl(connector: &btls::ssl::SslConnector, name: &str) -> Result<btls::ssl::Ssl, ClientError> {
+pub(crate) fn client_ssl(
+    connector: &btls::ssl::SslConnector,
+    name: &str,
+) -> Result<btls::ssl::Ssl, ClientError> {
     let mut config = connector.configure().map_err(|_| ClientError::Tls)?;
     config.set_verify_hostname(true);
     config.into_ssl(name).map_err(|_| ClientError::Tls)
@@ -166,8 +197,14 @@ pub(crate) fn client_ssl(connector: &btls::ssl::SslConnector, name: &str) -> Res
 // sets its client handshake state. The SSL owns the typed admission data.
 #[cfg(any(feature = "client-runtime", test))]
 pub(crate) mod client_hello {
-    use crate::{net::error::ClientError, reality_admission::{HandshakeAdmission, MAX_HELLO}};
-    use btls::{ex_data::Index, ssl::{Ssl, SslRef}};
+    use crate::{
+        net::error::ClientError,
+        reality_admission::{HandshakeAdmission, MAX_HELLO},
+    };
+    use btls::{
+        ex_data::Index,
+        ssl::{Ssl, SslRef},
+    };
     use btls_sys as ffi;
     use foreign_types::{ForeignType, ForeignTypeRef};
     use std::sync::{Arc, OnceLock};
@@ -178,26 +215,37 @@ pub(crate) mod client_hello {
     }
 
     unsafe extern "C" fn random(
-        ssl: *mut ffi::SSL, hello: *const u8, len: usize, out: *mut u8,
+        ssl: *mut ffi::SSL,
+        hello: *const u8,
+        len: usize,
+        out: *mut u8,
     ) -> i32 {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if ssl.is_null() || hello.is_null() || out.is_null()
-                || !(38..=MAX_HELLO).contains(&len) {
+            if ssl.is_null() || hello.is_null() || out.is_null() || !(38..=MAX_HELLO).contains(&len)
+            {
                 return 0;
             }
             // SAFETY: the patched library supplies a live SSL and bounded
             // immutable encoded handshake for this synchronous invocation.
             let ssl = unsafe { SslRef::from_ptr(ssl) };
-            let Some(input) = index().and_then(|i| ssl.ex_data(i)) else { return 0 };
+            let Some(input) = index().and_then(|i| ssl.ex_data(i)) else {
+                return 0;
+            };
             let message = unsafe { std::slice::from_raw_parts(hello, len) };
-            let Ok(marker) = input.before_transcript(message) else { return 0 };
+            let Ok(marker) = input.before_transcript(message) else {
+                return 0;
+            };
             // SAFETY: the native caller supplies a distinct 32-byte buffer.
             unsafe { std::ptr::copy_nonoverlapping(marker.as_ptr(), out, marker.len()) };
             1
-        })).unwrap_or(0)
+        }))
+        .unwrap_or(0)
     }
 
-    pub(crate) fn install(ssl: &mut Ssl, input: Arc<HandshakeAdmission>) -> Result<(), ClientError> {
+    pub(crate) fn install(
+        ssl: &mut Ssl,
+        input: Arc<HandshakeAdmission>,
+    ) -> Result<(), ClientError> {
         let index = index().ok_or(ClientError::Tls)?;
         if ssl.ex_data(index).is_some() {
             return Err(ClientError::Tls);
@@ -247,10 +295,13 @@ pub(crate) async fn connect<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut stream = Box::pin(tokio_btls::SslStream::new(ssl, socket)
-        .map_err(|_| std::io::Error::other(TlsFailure))?);
+    let mut stream = Box::pin(
+        tokio_btls::SslStream::new(ssl, socket).map_err(|_| std::io::Error::other(TlsFailure))?,
+    );
     stream.as_mut().connect().await.map_err(|error| {
-        error.into_io_error().unwrap_or_else(|_| std::io::Error::other(TlsFailure))
+        error
+            .into_io_error()
+            .unwrap_or_else(|_| std::io::Error::other(TlsFailure))
     })?;
     if !stream.ssl().is_init_finished() || stream.ssl().session_reused() {
         return Err(std::io::Error::other(TlsFailure));

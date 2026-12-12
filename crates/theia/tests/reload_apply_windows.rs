@@ -5,7 +5,6 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -15,6 +14,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     config::{Config, Inbound, Management, ServerDocument, ServerPolicy, ServerSettings, Ui, User},

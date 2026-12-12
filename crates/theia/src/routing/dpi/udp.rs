@@ -529,8 +529,10 @@ mod tests {
         roots.add(der.clone()).unwrap();
         let client_tls = super::super::tls::tls_config(roots).unwrap();
         let server_tls = handshake_udp::Config::server(
-            &[der], &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-        ).unwrap();
+            &[der],
+            &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let mut listener =

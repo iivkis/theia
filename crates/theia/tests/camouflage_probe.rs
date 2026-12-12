@@ -3,7 +3,6 @@
 //! real REALITY camouflage, H3 probe, or user-facing scanner in this slice.
 use rcgen::generate_simple_self_signed;
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -12,6 +11,7 @@ use theia::camouflage_discovery::{Observation, Transport};
 use theia::camouflage_probe::{
     probe_tls_h2, route_selected_local_ip, ProbeApproval, ProbeError, ProbeRequest,
 };
+use theia::pki::TrustRoots;
 use tokio::{net::TcpListener, time::timeout};
 #[path = "support/tls.rs"]
 mod tls_fixture;
@@ -32,7 +32,8 @@ async fn fixture_with_group(alpn: &[u8], group: &str) -> Fixture {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let acceptor = tls_fixture::Acceptor::with_group(&[cert.clone()], &key.into(), alpn, Some(group));
+    let acceptor =
+        tls_fixture::Acceptor::with_group(&[cert.clone()], &key.into(), alpn, Some(group));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -268,12 +269,7 @@ async fn reject_invalid_sni_and_empty_deadline_without_connecting() {
 async fn public_probe_scope_is_exact_ip_on_tcp_443_only() {
     let ip: IpAddr = "93.184.216.10".parse().unwrap();
     let bad = request(SocketAddr::new(ip, 8443), "example.com");
-    let result = probe_tls_h2(
-        bad,
-        TrustRoots::empty(),
-        ProbeApproval::public_https_ip(ip),
-    )
-    .await;
+    let result = probe_tls_h2(bad, TrustRoots::empty(), ProbeApproval::public_https_ip(ip)).await;
     assert!(matches!(result, Err(ProbeError::NotApproved)));
     let other = request("93.184.216.11:443".parse().unwrap(), "example.com");
     let result = probe_tls_h2(

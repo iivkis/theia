@@ -4,12 +4,12 @@
 //! user-facing scanning command, or automatic approval. The caller must have
 //! independently obtained operator permission for every exact public IP,
 //! with a separate per-IP ProbeApproval. A preview never grants consent.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::{CandidateHost, CandidateSource},
     camouflage_probe::{probe_tls_h2, ProbeApproval, ProbeError, ProbeReport, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use crate::pki::TrustRoots;
 use std::{collections::HashSet, fmt, net::SocketAddr, time::Duration};
 use tokio::{task::JoinSet, time::timeout};
 

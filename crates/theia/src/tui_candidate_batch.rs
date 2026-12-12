@@ -4,6 +4,7 @@
 //! An assigned interface mask does not establish CIDR ownership. The UI
 //! requires per-IP selection, independently disclosed exact targets and SNI,
 //! then an additional y; no automatic subnet sweep, DNS or configuration Apply.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::{CandidateHost, CandidateSource},
     camouflage_dual::{CandidateConsent, DualProbeTarget},
@@ -13,7 +14,6 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use crate::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::mpsc::{self, Receiver, TryRecvError},

@@ -3,8 +3,8 @@
 //! authentication. Never rewrite a datagram that is passed to the reference.
 #![forbid(unsafe_code)]
 
-use ring::aead;
 use crate::quic_core::{key_material, wire::Version};
+use ring::aead;
 
 pub(crate) type Cid = Vec<u8>;
 pub(crate) const MAX_DATAGRAM: usize = 65527;
@@ -252,7 +252,10 @@ struct InitialKeys {
 impl InitialKeys {
     fn client(dcid: &[u8], version: u32) -> Option<Self> {
         let version = Version::from_wire(version)?;
-        let keys = key_material::initial(version, dcid, false).ok()?.keys().ok()?;
+        let keys = key_material::initial(version, dcid, false)
+            .ok()?
+            .keys()
+            .ok()?;
         Some(Self { keys })
     }
 
@@ -469,9 +472,13 @@ mod tests {
     fn rfc9001_client_key_derivation() {
         let dcid = hex("8394c8f03e515708");
         let keys = InitialKeys::client(&dcid, V1).unwrap();
-        assert_eq!(keys.keys.packet.iv().as_slice(), hex("fa044b2f42a3fd3b46fb255c"));
         assert_eq!(
-            keys.keys.header
+            keys.keys.packet.iv().as_slice(),
+            hex("fa044b2f42a3fd3b46fb255c")
+        );
+        assert_eq!(
+            keys.keys
+                .header
                 .new_mask(&hex("d1b1c98dd7689fb8ec11d242b123dc9b"))
                 .unwrap()
                 .as_slice(),
@@ -491,7 +498,10 @@ mod tests {
         assert!(!retry_valid(&bad, &dcid));
         assert!(!retry_valid(&retry, &[0; 8]));
         let keys = InitialKeys::client(&dcid, V2).unwrap();
-        assert_eq!(keys.keys.packet.iv().as_slice(), hex("91f73e2351d8fa91660e909f"));
+        assert_eq!(
+            keys.keys.packet.iv().as_slice(),
+            hex("91f73e2351d8fa91660e909f")
+        );
         assert!(InitialKeys::client(&dcid, 0).is_none());
     }
     #[test]
@@ -534,10 +544,18 @@ mod tests {
         packet.extend_from_slice(&pn.to_be_bytes());
         let mut plain = frames.to_vec();
         plain.resize(payload_len, 0);
-        let tag = keys.keys.packet.seal(u64::from(pn), &packet, &mut plain).unwrap();
+        let tag = keys
+            .keys
+            .packet
+            .seal(u64::from(pn), &packet, &mut plain)
+            .unwrap();
         plain.extend_from_slice(tag.as_ref());
         packet.extend_from_slice(&plain);
-        let mask = keys.keys.header.new_mask(&packet[offset + 4..offset + 20]).unwrap();
+        let mask = keys
+            .keys
+            .header
+            .new_mask(&packet[offset + 4..offset + 20])
+            .unwrap();
         packet[0] ^= mask[0] & 15;
         packet[offset] ^= mask[1];
         packet[offset + 1] ^= mask[2];

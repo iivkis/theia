@@ -1285,8 +1285,16 @@ async fn row(state: &State<'_>, host: &str, roots: &crate::pki::TrustRoots) -> V
                     crate::quic_core::wire::Version::V2
                 };
                 let observation = probe::quic_https(
-                    host, peer, scope, version, strategy.is_some(), roots, &permitted, deadline,
-                ).await;
+                    host,
+                    peer,
+                    scope,
+                    version,
+                    strategy.is_some(),
+                    roots,
+                    &permitted,
+                    deadline,
+                )
+                .await;
                 apply_udp_observation(cell, observation, strategy.is_some());
                 observation.result.is_err()
             }

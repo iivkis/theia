@@ -195,17 +195,22 @@ impl PreparedFixture {
                 crate::h3_server::OwnTlsEndpoint::bind(
                     local,
                     crate::h3_server::OwnTlsConfig::from_native(
-                        crate::identity_tls::boring_quic_server(match &admission {
-                            Some((secret, guard)) => crate::identity_tls::checked_boring_server_for_reference(
-                                identity,
-                                &value,
-                                Branch::H3,
-                                secret.clone(),
-                                guard.clone(),
-                                usize::from(value.descriptor().active_reference),
-                            ),
-                            None => identity.boring_server("localhost", Branch::H3),
-                        }.map_err(|_| ServerError::Tls)?),
+                        crate::identity_tls::boring_quic_server(
+                            match &admission {
+                                Some((secret, guard)) => {
+                                    crate::identity_tls::checked_boring_server_for_reference(
+                                        identity,
+                                        &value,
+                                        Branch::H3,
+                                        secret.clone(),
+                                        guard.clone(),
+                                        usize::from(value.descriptor().active_reference),
+                                    )
+                                }
+                                None => identity.boring_server("localhost", Branch::H3),
+                            }
+                            .map_err(|_| ServerError::Tls)?,
+                        ),
                     ),
                 )
                 .map_err(|_| ServerError::Io)?,

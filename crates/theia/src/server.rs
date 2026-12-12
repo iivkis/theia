@@ -1,5 +1,6 @@
 //! First real H2/TLS 1.3 server ingress. This is not an H3 endpoint.
 //! A listener, not the untrusted HTTP Host/authority, determines authorization.
+pub use crate::h2_btls::Server as TlsAcceptor;
 use crate::{
     config::{self, Config, Inbound, ServerDocument, ServerPolicy, User},
     diagnostics::{self, Value},
@@ -30,7 +31,6 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-pub use crate::h2_btls::Server as TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1135,7 +1135,13 @@ pub(crate) async fn serve_generation(
     context: Arc<ServerContext>,
     phase: watch::Receiver<GenerationPhase>,
 ) -> Result<(), ServerError> {
-    serve_generation_with_tls(listener, Arc::new(RwLock::new(acceptor.into())), context, phase).await
+    serve_generation_with_tls(
+        listener,
+        Arc::new(RwLock::new(acceptor.into())),
+        context,
+        phase,
+    )
+    .await
 }
 
 /// A short, per-new-TCP-socket acceptor load; active TLS sessions retain the
@@ -1232,7 +1238,9 @@ pub(crate) async fn serve_h2_socket<S>(
         return;
     };
     let binding = if context.requires_channel_binding() {
-        let Ok(key) = crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2) else {
+        let Ok(key) =
+            crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2)
+        else {
             return;
         };
         Some(Arc::new(crate::channel_binding::Admission::new(key)))
@@ -1249,13 +1257,21 @@ async fn verified_handshake<T, E>(
     match timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(tls)) => Some(tls),
         Ok(Err(_)) => {
-            crate::diag!(Warn, "server.h2", "tls_handshake_failed",
-                "connection" = Value::Count(connection_id));
+            crate::diag!(
+                Warn,
+                "server.h2",
+                "tls_handshake_failed",
+                "connection" = Value::Count(connection_id)
+            );
             None
         }
         Err(_) => {
-            crate::diag!(Warn, "server.h2", "tls_handshake_timeout",
-                "connection" = Value::Count(connection_id));
+            crate::diag!(
+                Warn,
+                "server.h2",
+                "tls_handshake_timeout",
+                "connection" = Value::Count(connection_id)
+            );
             None
         }
     }
@@ -1273,8 +1289,12 @@ async fn serve_verified_h2<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    crate::diag!(Trace, "server.h2", "tls_verified",
-        "connection" = Value::Count(connection_id));
+    crate::diag!(
+        Trace,
+        "server.h2",
+        "tls_verified",
+        "connection" = Value::Count(connection_id)
+    );
     let builder = crate::transport_policy::Carrier::H2.h2_server();
     let Ok(Ok(mut connection)) = timeout(HANDSHAKE_TIMEOUT, builder.handshake(tls)).await else {
         crate::diag!(
@@ -1776,8 +1796,8 @@ fn check_certificate_name(
     leaf: &rustls_pki_types::CertificateDer<'_>,
     name: &str,
 ) -> Result<(), ServerError> {
-    let name = rustls_pki_types::ServerName::try_from(name.to_owned())
-        .map_err(|_| ServerError::Config)?;
+    let name =
+        rustls_pki_types::ServerName::try_from(name.to_owned()).map_err(|_| ServerError::Config)?;
     let cert = webpki::EndEntityCert::try_from(leaf).map_err(|_| ServerError::Tls)?;
     cert.verify_is_valid_for_subject_name(&name)
         .map_err(|_| ServerError::Tls)
@@ -4514,12 +4534,7 @@ mod hardening_tests {
             let tls = TlsAcceptor::from_der(&[cert], &key.into()).unwrap();
             (
                 remote,
-                tokio::spawn(serve_generation(
-                    listener,
-                    tls,
-                    context,
-                    phase,
-                )),
+                tokio::spawn(serve_generation(listener, tls, context, phase)),
             )
         };
         let token = URL_SAFE_NO_PAD.encode([7u8; 32]);

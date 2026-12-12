@@ -3,6 +3,7 @@
 //! A catalogue entry is never permission to scan. DNS is one operator
 //! approved lookup; TCP and UDP each require further disclosure of selected
 //! exact public IPs and affirmative consent, no re-resolution, no Apply.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::{CandidateHost, CandidateSource, Transport, POPULAR_HTTPS_DOMAINS},
     camouflage_domain_dns::{
@@ -14,7 +15,6 @@ use crate::{
     camouflage_probe::{ProbeApproval, ProbeRequest},
     camouflage_workflow::DiscoveryPreview,
 };
-use crate::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::mpsc::{self, Receiver, TryRecvError},

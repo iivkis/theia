@@ -1,4 +1,5 @@
 //! Explicit H3 client core with bounded per-profile connection reuse.
+use crate::pki::TrustRoots;
 use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
@@ -10,7 +11,6 @@ use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
 use http::{header, HeaderValue, Request, Uri};
 use rustls_pki_types::ServerName;
-use crate::pki::TrustRoots;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -53,7 +53,12 @@ impl H3Client {
         token: &str,
         roots: impl Into<TrustRoots>,
     ) -> Result<Self, ClientError> {
-        Self::new_with_trust(remote, name, token, crate::own_tls::Trust::Roots(roots.into()))
+        Self::new_with_trust(
+            remote,
+            name,
+            token,
+            crate::own_tls::Trust::Roots(roots.into()),
+        )
     }
 
     pub(crate) fn new_with_trust(
@@ -111,9 +116,16 @@ impl H3Client {
             return Err(ClientError::Configuration);
         }
         let trust = crate::identity_tls::boring_trust(
-            &d.scope, value.signer(), crate::identity_tls::Branch::H3,
-        ).map_err(|_| ClientError::Tls)?;
-        let quic = crate::h2_btls::Client::for_carrier("localhost", &trust, crate::transport_policy::Carrier::H3)?;
+            &d.scope,
+            value.signer(),
+            crate::identity_tls::Branch::H3,
+        )
+        .map_err(|_| ClientError::Tls)?;
+        let quic = crate::h2_btls::Client::for_carrier(
+            "localhost",
+            &trust,
+            crate::transport_policy::Carrier::H3,
+        )?;
         Self::identity_carrier(remote, "localhost", token, value, quic)
     }
 
@@ -620,7 +632,9 @@ impl H3Client {
                 Some(config) => config.clone(),
                 None => {
                     let factory = crate::h2_btls::Client::for_carrier(
-                        &self.name, &self.own_trust, crate::transport_policy::Carrier::H3,
+                        &self.name,
+                        &self.own_trust,
+                        crate::transport_policy::Carrier::H3,
                     )?;
                     handshake_udp::Config::Boring {
                         server: false,
@@ -1338,5 +1352,4 @@ mod probe_tests {
         ));
         assert!(check_resource_status(StatusCode::OK, true).is_ok());
     }
-
 }

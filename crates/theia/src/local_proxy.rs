@@ -62,6 +62,7 @@ use native::NativeOwner;
 #[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) use system_proxy::SystemProxySession;
 
+use crate::pki::TrustRoots;
 use crate::{
     client::{error_kind, ClientError, H2Client, Tunnel},
     config::{self, Config, Profile, Transport, XhttpMode},
@@ -75,7 +76,6 @@ use crate::{
     },
     security_profile::SecurityMode,
 };
-use crate::pki::TrustRoots;
 #[cfg(test)]
 use std::net::UdpSocket;
 use std::{

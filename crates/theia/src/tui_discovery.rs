@@ -1,6 +1,7 @@
 //! M4.5a: server-only, passive-first local discovery and explicitly consented
 //! public-egress observation. Pure UI-state transitions run without network.
 //! Only confirming the ipify disclosure starts a cancellable background task.
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::POPULAR_HTTPS_DOMAINS,
     camouflage_egress::{
@@ -10,7 +11,6 @@ use crate::{
     camouflage_interfaces::{collect_assigned_interfaces, NativeInterfaces},
     camouflage_workflow::{build_preview, EgressAssessment, PreviewScope},
 };
-use crate::pki::TrustRoots;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tokio::sync::oneshot;
 

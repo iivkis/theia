@@ -47,8 +47,11 @@ impl OwnTlsConfig {
         key: rustls_pki_types::PrivateKeyDer<'static>,
     ) -> Result<Self, crate::quic_transport::QuicError> {
         let factory = crate::h2_btls::Server::for_carrier(
-            &certificates, &key, crate::transport_policy::Carrier::H3,
-        ).map_err(|_| crate::quic_transport::QuicError::Configuration)?;
+            &certificates,
+            &key,
+            crate::transport_policy::Carrier::H3,
+        )
+        .map_err(|_| crate::quic_transport::QuicError::Configuration)?;
         Ok(Self {
             native: crate::quic_core::handshake_udp::Config::Boring {
                 server: true,

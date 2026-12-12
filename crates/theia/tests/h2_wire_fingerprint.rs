@@ -34,7 +34,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
 };
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots as RootCertStore;
 use std::{
     io,
     pin::Pin,
@@ -42,6 +41,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     protocol::Address,
@@ -138,7 +138,11 @@ fn tls_fixture() -> (tls_fixture::Acceptor, String, RootCertStore) {
     let leaf_key = KeyPair::generate().unwrap();
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
 
-    let tls = tls_fixture::Acceptor::new(&[leaf.der().clone(), ca.der().clone()], &(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()), b"h2");
+    let tls = tls_fixture::Acceptor::new(
+        &[leaf.der().clone(), ca.der().clone()],
+        &(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()),
+        b"h2",
+    );
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
     (tls, ca.pem(), roots)

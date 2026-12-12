@@ -145,17 +145,27 @@ fn get_boringssl_source_path(config: &Config) -> &Path {
         }
 
         let expected = include_str!("../BORINGSSL_REVISION").trim();
-        let revision = run_command(
-            Command::new("git").arg("-C").arg(&submodule_path)
-                .args(["rev-parse", "--verify", "HEAD"]),
-        ).expect("read pinned BoringSSL revision");
-        assert_eq!(String::from_utf8_lossy(&revision.stdout).trim(), expected,
-            "BoringSSL submodule revision differs from Theia pin");
-        let dirty = run_command(
-            Command::new("git").arg("-C").arg(&submodule_path)
-                .args(["status", "--porcelain", "--untracked-files=normal"]),
-        ).expect("verify pinned BoringSSL source");
-        assert!(dirty.stdout.is_empty(), "BoringSSL source tree must be clean");
+        let revision = run_command(Command::new("git").arg("-C").arg(&submodule_path).args([
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ]))
+        .expect("read pinned BoringSSL revision");
+        assert_eq!(
+            String::from_utf8_lossy(&revision.stdout).trim(),
+            expected,
+            "BoringSSL submodule revision differs from Theia pin"
+        );
+        let dirty = run_command(Command::new("git").arg("-C").arg(&submodule_path).args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ]))
+        .expect("verify pinned BoringSSL source");
+        assert!(
+            dirty.stdout.is_empty(),
+            "BoringSSL source tree must be clean"
+        );
 
         let _ = fs::remove_dir_all(&src_path);
         fs_extra::dir::copy(submodule_path, &config.out_dir, &Default::default())
@@ -570,7 +580,10 @@ fn ci_native_cache_enabled(config: &Config) -> bool {
         && std::env::var_os("THEIA_CI_NATIVE_CACHE_DIR").is_some()
         && std::env::var_os("THEIA_CI_NATIVE_CACHE_KEY").is_some()
         && config.host == config.target
-        && matches!(config.target.as_str(), "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu")
+        && matches!(
+            config.target.as_str(),
+            "x86_64-pc-windows-msvc" | "x86_64-unknown-linux-gnu"
+        )
         && config.env.path.is_none()
         && !config.env.docs_rs
         && !config.features.fips
@@ -579,7 +592,11 @@ fn ci_native_cache_enabled(config: &Config) -> bool {
 
 fn native_cache_command(config: &Config) -> Command {
     let mut command = Command::new("python");
-    command.arg(config.manifest_dir.join("../../scripts/ci-boringssl-cache.py"));
+    command.arg(
+        config
+            .manifest_dir
+            .join("../../scripts/ci-boringssl-cache.py"),
+    );
     command
 }
 
@@ -592,21 +609,28 @@ fn restore_ci_native_cache(config: &Config) -> io::Result<bool> {
     std::io::stderr().write_all(&output.stderr)?;
     match output.status.code() {
         Some(0) => {
-            CI_NATIVE_RESTORED.set(config.out_dir.join("theia-ci-native"))
+            CI_NATIVE_RESTORED
+                .set(config.out_dir.join("theia-ci-native"))
                 .map_err(|_| io::Error::other("native cache restored twice"))?;
             Ok(true)
         }
         Some(3) => Ok(false),
-        _ => Err(io::Error::other("BoringSSL native cache verification failed")),
+        _ => Err(io::Error::other(
+            "BoringSSL native cache verification failed",
+        )),
     }
 }
 
 fn stage_ci_native_cache(config: &Config) -> io::Result<()> {
     let build = build_boringssl_or_get_prebuilt(config);
     let include = get_include_path(config).map_err(io::Error::other)?;
-    run_command(native_cache_command(config)
-        .arg("stage").arg(build).arg(include)
-        .arg(msvc_lib_subdir(config).unwrap_or("")))?;
+    run_command(
+        native_cache_command(config)
+            .arg("stage")
+            .arg(build)
+            .arg(include)
+            .arg(msvc_lib_subdir(config).unwrap_or("")),
+    )?;
     Ok(())
 }
 
@@ -736,14 +760,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let verified_ci_bundle = config.target == "x86_64-pc-windows-msvc"
         && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
         && std::env::var("THEIA_CI_BORINGSSL_BUNDLE").as_deref() == Ok("verified")
-        && config.env.path.as_ref().is_some_and(|path| path.join("manifest.json").is_file());
+        && config
+            .env
+            .path
+            .as_ref()
+            .is_some_and(|path| path.join("manifest.json").is_file());
     if (config.env.path.is_some() && !verified_ci_bundle)
         || config.env.source_path.is_some()
-        || config.env.include_path.is_some() || config.env.assume_patched
-        || config.features.fips {
+        || config.env.include_path.is_some()
+        || config.env.assume_patched
+        || config.features.fips
+    {
         return Err("Theia requires its pinned, patched BoringSSL source".into());
     }
-    for path in ["Cargo.toml", "BORINGSSL_REVISION", "build", "patches", "cmake", "src"] {
+    for path in [
+        "Cargo.toml",
+        "BORINGSSL_REVISION",
+        "build",
+        "patches",
+        "cmake",
+        "src",
+    ] {
         println!("cargo:rerun-if-changed={path}");
     }
     let cache_enabled = ci_native_cache_enabled(&config);

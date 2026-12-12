@@ -1,9 +1,9 @@
 //! Real H2 client against the production H2 listener.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     config::{Inbound, ServerPolicy, User},
@@ -1270,7 +1270,9 @@ async fn auto_wrong_h3_certificate_never_retries_working_h2() {
         let (endpoint, _roots, pem, server) = listener_with_pem_bound(true, tcp);
         let quic = tokio::spawn(async move {
             let incoming = udp.accept().await.unwrap();
-            assert!(theia::quic_core::handshake_udp::accept(incoming, tls).await.is_err());
+            assert!(theia::quic_core::handshake_udp::accept(incoming, tls)
+                .await
+                .is_err());
         });
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_dir, _child, _http, _socks) = launch_client_with_profile_expected(
@@ -1300,7 +1302,8 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.clone_key().into())).unwrap();
+        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(key.clone_key().into()))
+            .unwrap();
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved
         // before starting either transport, retrying only local port choice.
@@ -1337,11 +1340,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         ));
         inbound.allowed_user_ids.clear();
         let h3_context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
-        let h2 = tokio::spawn(serve(
-            listener,
-            tls,
-            h2_context,
-        ));
+        let h2 = tokio::spawn(serve(listener, tls, h2_context));
         let h3 = tokio::spawn(theia::h3_server::serve(udp, h3_context));
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_dir, _child, _http, _socks) = launch_client_with_profile_expected(

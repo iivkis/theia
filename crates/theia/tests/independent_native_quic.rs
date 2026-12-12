@@ -5,7 +5,6 @@ mod private_pem;
 
 use bytes::{Buf, Bytes};
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots;
 use std::{
     fs,
     future::poll_fn,
@@ -14,6 +13,7 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
+use theia::pki::TrustRoots;
 use theia::quic_core::{
     h3_adapter::NativeConnection, handshake_udp, listener::Listener, wire::Version,
 };

@@ -3,14 +3,14 @@
 //! It is not a REALITY admission adapter and never switches a live inbound.
 #![forbid(unsafe_code)]
 
+use crate::net::boringssl::{self, Profile};
+use crate::pki::TrustRoots;
 use crate::{
     config::{self, WriteFailure},
     quic_core::{dial, h3_adapter, negotiation::VersionPolicy, wire::Version},
 };
 use bytes::Bytes;
 use http::{Method, Request};
-use crate::pki::TrustRoots;
-use crate::net::boringssl::{self, Profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -346,7 +346,12 @@ impl Drop for Driver {
 /// One complete PKI-verified TLS 1.3/X25519 + H2 request, not just ALPN.
 /// No arbitrary path, redirect, authentication or application payload.
 async fn h2_head(target: &Target, roots: TrustRoots) -> Option<u16> {
-    let connector = boringssl::connector(&target.server_name, &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2).ok()?;
+    let connector = boringssl::connector(
+        &target.server_name,
+        &crate::own_tls::Trust::Roots(roots),
+        Profile::ReferenceH2,
+    )
+    .ok()?;
     let ssl = boringssl::client_ssl(&connector, &target.server_name).ok()?;
     let tcp = crate::routing::carrier_socket::connect_plain_tcp(target.address)
         .await
@@ -355,8 +360,7 @@ async fn h2_head(target: &Target, roots: TrustRoots) -> Option<u16> {
         return None;
     }
     let tls = boringssl::connect(ssl, tcp).await.ok()?;
-    if !boringssl::verified(tls.ssl(), crate::transport_policy::Carrier::H2)
-    {
+    if !boringssl::verified(tls.ssl(), crate::transport_policy::Carrier::H2) {
         return None;
     }
     let mut builder = h2::client::Builder::new();
@@ -374,7 +378,8 @@ async fn h2_head(target: &Target, roots: TrustRoots) -> Option<u16> {
 /// Separate H3 application witness over the existing strict QUIC verifier.
 /// A QUIC handshake alone cannot produce a successful observation.
 async fn h3_head(target: &Target, roots: TrustRoots) -> Option<u16> {
-    let tls = boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
+    let tls =
+        boringssl::quic_client(&target.server_name, &crate::own_tls::Trust::Roots(roots)).ok()?;
     let (_, session) = dial::connect_config(
         target.address,
         tls,
@@ -1363,7 +1368,8 @@ mod tests {
         let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
         let mut roots = TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
-        let acceptor = crate::test_tls::Acceptor::new(&[cert.clone()], &key.clone_key().into(), b"h2");
+        let acceptor =
+            crate::test_tls::Acceptor::new(&[cert.clone()], &key.clone_key().into(), b"h2");
         let (listener, udp_socket) = crate::shared_port::reserve_shared_port();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1371,8 +1377,10 @@ mod tests {
         let listener = TcpListener::from_std(listener).unwrap();
         let tls = crate::quic_core::handshake_udp::Config::server(&[cert], &key.into()).unwrap();
         let mut endpoint = crate::quic_core::listener::Listener::new(
-            tokio::net::UdpSocket::from_std(udp_socket).unwrap(), 4,
-        ).unwrap();
+            tokio::net::UdpSocket::from_std(udp_socket).unwrap(),
+            4,
+        )
+        .unwrap();
         let tcp = Driver(tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let Ok(tls) = acceptor.accept(socket).await else {
@@ -1398,13 +1406,11 @@ mod tests {
             let Ok(session) = crate::quic_core::handshake_udp::accept(incoming, tls).await else {
                 return;
             };
-            let (connection, _) = crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
+            let (connection, _) =
+                crate::quic_core::h3_adapter::NativeConnection::start(session).unwrap();
             let mut builder = h3::server::builder();
             builder.max_field_section_size(8192);
-            let mut server = builder
-                .build::<_, Bytes>(connection)
-                .await
-                .unwrap();
+            let mut server = builder.build::<_, Bytes>(connection).await.unwrap();
             while let Ok(Some(resolver)) = server.accept().await {
                 let Ok((request, mut stream)) = resolver.resolve_request().await else {
                     break;

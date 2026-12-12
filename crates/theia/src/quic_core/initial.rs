@@ -1,8 +1,8 @@
 //! Protected Initial packet writer for QUIC v1/v2 using transport-owned RFC keys.
 //! This is a bounded packet codec, not a network endpoint or TLS identity
 //! proof. Initial secrets are public; no application data is allowed here.
-use super::wire::{encode_varint, Version};
 use super::key_material::{self, CodecKeys};
+use super::wire::{encode_varint, Version};
 /// The QUIC Initial key direction belongs to the transport, not TLS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
@@ -64,7 +64,8 @@ impl Writer {
         }
         let server = matches!(side, Side::Server);
         let keys = key_material::initial_pair(version, initial_dcid, server)
-            .map_err(|_| PacketError::Crypto)?.local;
+            .map_err(|_| PacketError::Crypto)?
+            .local;
         Ok(Self {
             version,
             server,

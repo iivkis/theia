@@ -137,7 +137,11 @@ fn spki_value(key: [u8; 32]) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn pinned_anchor(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<TrustAnchor<'static>, Error> {
+fn pinned_anchor(
+    scope: &Scope,
+    public: [u8; 32],
+    branch: Branch,
+) -> Result<TrustAnchor<'static>, Error> {
     let subject = subject_value(&issuer_name(scope, branch)?)?;
     let spki = spki_value(public)?;
     Ok(TrustAnchor {
@@ -148,10 +152,14 @@ fn pinned_anchor(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<Trus
 }
 
 #[cfg(any(feature = "client-runtime", test))]
-pub(crate) fn boring_trust(scope: &Scope, public: [u8; 32], branch: Branch) -> Result<crate::own_tls::Trust, Error> {
-    Ok(crate::own_tls::Trust::Roots(crate::pki::TrustRoots::from_anchors(vec![
-        pinned_anchor(scope, public, branch)?,
-    ])))
+pub(crate) fn boring_trust(
+    scope: &Scope,
+    public: [u8; 32],
+    branch: Branch,
+) -> Result<crate::own_tls::Trust, Error> {
+    Ok(crate::own_tls::Trust::Roots(
+        crate::pki::TrustRoots::from_anchors(vec![pinned_anchor(scope, public, branch)?]),
+    ))
 }
 
 #[cfg(any(feature = "client-runtime", test))]
@@ -274,7 +282,8 @@ impl Identity {
         // Verify the library-generated issuer matches the independently
         // reconstructible anchor, refusing any encoding drift.
         let expected = pinned_anchor(&self.scope, self.public, branch)?;
-        let actual = webpki::anchor_from_trusted_cert(cert.der()).map_err(|_| Error::Certificate)?;
+        let actual =
+            webpki::anchor_from_trusted_cert(cert.der()).map_err(|_| Error::Certificate)?;
         if expected.subject.as_ref() != actual.subject.as_ref()
             || expected.subject_public_key_info.as_ref() != actual.subject_public_key_info.as_ref()
             || actual.name_constraints.is_some()
@@ -319,14 +328,19 @@ impl Identity {
     }
 
     #[cfg(any(feature = "server-runtime", test))]
-    pub(crate) fn boring_server(&self, name: &str, branch: Branch) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
-        let cache = RenewingLeaf::with_builder(self, name, branch, |identity, name, branch, now| {
-            let (certificate, private) = identity.leaf(name, branch, now)?;
-            crate::h2_btls::Server::for_carrier(&[certificate], &private, branch.carrier()).map_err(|_| Error::Tls)
-        })?;
+    pub(crate) fn boring_server(
+        &self,
+        name: &str,
+        branch: Branch,
+    ) -> Result<Arc<RenewingLeaf<crate::h2_btls::Server>>, Error> {
+        let cache =
+            RenewingLeaf::with_builder(self, name, branch, |identity, name, branch, now| {
+                let (certificate, private) = identity.leaf(name, branch, now)?;
+                crate::h2_btls::Server::for_carrier(&[certificate], &private, branch.carrier())
+                    .map_err(|_| Error::Tls)
+            })?;
         Ok(Arc::new(cache))
     }
-
 }
 
 /// Cache a short-lived leaf per immutable identity, name and branch.
@@ -337,7 +351,8 @@ struct CachedLeaf<T> {
     key: Arc<T>,
 }
 
-type LeafBuilder<T> = dyn Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync;
+type LeafBuilder<T> =
+    dyn Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync;
 
 pub(crate) struct RenewingLeaf<T> {
     identity: Identity,
@@ -373,7 +388,10 @@ impl<T> RenewingLeaf<T> {
         identity: &Identity,
         name: &str,
         branch: Branch,
-        build: impl Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error> + Send + Sync + 'static,
+        build: impl Fn(&Identity, &str, Branch, OffsetDateTime) -> Result<T, Error>
+            + Send
+            + Sync
+            + 'static,
     ) -> Result<Self, Error> {
         let leaf = Self::issue(&build, identity, name, branch, OffsetDateTime::now_utc())?;
         Ok(Self {
@@ -395,7 +413,13 @@ impl<T> RenewingLeaf<T> {
             return Err(Error::Clock);
         }
         if now - leaf.issued_at >= Duration::seconds(LEAF_RENEWAL) {
-            *leaf = Self::issue(self.build.as_ref(), &self.identity, &self.name, self.branch, now)?;
+            *leaf = Self::issue(
+                self.build.as_ref(),
+                &self.identity,
+                &self.name,
+                self.branch,
+                now,
+            )?;
         }
         Ok(Arc::clone(&leaf.key))
     }
@@ -409,8 +433,13 @@ pub(crate) fn boring_quic_server(
 ) -> crate::quic_core::handshake_udp::Config {
     crate::quic_core::handshake_udp::Config::Boring {
         server: true,
-        factory: Arc::new(move || cache.certificate_at(OffsetDateTime::now_utc())
-            .map_err(|_| ())?.ssl().map_err(|_| ())),
+        factory: Arc::new(move || {
+            cache
+                .certificate_at(OffsetDateTime::now_utc())
+                .map_err(|_| ())?
+                .ssl()
+                .map_err(|_| ())
+        }),
     }
 }
 
@@ -442,27 +471,35 @@ pub(crate) fn checked_boring_server(
         return Err(Error::Key);
     }
     let name = input.reference.clone();
-    let cache = RenewingLeaf::with_builder(identity, &name, branch, move |identity, name, branch, now| {
-        let (certificate, private) = identity.leaf(name, branch, now)?;
-        let input = Arc::clone(&input);
-        let guard = Arc::clone(&guard);
-        crate::h2_btls::Server::for_carrier_with(
-            &[certificate],
-            &private,
-            branch.carrier(),
-            move |builder| {
-                // The admitted first flight is required to carry X25519.
-                // Keep the handshake on that offered group without HRR.
-                builder.set_curves_list("X25519")
-                    .map_err(|_| crate::net::error::ServerError::Tls)?;
-                builder.set_select_certificate_callback(move |hello| {
-                    input.verify_client_hello_body(&guard, hello.as_bytes())
-                        .map_err(|_| btls::ssl::SelectCertError::ERROR)
-                });
-                Ok(())
-            },
-        ).map_err(|_| Error::Tls)
-    })?;
+    let cache = RenewingLeaf::with_builder(
+        identity,
+        &name,
+        branch,
+        move |identity, name, branch, now| {
+            let (certificate, private) = identity.leaf(name, branch, now)?;
+            let input = Arc::clone(&input);
+            let guard = Arc::clone(&guard);
+            crate::h2_btls::Server::for_carrier_with(
+                &[certificate],
+                &private,
+                branch.carrier(),
+                move |builder| {
+                    // The admitted first flight is required to carry X25519.
+                    // Keep the handshake on that offered group without HRR.
+                    builder
+                        .set_curves_list("X25519")
+                        .map_err(|_| crate::net::error::ServerError::Tls)?;
+                    builder.set_select_certificate_callback(move |hello| {
+                        input
+                            .verify_client_hello_body(&guard, hello.as_bytes())
+                            .map_err(|_| btls::ssl::SelectCertError::ERROR)
+                    });
+                    Ok(())
+                },
+            )
+            .map_err(|_| Error::Tls)
+        },
+    )?;
     Ok(Arc::new(cache))
 }
 
@@ -492,7 +529,9 @@ mod tests {
     #[test]
     fn renewable_leaf_is_cached_then_replaced_without_changing_identity() {
         let identity = Identity::generate(scope()).unwrap();
-        let resolver = identity.boring_server("edge.example.org", Branch::H2).unwrap();
+        let resolver = identity
+            .boring_server("edge.example.org", Branch::H2)
+            .unwrap();
         let issued = resolver.leaf.lock().unwrap().issued_at;
         let initial = resolver.certificate_at(issued).unwrap();
         let cached = resolver
@@ -521,33 +560,48 @@ mod tests {
         let mut foreign = scope();
         foreign.inbound = "other".into();
         let other = pinned_anchor(&foreign, identity.public_key(), Branch::H2).unwrap();
-        assert_ne!(
-            h2.subject.as_ref(),
-            other.subject.as_ref()
-        );
+        assert_ne!(h2.subject.as_ref(), other.subject.as_ref());
         assert!(boring_trust(&scope(), [0; 32], Branch::H2).is_err());
     }
 
-    async fn tcp_attempt(server: crate::h2_btls::Server, trust: crate::own_tls::Trust, name: &'static str) -> bool {
+    async fn tcp_attempt(
+        server: crate::h2_btls::Server,
+        trust: crate::own_tls::Trust,
+        name: &'static str,
+    ) -> bool {
         timeout(StdDuration::from_secs(5), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let client = crate::h2_btls::Client::from_trust(name, &trust).unwrap();
             let (client, server) = tokio::join!(
-                async { client.connect(TcpStream::connect(address).await.unwrap()).await },
+                async {
+                    client
+                        .connect(TcpStream::connect(address).await.unwrap())
+                        .await
+                },
                 async { server.accept(listener.accept().await.unwrap().0).await },
             );
             if let Ok(client) = client {
                 let server = server.unwrap();
                 assert_eq!(
-                    &crate::net::boringssl::exporter(client.ssl(), crate::transport_policy::Carrier::H2).unwrap()[..],
-                    &crate::net::boringssl::exporter(server.ssl(), crate::transport_policy::Carrier::H2).unwrap()[..]
+                    &crate::net::boringssl::exporter(
+                        client.ssl(),
+                        crate::transport_policy::Carrier::H2
+                    )
+                    .unwrap()[..],
+                    &crate::net::boringssl::exporter(
+                        server.ssl(),
+                        crate::transport_policy::Carrier::H2
+                    )
+                    .unwrap()[..]
                 );
                 true
             } else {
                 false
             }
-        }).await.unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,14 +617,35 @@ mod tests {
         let client = || boring_trust(&scope(), public, Branch::H2).unwrap();
         assert!(tcp_attempt(server(), client(), name).await);
         let other = Identity::generate(scope()).unwrap();
-        assert!(!tcp_attempt(server(), boring_trust(&scope(), other.public_key(), Branch::H2).unwrap(), name).await);
+        assert!(
+            !tcp_attempt(
+                server(),
+                boring_trust(&scope(), other.public_key(), Branch::H2).unwrap(),
+                name
+            )
+            .await
+        );
         let mut foreign = scope();
         foreign.inbound = "different".into();
-        assert!(!tcp_attempt(server(), boring_trust(&foreign, public, Branch::H2).unwrap(), name).await);
+        assert!(
+            !tcp_attempt(
+                server(),
+                boring_trust(&foreign, public, Branch::H2).unwrap(),
+                name
+            )
+            .await
+        );
         assert!(!tcp_attempt(server(), client(), "wrong.example.org").await);
         let expired = OffsetDateTime::now_utc() - Duration::seconds(LEAF_LIFETIME + 600);
         assert!(!tcp_attempt(server_at(Branch::H2, expired), client(), name).await);
-        assert!(!tcp_attempt(server_at(Branch::H3, OffsetDateTime::now_utc()), client(), name).await);
+        assert!(
+            !tcp_attempt(
+                server_at(Branch::H3, OffsetDateTime::now_utc()),
+                client(),
+                name
+            )
+            .await
+        );
     }
 
     #[tokio::test]
@@ -591,18 +666,9 @@ mod tests {
                 let addr = listener.local_addr();
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let (client, server) = timeout(StdDuration::from_secs(15), async {
-                    tokio::join!(
-                        handshake_udp::connect(
-                            socket,
-                            addr,
-                            version,
-                            cc
-                        ),
-                        async {
-                            handshake_udp::accept(listener.accept().await.unwrap(), sc)
-                                .await
-                        },
-                    )
+                    tokio::join!(handshake_udp::connect(socket, addr, version, cc), async {
+                        handshake_udp::accept(listener.accept().await.unwrap(), sc).await
+                    },)
                 })
                 .await
                 .unwrap();

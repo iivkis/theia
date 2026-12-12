@@ -550,8 +550,7 @@ mod storage_tests {
     impl Scratch {
         fn new() -> Self {
             let mut random = [0u8; 16];
-            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
-                .unwrap();
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).unwrap();
             let name = format!("theia-storage-test-{}", URL_SAFE_NO_PAD.encode(random));
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();

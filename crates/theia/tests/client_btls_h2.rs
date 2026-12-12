@@ -66,18 +66,24 @@ fn tls_fixture(alpn: &[u8]) -> (FixtureAcceptor, String) {
 
     if alpn == b"h2" {
         return (
-            FixtureAcceptor::Native(theia::server::TlsAcceptor::from_der(
-                &[leaf.der().clone(), ca.der().clone()],
-                &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-            ).unwrap()),
+            FixtureAcceptor::Native(
+                theia::server::TlsAcceptor::from_der(
+                    &[leaf.der().clone(), ca.der().clone()],
+                    &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                )
+                .unwrap(),
+            ),
             ca.pem(),
         );
     }
-    (FixtureAcceptor::Reference(tls_fixture::Acceptor::new(
-        &[leaf.der().clone(), ca.der().clone()],
-        &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-        alpn,
-    )), ca.pem())
+    (
+        FixtureAcceptor::Reference(tls_fixture::Acceptor::new(
+            &[leaf.der().clone(), ca.der().clone()],
+            &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            alpn,
+        )),
+        ca.pem(),
+    )
 }
 
 async fn production_listener(allow_private: bool, alpn: &[u8]) -> (String, String, ServerTask) {
@@ -113,7 +119,10 @@ async fn production_listener(allow_private: bool, alpn: &[u8]) -> (String, Strin
         match acceptor {
             FixtureAcceptor::Native(acceptor) => serve(listener, acceptor, context).await,
             FixtureAcceptor::Reference(acceptor) => {
-                let (socket, _) = listener.accept().await.map_err(|_| theia::server::ServerError::Io)?;
+                let (socket, _) = listener
+                    .accept()
+                    .await
+                    .map_err(|_| theia::server::ServerError::Io)?;
                 // Deliberately incompatible ALPN peer: no SmartTheia application.
                 let _ = acceptor.accept(socket).await;
                 Ok(())

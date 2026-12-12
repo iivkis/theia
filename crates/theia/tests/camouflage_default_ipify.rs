@@ -1,15 +1,13 @@
 //! M3.5b2b4: default ipify.org provider, explicit approval, local-only TLS tests.
 use rcgen::generate_simple_self_signed;
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use std::{
-    net::{IpAddr, SocketAddr},
-    };
 use theia::camouflage_egress::{
     default_ipify_request, observe_default_ipify, observe_public_egress, EgressApproval,
     EgressError, IpifyConsent, DEFAULT_EGRESS_SERVICE_HOST, DEFAULT_EGRESS_SERVICE_URL,
 };
+use theia::pki::TrustRoots;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,

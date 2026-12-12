@@ -1,13 +1,13 @@
 //! Authenticated H2 client transport used by the local proxy listeners.
 //! Trust anchors are supplied by the caller; this API never disables PKI.
 use crate::diagnostics::{self, Value};
+use crate::pki::TrustRoots;
 use crate::protocol::{Address, Frame, Session};
 use crate::xhttp::frame_reader::FrameQueue;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use http::{header, HeaderValue, Request};
 use rustls_pki_types::ServerName;
-use crate::pki::TrustRoots;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -83,7 +83,12 @@ impl H2Client {
         token: &str,
         roots: impl Into<TrustRoots>,
     ) -> Result<Self, ClientError> {
-        Self::new_with_trust(endpoint, name, token, &crate::own_tls::Trust::Roots(roots.into()))
+        Self::new_with_trust(
+            endpoint,
+            name,
+            token,
+            &crate::own_tls::Trust::Roots(roots.into()),
+        )
     }
 
     pub(crate) fn new_with_trust(
@@ -120,8 +125,11 @@ impl H2Client {
             return Err(ClientError::Configuration);
         }
         let trust = crate::identity_tls::boring_trust(
-            &d.scope, value.signer(), crate::identity_tls::Branch::H2,
-        ).map_err(|_| ClientError::Tls)?;
+            &d.scope,
+            value.signer(),
+            crate::identity_tls::Branch::H2,
+        )
+        .map_err(|_| ClientError::Tls)?;
         let tls = crate::h2_btls::Client::from_trust("localhost", &trust)?;
         Self::identity_carrier(remote, "localhost", token, value, tls)
     }
@@ -189,7 +197,10 @@ impl H2Client {
             &remote.to_string(),
             name,
             token,
-            H2Tls { client: tls, full_admission: true },
+            H2Tls {
+                client: tls,
+                full_admission: true,
+            },
             H2WireShape::Standard,
         )?;
         let routes = crate::split_http::IdentityRoutes::new(&d.path_prefix)?;
@@ -712,7 +723,10 @@ impl H2Client {
         let binding = if let Some(pin) = self.certificate_pin {
             let chain = crate::net::boringssl::peer_certificates(tls.ssl())?;
             pin.verify(chain.first().ok_or(ClientError::Tls)?)?;
-            Some(crate::net::boringssl::exporter(tls.ssl(), crate::transport_policy::Carrier::H2)?)
+            Some(crate::net::boringssl::exporter(
+                tls.ssl(),
+                crate::transport_policy::Carrier::H2,
+            )?)
         } else {
             None
         };

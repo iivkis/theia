@@ -3,7 +3,6 @@
 
 use bytes::{Buf, Bytes};
 use h3::quic;
-use theia::pki::TrustRoots;
 use std::{
     fs::File,
     future::poll_fn,
@@ -11,6 +10,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use theia::pki::TrustRoots;
 use theia::quic_core::{
     h3_adapter::NativeConnection,
     handshake_udp::{self, Congestion},

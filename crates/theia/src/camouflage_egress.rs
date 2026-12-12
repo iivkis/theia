@@ -5,9 +5,9 @@
 //! No DNS lookup, redirect, proxy, credential, background retry, automatic
 //! third-party endpoint, or network I/O occurs without an exact approval.
 use crate::camouflage_discovery::plausible_public_address;
+use crate::net::boringssl::{self, Profile};
 use crate::pki::TrustRoots;
 use rustls_pki_types::ServerName;
-use crate::net::boringssl::{self, Profile};
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
@@ -290,8 +290,12 @@ pub async fn observe_public_egress(
     if !matches!(server_name, ServerName::DnsName(_)) {
         return Err(EgressError::InvalidRequest);
     }
-    let connector = boringssl::connector(&request.server_name, &crate::own_tls::Trust::Roots(roots), Profile::Http11)
-        .map_err(|_| EgressError::TlsRejected)?;
+    let connector = boringssl::connector(
+        &request.server_name,
+        &crate::own_tls::Trust::Roots(roots),
+        Profile::Http11,
+    )
+    .map_err(|_| EgressError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, &request.server_name)
         .map_err(|_| EgressError::TlsRejected)?;
     let source = EgressSource {
@@ -307,7 +311,9 @@ pub async fn observe_public_egress(
         let tcp = crate::routing::carrier_socket::connect_plain_tcp(request.address)
             .await
             .map_err(|_| EgressError::ConnectFailed)?;
-        let mut stream = boringssl::connect(ssl, tcp).await.map_err(|_| EgressError::TlsRejected)?;
+        let mut stream = boringssl::connect(ssl, tcp)
+            .await
+            .map_err(|_| EgressError::TlsRejected)?;
         if stream.ssl().selected_alpn_protocol() != Some(b"http/1.1".as_slice())
             || stream.ssl().version2() != Some(btls::ssl::SslVersion::TLS1_3)
         {

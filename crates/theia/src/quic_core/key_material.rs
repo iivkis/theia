@@ -57,7 +57,9 @@ impl Suite {
 
 struct Size(usize);
 impl hkdf::KeyType for Size {
-    fn len(&self) -> usize { self.0 }
+    fn len(&self) -> usize {
+        self.0
+    }
 }
 
 fn expand(key: &hkdf::Prk, label: &[u8], output: &mut [u8]) -> Result<(), Error> {
@@ -69,8 +71,10 @@ fn expand(key: &hkdf::Prk, label: &[u8], output: &mut [u8]) -> Result<(), Error>
     info.extend_from_slice(b"tls13 ");
     info.extend_from_slice(label);
     info.push(0); // empty context
-    key.expand(&[&info], Size(output.len())).map_err(|_| Error)?
-        .fill(output).map_err(|_| Error)
+    key.expand(&[&info], Size(output.len()))
+        .map_err(|_| Error)?
+        .fill(output)
+        .map_err(|_| Error)
 }
 
 struct Labels {
@@ -82,8 +86,18 @@ struct Labels {
 
 fn labels(version: Version) -> Labels {
     match version {
-        Version::V1 => Labels { key: b"quic key", iv: b"quic iv", hp: b"quic hp", update: b"quic ku" },
-        Version::V2 => Labels { key: b"quicv2 key", iv: b"quicv2 iv", hp: b"quicv2 hp", update: b"quicv2 ku" },
+        Version::V1 => Labels {
+            key: b"quic key",
+            iv: b"quic iv",
+            hp: b"quic hp",
+            update: b"quic ku",
+        },
+        Version::V2 => Labels {
+            key: b"quicv2 key",
+            iv: b"quicv2 iv",
+            hp: b"quicv2 hp",
+            update: b"quicv2 ku",
+        },
     }
 }
 
@@ -100,7 +114,11 @@ impl TrafficSecret {
         if bytes.len() != suite.digest_len() {
             return Err(Error);
         }
-        Ok(Self { suite, version, bytes: Zeroizing::new(bytes.to_vec()) })
+        Ok(Self {
+            suite,
+            version,
+            bytes: Zeroizing::new(bytes.to_vec()),
+        })
     }
 
     fn prk(&self) -> hkdf::Prk {
@@ -112,8 +130,12 @@ impl TrafficSecret {
         let prk = self.prk();
         let mut hp = Zeroizing::new(vec![0; self.suite.aead().key_len()]);
         expand(&prk, labels.hp, &mut hp)?;
-        let header = aead::quic::HeaderProtectionKey::new(self.suite.hp(), &hp).map_err(|_| Error)?;
-        Ok(DirectionalKeys { header, packet: self.packet_key()? })
+        let header =
+            aead::quic::HeaderProtectionKey::new(self.suite.hp(), &hp).map_err(|_| Error)?;
+        Ok(DirectionalKeys {
+            header,
+            packet: self.packet_key()?,
+        })
     }
 
     pub fn packet_key(&self) -> Result<PacketKey, Error> {
@@ -123,8 +145,14 @@ impl TrafficSecret {
         let mut iv = Zeroizing::new([0; 12]);
         expand(&prk, labels.key, &mut key)?;
         expand(&prk, labels.iv, &mut iv[..])?;
-        let key = aead::LessSafeKey::new(aead::UnboundKey::new(self.suite.aead(), &key).map_err(|_| Error)?);
-        Ok(PacketKey { key, iv, suite: self.suite })
+        let key = aead::LessSafeKey::new(
+            aead::UnboundKey::new(self.suite.aead(), &key).map_err(|_| Error)?,
+        );
+        Ok(PacketKey {
+            key,
+            iv,
+            suite: self.suite,
+        })
     }
 
     /// QUIC key updates retain the header protection key. Only the traffic
@@ -132,39 +160,66 @@ impl TrafficSecret {
     pub fn next_secret(&self) -> Result<Self, Error> {
         let mut bytes = Zeroizing::new(vec![0; self.suite.digest_len()]);
         expand(&self.prk(), labels(self.version).update, &mut bytes)?;
-        Ok(Self { suite: self.suite, version: self.version, bytes })
+        Ok(Self {
+            suite: self.suite,
+            version: self.version,
+            bytes,
+        })
     }
 }
 
 /// Initial secrets are public and are NOT evidence of peer authentication.
 pub fn initial(version: Version, dcid: &[u8], server: bool) -> Result<TrafficSecret, Error> {
     const V1: [u8; 20] = [
-        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
-        0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
+        0xad, 0xcc, 0xbb, 0x7f, 0x0a,
     ];
     const V2: [u8; 20] = [
-        0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26,
-        0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+        0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
+        0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
     ];
     if dcid.len() > 20 {
         return Err(Error);
     }
-    let salt = match version { Version::V1 => &V1, Version::V2 => &V2 };
+    let salt = match version {
+        Version::V1 => &V1,
+        Version::V2 => &V2,
+    };
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(dcid);
     let mut bytes = Zeroizing::new(vec![0; 32]);
-    expand(&prk, if server { b"server in" } else { b"client in" }, &mut bytes)?;
-    Ok(TrafficSecret { suite: Suite::Aes128, version, bytes })
+    expand(
+        &prk,
+        if server { b"server in" } else { b"client in" },
+        &mut bytes,
+    )?;
+    Ok(TrafficSecret {
+        suite: Suite::Aes128,
+        version,
+        bytes,
+    })
 }
 
 /// Transport-owned packet codec ABI. TLS providers transfer their key
 /// objects at the handshake boundary; native paths never depend on their
 /// packet traits.
 pub trait PacketProtection: Send + Sync {
-    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<[u8; 16], Error>;
-    fn decrypt_in_place<'a>(&self, pn: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error>;
+    fn encrypt_in_place(
+        &self,
+        pn: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 16], Error>;
+    fn decrypt_in_place<'a>(
+        &self,
+        pn: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], Error>;
     fn confidentiality_limit(&self) -> u64;
     fn integrity_limit(&self) -> u64;
-    fn tag_len(&self) -> usize { 16 }
+    fn tag_len(&self) -> usize {
+        16
+    }
 }
 
 pub trait HeaderProtection: Send + Sync {
@@ -197,7 +252,10 @@ pub struct DirectionalKeys {
 
 impl From<DirectionalKeys> for CodecKeys {
     fn from(keys: DirectionalKeys) -> Self {
-        Self { header: Box::new(keys.header), packet: Box::new(keys.packet) }
+        Self {
+            header: Box::new(keys.header),
+            packet: Box::new(keys.packet),
+        }
     }
 }
 
@@ -210,21 +268,40 @@ impl HeaderProtection for aead::quic::HeaderProtectionKey {
         header_mask(self, sample, first, pn, true)
     }
 
-    fn sample_len(&self) -> usize { self.algorithm().sample_len() }
+    fn sample_len(&self) -> usize {
+        self.algorithm().sample_len()
+    }
 }
 
 impl PacketProtection for PacketKey {
-    fn encrypt_in_place(&self, pn: u64, header: &[u8], payload: &mut [u8]) -> Result<[u8; 16], Error> {
-        self.seal(pn, header, payload)?.as_ref().try_into().map_err(|_| Error)
+    fn encrypt_in_place(
+        &self,
+        pn: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; 16], Error> {
+        self.seal(pn, header, payload)?
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error)
     }
 
-    fn decrypt_in_place<'a>(&self, pn: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error> {
+    fn decrypt_in_place<'a>(
+        &self,
+        pn: u64,
+        header: &[u8],
+        payload: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
         self.open(pn, header, payload)
     }
 
-    fn confidentiality_limit(&self) -> u64 { PacketKey::confidentiality_limit(self) }
+    fn confidentiality_limit(&self) -> u64 {
+        PacketKey::confidentiality_limit(self)
+    }
 
-    fn integrity_limit(&self) -> u64 { PacketKey::integrity_limit(self) }
+    fn integrity_limit(&self) -> u64 {
+        PacketKey::integrity_limit(self)
+    }
 }
 
 /// Header protection operates only on the first byte and the encoded PN.
@@ -258,7 +335,9 @@ pub struct PacketKey {
 
 impl PacketKey {
     fn nonce(&self, number: u64) -> Result<aead::Nonce, Error> {
-        if number > super::wire::MAX_VARINT { return Err(Error); }
+        if number > super::wire::MAX_VARINT {
+            return Err(Error);
+        }
         let mut nonce = *self.iv;
         for (byte, pn) in nonce[4..].iter_mut().zip(number.to_be_bytes()) {
             *byte ^= pn;
@@ -267,23 +346,40 @@ impl PacketKey {
     }
 
     pub fn seal(&self, number: u64, header: &[u8], data: &mut [u8]) -> Result<aead::Tag, Error> {
-        self.key.seal_in_place_separate_tag(self.nonce(number)?, aead::Aad::from(header), data).map_err(|_| Error)
+        self.key
+            .seal_in_place_separate_tag(self.nonce(number)?, aead::Aad::from(header), data)
+            .map_err(|_| Error)
     }
 
-    pub fn open<'a>(&self, number: u64, header: &[u8], data: &'a mut [u8]) -> Result<&'a [u8], Error> {
-        self.key.open_in_place(self.nonce(number)?, aead::Aad::from(header), data).map_err(|_| Error)
+    pub fn open<'a>(
+        &self,
+        number: u64,
+        header: &[u8],
+        data: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
+        self.key
+            .open_in_place(self.nonce(number)?, aead::Aad::from(header), data)
+            .map_err(|_| Error)
     }
 
     pub fn confidentiality_limit(&self) -> u64 {
-        match self.suite { Suite::ChaCha20 => u64::MAX, _ => 1 << 23 }
+        match self.suite {
+            Suite::ChaCha20 => u64::MAX,
+            _ => 1 << 23,
+        }
     }
 
     pub fn integrity_limit(&self) -> u64 {
-        match self.suite { Suite::ChaCha20 => 1 << 36, _ => 1 << 52 }
+        match self.suite {
+            Suite::ChaCha20 => 1 << 36,
+            _ => 1 << 52,
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn iv(&self) -> &[u8; 12] { &self.iv }
+    pub(crate) fn iv(&self) -> &[u8; 12] {
+        &self.iv
+    }
 }
 
 #[cfg(test)]
@@ -294,13 +390,40 @@ mod tests {
     #[test]
     fn both_initial_directions_match_known_answers() {
         fn hex(s: &str) -> Vec<u8> {
-            s.as_bytes().chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+            s.as_bytes()
+                .chunks_exact(2)
+                .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+                .collect()
         }
         for (version, server, iv, protected, hp) in [
-            (Version::V1, false, "fa044b2f42a3fd3b46fb255c", "d32f15ba7211967bc2a79ef812c0582a0e6ca945e10d5854e7237c62bb361307", "54812c2ced"),
-            (Version::V1, true, "0ac1493ca1905853b0bba03e", "75edd7486d50a0e22ff0763acbdb0257243241b5ee7fb4efd02a785006037549", "1523b4407a"),
-            (Version::V2, false, "91f73e2351d8fa91660e909f", "6894fc432dfbe3ffc75f2d0e32efb08e716bd5bc8da662bfd693bab41363a340", "8632f74e6f"),
-            (Version::V2, true, "dd13c276499c0249d3310652", "765aaa416143987012bcb38d4dfcd62ec6593b390204ab0f47d3dc74144a4d2f", "5d4ae398fa"),
+            (
+                Version::V1,
+                false,
+                "fa044b2f42a3fd3b46fb255c",
+                "d32f15ba7211967bc2a79ef812c0582a0e6ca945e10d5854e7237c62bb361307",
+                "54812c2ced",
+            ),
+            (
+                Version::V1,
+                true,
+                "0ac1493ca1905853b0bba03e",
+                "75edd7486d50a0e22ff0763acbdb0257243241b5ee7fb4efd02a785006037549",
+                "1523b4407a",
+            ),
+            (
+                Version::V2,
+                false,
+                "91f73e2351d8fa91660e909f",
+                "6894fc432dfbe3ffc75f2d0e32efb08e716bd5bc8da662bfd693bab41363a340",
+                "8632f74e6f",
+            ),
+            (
+                Version::V2,
+                true,
+                "dd13c276499c0249d3310652",
+                "765aaa416143987012bcb38d4dfcd62ec6593b390204ab0f47d3dc74144a4d2f",
+                "5d4ae398fa",
+            ),
         ] {
             let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
             let keys = initial(version, &dcid, server).unwrap().keys().unwrap();
@@ -310,7 +433,10 @@ mod tests {
             let tag = keys.packet.seal(7, &header, &mut bytes).unwrap();
             bytes.extend_from_slice(tag.as_ref());
             assert_eq!(bytes, hex(protected));
-            assert_eq!(keys.header.new_mask(&[7; 16]).unwrap().as_slice(), hex(hp).as_slice());
+            assert_eq!(
+                keys.header.new_mask(&[7; 16]).unwrap().as_slice(),
+                hex(hp).as_slice()
+            );
         }
     }
 
@@ -319,7 +445,8 @@ mod tests {
         for version in [Version::V1, Version::V2] {
             for suite in [Suite::Aes128, Suite::Aes256, Suite::ChaCha20] {
                 assert!(TrafficSecret::new(suite, version, &[1; 16]).is_err());
-                let secret = TrafficSecret::new(suite, version, &vec![7; suite.digest_len()]).unwrap();
+                let secret =
+                    TrafficSecret::new(suite, version, &vec![7; suite.digest_len()]).unwrap();
                 let original = secret.keys().unwrap();
                 let next = secret.next_secret().unwrap().packet_key().unwrap();
                 let header = [0x43, 1, 2, 3, 0, 0, 0, 7];
@@ -328,7 +455,10 @@ mod tests {
                 encrypted.extend_from_slice(tag.as_ref());
                 let mut wrong = encrypted.clone();
                 assert!(original.packet.open(7, &header, &mut wrong).is_err());
-                assert_eq!(next.open(7, &header, &mut encrypted).unwrap(), b"key update");
+                assert_eq!(
+                    next.open(7, &header, &mut encrypted).unwrap(),
+                    b"key update"
+                );
                 assert!(next.seal(u64::MAX, &header, &mut []).is_err());
             }
         }

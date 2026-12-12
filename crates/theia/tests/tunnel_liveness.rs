@@ -5,9 +5,9 @@
 //! of relay progress separately; that is not a real 300s network soak.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots as RootCertStore;
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     config::{Inbound, ServerPolicy, User},
@@ -54,7 +54,11 @@ impl Fixture {
         let key = cert.key_pair.serialize_der();
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
-        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
+        let tls = theia::server::TlsAcceptor::from_der(
+            &[der.clone()],
+            &(PrivatePkcs8KeyDer::from(key.clone()).into()),
+        )
+        .unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
         let udp = theia::quic_transport::server_endpoint(
@@ -90,11 +94,7 @@ impl Fixture {
         };
         let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
         let mut servers = JoinSet::new();
-        servers.spawn(server::serve(
-            tcp,
-            tls,
-            context.clone(),
-        ));
+        servers.spawn(server::serve(tcp, tls, context.clone()));
         servers.spawn(theia::h3_server::serve(udp, context));
         (Self { h2, h3, roots }, servers)
     }

@@ -1,8 +1,8 @@
 //! Packet protection using transport-owned keys. Each Reader/Writer belongs to
 //! exactly one packet-number space and key generation. This codec is not
 //! an endpoint; CID/version routing, key updates and TLS admission are external.
-use super::wire::{decode_number, MAX_VARINT};
 use super::key_material::CodecKeys;
+use super::wire::{decode_number, MAX_VARINT};
 
 const MAX_PACKET: usize = 65527;
 

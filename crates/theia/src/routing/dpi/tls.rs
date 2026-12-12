@@ -328,10 +328,15 @@ pub(super) async fn probe_measured(
     if !live() {
         return Denied;
     }
-    use crate::net::{boringssl, guarded_io::{GuardedIo, revoked}};
+    use crate::net::{
+        boringssl,
+        guarded_io::{revoked, GuardedIo},
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     let Ok(connector) = boringssl::connector(
-        name, &crate::own_tls::Trust::Roots((*config).clone()), boringssl::Profile::Application,
+        name,
+        &crate::own_tls::Trust::Roots((*config).clone()),
+        boringssl::Profile::Application,
     ) else {
         return IdentityRejected;
     };
@@ -359,7 +364,9 @@ pub(super) async fn probe_measured(
     // kernel TCP_INFO SRTT. Only authenticated success publishes it.
     *rtt = Some(connected_at.elapsed());
     let attempted = AtomicBool::new(false);
-    let scoped = || live() && scope.is_none_or(|scope| crate::network_scope::observe(address) == Some(scope));
+    let scoped = || {
+        live() && scope.is_none_or(|scope| crate::network_scope::observe(address) == Some(scope))
+    };
     let operation = async {
         let (local, mut relay) = tokio::io::duplex(64 * 1024);
         let mut socket = GuardedIo::new(socket, &scoped);
@@ -377,16 +384,25 @@ pub(super) async fn probe_measured(
         };
         let forwarding = async {
             let mut first = Vec::new();
-            if !matches!(super::tcp::read_hello(&mut relay, &mut first).await, Ok(true)) {
+            if !matches!(
+                super::tcp::read_hello(&mut relay, &mut first).await,
+                Ok(true)
+            ) {
                 return Err(Unavailable);
             }
-            let prepared = super::TcpFirstFlight::prepare(&first, name, strategy).ok_or(Unavailable)?;
+            let prepared =
+                super::TcpFirstFlight::prepare(&first, name, strategy).ok_or(Unavailable)?;
             if !scoped() {
                 return Err(Denied);
             }
             attempted.store(true, Ordering::Release);
-            socket.write_all(prepared.wire()).await.map_err(|_| StrategyFailed)?;
-            tokio::io::copy_bidirectional(&mut relay, &mut socket).await.map_err(|_| StrategyFailed)?;
+            socket
+                .write_all(prepared.wire())
+                .await
+                .map_err(|_| StrategyFailed)?;
+            tokio::io::copy_bidirectional(&mut relay, &mut socket)
+                .await
+                .map_err(|_| StrategyFailed)?;
             Ok(())
         };
         tokio::pin!(app, forwarding);

@@ -6,10 +6,10 @@
 //! Caller approval is required for every socket and never inferred from
 //! ASN, provider prefix or the candidate's popularity.
 use crate::camouflage_discovery::{plausible_public_address, Observation, TlsEvidence};
+use crate::net::boringssl::{self, Profile};
 use crate::net::probe::REFERENCE_PROBES;
 use crate::pki::TrustRoots;
 use rustls_pki_types::ServerName;
-use crate::net::boringssl::{self, Profile};
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -125,8 +125,12 @@ pub async fn probe_tls_h2(
     }
     // REALITY requires a real TLS 1.3 X25519 witness. A successful
     // handshake using a different group is not that evidence.
-    let connector = boringssl::connector(server_name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots), Profile::ReferenceH2)
-        .map_err(|_| ProbeError::TlsRejected)?;
+    let connector = boringssl::connector(
+        server_name.to_str().as_ref(),
+        &crate::own_tls::Trust::Roots(roots),
+        Profile::ReferenceH2,
+    )
+    .map_err(|_| ProbeError::TlsRejected)?;
     let ssl = boringssl::client_ssl(&connector, server_name.to_str().as_ref())
         .map_err(|_| ProbeError::TlsRejected)?;
     let deadline = request.deadline.min(MAX_HANDSHAKE_DEADLINE);
@@ -140,7 +144,9 @@ pub async fn probe_tls_h2(
         let tcp = crate::routing::carrier_socket::connect_plain_tcp(request.address)
             .await
             .map_err(|_| ProbeError::ConnectFailed)?;
-        let tls = boringssl::connect(ssl, tcp).await.map_err(|_| ProbeError::TlsRejected)?;
+        let tls = boringssl::connect(ssl, tcp)
+            .await
+            .map_err(|_| ProbeError::TlsRejected)?;
         let peer = tls.ssl();
         if peer.selected_alpn_protocol() != Some(&b"h2"[..]) {
             return Err(ProbeError::WrongAlpn);

@@ -3,10 +3,16 @@
 //! handshake inputs/outputs and owned traffic-secret events cross this boundary.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use btls::{ex_data::Index, ssl::{Ssl, SslRef}};
+use btls::{
+    ex_data::Index,
+    ssl::{Ssl, SslRef},
+};
 use btls_sys as ffi;
 use foreign_types::{ForeignType, ForeignTypeRef};
-use std::{collections::VecDeque, sync::{Mutex, OnceLock}};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock},
+};
 use zeroize::Zeroizing;
 
 const MAX_CRYPTO: usize = 256 * 1024;
@@ -61,7 +67,9 @@ struct State {
 impl State {
     fn crypto(&mut self, level: Level, bytes: &[u8]) -> bool {
         let index = level as usize;
-        let Some(total) = self.sent[index].checked_add(bytes.len()) else { return false };
+        let Some(total) = self.sent[index].checked_add(bytes.len()) else {
+            return false;
+        };
         if total > MAX_CRYPTO || self.events.len() >= MAX_EVENTS {
             return false;
         }
@@ -85,7 +93,10 @@ impl State {
         }
         *installed = true;
         self.events.push_back(Event::Secret {
-            level, write, suite, bytes: Zeroizing::new(bytes.to_vec()),
+            level,
+            write,
+            suite,
+            bytes: Zeroizing::new(bytes.to_vec()),
         });
         true
     }
@@ -106,49 +117,85 @@ fn event(ssl: *mut ffi::SSL, callback: impl FnOnce(&mut State) -> bool) -> i32 {
         }
         // SAFETY: BoringSSL passes the live SSL on the synchronous callback.
         let ssl = unsafe { SslRef::from_ptr(ssl) };
-        let Some(state) = index().and_then(|i| ssl.ex_data(i)) else { return 0 };
-        let Ok(mut state) = state.lock() else { return 0 };
+        let Some(state) = index().and_then(|i| ssl.ex_data(i)) else {
+            return 0;
+        };
+        let Ok(mut state) = state.lock() else {
+            return 0;
+        };
         if state.failed || !callback(&mut state) {
             state.failed = true;
             state.events.clear();
             return 0;
         }
         1
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
-fn secret(ssl: *mut ffi::SSL, level: RawLevel, cipher: *const ffi::SSL_CIPHER,
-          data: *const u8, len: usize, write: bool) -> i32 {
+fn secret(
+    ssl: *mut ffi::SSL,
+    level: RawLevel,
+    cipher: *const ffi::SSL_CIPHER,
+    data: *const u8,
+    len: usize,
+    write: bool,
+) -> i32 {
     event(ssl, |state| {
-        let Some(level) = Level::from_raw(level) else { return false };
+        let Some(level) = Level::from_raw(level) else {
+            return false;
+        };
         if cipher.is_null() || data.is_null() || !matches!(len, 32 | 48) {
             return false;
         }
         // SAFETY: the cipher and bounded secret bytes are supplied by
         // BoringSSL for this callback, and copied before it returns.
         let (suite, bytes) = unsafe {
-            (ffi::SSL_CIPHER_get_protocol_id(cipher), std::slice::from_raw_parts(data, len))
+            (
+                ffi::SSL_CIPHER_get_protocol_id(cipher),
+                std::slice::from_raw_parts(data, len),
+            )
         };
         state.secret(level, write, suite, bytes)
     })
 }
 
-unsafe extern "C" fn read_secret(ssl: *mut ffi::SSL, level: RawLevel,
-    cipher: *const ffi::SSL_CIPHER, data: *const u8, len: usize) -> i32 {
+unsafe extern "C" fn read_secret(
+    ssl: *mut ffi::SSL,
+    level: RawLevel,
+    cipher: *const ffi::SSL_CIPHER,
+    data: *const u8,
+    len: usize,
+) -> i32 {
     secret(ssl, level, cipher, data, len, false)
 }
 
-unsafe extern "C" fn write_secret(ssl: *mut ffi::SSL, level: RawLevel,
-    cipher: *const ffi::SSL_CIPHER, data: *const u8, len: usize) -> i32 {
+unsafe extern "C" fn write_secret(
+    ssl: *mut ffi::SSL,
+    level: RawLevel,
+    cipher: *const ffi::SSL_CIPHER,
+    data: *const u8,
+    len: usize,
+) -> i32 {
     secret(ssl, level, cipher, data, len, true)
 }
 
-unsafe extern "C" fn add_data(ssl: *mut ffi::SSL, level: RawLevel,
-    data: *const u8, len: usize) -> i32 {
+unsafe extern "C" fn add_data(
+    ssl: *mut ffi::SSL,
+    level: RawLevel,
+    data: *const u8,
+    len: usize,
+) -> i32 {
     event(ssl, |state| {
-        let Some(level) = Level::from_raw(level) else { return false };
-        if len == 0 { return true; }
-        if data.is_null() || len > MAX_CRYPTO { return false; }
+        let Some(level) = Level::from_raw(level) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        if data.is_null() || len > MAX_CRYPTO {
+            return false;
+        }
         // SAFETY: callback input remains live for this bounded copy.
         state.crypto(level, unsafe { std::slice::from_raw_parts(data, len) })
     })
@@ -180,42 +227,70 @@ impl Bridge {
     // The caller supplies an SSL with the full verified TLS policy. This
     // bridge owns the SSL and never exposes a partially verified session.
     pub(crate) fn new(mut ssl: Ssl, server: bool, params: &[u8]) -> Result<Self, ()> {
-        if params.len() > MAX_PARAMS { return Err(()); }
+        if params.len() > MAX_PARAMS {
+            return Err(());
+        }
         ssl.set_ex_data(index().ok_or(())?, Mutex::new(State::default()));
         // SAFETY: fresh owned SSL, callback table has static lifetime,
         // BoringSSL copies transport parameters.
         unsafe {
             if ffi::SSL_set_quic_method(ssl.as_ptr(), &METHOD) != 1
-                || ffi::SSL_set_quic_transport_params(ssl.as_ptr(), params.as_ptr(), params.len()) != 1
-            { return Err(()); }
+                || ffi::SSL_set_quic_transport_params(ssl.as_ptr(), params.as_ptr(), params.len())
+                    != 1
+            {
+                return Err(());
+            }
             ffi::SSL_set_early_data_enabled(ssl.as_ptr(), 0);
-            if server { ffi::SSL_set_accept_state(ssl.as_ptr()); }
-            else { ffi::SSL_set_connect_state(ssl.as_ptr()); }
+            if server {
+                ffi::SSL_set_accept_state(ssl.as_ptr());
+            } else {
+                ffi::SSL_set_connect_state(ssl.as_ptr());
+            }
         }
-        Ok(Self { ssl, received: [0; 3], failed: false })
+        Ok(Self {
+            ssl,
+            received: [0; 3],
+            failed: false,
+        })
     }
 
     pub(crate) fn advance(&mut self) -> Result<(), ()> {
-        if self.failed { return Err(()); }
+        if self.failed {
+            return Err(());
+        }
         // SAFETY: unique owned SSL; callbacks only access its separate
         // typed ex-data. No mutex is held while entering the library.
         let ok = unsafe {
             let result = ffi::SSL_do_handshake(self.ssl.as_ptr());
-            result == 1 || ffi::SSL_get_error(self.ssl.as_ptr(), result)
-                == ffi::SSL_ERROR_WANT_READ
+            result == 1 || ffi::SSL_get_error(self.ssl.as_ptr(), result) == ffi::SSL_ERROR_WANT_READ
         };
-        if !ok { self.failed = true; return Err(()); }
+        if !ok {
+            self.failed = true;
+            return Err(());
+        }
         Ok(())
     }
 
     pub(crate) fn receive(&mut self, level: Level, bytes: &[u8]) -> Result<(), ()> {
-        if self.failed { return Err(()); }
-        let total = self.received[level as usize].checked_add(bytes.len()).ok_or(())?;
-        if total > MAX_CRYPTO { self.failed = true; return Err(()); }
-        if bytes.is_empty() { return Ok(()); }
+        if self.failed {
+            return Err(());
+        }
+        let total = self.received[level as usize]
+            .checked_add(bytes.len())
+            .ok_or(())?;
+        if total > MAX_CRYPTO {
+            self.failed = true;
+            return Err(());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
         self.received[level as usize] = total;
         // SAFETY: unique live SSL and valid slice for synchronous call.
-        if unsafe { ffi::SSL_provide_quic_data(self.ssl.as_ptr(), level.raw(), bytes.as_ptr(), bytes.len()) } != 1 {
+        if unsafe {
+            ffi::SSL_provide_quic_data(self.ssl.as_ptr(), level.raw(), bytes.as_ptr(), bytes.len())
+        } != 1
+        {
             self.failed = true;
             return Err(());
         }
@@ -232,22 +307,33 @@ impl Bridge {
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<Event>, ()> {
-        if self.failed { return Err(()); }
-        let mut state = self.ssl.ex_data(index().ok_or(())?).ok_or(())?.lock().map_err(|_| ())?;
-        if state.failed { return Err(()); }
+        if self.failed {
+            return Err(());
+        }
+        let mut state = self
+            .ssl
+            .ex_data(index().ok_or(())?)
+            .ok_or(())?
+            .lock()
+            .map_err(|_| ())?;
+        if state.failed {
+            return Err(());
+        }
         Ok(state.events.pop_front())
     }
 
     pub(crate) fn authenticated(&self) -> bool {
         !self.failed
             && crate::net::boringssl::verified(&self.ssl, crate::transport_policy::Carrier::H3)
-            && index().and_then(|i| self.ssl.ex_data(i)).is_some_and(|state| {
-                state.lock().is_ok_and(|state| {
-                    !state.failed
-                        && state.secrets[Level::Handshake as usize] == [true; 2]
-                        && state.secrets[Level::Application as usize] == [true; 2]
+            && index()
+                .and_then(|i| self.ssl.ex_data(i))
+                .is_some_and(|state| {
+                    state.lock().is_ok_and(|state| {
+                        !state.failed
+                            && state.secrets[Level::Handshake as usize] == [true; 2]
+                            && state.secrets[Level::Application as usize] == [true; 2]
+                    })
                 })
-            })
     }
 
     pub(crate) fn exporter(&self) -> Result<crate::channel_binding::Key, ()> {
@@ -262,8 +348,10 @@ impl Bridge {
         if !self.authenticated() {
             return None;
         }
-        crate::net::boringssl::peer_certificates(&self.ssl).ok()?
-            .into_iter().next()
+        crate::net::boringssl::peer_certificates(&self.ssl)
+            .ok()?
+            .into_iter()
+            .next()
     }
 
     pub(crate) fn params(&self) -> Result<Vec<u8>, ()> {
@@ -273,9 +361,15 @@ impl Bridge {
         let mut ptr = std::ptr::null();
         let mut len = 0;
         // SAFETY: established borrowed SSL owns the returned buffer.
-        unsafe { ffi::SSL_get_peer_quic_transport_params(self.ssl.as_ptr(), &mut ptr, &mut len); }
-        if len == 0 { return Ok(Vec::new()); }
-        if ptr.is_null() || len > MAX_PARAMS { return Err(()); }
+        unsafe {
+            ffi::SSL_get_peer_quic_transport_params(self.ssl.as_ptr(), &mut ptr, &mut len);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if ptr.is_null() || len > MAX_PARAMS {
+            return Err(());
+        }
         // SAFETY: bounded copy from the live SSL.
         Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
     }
@@ -295,9 +389,12 @@ fn bounded_callback_state_refuses_early_data_duplicate_secrets_and_overflow() {
 
 #[cfg(test)]
 fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
-    use btls::{pkey::PKey, ssl::{select_next_proto, AlpnError, SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
-        x509::{store::X509StoreBuilder, X509}};
     use crate::net::boringssl;
+    use btls::{
+        pkey::PKey,
+        ssl::{select_next_proto, AlpnError, SslAcceptor, SslConnector, SslMethod, SslVerifyMode},
+        x509::{store::X509StoreBuilder, X509},
+    };
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = X509::from_der(identity.cert.der().as_ref()).unwrap();
     let key = PKey::private_key_from_der(&identity.key_pair.serialize_der()).unwrap();
@@ -306,7 +403,9 @@ fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
     server.set_certificate(&cert).unwrap();
     server.set_private_key(&key).unwrap();
     server.check_private_key().unwrap();
-    server.set_alpn_select_callback(|_, offered| select_next_proto(b"\x02h3", offered).ok_or(AlpnError::ALERT_FATAL));
+    server.set_alpn_select_callback(|_, offered| {
+        select_next_proto(b"\x02h3", offered).ok_or(AlpnError::ALERT_FATAL)
+    });
     let server = Ssl::new(server.build().context()).unwrap();
     let mut client = SslConnector::builder(SslMethod::tls()).unwrap();
     boringssl::full_handshake(&mut client).unwrap();
@@ -315,7 +414,9 @@ fn fixture_pair(name: &str, alpn: &[u8], trusted: bool) -> (Bridge, Bridge) {
         roots.add_cert(cert).unwrap();
     } else {
         let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        roots.add_cert(X509::from_der(other.cert.der().as_ref()).unwrap()).unwrap();
+        roots
+            .add_cert(X509::from_der(other.cert.der().as_ref()).unwrap())
+            .unwrap();
     }
     client.set_verify_cert_store(roots.build()).unwrap();
     client.set_verify(SslVerifyMode::PEER);
@@ -343,7 +444,12 @@ fn transfer(from: &mut Bridge, to: &mut Bridge, keys: &mut Vec<Secret>) -> Resul
                     to.receive(level, part)?;
                 }
             }
-            Event::Secret { level, write, suite, bytes } => keys.push((level, write, suite, bytes)),
+            Event::Secret {
+                level,
+                write,
+                suite,
+                bytes,
+            } => keys.push((level, write, suite, bytes)),
         }
     }
     Ok(progress)
@@ -358,7 +464,9 @@ fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
     for _ in 0..16 {
         let a = transfer(&mut client, &mut server, &mut ck).unwrap();
         let b = transfer(&mut server, &mut client, &mut sk).unwrap();
-        if !a && !b { break; }
+        if !a && !b {
+            break;
+        }
     }
     assert!(boringssl::verified(&client.ssl, Carrier::H3));
     assert!(boringssl::verified(&server.ssl, Carrier::H3));
@@ -367,9 +475,15 @@ fn real_boringssl_quic_handshake_produces_matching_directional_secrets() {
     assert_eq!(ck.len(), 4);
     assert_eq!(sk.len(), 4);
     for (level, write, suite, bytes) in ck {
-        assert!(sk.iter().any(|(l, w, s, b)| *l == level && *w != write && *s == suite && b.as_slice() == bytes.as_slice()));
+        assert!(sk.iter().any(|(l, w, s, b)| *l == level
+            && *w != write
+            && *s == suite
+            && b.as_slice() == bytes.as_slice()));
     }
-    assert_eq!(&client.exporter().unwrap()[..], &server.exporter().unwrap()[..]);
+    assert_eq!(
+        &client.exporter().unwrap()[..],
+        &server.exporter().unwrap()[..]
+    );
 }
 
 #[test]

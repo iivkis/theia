@@ -33,8 +33,11 @@ impl TrustRoots {
         let mut accepted = 0;
         let mut refused = 0;
         for cert in certs {
-            if self.add(cert).is_ok() { accepted += 1; }
-            else { refused += 1; }
+            if self.add(cert).is_ok() {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
         }
         (accepted, refused)
     }
@@ -56,10 +59,13 @@ mod tests {
     fn only_parsed_roots_enter_the_store() {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = TrustRoots::empty();
-        assert_eq!(roots.add_parsable_certificates([
-            certificate.cert.der().clone(),
-            CertificateDer::from(vec![0]),
-        ]), (1, 1));
+        assert_eq!(
+            roots.add_parsable_certificates([
+                certificate.cert.der().clone(),
+                CertificateDer::from(vec![0]),
+            ]),
+            (1, 1)
+        );
         assert_eq!(roots.len(), 1);
         assert!(!roots.is_empty());
     }

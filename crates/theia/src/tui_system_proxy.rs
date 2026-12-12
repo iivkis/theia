@@ -594,7 +594,11 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
+        let tls = crate::server::TlsAcceptor::from_der(
+            &[cert.cert.der().clone()],
+            &(rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into()),
+        )
+        .unwrap();
         let inbound = config::Inbound {
             id: "proxy-test".into(),
             path_prefix: Some("/v1/theia-example".into()),

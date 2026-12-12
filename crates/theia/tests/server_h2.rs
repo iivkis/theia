@@ -4,6 +4,7 @@ use bytes::Bytes;
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, net::IpAddr, sync::Arc, time::Duration};
+use theia::server::TlsAcceptor;
 use theia::{
     config::{Inbound, ServerPolicy, User},
     protocol::{Address, Decoder, ErrorCode, Frame, VERSION},
@@ -14,7 +15,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
-use theia::server::TlsAcceptor;
 #[path = "support/tls.rs"]
 mod tls_fixture;
 use tls_fixture::Connector as TlsConnector;
@@ -122,10 +122,7 @@ async fn client_with_window(
 ) -> (h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>) {
     let socket = TcpStream::connect(address).await.unwrap();
     let tls = connector
-        .connect(
-            "localhost",
-            socket,
-        )
+        .connect("localhost", socket)
         .await
         .expect("validated TLS chain + hostname");
     assert_eq!(tls.ssl().selected_alpn_protocol(), Some(&b"h2"[..]));
@@ -428,25 +425,13 @@ async fn tls_wrong_hostname_and_untrusted_ca_fail_closed() {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(serve(listener, acceptor, Arc::new(context(true))));
         let socket = TcpStream::connect(address).await.unwrap();
-        assert!(connector
-            .connect(
-                "wrong.example",
-                socket,
-            )
-            .await
-            .is_err());
+        assert!(connector.connect("wrong.example", socket,).await.is_err());
 
         // A distinct, valid CA must not authenticate this listener.
         let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let untrusted = TlsConnector::new(&[unrelated.cert.der().clone()]);
         let socket = TcpStream::connect(address).await.unwrap();
-        assert!(untrusted
-            .connect(
-                "localhost",
-                socket,
-            )
-            .await
-            .is_err());
+        assert!(untrusted.connect("localhost", socket,).await.is_err());
         server.abort();
     })
     .await

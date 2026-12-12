@@ -5,12 +5,12 @@
 //! No DNS, HTTP requests, seed-domain scans or implicit H2 fallback.
 //! Active network I/O only after exact per-target ProbeApproval.
 use crate::net::probe::REFERENCE_PROBES;
+use crate::pki::TrustRoots;
 use crate::{
     camouflage_discovery::{Observation, TlsEvidence},
     camouflage_probe::{ProbeApproval, ProbeRequest},
     quic_core::{dial, negotiation::VersionPolicy, wire::Version},
 };
-use crate::pki::TrustRoots;
 use rustls_pki_types::ServerName;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -89,8 +89,11 @@ pub async fn probe_quic_h3(
             .map_err(|_| H3ProbeError::BindFailed)?;
         let name = ServerName::try_from(request.server_name)
             .map_err(|_| H3ProbeError::InvalidServerName)?;
-        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
-            .map_err(|_| H3ProbeError::HandshakeRejected)?;
+        let tls = crate::net::boringssl::quic_client(
+            name.to_str().as_ref(),
+            &crate::own_tls::Trust::Roots(roots),
+        )
+        .map_err(|_| H3ProbeError::HandshakeRejected)?;
         let (_, session) = dial::connect_config(
             request.address,
             tls,
@@ -164,8 +167,11 @@ pub async fn probe_quic_h3_native(
             .acquire()
             .await
             .map_err(|_| H3ProbeError::BindFailed)?;
-        let tls = crate::net::boringssl::quic_client(name.to_str().as_ref(), &crate::own_tls::Trust::Roots(roots))
-            .map_err(|_| H3ProbeError::HandshakeRejected)?;
+        let tls = crate::net::boringssl::quic_client(
+            name.to_str().as_ref(),
+            &crate::own_tls::Trust::Roots(roots),
+        )
+        .map_err(|_| H3ProbeError::HandshakeRejected)?;
         let (actual, session) = dial::connect_config(
             request.address,
             tls,

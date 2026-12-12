@@ -58,7 +58,11 @@ impl Fixture {
         // the pin alone distinguishes the two trusted certificates.
         roots.add(other.cert.der().clone()).unwrap();
         let reference_roots = vec![der.clone(), other.cert.der().clone()];
-        let tls = theia::server::TlsAcceptor::from_der(&[der.clone()], &(PrivatePkcs8KeyDer::from(key.clone()).into())).unwrap();
+        let tls = theia::server::TlsAcceptor::from_der(
+            &[der.clone()],
+            &(PrivatePkcs8KeyDer::from(key.clone()).into()),
+        )
+        .unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let h2 = tcp.local_addr().unwrap();
         let udp = theia::quic_transport::server_endpoint(
@@ -637,15 +641,15 @@ async fn h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
         let mut old = None;
         for _ in 0..2 {
             let socket = tokio::net::TcpStream::connect(fixture.h2).await.unwrap();
-            let tls = connector
-                .connect(
-                    "localhost",
-                    socket,
-                )
-                .await
-                .unwrap();
+            let tls = connector.connect("localhost", socket).await.unwrap();
             let mut key = zeroize::Zeroizing::new([0u8; 32]);
-            tls.ssl().export_keying_material(&mut key[..], "EXPORTER-SmartTheia-XHTTP-Admission-v1", Some(b"h2")).unwrap();
+            tls.ssl()
+                .export_keying_material(
+                    &mut key[..],
+                    "EXPORTER-SmartTheia-XHTTP-Admission-v1",
+                    Some(b"h2"),
+                )
+                .unwrap();
             let current = witness(&key);
             let (mut sender, connection) = h2::client::handshake(tls).await.unwrap();
             let driver = tokio::spawn(connection);

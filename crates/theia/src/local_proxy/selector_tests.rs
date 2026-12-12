@@ -1695,14 +1695,14 @@ async fn real_local_proxy_modes_fixture() {
         std::slice::from_ref(&user),
         &policy,
     ));
-    let tls = crate::server::TlsAcceptor::from_der(&[cert.cert.der().clone()], &(rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into())).unwrap();
+    let tls = crate::server::TlsAcceptor::from_der(
+        &[cert.cert.der().clone()],
+        &(rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into()),
+    )
+    .unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = tcp.local_addr().unwrap();
-    let h2 = tokio::spawn(crate::server::serve(
-        tcp,
-        tls.clone(),
-        context.clone(),
-    ));
+    let h2 = tokio::spawn(crate::server::serve(tcp, tls.clone(), context.clone()));
     let quic = crate::quic_transport::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![cert.cert.der().clone()],
@@ -2122,11 +2122,7 @@ async fn real_local_proxy_modes_fixture() {
     ));
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = tcp.local_addr().unwrap();
-    let h2 = tokio::spawn(crate::server::serve(
-        tcp,
-        tls,
-        context.clone(),
-    ));
+    let h2 = tokio::spawn(crate::server::serve(tcp, tls, context.clone()));
     let quic = crate::quic_transport::server_endpoint(
         "127.0.0.1:0".parse().unwrap(),
         vec![cert.cert.der().clone()],

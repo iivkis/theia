@@ -48,7 +48,12 @@ struct Boring {
 }
 
 impl Boring {
-    fn new(ssl: btls::ssl::Ssl, server: bool, version: Version, params: &[u8]) -> Result<Self, Error> {
+    fn new(
+        ssl: btls::ssl::Ssl,
+        server: bool,
+        version: Version,
+        params: &[u8],
+    ) -> Result<Self, Error> {
         let mut bridge = Bridge::new(ssl, server, params).map_err(|_| Error::BoringTls)?;
         bridge.advance().map_err(|_| Error::BoringTls)?;
         Ok(Self {
@@ -70,13 +75,22 @@ impl Boring {
                     }
                     bytes.extend_from_slice(&data);
                 }
-                Event::Secret { level, write, suite, bytes } => {
+                Event::Secret {
+                    level,
+                    write,
+                    suite,
+                    bytes,
+                } => {
                     let suite = Suite::from_tls_id(suite).map_err(|_| Error::BoringTls)?;
                     let slot = &mut self.secrets[level as usize][if write { 1 } else { 0 }];
                     if slot.is_some() {
                         return Err(Error::Level);
                     }
-                    *slot = Some((suite, TrafficSecret::new(suite, self.version, &bytes).map_err(|_| Error::BoringTls)?));
+                    *slot = Some((
+                        suite,
+                        TrafficSecret::new(suite, self.version, &bytes)
+                            .map_err(|_| Error::BoringTls)?,
+                    ));
                 }
             }
         }
@@ -103,15 +117,18 @@ impl Boring {
         self.collect()?;
         let data = std::mem::take(&mut self.crypto[level as usize]);
         let keys = match level {
-            Level::Initial => self.take_pair(Level::Handshake)?.map(|(local, remote)| {
-                Ok::<_, Error>(KeyChange::Handshake(KeyPair {
-                    local: local.keys().map_err(|_| Error::BoringTls)?.into(),
-                    remote: remote.keys().map_err(|_| Error::BoringTls)?.into(),
-                }))
-            }).transpose()?,
-            Level::Handshake => self.take_pair(Level::Application)?.map(|(local, remote)| {
-                KeyChange::Application(ApplicationKeys { local, remote })
-            }),
+            Level::Initial => self
+                .take_pair(Level::Handshake)?
+                .map(|(local, remote)| {
+                    Ok::<_, Error>(KeyChange::Handshake(KeyPair {
+                        local: local.keys().map_err(|_| Error::BoringTls)?.into(),
+                        remote: remote.keys().map_err(|_| Error::BoringTls)?.into(),
+                    }))
+                })
+                .transpose()?,
+            Level::Handshake => self
+                .take_pair(Level::Application)?
+                .map(|(local, remote)| KeyChange::Application(ApplicationKeys { local, remote })),
             Level::Application => None,
         };
         Ok((data, keys))
@@ -135,7 +152,12 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new_boring(ssl: btls::ssl::Ssl, server: bool, version: Version, params: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn new_boring(
+        ssl: btls::ssl::Ssl,
+        server: bool,
+        version: Version,
+        params: &[u8],
+    ) -> Result<Self, Error> {
         let tls = Box::new(Boring::new(ssl, server, version, params)?);
         Ok(Self {
             tls,
@@ -216,11 +238,17 @@ impl Driver {
             if (level as usize) < self.level as usize && level == Level::Initial {
                 return Err(Error::Level);
             }
-            self.tls.bridge.receive(match level {
-                Level::Initial => BoringLevel::Initial,
-                Level::Handshake => BoringLevel::Handshake,
-                Level::Application => BoringLevel::Application,
-            }, &scratch[..n]).map_err(|_| Error::BoringTls)?;
+            self.tls
+                .bridge
+                .receive(
+                    match level {
+                        Level::Initial => BoringLevel::Initial,
+                        Level::Handshake => BoringLevel::Handshake,
+                        Level::Application => BoringLevel::Application,
+                    },
+                    &scratch[..n],
+                )
+                .map_err(|_| Error::BoringTls)?;
         }
     }
 

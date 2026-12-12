@@ -6,8 +6,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::{Buf, Bytes};
 use http::{Request, Response};
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots as RootCertStore;
 use std::{collections::HashMap, time::Duration};
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     h3_client::H3Client,
@@ -493,19 +493,17 @@ async fn h2_scenario(split: bool) {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
-    let tls = tls_fixture::Acceptor::new(&[certificate.cert.der().clone()], &(PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()), b"h2");
+    let tls = tls_fixture::Acceptor::new(
+        &[certificate.cert.der().clone()],
+        &(PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()),
+        b"h2",
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (drain, command) = oneshot::channel();
     let (sent, ack) = oneshot::channel();
     let (witness, mut requests) = mpsc::unbounded_channel();
-    let peer = tokio::spawn(h2_peer(
-        listener,
-        tls,
-        (command, sent),
-        witness,
-        split,
-    ));
+    let peer = tokio::spawn(h2_peer(listener, tls, (command, sent), witness, split));
     let client = H2Client::new(
         &address.to_string(),
         "localhost",
@@ -536,16 +534,26 @@ async fn h3_scenario(split: bool) {
     let tls = theia::quic_core::handshake_udp::Config::server(
         &[certificate.cert.der().clone()],
         &PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
-    ).unwrap();
+    )
+    .unwrap();
     let listener = theia::quic_core::listener::Listener::new(
-        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(), 4,
-    ).unwrap();
+        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        4,
+    )
+    .unwrap();
     let address = listener.local_addr();
     let (done, finished) = tokio::sync::watch::channel(false);
     let (drain, command) = oneshot::channel();
     let (sent, ack) = oneshot::channel();
     let (witness, mut requests) = mpsc::unbounded_channel();
-    let peer = tokio::spawn(h3_peer(listener, tls, finished, (command, sent), witness, split));
+    let peer = tokio::spawn(h3_peer(
+        listener,
+        tls,
+        finished,
+        (command, sent),
+        witness,
+        split,
+    ));
     let client = H3Client::new(address, "localhost", &URL_SAFE_NO_PAD.encode(TOKEN), roots)
         .unwrap()
         .with_stream_up(split)

@@ -9,9 +9,7 @@ use super::{
 use std::{
     io,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 

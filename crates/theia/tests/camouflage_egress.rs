@@ -2,7 +2,6 @@
 //! external CI traffic, plus an offline preview that never infers approval.
 use rcgen::generate_simple_self_signed;
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -11,6 +10,7 @@ use theia::camouflage_discovery::{CandidateHost, CandidateSource, Warning, POPUL
 use theia::camouflage_egress::{observe_public_egress, EgressApproval, EgressError, EgressRequest};
 use theia::camouflage_interfaces::{InterfaceSource, NativeInterfaces, ObservedInterface};
 use theia::camouflage_workflow::{build_preview, EgressAssessment, PreviewScope};
+use theia::pki::TrustRoots;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,

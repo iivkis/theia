@@ -11,11 +11,11 @@ use crate::{
     reality_generation::Lease,
     server::{ServerContext, ServerError},
 };
+use crate::{h2_btls::Server, identity_tls::RenewingLeaf, quic_core::handshake_udp::Config};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, RwLock,
 };
-use crate::{h2_btls::Server, identity_tls::RenewingLeaf, quic_core::handshake_udp::Config};
 
 pub(crate) struct Route {
     lease: Arc<Lease>,
@@ -133,7 +133,8 @@ impl Generation {
                     lease.admission(),
                     handshake.clone(),
                     index,
-                ).map_err(|_| ServerError::Tls)?;
+                )
+                .map_err(|_| ServerError::Tls)?;
                 let quic = if d.h3 && reference.h3 {
                     let cache = crate::identity_tls::checked_boring_server_for_reference(
                         material.identity(),
@@ -142,12 +143,16 @@ impl Generation {
                         lease.admission(),
                         handshake.clone(),
                         index,
-                    ).map_err(|_| ServerError::Tls)?;
+                    )
+                    .map_err(|_| ServerError::Tls)?;
                     Some(Config::Boring {
                         server: true,
                         factory: Arc::new(move || {
-                            cache.certificate_at(time::OffsetDateTime::now_utc())
-                                .map_err(|_| ())?.ssl().map_err(|_| ())
+                            cache
+                                .certificate_at(time::OffsetDateTime::now_utc())
+                                .map_err(|_| ())?
+                                .ssl()
+                                .map_err(|_| ())
                         }),
                     })
                 } else {

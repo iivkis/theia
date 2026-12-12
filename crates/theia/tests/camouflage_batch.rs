@@ -2,11 +2,11 @@
 //! No external CI calls, no DNS, no CIDR sweep or implicit target selection.
 use rcgen::generate_simple_self_signed;
 use rustls_pki_types::PrivatePkcs8KeyDer;
-use theia::pki::TrustRoots;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+use theia::pki::TrustRoots;
 use theia::{
     camouflage_batch::{probe_explicit_batch, BatchError, BatchTarget, MAX_EXPLICIT_BATCH},
     camouflage_discovery::Observation,
@@ -208,13 +208,7 @@ async fn duplicate_socket_and_oversized_or_empty_batch_fail_before_network() {
         Err(BatchError::DuplicateAddress)
     ));
     let overflowing = (0..MAX_EXPLICIT_BATCH + 1)
-        .map(|_| {
-            target(
-                fixture.address,
-                TrustRoots::empty(),
-                ProbeApproval::Denied,
-            )
-        })
+        .map(|_| target(fixture.address, TrustRoots::empty(), ProbeApproval::Denied))
         .collect();
     assert!(matches!(
         probe_explicit_batch(&preview, overflowing).await,

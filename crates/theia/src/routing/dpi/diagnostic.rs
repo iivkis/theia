@@ -3,8 +3,8 @@
 use super::{strategy::Strategy, tcp};
 use crate::{
     net::{
-        guarded_io::{revoked, GuardedIo},
         boringssl as verified_tls,
+        guarded_io::{revoked, GuardedIo},
     },
     network_scope,
 };
@@ -122,11 +122,15 @@ pub(crate) async fn https_application(
         return Err(Failure::Denied);
     }
     let connector = verified_tls::connector(
-        name, &crate::own_tls::Trust::Roots(roots.clone()), verified_tls::Profile::ApplicationHttp11,
-    ).map_err(|_| Failure::Tls)?;
+        name,
+        &crate::own_tls::Trust::Roots(roots.clone()),
+        verified_tls::Profile::ApplicationHttp11,
+    )
+    .map_err(|_| Failure::Tls)?;
     let ssl = verified_tls::client_ssl(&connector, name).map_err(|_| Failure::Tls)?;
     let mut stream = verified_tls::connect(ssl, GuardedIo::new(stream, live))
-        .await.map_err(|error| handshake_failure(&error))?;
+        .await
+        .map_err(|error| handshake_failure(&error))?;
     if !live() {
         return Err(Failure::Denied);
     }
@@ -418,11 +422,7 @@ pub(crate) async fn captured_h3_application(
     let config = verified_tls::quic_client(name, &crate::own_tls::Trust::Roots(roots.clone()))
         .map_err(|_| Failure::Tls)?;
     let session = crate::quic_core::handshake_udp::connect_captured_diagnostic_socket(
-        socket,
-        local,
-        peer,
-        config,
-        version,
+        socket, local, peer, config, version,
     )
     .await
     .map_err(|error| match error {
@@ -474,19 +474,15 @@ pub(crate) async fn quic_https(
             .await
             .map_err(setup)?;
         let app = async {
-            let session = handshake_udp::connect_diagnostic_socket(
-                client,
-                relay_address,
-                config,
-                version,
-            )
-            .await
-            .map_err(|error| match error {
-                handshake_udp::Error::Scope => Failure::Denied,
-                handshake_udp::Error::Timeout => Failure::Timeout,
-                handshake_udp::Error::Io(error) => udp_io(error),
-                _ => Failure::Tls,
-            })?;
+            let session =
+                handshake_udp::connect_diagnostic_socket(client, relay_address, config, version)
+                    .await
+                    .map_err(|error| match error {
+                        handshake_udp::Error::Scope => Failure::Denied,
+                        handshake_udp::Error::Timeout => Failure::Timeout,
+                        handshake_udp::Error::Io(error) => udp_io(error),
+                        _ => Failure::Tls,
+                    })?;
             h3_head(session, name, &scoped, |sample| {
                 verified.store(true, Ordering::Release);
                 *rtt.lock().map_err(|_| Failure::Denied)? = sample;
@@ -599,10 +595,7 @@ mod tests {
             handshake_failure(&Error::from(ErrorKind::InvalidData)),
             Failure::Tls
         );
-        let tls = Error::new(
-            ErrorKind::UnexpectedEof,
-            verified_tls::TlsFailure,
-        );
+        let tls = Error::new(ErrorKind::UnexpectedEof, verified_tls::TlsFailure);
         assert_eq!(handshake_failure(&tls), Failure::Tls);
     }
 
@@ -670,7 +663,8 @@ mod tests {
         let mut roots = crate::pki::TrustRoots::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let acceptor = crate::test_tls::Acceptor::new(&[cert.cert.der().clone()], &key.into(), b"http/1.1");
+        let acceptor =
+            crate::test_tls::Acceptor::new(&[cert.cert.der().clone()], &key.into(), b"http/1.1");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
         let scope = network_scope::observe(peer).unwrap();

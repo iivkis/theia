@@ -4,7 +4,6 @@
 mod private_pem;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use theia::pki::TrustRoots as RootCertStore;
 use std::{
     fs,
     net::SocketAddr,
@@ -12,6 +11,7 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
+use theia::pki::TrustRoots as RootCertStore;
 use theia::{
     client::{ClientError, H2Client},
     h3_client::H3Client,

@@ -5,8 +5,8 @@
 use crate::pki::TrustRoots;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use webpki::Error;
 use subtle::ConstantTimeEq;
+use webpki::Error;
 
 const PREFIX: &str = "anchor-sha256:";
 const MAX_CHAIN: usize = 32;
@@ -41,7 +41,15 @@ fn verify_chain(
         return Err(webpki::Error::UnknownIssuer);
     }
     let leaf = webpki::EndEntityCert::try_from(leaf)?;
-    leaf.verify_for_usage(CHAIN_ALGORITHMS, roots, chain, now, webpki::KeyUsage::server_auth(), None, None)?;
+    leaf.verify_for_usage(
+        CHAIN_ALGORITHMS,
+        roots,
+        chain,
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )?;
     leaf.verify_is_valid_for_subject_name(name)
 }
 
@@ -149,7 +157,10 @@ impl Anchor {
         let (anchor, intermediates) = if self.matches(leaf.as_ref()) {
             (leaf, &chain[..0])
         } else {
-            let i = chain.iter().position(|cert| self.matches(cert.as_ref())).ok_or_else(invalid)?;
+            let i = chain
+                .iter()
+                .position(|cert| self.matches(cert.as_ref()))
+                .ok_or_else(invalid)?;
             (&chain[i], &chain[..i])
         };
         let root = webpki::anchor_from_trusted_cert(anchor)?;
@@ -185,7 +196,6 @@ impl Trust {
             Self::Pinned(pin) => pin.verify_chain(leaf, chain, name, now),
         }
     }
-
 }
 
 #[cfg(test)]
@@ -207,9 +217,7 @@ mod tests {
             .join("");
         assert_eq!(Anchor::parse(&format!("{PREFIX}{raw}")), Some(pin));
         assert!(Anchor::parse(&format!("{PREFIX}{}", raw.to_uppercase())).is_none());
-        assert!(pin
-            .verify_chain(leaf, &[], &name, UnixTime::now())
-            .is_ok());
+        assert!(pin.verify_chain(leaf, &[], &name, UnixTime::now()).is_ok());
         assert!(pin
             .verify_chain(other.cert.der(), &[], &name, UnixTime::now())
             .is_err());
@@ -225,10 +233,13 @@ mod tests {
             )
             .is_err());
         let trust = Trust::Pinned(pin);
-        assert!(trust.verify_chain(leaf, &[], &name, UnixTime::now()).is_ok());
+        assert!(trust
+            .verify_chain(leaf, &[], &name, UnixTime::now())
+            .is_ok());
         let empty = Trust::Roots(TrustRoots::empty());
         assert!(!empty.usable());
-        assert!(empty.verify_chain(leaf, &[], &name, UnixTime::now()).is_err());
-
+        assert!(empty
+            .verify_chain(leaf, &[], &name, UnixTime::now())
+            .is_err());
     }
 }
