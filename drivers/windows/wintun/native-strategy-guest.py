@@ -108,7 +108,7 @@ $service=Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
 if (!$service -or $service.State -ne 'Stopped' -or $service.ProcessId -ne 0 -or $service.StartMode -ne 'Manual') { throw 'Owner not stopped' }
 if ((Get-Service BFE).Status -ne 'Running') { throw 'BFE unavailable' }
 if (@(Get-NetAdapter -IncludeHidden | Where-Object Name -like 'Theia-*').Count) { throw 'Capture adapter remains' }
-$rows=@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Sort-Object ifIndex | ForEach-Object {
+$rows=@(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface } | Sort-Object ifIndex | ForEach-Object {
     $i=$_.ifIndex
     [ordered]@{ index=$i; guid=$_.InterfaceGuid.ToString(); mac=$_.MacAddress
         dns=@(Get-DnsClientServerAddress -InterfaceIndex $i | Sort-Object AddressFamily | ForEach-Object { "$($_.AddressFamily):$($_.ServerAddresses -join ',')" })
@@ -166,9 +166,12 @@ def run(args):
         root=Path(os.environ["ProgramFiles"])/"TheiaAntiDpi"
         if args.config.resolve()!= (root/"anti-dpi.toml").resolve() or args.image.resolve()!= (root/"theia-client.exe").resolve():
             raise ValueError("TUN requires exact installed policy and image")
+    if not re.fullmatch(r"[0-9a-f]{32}",args.run) or args.run not in args.name.split("."):
+        raise ValueError("invalid native case run identity")
     if args.ready.stat().st_size>16384:
         raise ValueError("oversized readiness evidence")
-    check_ready(json.loads(args.ready.read_text(encoding="utf-8")),args)
+    ready = json.loads(args.ready.read_text(encoding="utf-8"))
+    check_ready(ready,args)
     config_bytes=args.config.read_bytes()
     if len(config_bytes)>1024*1024:
         raise ValueError("oversized config")
@@ -232,7 +235,12 @@ def run(args):
         raise ValueError("application evidence not bound to released owner")
     # Only this file is handed to the independent peer-suite. Failure logs
     # remain in the fresh case directory, but never become success evidence.
-    args.log.rename(args.directory/"app.json")
+    row.update(peer_capture=ready["capture"],owner_released=True)
+    evidence=args.directory/"app.pending.json"
+    with evidence.open("x",encoding="utf-8") as output:
+        json.dump(row,output,separators=(",",":"))
+        output.write("\n")
+    evidence.rename(args.directory/"app.json")
     print("NATIVE_GUEST_CASE_RELEASED",flush=True)
 
 

@@ -910,6 +910,13 @@ def peer_suite(args):
                 if ready == [True,True,True]:
                     break
                 time.sleep(.05)
+            # Publish the exact initialized peer identity only after all
+            # observers have announced readiness. A fresh directory and
+            # atomic rename are the inter-process handoff.
+            ready_row = read_rows(directory/"peer.jsonl")[0]
+            ready_tmp = directory/"suite-ready.pending"
+            ready_tmp.write_text(json.dumps(ready_row)+"\n",encoding="utf-8")
+            ready_tmp.rename(directory/"suite-ready.json")
             print("NATIVE_PEER_SUITE_READY",flush=True)
             # Transfer app.json atomically into this fresh directory only after
             # the Windows app exits successfully and the owner is disconnected.
@@ -923,6 +930,9 @@ def peer_suite(args):
             if len(application)!=1 or any(application[0].get(key)!=getattr(args,key)
                     for key in ("run","phase","ingress","strategy","family","name","sha256")):
                 raise ValueError("unexpected Windows case evidence")
+            if (application[0].get("peer_capture") != ready_row.get("capture")
+                    or application[0].get("owner_released") is not True):
+                raise ValueError("missing exact guest lifecycle evidence")
             if any(process.poll() is not None for process in processes):
                 raise RuntimeError("observer exited before explicit stop")
             stop_file.touch(exist_ok=False)
@@ -930,6 +940,11 @@ def peer_suite(args):
                 if process.wait(timeout=20)!=0:
                     raise RuntimeError("observer failed; inspect observer logs")
             verify_case(directory,args.sha256)
+            result_tmp=directory/"suite-complete.pending"
+            result_tmp.write_text(json.dumps(dict(run=args.run,capture=ready_row["capture"],
+                sha256=args.sha256,app_sha256=digest((directory/"app.json").read_bytes()),
+                verified=True))+"\n",encoding="utf-8")
+            result_tmp.rename(directory/"suite-complete.json")
             print("NATIVE_PEER_SUITE_OK",flush=True)
         finally:
             for process in processes:
