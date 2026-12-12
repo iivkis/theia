@@ -799,172 +799,153 @@ impl H2Client {
                 )
                 .await?
         };
-        session::validate_handoff(
-            CarrierKind::H2,
-            operation,
-            &lease,
-            route,
-            session::PreparedAdapter::route(self),
-            lease.connection().driver.is_finished(),
-            session::Handoff::HttpAdmission,
-        )?;
-        let check_admission = || {
-            session::validate_handoff(
-                CarrierKind::H2,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            )
-        };
-        // Only a protocol-level graceful refusal during HTTP admission can
-        // retry. The lease's Drop removes the draining connection from reuse
-        // while other admitted leases retain it.
-        let mut admission_error = |error: h2::Error| {
-            if error.is_remote()
-                && ((error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR))
-                    || (error.is_reset() && error.reason() == Some(h2::Reason::REFUSED_STREAM)))
-            {
-                lease.retire();
-                *stage = crate::split_http::HelloOutcome::Draining;
-            }
-            ClientError::Http2
-        };
-        let connection = lease.connection();
-        let binding = connection.binding.as_ref();
-        let sender = connection
-            .sender
-            .lock()
-            .map_err(|_| ClientError::Http2)?
-            .clone();
-        let mut sender =
-            session::admission_wait(sender.ready(), &check_admission, &mut admission_error).await?;
-        session::validate_handoff(
-            CarrierKind::H2,
-            operation,
-            &lease,
-            route,
-            session::PreparedAdapter::route(self),
-            lease.connection().driver.is_finished(),
-            session::Handoff::HttpAdmission,
-        )?;
-        let headers = session::AdmissionHeaders {
-            routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-            uri: &self.uri,
-            authorization: &self.authorization,
-            pair_id: lease.id(),
-            digest,
-            padding: &self.padding,
-            binding,
-        };
-        let (mut state, hello) = session::begin_hello()?;
-        // HELLO contains no target or payload. Send it on the verified
-        // carrier before HTTP admission completes; OPEN still waits for
-        // both HTTP success and a valid HELLO_ACK.
-        let (response, mut outgoing, hello_sent) = if stream_up {
-            use crate::split_http::{self, Leg};
-            let (download, _) = sender
-                .send_request(headers.request(Some(Leg::Download))?, true)
-                .map_err(&mut admission_error)?;
+        let drain = session::DrainEvidence::default();
+        let result = async {
+            let check_admission = || {
+                session::validate_handoff(
+                    CarrierKind::H2,
+                    operation,
+                    &lease,
+                    route,
+                    session::PreparedAdapter::route(self),
+                    lease.connection().driver.is_finished(),
+                    session::Handoff::HttpAdmission,
+                )
+            };
+            let check_before_hello = || drain.before_hello(&lease, check_admission());
+            check_before_hello()?;
+            // Only a protocol-level graceful refusal during HTTP admission can
+            // retry. The lease's Drop removes the draining connection from reuse
+            // while other admitted leases retain it.
+            let mut admission_error = |error: h2::Error| {
+                if error.is_remote()
+                    && ((error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR))
+                        || (error.is_reset() && error.reason() == Some(h2::Reason::REFUSED_STREAM)))
+                {
+                    drain.remote(&lease);
+                }
+                ClientError::Http2
+            };
+            let connection = lease.connection();
+            let binding = connection.binding.as_ref();
+            let sender = connection
+                .sender
+                .lock()
+                .map_err(|_| ClientError::Http2)?
+                .clone();
             let mut sender =
-                session::admission_wait(sender.ready(), &check_admission, &mut admission_error)
-                    .await?;
-            session::validate_handoff(
-                CarrierKind::H2,
+                session::admission_wait(sender.ready(), &check_before_hello, &mut admission_error).await?;
+            check_before_hello()?;
+            let headers = session::AdmissionHeaders {
+                routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
+                uri: &self.uri,
+                authorization: &self.authorization,
+                pair_id: lease.id(),
+                digest,
+                padding: &self.padding,
+                binding,
+            };
+            let (mut state, hello) = session::begin_hello()?;
+            // HELLO contains no target or payload. Send it on the verified
+            // carrier before HTTP admission completes; OPEN still waits for
+            // both HTTP success and a valid HELLO_ACK.
+            let (response, mut outgoing, hello_sent) = if stream_up {
+                use crate::split_http::{self, Leg};
+                let (download, _) = sender
+                    .send_request(headers.request(Some(Leg::Download))?, true)
+                    .map_err(&mut admission_error)?;
+                let mut sender =
+                    session::admission_wait(sender.ready(), &check_before_hello, &mut admission_error)
+                        .await?;
+                check_before_hello()?;
+                let (upload, mut tx) = sender
+                    .send_request(headers.request(Some(Leg::Upload))?, false)
+                    .map_err(&mut admission_error)?;
+                let hello_sent = crate::xhttp::h2_write::send(
+                    &mut tx,
+                    &hello,
+                    false,
+                    &check_admission,
+                    ClientError::Protocol,
+                    ClientError::Http2,
+                )
+                .await;
+                let upload = upload.await.map_err(&mut admission_error)?;
+                split_http::check_tunnel_status(upload.status())?;
+                let mut empty = upload.into_body();
+                if empty.data().await.is_some()
+                    || empty
+                        .trailers()
+                        .await
+                        .map_err(|_| ClientError::Http2)?
+                        .is_some()
+                {
+                    return Err(ClientError::Protocol);
+                }
+                (
+                    download.await.map_err(&mut admission_error)?,
+                    tx,
+                    hello_sent,
+                )
+            } else {
+                let (response, mut tx) = sender
+                    .send_request(headers.request(None)?, false)
+                    .map_err(&mut admission_error)?;
+                let hello_sent = crate::xhttp::h2_write::send(
+                    &mut tx,
+                    &hello,
+                    false,
+                    &check_admission,
+                    ClientError::Protocol,
+                    ClientError::Http2,
+                )
+                .await;
+                (
+                    response.await.map_err(&mut admission_error)?,
+                    tx,
+                    hello_sent,
+                )
+            };
+            crate::diag!(
+                Trace,
+                "client.h2",
+                "response_received",
+                "op" = Value::Count(operation),
+                "status" = Value::Count(u64::from(response.status().as_u16()))
+            );
+            crate::split_http::check_tunnel_status(response.status())?;
+            let mut incoming = response.into_body();
+            let mut decoder = IncomingFrames::default();
+            hello_sent?;
+            session::Handshake {
+                kind: CarrierKind::H2,
                 operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            )?;
-            let (upload, mut tx) = sender
-                .send_request(headers.request(Some(Leg::Upload))?, false)
-                .map_err(&mut admission_error)?;
-            let hello_sent = crate::xhttp::h2_write::send(
-                &mut tx,
-                &hello,
-                false,
-                &check_admission,
-                ClientError::Protocol,
-                ClientError::Http2,
-            )
-            .await;
-            let upload = upload.await.map_err(&mut admission_error)?;
-            split_http::check_tunnel_status(upload.status())?;
-            let mut empty = upload.into_body();
-            if empty.data().await.is_some()
-                || empty
-                    .trailers()
-                    .await
-                    .map_err(|_| ClientError::Http2)?
-                    .is_some()
-            {
-                return Err(ClientError::Protocol);
+                auto_stream_one: self.auto_mode.is_some() && !stream_up,
             }
-            (
-                download.await.map_err(&mut admission_error)?,
-                tx,
-                hello_sent,
+            .acknowledge(
+                &mut state,
+                &mut H2FrameReader {
+                    decoder: &mut decoder,
+                    stream: &mut incoming,
+                },
+                &mut outgoing,
+                &self.padding,
+                &mut *stage,
             )
-        } else {
-            let (response, mut tx) = sender
-                .send_request(headers.request(None)?, false)
-                .map_err(&mut admission_error)?;
-            let hello_sent = crate::xhttp::h2_write::send(
-                &mut tx,
-                &hello,
-                false,
-                &check_admission,
-                ClientError::Protocol,
-                ClientError::Http2,
-            )
-            .await;
-            (
-                response.await.map_err(&mut admission_error)?,
-                tx,
-                hello_sent,
-            )
-        };
-        crate::diag!(
-            Trace,
-            "client.h2",
-            "response_received",
-            "op" = Value::Count(operation),
-            "status" = Value::Count(u64::from(response.status().as_u16()))
-        );
-        crate::split_http::check_tunnel_status(response.status())?;
-        let mut incoming = response.into_body();
-        let mut decoder = IncomingFrames::default();
-        hello_sent?;
-        session::Handshake {
-            kind: CarrierKind::H2,
-            operation,
-            auto_stream_one: self.auto_mode.is_some() && !stream_up,
+            .await?;
+            Ok(PreparedH2 {
+                incoming,
+                outgoing,
+                decoder,
+                state,
+                lease,
+                route,
+                #[cfg(test)]
+                pre_admitted: warm_only,
+            })
         }
-        .acknowledge(
-            &mut state,
-            &mut H2FrameReader {
-                decoder: &mut decoder,
-                stream: &mut incoming,
-            },
-            &mut outgoing,
-            &self.padding,
-            stage,
-        )
-        .await?;
-        Ok(PreparedH2 {
-            incoming,
-            outgoing,
-            decoder,
-            state,
-            lease,
-            route,
-            #[cfg(test)]
-            pre_admitted: warm_only,
-        })
+        .await;
+        drain.finish(result, stage)
     }
 
     async fn finish_open(

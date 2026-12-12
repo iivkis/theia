@@ -304,8 +304,11 @@ contains(sid_launcher, "Start-Process -FilePath $harness -Credential $credential
          "$child.Kill()", "CROSS_SID_KERNEL_DENY_OK")
 contains(sid_test, "current_user_sid()", "IsUserAnAdmin()", "share_mode(0)",
          'open("THEIA_CROSS_SID_POSITIVE_PIPE").is_ok()',
-         'open("THEIA_CROSS_SID_TARGET_PIPE")', "denied.raw_os_error(), Some(5)",
+         'open("THEIA_CROSS_SID_TARGET_PIPE")',
          "child.try_wait()", "child.kill()", "CROSS_SID_KERNEL_DENY_OK")
+require(re.search(r'assert_eq!\(\s*denied\.raw_os_error\(\)\s*,\s*Some\(5\)\s*,'
+                  r'\s*"expected ERROR_ACCESS_DENIED"\s*,?\s*\)', sid_test),
+        "Cross-SID must require exact kernel ERROR_ACCESS_DENIED, independent of rustfmt layout")
 require("Add-Type" not in sid_launcher and "cargo test" not in
         (ROOT / "scripts/windows-cross-sid-ci.ps1").read_text(encoding="utf-8"),
         "no nested runtime compilation in cross-logon security regression")

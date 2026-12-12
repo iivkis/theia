@@ -111,6 +111,48 @@ pub(crate) fn validate_handoff<C>(
     Ok(())
 }
 
+/// Retry evidence is per attempt, not a generic HTTP transport error.
+/// Another lease may publish a genuine graceful refusal while this attempt
+/// is waiting for its first request or the second split leg. Only a
+/// pre-HELLO handoff can inherit that evidence. An explicit remote refusal
+/// of this attempt is still handled independently.
+#[derive(Default)]
+pub(crate) struct DrainEvidence(AtomicBool);
+
+impl DrainEvidence {
+    pub(crate) fn remote<C>(&self, lease: &crate::connection_pool::Lease<C>) {
+        lease.retire_graceful();
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn before_hello<C>(
+        &self,
+        lease: &crate::connection_pool::Lease<C>,
+        result: Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
+        if matches!(result, Err(ClientError::Http2 | ClientError::Http3))
+            && lease.gracefully_retired()
+        {
+            self.0.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(crate) fn finish<T>(
+        &self,
+        result: Result<T, ClientError>,
+        stage: &mut HelloOutcome,
+    ) -> Result<T, ClientError> {
+        if *stage == HelloOutcome::Pending
+            && matches!(&result, Err(ClientError::Http2 | ClientError::Http3))
+            && self.0.load(Ordering::Acquire)
+        {
+            *stage = HelloOutcome::Draining;
+        }
+        result
+    }
+}
+
 /// HTTP stream admission itself may suspend for credit or QPACK writes.
 /// Recheck before every resumed poll, preserving the actual remote error
 /// classification. After success the adapter owns the stream/HTTP status;
@@ -1381,6 +1423,71 @@ mod tests {
                     drop(prepared);
                     assert_eq!(*live.connection(), 7);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_graceful_drain_only_retries_pre_hello_admission() {
+        use crate::connection_pool::Pool;
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for graceful in [false, true] {
+                let pool = Pool::default();
+                let route = Some("127.0.0.1:0".parse().unwrap());
+                let mut live = pool
+                    .acquire(route, true, |_| true, async { Ok(7u32) })
+                    .await
+                    .unwrap();
+                live.admitted();
+                let first = pool.try_existing(route, |_| true).unwrap();
+                let second = pool.try_existing(route, |_| true).unwrap();
+                if graceful {
+                    DrainEvidence::default().remote(&first);
+                } else {
+                    first.retire();
+                    // A later refusal cannot relabel a locally retired entry.
+                    DrainEvidence::default().remote(&first);
+                }
+                drop(first);
+                assert!(!live.accepting_new_streams());
+                let evidence = DrainEvidence::default();
+                let result = evidence.before_hello(
+                    &second,
+                    validate_handoff(kind, 1, &second, route, route, false, Handoff::HttpAdmission),
+                );
+                let mut stage = HelloOutcome::Pending;
+                assert!(evidence.finish(result, &mut stage).is_err());
+                assert_eq!(
+                    stage,
+                    if graceful { HelloOutcome::Draining } else { HelloOutcome::Pending }
+                );
+
+                // Neither a scope change nor an already acknowledged HELLO
+                // can inherit a remote drain retry.
+                let evidence = DrainEvidence::default();
+                let result = evidence.before_hello(
+                    &second,
+                    validate_handoff(kind, 1, &second, route, None, false, Handoff::HttpAdmission),
+                );
+                let mut stage = HelloOutcome::Pending;
+                assert_eq!(evidence.finish(result, &mut stage), Err(ClientError::Io));
+                assert_eq!(stage, HelloOutcome::Pending);
+                let mut stage = HelloOutcome::Acked;
+                let evidence = DrainEvidence::default();
+                evidence.remote(&second);
+                assert_eq!(
+                    evidence.finish::<()>(Err(ClientError::Http2), &mut stage),
+                    Err(ClientError::Http2)
+                );
+                assert_eq!(stage, HelloOutcome::Acked);
+                let mut stage = HelloOutcome::Pending;
+                assert_eq!(
+                    evidence.finish::<()>(Err(ClientError::Unauthorized), &mut stage),
+                    Err(ClientError::Unauthorized)
+                );
+                assert_eq!(stage, HelloOutcome::Pending);
+                drop(second);
+                assert_eq!(*live.connection(), 7);
             }
         }
     }

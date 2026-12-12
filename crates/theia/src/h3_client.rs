@@ -798,163 +798,152 @@ impl H3Client {
                 )
                 .await?
         };
-        session::validate_handoff(
-            CarrierKind::H3,
-            operation,
-            &lease,
-            route,
-            session::PreparedAdapter::route(self),
-            lease.connection().driver.is_finished(),
-            session::Handoff::HttpAdmission,
-        )?;
-        let check_admission = || {
-            session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            )
-        };
-        // Only a protocol-level graceful refusal during HTTP admission can
-        // retry. The lease's Drop removes the draining connection from reuse
-        // while other admitted leases retain it.
-        let mut admission_error = |error: h3::error::StreamError| {
-            if matches!(&error, h3::error::StreamError::RemoteClosing { .. })
-                || matches!(&error, h3::error::StreamError::RemoteTerminate { code, .. }
-                    if *code == h3::error::Code::H3_REQUEST_REJECTED)
-            {
-                lease.retire();
-                *stage = crate::split_http::HelloOutcome::Draining;
-            }
-            ClientError::Http3
-        };
-        let connection = lease.connection();
-        let binding = connection.binding.as_ref();
-        let mut sender = connection
-            .sender
-            .lock()
-            .map_err(|_| ClientError::Http3)?
-            .clone();
-        let headers = session::AdmissionHeaders {
-            routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
-            uri: &self.uri,
-            authorization: &self.authorization,
-            pair_id: lease.id(),
-            digest,
-            padding: &self.padding,
-            binding,
-        };
-        let (mut state, hello) = session::begin_hello()?;
-        // Only the destination-free HELLO may precede HTTP admission.
-        // A denied HTTP status wins over a concurrent body write failure.
-        let (response, mut tx, mut rx, hello_sent) = if stream_up {
-            use crate::split_http::{self, Leg};
-            let mut download = session::admission_wait(
-                sender.send_request(headers.request(Some(Leg::Download))?),
-                &check_admission,
-                &mut admission_error,
-            )
-            .await?;
-            session::admission_wait(download.finish(), &check_admission, &mut admission_error)
-                .await?;
-            session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            )?;
-            let mut upload = session::admission_wait(
-                sender.send_request(headers.request(Some(Leg::Upload))?),
-                &check_admission,
-                &mut admission_error,
-            )
-            .await?;
-            let hello_sent = crate::relay_liveness::checked_future(
-                send(&mut upload, &hello),
-                &check_admission,
-            )
-            .await;
-            let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
-            split_http::check_tunnel_status(upload_response.status())?;
-            if upload
-                .recv_data()
-                .await
+        let drain = session::DrainEvidence::default();
+        let result = async {
+            let check_admission = || {
+                session::validate_handoff(
+                    CarrierKind::H3,
+                    operation,
+                    &lease,
+                    route,
+                    session::PreparedAdapter::route(self),
+                    lease.connection().driver.is_finished(),
+                    session::Handoff::HttpAdmission,
+                )
+            };
+            let check_before_hello = || drain.before_hello(&lease, check_admission());
+            check_before_hello()?;
+            // Only a protocol-level graceful refusal during HTTP admission can
+            // retry. The lease's Drop removes the draining connection from reuse
+            // while other admitted leases retain it.
+            let mut admission_error = |error: h3::error::StreamError| {
+                if matches!(&error, h3::error::StreamError::RemoteClosing { .. })
+                    || matches!(&error, h3::error::StreamError::RemoteTerminate { code, .. }
+                        if *code == h3::error::Code::H3_REQUEST_REJECTED)
+                {
+                    drain.remote(&lease);
+                }
+                ClientError::Http3
+            };
+            let connection = lease.connection();
+            let binding = connection.binding.as_ref();
+            let mut sender = connection
+                .sender
+                .lock()
                 .map_err(|_| ClientError::Http3)?
-                .is_some()
-                || upload
-                    .recv_trailers()
+                .clone();
+            let headers = session::AdmissionHeaders {
+                routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
+                uri: &self.uri,
+                authorization: &self.authorization,
+                pair_id: lease.id(),
+                digest,
+                padding: &self.padding,
+                binding,
+            };
+            let (mut state, hello) = session::begin_hello()?;
+            // Only the destination-free HELLO may precede HTTP admission.
+            // A denied HTTP status wins over a concurrent body write failure.
+            let (response, mut tx, mut rx, hello_sent) = if stream_up {
+                use crate::split_http::{self, Leg};
+                let mut download = session::admission_wait(
+                    sender.send_request(headers.request(Some(Leg::Download))?),
+                    &check_before_hello,
+                    &mut admission_error,
+                )
+                .await?;
+                session::admission_wait(download.finish(), &check_before_hello, &mut admission_error)
+                    .await?;
+                check_before_hello()?;
+                let mut upload = session::admission_wait(
+                    sender.send_request(headers.request(Some(Leg::Upload))?),
+                    &check_before_hello,
+                    &mut admission_error,
+                )
+                .await?;
+                let hello_sent = crate::relay_liveness::checked_future(
+                    send(&mut upload, &hello),
+                    &check_admission,
+                )
+                .await;
+                let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
+                split_http::check_tunnel_status(upload_response.status())?;
+                if upload
+                    .recv_data()
                     .await
                     .map_err(|_| ClientError::Http3)?
                     .is_some()
-            {
-                return Err(ClientError::Protocol);
+                    || upload
+                        .recv_trailers()
+                        .await
+                        .map_err(|_| ClientError::Http3)?
+                        .is_some()
+                {
+                    return Err(ClientError::Protocol);
+                }
+                let response = download
+                    .recv_response()
+                    .await
+                    .map_err(&mut admission_error)?;
+                let (tx, _) = upload.split();
+                let (_, rx) = download.split();
+                (response, tx, rx, hello_sent)
+            } else {
+                let mut stream = session::admission_wait(
+                    sender.send_request(headers.request(None)?),
+                    &check_before_hello,
+                    &mut admission_error,
+                )
+                .await?;
+                let hello_sent = crate::relay_liveness::checked_future(
+                    send(&mut stream, &hello),
+                    &check_admission,
+                )
+                .await;
+                let response = stream.recv_response().await.map_err(&mut admission_error)?;
+                let (tx, rx) = stream.split();
+                (response, tx, rx, hello_sent)
+            };
+            crate::diag!(
+                Trace,
+                "client.h3",
+                "response_received",
+                "op" = Value::Count(operation),
+                "status" = Value::Count(u64::from(response.status().as_u16()))
+            );
+            crate::split_http::check_tunnel_status(response.status())?;
+
+            let mut decoder = Incoming::default();
+            hello_sent?;
+            session::Handshake {
+                kind: CarrierKind::H3,
+                operation,
+                auto_stream_one: self.auto_mode.is_some() && !stream_up,
             }
-            let response = download
-                .recv_response()
-                .await
-                .map_err(&mut admission_error)?;
-            let (tx, _) = upload.split();
-            let (_, rx) = download.split();
-            (response, tx, rx, hello_sent)
-        } else {
-            let mut stream = session::admission_wait(
-                sender.send_request(headers.request(None)?),
-                &check_admission,
-                &mut admission_error,
+            .acknowledge(
+                &mut state,
+                &mut H3FrameReader {
+                    decoder: &mut decoder,
+                    stream: &mut rx,
+                },
+                &mut tx,
+                &self.padding,
+                &mut *stage,
             )
             .await?;
-            let hello_sent = crate::relay_liveness::checked_future(
-                send(&mut stream, &hello),
-                &check_admission,
-            )
-            .await;
-            let response = stream.recv_response().await.map_err(&mut admission_error)?;
-            let (tx, rx) = stream.split();
-            (response, tx, rx, hello_sent)
-        };
-        crate::diag!(
-            Trace,
-            "client.h3",
-            "response_received",
-            "op" = Value::Count(operation),
-            "status" = Value::Count(u64::from(response.status().as_u16()))
-        );
-        crate::split_http::check_tunnel_status(response.status())?;
-
-        let mut decoder = Incoming::default();
-        hello_sent?;
-        session::Handshake {
-            kind: CarrierKind::H3,
-            operation,
-            auto_stream_one: self.auto_mode.is_some() && !stream_up,
+            Ok(PreparedH3 {
+                tx,
+                rx,
+                decoder,
+                state,
+                lease,
+                route,
+                #[cfg(test)]
+                pre_admitted: warm_only,
+            })
         }
-        .acknowledge(
-            &mut state,
-            &mut H3FrameReader {
-                decoder: &mut decoder,
-                stream: &mut rx,
-            },
-            &mut tx,
-            &self.padding,
-            stage,
-        )
-        .await?;
-        Ok(PreparedH3 {
-            tx,
-            rx,
-            decoder,
-            state,
-            lease,
-            route,
-            #[cfg(test)]
-            pre_admitted: warm_only,
-        })
+        .await;
+        drain.finish(result, stage)
     }
 
     async fn finish_open(
