@@ -314,6 +314,45 @@ async fn write_line(stream: &mut (impl AsyncWrite + Unpin), line: &str) -> io::R
     stream.write_all(b"\n").await?;
     stream.flush().await
 }
+async fn initial_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    receiver: &mpsc::Receiver<Request>,
+    activation: &ActivationGate,
+) -> io::Result<String> {
+    let first = read_line(stream).await?;
+    if first != "prepared" {
+        // Initial failures are legitimate, but a connected state
+        // without the activation exchange is never authoritative.
+        if first.starts_with("error ") {
+            return Ok(first);
+        }
+        return Err(denied());
+    }
+    if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) || !activation.commit() {
+        return Ok("error 42".to_owned());
+    }
+    write_line(stream, "activate").await?;
+    read_line(stream).await
+}
+
+async fn wait_for_activation(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    parent_alive: impl Fn() -> bool,
+) -> io::Result<()> {
+    if !parent_alive() {
+        return Err(denied());
+    }
+    timeout(IO_WAIT, write_line(stream, "prepared"))
+        .await
+        .map_err(|_| denied())??;
+    if !matches!(timeout(IO_WAIT, read_line(stream)).await, Ok(Ok(line)) if line == "activate")
+        || !parent_alive()
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 fn create_server(name: &str, sid: &str) -> io::Result<NamedPipeServer> {
     // A SID returned by the operating system is numeric. No arbitrary SDDL.
     if !sid.starts_with("S-1-")
@@ -472,22 +511,9 @@ fn parent(
             return Ok::<_, io::Error>(Some(operation_error(42)));
         }
         timeout(IO_WAIT, write_line(&mut client, "begin")).await.map_err(|_| denied())??;
-        let initial = timeout(OP_WAIT, async {
-            let first = read_line(&mut client).await?;
-            if first != "prepared" {
-                // Initial failures are legitimate, but a connected state
-                // without the activation exchange is never authoritative.
-                if first.starts_with("error ") {
-                    return Ok(first);
-                }
-                return Err(denied());
-            }
-            if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) || !activation.commit() {
-                return Ok("error 42".to_owned());
-            }
-            write_line(&mut client, "activate").await?;
-            read_line(&mut client).await
-        }).await.map_err(|_| denied())??;
+        let initial = timeout(OP_WAIT, initial_response(&mut client, &receiver, activation))
+            .await
+            .map_err(|_| denied())??;
         if let Some(code) = initial
             .strip_prefix("error ")
             .and_then(|v| v.parse::<u32>().ok())
@@ -744,15 +770,9 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             // Setup may have taken a long time. Require the exact live UI
             // session to authorize continuation before any policy write or
             // activation. A closed pipe, dead parent, or timeout is not consent.
-            if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
-                return Err(42u32);
-            }
-            timeout(IO_WAIT, write_line(&mut server, "prepared")).await.map_err(|_| 42u32)?.map_err(|_| 42u32)?;
-            if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "activate")
-                || unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT
-            {
-                return Err(42u32);
-            }
+            wait_for_activation(&mut server, || unsafe {
+                WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
+            }).await.map_err(|_| 42u32)?;
             if state == UiState::Recovery {
                 return Ok((policy, None));
             }
@@ -845,6 +865,68 @@ mod tests {
         assert!(!committed.cancel());
         assert!(!committed.cancelled());
         assert!(!committed.commit());
+    }
+
+    #[test]
+    fn initial_exchange_requires_live_ui_and_exact_activation() {
+        runtime().unwrap().block_on(async {
+            for (cancel, disconnected, expected) in [
+                (false, false, "state disconnected"),
+                (true, false, "error 42"),
+                (false, true, "error 42"),
+            ] {
+                let (client, server) = tokio::io::duplex(128);
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let sender = if disconnected { drop(sender); None } else { Some(sender) };
+                let gate = ActivationGate::default();
+                if cancel {
+                    assert!(gate.cancel());
+                }
+                let (response, authorized) = tokio::join!(
+                    async {
+                        let mut client = client;
+                        initial_response(&mut client, &receiver, &gate).await
+                    },
+                    async {
+                        let mut server = server;
+                        let allowed = wait_for_activation(&mut server, || true).await.is_ok();
+                        if allowed {
+                            write_line(&mut server, "state disconnected").await.unwrap();
+                        }
+                        allowed
+                    }
+                );
+                assert_eq!(response.unwrap(), expected);
+                assert_eq!(authorized, !cancel && !disconnected);
+                drop(sender);
+            }
+        });
+    }
+
+    #[test]
+    fn initial_exchange_rejects_unsolicited_state_and_dead_parent() {
+        runtime().unwrap().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let (_sender, receiver) = mpsc::sync_channel(1);
+            let gate = ActivationGate::default();
+            write_line(&mut server, "state disconnected").await.unwrap();
+            assert!(initial_response(&mut client, &receiver, &gate).await.is_err());
+            assert!(gate.cancel());
+
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let checks = std::cell::Cell::new(0);
+            let ((), result) = tokio::join!(
+                async {
+                    assert_eq!(read_line(&mut client).await.unwrap(), "prepared");
+                    write_line(&mut client, "activate").await.unwrap();
+                },
+                wait_for_activation(&mut server, || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 1
+                })
+            );
+            assert!(result.is_err());
+        });
     }
 
     #[test]
