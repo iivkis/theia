@@ -646,18 +646,19 @@ impl LabSession {
             }
             return Ok(true);
         }
-        if !self.receive.can_retire(id) {
-            return Ok(false);
-        }
-        // Terminal final size is known. Remove obsolete controls before
-        // reserving space for the cumulative credit update.
-        self.scheduler.cancel_receive_stream(id);
-        if !self.scheduler.can_queue_n(2) {
-            return Ok(false);
-        }
-        let Some((grant, data)) = self.receive.retire(id) else {
+        let Some((grant, data)) = self.receive.retirement_credit(id) else {
             return Ok(false);
         };
+        // Terminal final size is known. Remove obsolete controls before
+        // reserving exactly the credit updates that change a limit.
+        // A locally initiated bidi with consumed FIN needs no credit frame.
+        self.scheduler.cancel_receive_stream(id);
+        let slots = usize::from(grant.is_some()) + usize::from(data.is_some());
+        if !self.scheduler.can_queue_n(slots) {
+            return Ok(false);
+        }
+        let committed = self.receive.retire(id);
+        debug_assert_eq!(committed, Some((grant, data)));
         if let Some(limit) = grant {
             let bidi = id & 2 == 0;
             if bidi {
@@ -709,6 +710,11 @@ impl LabSession {
             return Err(Error::Receive(super::flow::Error::Receive(
                 super::stream::ReceiveError::Reset(code),
             )));
+        }
+        // A consumed or empty FIN needs no credit update. Report EOF even
+        // when an unrelated stream has filled every reliable-frame slot.
+        if self.receive.finished(id) {
+            return Ok(0);
         }
         if !self.scheduler.can_queue_n(2) {
             return Err(Error::Schedule(super::scheduler::Error::Limit));
