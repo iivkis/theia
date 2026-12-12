@@ -46,18 +46,34 @@ impl Fixture {
     }
 
     async fn start_with_silent_h2(mode: SecurityMode, silent: bool) -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = cert.cert.der().clone();
-        let key = cert.key_pair.serialize_der();
+        // Independent, conventional CA path. Two distinct server leaves
+        // share the trusted issuer and SAN, so only the exact leaf pin
+        // distinguishes them. Do not rely on provider-specific trust of
+        // multiple same-subject self-signed end entities.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Theia fixture CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issue = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+            params.is_ca = rcgen::IsCa::ExplicitNoCa;
+            params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            (cert, key)
+        };
+        let (cert, key) = issue();
+        let (other, _) = issue();
+        let der = cert.der().clone();
+        let key = key.serialize_der();
         let pin = CertificatePin::from_der(der.as_ref());
-        let other_pin = CertificatePin::from_der(other.cert.der().as_ref());
+        let other_pin = CertificatePin::from_der(other.der().as_ref());
         let mut roots = theia::pki::TrustRoots::empty();
-        roots.add(der.clone()).unwrap();
-        // Both leaf identities have valid chain and SAN with these roots;
-        // the pin alone distinguishes the two trusted certificates.
-        roots.add(other.cert.der().clone()).unwrap();
-        let reference_roots = vec![der.clone(), other.cert.der().clone()];
+        roots.add(ca.der().clone()).unwrap();
+        let reference_roots = vec![ca.der().clone()];
         let tls = theia::server::TlsAcceptor::from_der(
             &[der.clone()],
             &(PrivatePkcs8KeyDer::from(key.clone()).into()),
@@ -642,6 +658,10 @@ async fn h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection() {
         for _ in 0..2 {
             let socket = tokio::net::TcpStream::connect(fixture.h2).await.unwrap();
             let tls = connector.connect("localhost", socket).await.unwrap();
+            assert!(tls.ssl().is_init_finished());
+            assert!(!tls.ssl().session_reused());
+            assert_eq!(tls.ssl().version2(), Some(btls::ssl::SslVersion::TLS1_3));
+            assert_eq!(tls.ssl().selected_alpn_protocol(), Some(b"h2".as_slice()));
             let mut key = zeroize::Zeroizing::new([0u8; 32]);
             tls.ssl()
                 .export_keying_material(
