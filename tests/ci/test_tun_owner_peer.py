@@ -97,6 +97,48 @@ def dns_fixture():
     return guest, peer, packets
 
 
+def guard_fixture():
+    run, sid, boot = "a"*32, "S-1-5-21-1-2-3-1001", "638000000000000000"
+    next_boot = "638000000100000000"
+    interfaces = [{"index": 10, "source4": "192.0.2.10", "source6": "2001:db8::10"},
+                  {"index": 11, "source4": "192.0.2.11", "source6": "2001:db8::11"}]
+    port, identity = 49003, "c"*32
+    guest = [dict(kind="start", run=run, boot=boot, sid=sid, sha256="b"*64,
+                  worker_sha256="d"*64, interfaces=interfaces, port=port,
+                  peer4="192.0.2.2", peer6="2001:db8::2")]
+    peer = [dict(kind="ready", port=port, capture=identity, ipv4="192.0.2.2", ipv6="2001:db8::2")]
+    packets = [dict(kind="ready", port=port, capture=identity)]
+    n = 0
+    for phase in ("baseline", "connected", "killed", "post-boot", "recovered"):
+        if phase == "post-boot":
+            guest.append(dict(kind="reboot-pending", run=run, boot=boot, owner="stopped", pending=True))
+            boot = next_boot
+            guest.append(dict(kind="post-boot", run=run, boot=boot, owner="stopped", pending=True))
+        for interface in interfaces:
+            index = interface["index"]
+            common = dict(run=run, boot=boot, sid=sid, phase=phase, interface=index, pid=1000+index)
+            ticks = 1000000000 + index
+            guest.append(dict(kind="worker-start", integrity="medium", ticks=ticks, **common))
+            for family, protocol in ((4,"tcp"), (4,"udp"), (6,"tcp"), (6,"udp")):
+                n += 1
+                nonce = f"{n:032x}"
+                source = dict(family=family, protocol=protocol, source_port=28000+n,
+                              source_ip=interface[f"source{family}"])
+                wanted = phase in ("baseline", "recovered")
+                guest.append(dict(kind="probe", nonce=nonce, ticks=ticks, **source, **common))
+                guest.append(dict(kind="result", nonce=nonce, received=wanted, ticks=ticks+1000, **common))
+                ticks += 40000000
+                if wanted:
+                    peer.append(dict(kind="receipt", nonce=nonce, **source))
+                    packets.append(dict(kind="packet", syn=protocol=="tcp", **source))
+            guest.append(dict(kind="worker-complete", ticks=ticks, **common))
+    guest.append(dict(kind="complete", run=run, boot=boot, owner="stopped", pending=False))
+    peer.append(dict(kind="complete"))
+    packets.append(dict(kind="complete", capture=identity, packets=len(packets)-1,
+                        received=len(packets)-1, drops=0))
+    return guest, peer, packets
+
+
 def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
     transport = bytearray(20 if protocol == 6 else 8)
     struct.pack_into("!HH", transport, 26000, port)
@@ -293,6 +335,53 @@ class OwnerPeerTests(unittest.TestCase):
                     DOH.reply(invalid, resolver, domain, addresses)
             with self.assertRaises(ValueError):
                 DOH.reply(headers, resolver, "other.fixture.example", addresses)
+
+
+    def test_guard_standard_user_reboot_matrix(self):
+        guest, peer, packets = guard_fixture()
+        self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
+        for mutation in ("wrong-sid", "high-integrity", "same-boot", "sequential",
+                         "wrong-source", "missing-control", "wrong-peer", "bad-recovery"):
+            g, p, c = copy.deepcopy((guest, peer, packets))
+            if mutation == "wrong-sid":
+                g[1]["sid"] = "S-1-5-18"
+            elif mutation == "high-integrity":
+                g[1]["integrity"] = "high"
+            elif mutation == "same-boot":
+                next(row for row in g if row["kind"] == "post-boot")["boot"] = g[0]["boot"]
+            elif mutation == "sequential":
+                for row in g[11:21]:
+                    row["ticks"] += 6000000
+            elif mutation == "wrong-source":
+                p[1]["source_ip"] = "192.0.2.11"
+            elif mutation == "missing-control":
+                del c[1]
+            elif mutation == "wrong-peer":
+                p[0]["ipv4"] = "192.0.2.3"
+            else:
+                g[-1]["pending"] = True
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_guard(g, p, c, "b"*64)
+
+    def test_guard_denied_packets_fail_without_application_receipt(self):
+        guest, peer, packets = guard_fixture()
+        for row in guest:
+            if row["kind"] != "probe" or row["phase"] in ("baseline", "recovered"):
+                continue
+            bad = copy.deepcopy(packets)
+            bad.insert(-1, dict(kind="packet", syn=row["protocol"] == "tcp",
+                                **{key: row[key] for key in ("family","protocol","source_port","source_ip")}))
+            bad[-1]["packets"] += 1
+            bad[-1]["received"] += 1
+            with self.subTest(phase=row["phase"], family=row["family"], interface=row["interface"]), self.assertRaisesRegex(ValueError, "blocked standard-user"):
+                PEER.verify_guard(guest, peer, bad, "b"*64)
+
+    def test_capture_preserves_source_for_both_ip_families(self):
+        for family, src, dst in ((4, "192.0.2.10", "192.0.2.2"), (6, "2001:db8::10", "2001:db8::2")):
+            source, destination = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+            frame = ethernet_ip(family, 6, source, destination, 49003, syn=True)
+            self.assertEqual(PEER.packet_tuple(frame, {family: destination.packed}, 49003, include_source=True),
+                             (family, "tcp", 26000, True, src))
 
 
 if __name__ == "__main__":

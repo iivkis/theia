@@ -218,9 +218,10 @@ def serve(args):
                         sock.listen(16)
                     selector.register(sock, selectors.EVENT_READ, (protocol, address.version))
             if capture:
-                record(kind="ready", port=args.port, capture=capture.id)
+                record(kind="ready", port=args.port, capture=capture.id,
+                       ipv4=str(addresses[0]), ipv6=str(addresses[1]))
             else:
-                record(kind="ready", port=args.port)
+                record(kind="ready", port=args.port, ipv4=str(addresses[0]), ipv6=str(addresses[1]))
             print("OWNER_PEER_READY", flush=True)
             deadline = time.monotonic() + args.seconds
             while time.monotonic() < deadline:
@@ -482,7 +483,10 @@ def verify_guard(guest, peer, capture, sha256):
     if len(interfaces) != 2 or any(len({v[f] for v in interfaces.values()}) != 2 for f in (4, 6)):
         raise ValueError("two distinct physical paths required")
     if (not peer or peer[0].get("kind") != "ready" or peer[-1].get("kind") != "complete"
-            or peer[0].get("port") != start["port"]):
+            or type(start["port"]) is not int or not 1024 <= start["port"] <= 65535
+            or peer[0].get("port") != start["port"]
+            or ipaddress.IPv4Address(peer[0].get("ipv4", "")) != ipaddress.IPv4Address(start["peer4"])
+            or ipaddress.IPv6Address(peer[0].get("ipv6", "")) != ipaddress.IPv6Address(start["peer6"])):
         raise ValueError("incomplete or wrong peer evidence")
     identity = peer[0].get("capture", "")
     if (not re.fullmatch(r"[0-9a-f]{32}", identity) or len(capture) < 2
@@ -554,7 +558,11 @@ def verify_guard(guest, peer, capture, sha256):
         raise ValueError("incomplete guard probe matrix")
 
     def packet_key(row):
-        return row["family"], row["protocol"], row["source_port"], ipaddress.ip_address(row["source_ip"])
+        family, protocol, port = row.get("family"), row.get("protocol"), row.get("source_port")
+        address = ipaddress.ip_address(row.get("source_ip", ""))
+        if type(family) is not int or address.version != family or protocol not in ("tcp", "udp") or type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("invalid physical packet tuple")
+        return family, protocol, port, address
 
     positive = {key for nonce, key in probes.items() if results[nonce]}
     blocked = set(probes.values()) - positive
