@@ -9,6 +9,7 @@ application records its original digest and exact reply. Native execution,
 policy review and packet traces remain separately required.
 """
 import argparse
+import collections
 import contextlib
 import hashlib
 import importlib.util
@@ -157,7 +158,7 @@ def tcp_application(args, stack):
         response = bytearray()
         while not response.endswith(b"\r\n\r\n") and len(response) < 8192:
             response.extend(exact(sock, 1))
-        if not re.match(rb"HTTP/1\.[01] 200(?: |\\r)", response):
+        if not re.match(rb"HTTP/1\.[01] 200(?: |\r)", response):
             raise ValueError("CONNECT did not reach actual proxy ingress")
     context = ssl.create_default_context(cafile=str(args.ca))
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -306,6 +307,7 @@ def quic_application(args, stack):
     ingress = DatagramIngress(args, stack, 443)
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name=args.name,
                                supported_versions=[version], max_datagram_size=1200, connection_id_length=12)
+    config.verify_mode = ssl.CERT_REQUIRED
     config.load_verify_locations(cafile=str(args.ca))
     conn = QuicConnection(configuration=config)
     conn.connect(ingress.logical, now=time.monotonic())
@@ -397,7 +399,6 @@ def tls_peer(sock, args, record):
     context.num_tickets = 0
     context.set_alpn_protocols(["http/1.1"])
     context.load_cert_chain(args.cert, args.key)
-    sock.listen(16)
     sock.settimeout(.1)
     errors, lock = [], threading.Lock()
     count = 0
@@ -410,7 +411,8 @@ def tls_peer(sock, args, record):
                 wire, _ = helper.first_flight(child)
                 shape, transcript = tls_shape(wire)
                 allow = shape == args.strategy
-                record(kind="flight", shape=shape, transcript=transcript, allowed=allow)
+                record(kind="flight", shape=shape, transcript=transcript, allowed=allow,
+                       source_port=addr[1])
                 if not allow:
                     return
                 incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
@@ -499,7 +501,8 @@ def stun_peer(sock, args, record):
         shape = "direct" if data == original else "stun_fingerprint" if stun.fingerprint_ok(data, original) else "other"
         transcript = digest(original)
         allowed = shape == args.strategy
-        record(kind="flight", shape=shape, transcript=transcript, allowed=allowed)
+        record(kind="flight", shape=shape, transcript=transcript, allowed=allowed,
+               source_port=addr[1])
         if not allowed:
             continue
         if data[8:20] == app_tx:
@@ -539,7 +542,7 @@ def quic_peer(sock, args, record):
                 shape, transcript, item = quic_shape(data, version)
                 allow = shape == "split"
                 record(kind="flight", shape=args.strategy if allow else shape,
-                       transcript=transcript, allowed=allow)
+                       transcript=transcript, allowed=allow, source_port=addr[1])
                 if not allow:
                     denied.add(addr)
                 else:
@@ -585,8 +588,23 @@ def peer(args):
     port = 3478 if args.strategy == "stun_fingerprint" else 443
     af = socket.AF_INET if args.family == 4 else socket.AF_INET6
     stream = args.strategy.startswith("tcp_")
-    with args.log.open("x", encoding="utf-8", buffering=1) as log, socket.socket(
-            af, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM) as sock:
+    observer = load_module("packet_fixture", "drivers/windows/wintun/owner-peer.py")
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(args.log.open("x", encoding="utf-8", buffering=1))
+        sock = stack.enter_context(socket.socket(af, socket.SOCK_STREAM if stream else socket.SOCK_DGRAM))
+        capture = observer.PacketCapture(stack, args.capture_interface, args.packet_log,
+                                         [ipaddress.ip_address(args.origin)], port)
+        stop = threading.Event()
+        errors = []
+
+        def observe():
+            try:
+                while not stop.is_set():
+                    if not capture.drain():
+                        stop.wait(.005)
+            except Exception as error:
+                errors.append(error)
+                stop.set()
         def record(**fields):
             with lock:
                 log.write(json.dumps(fields,separators=(",",":"))+"\n")
@@ -595,20 +613,31 @@ def peer(args):
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         sock.bind((args.origin,port))
         sock.settimeout(.05)
+        if stream:
+            sock.listen(16)
         record(kind="ready", run=args.run, strategy=args.strategy, family=args.family,
                phase=args.phase, ingress=args.ingress, name=args.name,
-               origin=args.origin, guest_source=args.guest_source)
-        print("NATIVE_STRATEGY_PEER_READY",flush=True)
-        if stream:
-            tls_peer(sock,args,record)
-        elif args.strategy.startswith("quic_"):
-            quic_peer(sock,args,record)
-        else:
-            stun_peer(sock,args,record)
+               origin=args.origin, guest_source=args.guest_source, capture=capture.id)
+        worker = threading.Thread(target=observe)
+        worker.start()
+        try:
+            print("NATIVE_STRATEGY_PEER_READY",flush=True)
+            if stream:
+                tls_peer(sock,args,record)
+            elif args.strategy.startswith("quic_"):
+                quic_peer(sock,args,record)
+            else:
+                stun_peer(sock,args,record)
+        finally:
+            stop.set()
+            worker.join()
+        if errors:
+            raise ValueError("independent capture failed") from errors[0]
+        capture.finish()
         record(kind="complete")
 
 
-def verify(application, origin, sha256):
+def verify(application, origin, packets, doh, sha256):
     if (not origin or origin[0].get("kind") != "ready" or origin[-1].get("kind") != "complete"
             or application.get("kind") != "application" or application.get("sha256") != sha256):
         raise ValueError("incomplete or wrong image evidence")
@@ -637,6 +666,48 @@ def verify(application, origin, sha256):
             receipts.append(row)
         else:
             raise ValueError("unexpected origin evidence")
+    protocol = "tcp" if strategy.startswith("tcp_") else "udp"
+    port = 3478 if strategy == "stun_fingerprint" else 443
+    capture = start.get("capture", "")
+    if (not re.fullmatch(r"[0-9a-f]{32}",capture) or len(packets)<2
+            or packets[0] != dict(kind="ready",capture=capture,port=port)
+            or packets[-1].get("kind")!="complete" or packets[-1].get("capture")!=capture
+            or type(packets[-1].get("drops")) is not int or packets[-1]["drops"]!=0
+            or type(packets[-1].get("packets")) is not int
+            or type(packets[-1].get("received")) is not int
+            or packets[-1]["packets"]!=packets[-1]["received"] or packets[-1]["packets"]<len(packets)-2):
+        raise ValueError("incomplete or lost physical packet evidence")
+    ports = {row.get("source_port") for row in flights}
+    if any(type(value) is not int or not 1<=value<=65535 for value in ports):
+        raise ValueError("invalid origin tuple")
+    observed, syns, payloads = set(), set(), set()
+    for row in packets[1:-1]:
+        source = row.get("source_port")
+        if (row.get("kind")!="packet" or source not in ports or row.get("family")!=application["family"]
+                or row.get("protocol")!=protocol or ipaddress.ip_address(row.get("source_ip",""))!=ipaddress.ip_address(start["guest_source"])
+                or type(row.get("syn")) is not bool or type(row.get("payload_bytes")) is not int
+                or row["payload_bytes"]<0 or (protocol=="udp" and row["syn"])):
+            raise ValueError("unattributed physical packet")
+        observed.add(source)
+        if row["syn"]:
+            syns.add(source)
+        if row["payload_bytes"]:
+            payloads.add(source)
+    if observed!=ports or payloads!=ports or (protocol=="tcp" and syns!=ports):
+        raise ValueError("missing physical first-flight packet controls")
+    family = application["family"]
+    if (len(doh)<4 or doh[0].get("kind")!="ready" or doh[-1].get("kind")!="complete"
+            or doh[0].get("domain")!=application["name"]
+            or ipaddress.ip_address(doh[0].get(f"answer{family}") or "")!=ipaddress.ip_address(start["origin"])
+            or doh[0].get("answer6" if family==4 else "answer4") is not None):
+        raise ValueError("missing exact-family protected DoH")
+    counts = collections.Counter()
+    for row in doh[1:-1]:
+        if row.get("kind")!="query" or row.get("qtype") not in (1,28):
+            raise ValueError("unexpected DoH query")
+        counts[row["qtype"]]+=1
+    if not counts[1] or not counts[28] or doh[-1].get("a")!=counts[1] or doh[-1].get("aaaa")!=counts[28]:
+        raise ValueError("incomplete protected DoH evidence")
     matching = [row for row in flights if row["transcript"] == transcript]
     wanted = strategy if phase == "modify" else "direct"
     if not matching or any(row["shape"] != wanted for row in matching):
@@ -648,6 +719,41 @@ def verify(application, origin, sha256):
             raise ValueError("missing authenticated origin handshake")
     elif receipts or handshakes or any(row["allowed"] for row in flights):
         raise ValueError("Direct control unexpectedly admitted")
+
+
+def read_rows(path):
+    if path.stat().st_size>1024*1024:
+        raise ValueError("oversized evidence")
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def verify_case(directory, sha256):
+    app_rows = read_rows(directory/"app.json")
+    if len(app_rows)!=1:
+        raise ValueError("expected exactly one application receipt")
+    application = app_rows[0]
+    origin = read_rows(directory/"peer.jsonl")
+    verify(application, origin, read_rows(directory/"packets.jsonl"), read_rows(directory/"doh.jsonl"), sha256)
+    return application, origin[0]
+
+
+def verify_matrix(directory, sha256):
+    seen_runs, seen_captures, seen_names = set(), set(), set()
+    count = 0
+    for ingress in ("proxy","tun"):
+        for strategy in STRATEGIES:
+            for family in (4,6):
+                for phase in ("direct","modify"):
+                    app, peer = verify_case(directory/f"{ingress}-{strategy}-v{family}-{phase}",sha256)
+                    if (app["ingress"],app["strategy"],app["family"],app["phase"])!=(ingress,strategy,family,phase):
+                        raise ValueError("mislabelled matrix case")
+                    if app["run"] in seen_runs or app["name"] in seen_names or peer["capture"] in seen_captures:
+                        raise ValueError("reused matrix identity")
+                    seen_runs.add(app["run"])
+                    seen_names.add(app["name"])
+                    seen_captures.add(peer["capture"])
+                    count+=1
+    return count
 
 
 def main():
@@ -674,16 +780,23 @@ def main():
             for key in ("cert","key","stop-file"):
                 item.add_argument("--"+key,type=Path,required=True)
             item.add_argument("--seconds",type=int,default=120)
+            item.add_argument("--capture-interface",required=True)
+            item.add_argument("--packet-log",type=Path,required=True)
     item = sub.add_parser("verify")
-    item.add_argument("--app",type=Path,required=True)
-    item.add_argument("--peer",type=Path,required=True)
+    item.add_argument("--directory",type=Path,required=True)
     item.add_argument("--sha256",required=True)
+    matrix = sub.add_parser("verify-matrix")
+    matrix.add_argument("--directory",type=Path,required=True)
+    matrix.add_argument("--sha256",required=True)
     args = parser.parse_args()
-    if args.command == "verify":
-        if not re.fullmatch(r"[0-9a-f]{64}",args.sha256) or any(p.stat().st_size>1024*1024 for p in (args.app,args.peer)):
+    if args.command in ("verify","verify-matrix"):
+        if not re.fullmatch(r"[0-9a-f]{64}",args.sha256):
             raise ValueError("invalid evidence")
-        verify(json.loads(args.app.read_text()),[json.loads(line) for line in args.peer.read_text().splitlines()],args.sha256)
-        print("NATIVE_STRATEGY_APPLICATION_PEER_OK")
+        if args.command=="verify":
+            verify_case(args.directory,args.sha256)
+            print("NATIVE_STRATEGY_APPLICATION_PEER_PACKET_OK")
+        else:
+            print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {verify_matrix(args.directory,args.sha256)} cases")
         return
     if (not re.fullmatch(r"[0-9a-f]{32}",args.run) or args.run not in args.name.split(".")
             or len(args.name)>253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label) for label in args.name.split("."))

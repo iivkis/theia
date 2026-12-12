@@ -47,6 +47,8 @@ def reply(headers, resolver, domain, addresses):
         raise ValueError("noncanonical DoH query")
     for kind in (1, 28):
         if raw == question(domain, kind):
+            if addresses[kind] is None:
+                return kind, bytes.fromhex("000081800001000000000000") + raw[12:]
             data = addresses[kind].packed
             # Single exact IN answer, TTL 30 seconds; no recursive lookups.
             response = (bytes.fromhex("000081800001000100000000") + raw[12:]
@@ -65,7 +67,9 @@ async def serve(args):
     bind = ipaddress.ip_address(args.bind)
     if bind.is_unspecified or bind.is_multicast or bind.is_loopback:
         raise ValueError("explicit isolated resolver address required")
-    if any(not value.is_global for value in addresses.values()):
+    if args.only_family:
+        addresses[28 if args.only_family == 4 else 1] = None
+    if any(not value.is_global for value in addresses.values() if value is not None):
         raise ValueError("answers must be usable public-class addresses assigned to isolated fixture")
     canonical_name(args.resolver)
     canonical_name(args.domain)
@@ -130,7 +134,9 @@ async def serve(args):
         listener = await asyncio.start_server(handler, str(bind), 443, ssl=context,
                                               ssl_handshake_timeout=5)
         try:
-            record(kind="ready", resolver=args.resolver, domain=args.domain)
+            record(kind="ready", resolver=args.resolver, domain=args.domain,
+                   answer4=str(addresses[1]) if addresses[1] is not None else None,
+                   answer6=str(addresses[28]) if addresses[28] is not None else None)
             print("OWNER_DOH_READY", flush=True)
             deadline = asyncio.get_running_loop().time() + args.seconds
             while not args.stop_file.exists():
@@ -163,6 +169,8 @@ def main():
     for key in ("cert", "key", "log", "stop-file"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--only-family", choices=(4, 6), type=int,
+                        help="native strategy fixture: other family returns NODATA")
     args = parser.parse_args()
     if not 1 <= args.seconds <= 900 or args.stop_file.exists():
         parser.error("invalid deadline or stale stop file")

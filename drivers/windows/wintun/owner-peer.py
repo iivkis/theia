@@ -49,7 +49,7 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
         family = 4
         if len(data) < 20 or data[0] >> 4 != 4:
             raise ValueError("truncated IPv4 capture")
-        if data[16:20] != destinations[4]:
+        if data[16:20] != destinations.get(4):
             return None
         source_ip = str(ipaddress.IPv4Address(data[12:16]))
         offset = (data[0] & 15) * 4
@@ -65,7 +65,7 @@ def packet_tuple(frame, destinations, port, include_source=False, include_payloa
         family = 6
         if len(data) < 40 or data[0] >> 4 != 6:
             raise ValueError("truncated IPv6 capture")
-        if data[24:40] != destinations[6]:
+        if data[24:40] != destinations.get(6):
             return None
         source_ip = str(ipaddress.IPv6Address(data[8:24]))
         end = 40 + int.from_bytes(data[4:6], "big")
