@@ -658,7 +658,7 @@ fn swap_request(line: &[u8]) -> Option<(&str, [u8; 32], [u8; 32])> {
 }
 
 fn protected_image_hash(path: &Path) -> io::Result<[u8; 32]> {
-    let file = installation::protected(path, false)?;
+    let file = staging::protected_file(path)?;
     let len = file.metadata()?.len();
     if len == 0 || len > MAX_IMAGE {
         return Err(denied());
@@ -703,6 +703,7 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
     staging::verify_swap_marker(&root, &stage, stage_id)?;
+    staging::verify_swap_record(&stage, old, new)?;
     let ledger = root.join("ledger");
     let _ledger = installation::protected(&ledger, true)?;
     if std::fs::read_dir(&ledger)?.next().is_some() {
@@ -1071,6 +1072,8 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     }
     std::fs::remove_file(marker)?;
     installation::layout_at(&root).map_err(|_| denied())?;
+    // Only successful installed readback may retire a pinned repair backup.
+    staging::cleanup_orphans(&root, Some((image_hash, child.id())));
     Ok(())
 }
 
@@ -1283,7 +1286,7 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: 
             // Only native transactions with an exact owner marker and no
             // surviving owner/child process may be cleaned. Foreign and
             // backup-containing stages remain untouched.
-            staging::cleanup_orphans(&root);
+            staging::cleanup_orphans(&root, None);
             let doc = if repair {
                 let original = (|| -> io::Result<Document> {
                     let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;

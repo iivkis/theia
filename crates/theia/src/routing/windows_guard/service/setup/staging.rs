@@ -1,7 +1,7 @@
 //! Cleanup only stages created by the native installer transaction, after
 //! both recorded processes have exited. Unknown objects and repair backups
 //! are retained. The caller holds the exclusive machine mode lease.
-use super::{denied, installation, Process};
+use super::{denied, digest, hash, installation, Process};
 use std::{fs, io::{self, Read}, os::windows::io::AsRawHandle, path::{Path, PathBuf}};
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
@@ -12,6 +12,8 @@ use windows_sys::Win32::{
 pub(super) const MARKER: &str = installation::SETUP_STAGE_OWNER;
 const PREFIX: &str = "theia-setup-stage-v1";
 const MAX_STAGES: usize = 64;
+const SWAP_RECORD: &str = "repair-swap";
+const BACKUP: &str = "previous-theia-client.exe";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Owner<'a> {
@@ -48,7 +50,7 @@ fn gone(pid: u32) -> bool {
     unsafe { WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
 }
 
-fn protected_file(path: &Path) -> io::Result<fs::File> {
+pub(super) fn protected_file(path: &Path) -> io::Result<fs::File> {
     let file = installation::protected(path, false)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
@@ -121,10 +123,63 @@ fn geo_name(name: &str) -> bool {
     })
 }
 
-fn cleanup_stage(path: &Path, id: &str) -> io::Result<()> {
+fn swap_record(text: &str) -> Option<([u8; 32], [u8; 32])> {
+    let mut fields = text.split(' ');
+    if fields.next()? != "theia-repair-swap-v1" { return None; }
+    let old = fields.next()?;
+    let new = fields.next()?;
+    if fields.next().is_some() || !lower_hex(old, 64) || !lower_hex(new, 64) || old == new {
+        return None;
+    }
+    Some((digest(old)?, digest(new)?))
+}
+
+fn read_swap_record(path: &Path) -> io::Result<([u8; 32], [u8; 32])> {
+    let mut text = String::new();
+    protected_file(&path.join(SWAP_RECORD))?.take(257).read_to_string(&mut text)?;
+    if text.len() > 256 { return Err(denied()); }
+    swap_record(&text).ok_or_else(denied)
+}
+
+pub(super) fn verify_swap_record(path: &Path, old: [u8; 32], new: [u8; 32]) -> io::Result<()> {
+    if read_swap_record(path)? != (old, new) { return Err(denied()); }
+    Ok(())
+}
+
+fn file_hash(file: &fs::File) -> io::Result<[u8; 32]> {
+    let len = file.metadata()?.len();
+    if len == 0 || len > super::MAX_IMAGE { return Err(denied()); }
+    let mut bytes = Vec::new();
+    file.take(super::MAX_IMAGE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len { return Err(denied()); }
+    Ok(hash(&bytes))
+}
+
+fn cleanup_stage(path: &Path, id: &str, completed: Option<([u8; 32], u32)>) -> io::Result<()> {
     let directory = installation::protected(path, true)?;
     let marker = path.join(MARKER);
-    verify_owner(&marker_text(&marker)?, Some(id))?;
+    let text = marker_text(&marker)?;
+    let owner = owner(&text).ok_or_else(denied)?;
+    if owner.id != id || !gone(owner.child) {
+        return Err(denied());
+    }
+    let current_completed = completed.is_some_and(|(_, child)| {
+        owner.helper == std::process::id() && owner.child == child
+    });
+    if !current_completed && !gone(owner.helper) {
+        return Err(denied());
+    }
+    let swap = match fs::symlink_metadata(path.join(SWAP_RECORD)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+        Ok(_) => {
+            let pair = read_swap_record(path)?;
+            if completed.is_none_or(|(approved, _)| approved != pair.1) {
+                return Err(denied());
+            }
+            Some(pair)
+        }
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut pins = Vec::new();
@@ -137,8 +192,24 @@ fn cleanup_stage(path: &Path, id: &str) -> io::Result<()> {
             MARKER => {}
             "theia-client.exe" | "anti-dpi.toml" | "wintun.zip" | "wintun.dll"
             | "LICENSE-Wintun.txt" | "install.toml" | "setup-pending" => {
-                pins.push(protected_file(&leaf)?);
+                let file = protected_file(&leaf)?;
+                if name == "theia-client.exe" {
+                    if let Some((_, new)) = swap {
+                        if file_hash(&file)? != new { return Err(denied()); }
+                    }
+                }
+                pins.push(file);
                 files.push(leaf);
+            }
+            BACKUP => {
+                let (old, _) = swap.ok_or_else(denied)?;
+                let file = protected_file(&leaf)?;
+                if file_hash(&file)? != old { return Err(denied()); }
+                pins.push(file);
+                files.push(leaf);
+            }
+            SWAP_RECORD if swap.is_some() => {
+                pins.push(protected_file(&leaf)?);
             }
             "ledger" => {
                 pins.push(installation::protected(&leaf, true)?);
@@ -157,7 +228,7 @@ fn cleanup_stage(path: &Path, id: &str) -> io::Result<()> {
                 }
                 dirs.push(leaf);
             }
-            // In particular, never discard previous-theia-client.exe.
+            // Unrecorded backup or foreign objects are never discarded.
             _ => return Err(denied()),
         }
     }
@@ -167,11 +238,12 @@ fn cleanup_stage(path: &Path, id: &str) -> io::Result<()> {
     drop(directory);
     for file in files { fs::remove_file(file)?; }
     for dir in dirs { fs::remove_dir(dir)?; }
+    if swap.is_some() { fs::remove_file(path.join(SWAP_RECORD))?; }
     fs::remove_file(marker)?;
     fs::remove_dir(path)
 }
 
-pub(super) fn cleanup_orphans(root: &Path) {
+pub(super) fn cleanup_orphans(root: &Path, completed: Option<([u8; 32], u32)>) {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else { return; };
     let prefix = format!("{name}.setup-");
     let Ok(entries) = fs::read_dir(parent) else { return; };
@@ -182,7 +254,7 @@ pub(super) fn cleanup_orphans(root: &Path) {
         if !lower_hex(id, 32) { continue; }
         scanned += 1;
         if scanned > MAX_STAGES { break; }
-        if cleanup_stage(&entry.path(), id).is_ok() {
+        if cleanup_stage(&entry.path(), id, completed).is_ok() {
             crate::diag!(Info, "tun_setup", "orphan_stage_removed");
         }
     }
@@ -191,6 +263,18 @@ pub(super) fn cleanup_orphans(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swap_evidence_requires_two_distinct_canonical_hashes() {
+        let old = "1".repeat(64);
+        let new = "2".repeat(64);
+        let valid = format!("theia-repair-swap-v1 {old} {new}");
+        assert_eq!(swap_record(&valid), Some(([0x11; 32], [0x22; 32])));
+        for invalid in [format!("{valid} "), format!("theia-repair-swap-v1 {old} {old}"),
+            format!("theia-repair-swap-v1 {old} {}", "A".repeat(64)), format!("{valid}\n")] {
+            assert!(swap_record(&invalid).is_none());
+        }
+    }
+
     #[test]
     fn owner_identity_requires_exact_current_version_and_distinct_pids() {
         let id = "a".repeat(32);

@@ -499,6 +499,8 @@ try {
                     $repairStep = 3
                     try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
                     $stageId = $stage.Substring($root.Length + 7)
+                    $swapRecord = "theia-repair-swap-v1 $($oldImageHash.ToLowerInvariant()) $($TheiaSha256.ToLowerInvariant())"
+                    Write-Protected (Join-Path $stage 'repair-swap') ([Text.Encoding]::ASCII.GetBytes($swapRecord))
                     [Console]::WriteLine("THEIA_SETUP_SWAP $stageId $($oldImageHash.ToLowerInvariant()) $($TheiaSha256.ToLowerInvariant())")
                     $response = [Console]::In.ReadLine()
                     if ($response -cmatch '^THEIA_SETUP_SWAP_RESULT (-1|[0-9]{1,5})$') {
@@ -536,7 +538,9 @@ try {
             }
             $repairStep = 7
             try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
-            [IO.File]::Delete($backupImage)
+            # Native Repair keeps the verified backup and swap record until
+            # the enclosing helper has verified the entire installed package.
+            if (!$NativeReplace) { [IO.File]::Delete($backupImage) }
             try { [Console]::WriteLine("THEIA_SETUP_NATIVE 37 0") } catch { }
         }
     } else {
