@@ -3849,8 +3849,8 @@ impl Panel {
                 TunState::Preparing => return ConnectionView::Preparing,
                 TunState::Stopping => return ConnectionView::Stopping,
                 TunState::Recovery => return ConnectionView::Recovery,
-                TunState::Unavailable(SetupIssue::MaintenancePending) => return ConnectionView::Maintenance,
-                TunState::Unavailable(SetupIssue::RetirementPending) => return ConnectionView::Retired,
+                TunState::Unavailable(SetupIssue::MaintenancePending) if self.selected_tun() => return ConnectionView::Maintenance,
+                TunState::Unavailable(SetupIssue::RetirementPending) if self.selected_tun() => return ConnectionView::Retired,
                 _ => {}
             }
         }

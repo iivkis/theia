@@ -63,6 +63,51 @@ function Get-MaintenancePin([string]$Executable, [string]$Operation) {
     }
     return $Matches[1]
 }
+# Exercise the exact IPC path used by Maintenance TUI (not merely the
+# private CLI command). The hosted runner is already elevated; no UI
+# automation or additional native build is required.
+function Invoke-MaintenanceSession([string]$Executable, [string]$Operation, [string]$ExpectedPin, [switch]$Commit) {
+    $nonce = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $zero = '0' * 64
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi tun-ui-session $Operation - $zero $(Hash $Executable) $nonce $PID $sid"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    $pipe = $null
+    $reader = $null
+    $writer = $null
+    try {
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.',('theia-anti-dpi-ui-'+$nonce),[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $pipe.Connect(10000)
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $reader = [IO.StreamReader]::new($pipe,$utf8,$false,1024,$true)
+        $writer = [IO.StreamWriter]::new($pipe,$utf8,1024,$true)
+        $writer.NewLine = "`n"
+        $writer.AutoFlush = $true
+        function MaintenanceExchange([string]$Request, [string]$Expected) {
+            $writer.WriteLine($Request)
+            $response = $reader.ReadLineAsync()
+            if (!$response.Wait(30000) -or $response.Result -cne $Expected) {
+                throw "Maintenance IPC exchange failed: $Operation / $($Request.Split(' ')[0])."
+            }
+        }
+        MaintenanceExchange 'begin' 'prepared'
+        MaintenanceExchange 'activate' "maintenance $ExpectedPin"
+        MaintenanceExchange 'status' "maintenance $ExpectedPin"
+        if ($Commit) { MaintenanceExchange "commit $ExpectedPin" 'maintenance done' }
+        $pipe.Dispose()
+        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) { throw 'Maintenance IPC helper failed to exit.' }
+    } finally {
+        if ($null -ne $writer) { try { $writer.Dispose() } catch {} }
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $pipe) { $pipe.Dispose() }
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
 # Real elevated helper, kernel-pinned named pipe, stopped service.
 # No interactive UAC is needed on this disposable already-elevated runner.
 function Assert-ManagementSession([string]$Executable) {
@@ -581,7 +626,7 @@ try {
         (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
         throw 'Stale update confirmation mutated the installed package.'
     }
-    $wrongOperation = Invoke-Maintenance $old 'unregister' $updatePin
+    $wrongOperation = Invoke-Maintenance $old 'uninstall' $updatePin
     if ($wrongOperation.Code -ne 10) { throw 'Update approval authorized unregistration.' }
     $result = Invoke-Maintenance $old 'update' $updatePin
     if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
@@ -638,8 +683,13 @@ try {
     Write-Host 'Native maintenance E2E: uninstall and reinstall the exact enrolled package'
     $uninstallPin = Get-MaintenancePin $Image 'uninstall'
     if ((Invoke-Maintenance $Image 'uninstall' ('1'*64)).Code -ne 10) { throw 'Stale uninstall was accepted.' }
-    $result = Invoke-Maintenance $Image 'uninstall' $uninstallPin
-    if ($result.Code -ne 0) { throw "Uninstall failed: $($result.Code)" }
+    Invoke-MaintenanceSession $Image 'uninstall' $uninstallPin
+    if ((Test-Path -LiteralPath (Join-Path $root 'uninstall-state')) -or
+        !(Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
+        throw 'Declined maintenance IPC mutated installed state.'
+    }
+    Invoke-MaintenanceSession $Image 'uninstall' $uninstallPin -Commit
     Assert-NoCapture -Unregistered
     foreach ($name in @('theia-client.exe','wintun.dll')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Active runtime file survived uninstall: $name" }
@@ -652,8 +702,7 @@ try {
     # Resume after an interruption between restoring the two components.
     [IO.File]::Move($retiredExe, (Join-Path $root 'theia-client.exe'))
     if ((Invoke-Maintenance $Image 'reinstall' $restorePin).Code -ne 10) { throw 'Reinstall accepted an obsolete layout confirmation.' }
-    $result = Invoke-Maintenance $Image 'reinstall' (Get-MaintenancePin $Image 'reinstall')
-    if ($result.Code -ne 0) { throw "Reinstall failed: $($result.Code)" }
+    Invoke-MaintenanceSession $Image 'reinstall' (Get-MaintenancePin $Image 'reinstall') -Commit
     Assert-Complete $Image
     Assert-NoCapture
     foreach ($name in @('uninstall-state','retained-client.exe','retained-wintun.dll')) {
