@@ -380,12 +380,18 @@ impl ReceiveFlow {
             return None;
         }
         let grant = if id & 1 == self.peer_bit {
-            let limit = if id & 2 == 0 { self.max_bidi } else { self.max_uni };
+            let limit = if id & 2 == 0 {
+                self.max_bidi
+            } else {
+                self.max_uni
+            };
             (limit < MAX_STREAM_COUNT).then_some(limit + 1)
         } else {
             None
         };
-        let released = stream.highest_offset().saturating_sub(stream.consumed_offset());
+        let released = stream
+            .highest_offset()
+            .saturating_sub(stream.consumed_offset());
         let next = self.max_data.saturating_add(released).min(MAX_VARINT);
         Some((grant, (next > self.max_data).then_some(next)))
     }

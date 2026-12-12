@@ -28,11 +28,7 @@ async fn wait_capacity<E: Copy>(
         if let Err(error) = check() {
             return Poll::Ready(Err(error));
         }
-        poll(cx).map(|result| {
-            result
-                .ok_or(transport_error)?
-                .map_err(|_| transport_error)
-        })
+        poll(cx).map(|result| result.ok_or(transport_error)?.map_err(|_| transport_error))
     })
     .await
 }
@@ -57,7 +53,12 @@ where
         check()?;
         pending.stream.reserve_capacity(bytes.len());
         let capacity = if pending.stream.capacity() == 0 {
-            wait_capacity(|cx| pending.stream.poll_capacity(cx), &check, transport_error).await?
+            wait_capacity(
+                |cx| pending.stream.poll_capacity(cx),
+                &check,
+                transport_error,
+            )
+            .await?
         } else {
             pending.stream.capacity()
         };

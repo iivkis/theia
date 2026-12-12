@@ -1453,13 +1453,25 @@ mod tests {
                 let evidence = DrainEvidence::default();
                 let result = evidence.before_hello(
                     &second,
-                    validate_handoff(kind, 1, &second, route, route, false, Handoff::HttpAdmission),
+                    validate_handoff(
+                        kind,
+                        1,
+                        &second,
+                        route,
+                        route,
+                        false,
+                        Handoff::HttpAdmission,
+                    ),
                 );
                 let mut stage = HelloOutcome::Pending;
                 assert!(evidence.finish(result, &mut stage).is_err());
                 assert_eq!(
                     stage,
-                    if graceful { HelloOutcome::Draining } else { HelloOutcome::Pending }
+                    if graceful {
+                        HelloOutcome::Draining
+                    } else {
+                        HelloOutcome::Pending
+                    }
                 );
 
                 // Neither a scope change nor an already acknowledged HELLO

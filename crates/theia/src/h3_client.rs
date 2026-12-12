@@ -852,8 +852,12 @@ impl H3Client {
                     &mut admission_error,
                 )
                 .await?;
-                session::admission_wait(download.finish(), &check_before_hello, &mut admission_error)
-                    .await?;
+                session::admission_wait(
+                    download.finish(),
+                    &check_before_hello,
+                    &mut admission_error,
+                )
+                .await?;
                 check_before_hello()?;
                 let mut upload = session::admission_wait(
                     sender.send_request(headers.request(Some(Leg::Upload))?),

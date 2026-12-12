@@ -565,12 +565,7 @@ mod tests {
             )
             .await
             .is_err());
-        assert!(pool
-            .entries
-            .lock()
-            .await
-            .iter()
-            .all(|e| e.retired()));
+        assert!(pool.entries.lock().await.iter().all(|e| e.retired()));
     }
 
     #[tokio::test(start_paused = true)]

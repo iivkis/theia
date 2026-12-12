@@ -1482,11 +1482,21 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let keys = super::super::key_material::initial_pair(
-            super::super::wire::Version::V1, &[7; 8], false,
-        ).unwrap();
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
         let mut session = LabSession::connect(
-            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
-        ).await.unwrap();
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
 
         let local = session.open_bidi().unwrap();
         session.receive.insert(local, 0, b"", true).unwrap();
@@ -1496,7 +1506,11 @@ mod tests {
         session.receive.insert(remote, 0, b"", true).unwrap();
         let reset = 7;
         session.receive.reset(reset, 4, 17).unwrap();
-        let unrelated = [session.open_uni().unwrap(), session.open_uni().unwrap(), session.open_uni().unwrap()];
+        let unrelated = [
+            session.open_uni().unwrap(),
+            session.open_uni().unwrap(),
+            session.open_uni().unwrap(),
+        ];
         for id in unrelated {
             session.queue(id, b"x", false).unwrap();
         }
@@ -1532,7 +1546,10 @@ mod tests {
         // commit its retirement when only one update fits.
         session.scheduler.cancel_stream(unrelated[1]);
         assert!(!session.retire_stream(reset, false, true).unwrap());
-        assert_eq!(session.receive.retirement_credit(reset), Some((Some(10), Some(FLOW_LIMIT + 4))));
+        assert_eq!(
+            session.receive.retirement_credit(reset),
+            Some((Some(10), Some(FLOW_LIMIT + 4)))
+        );
         session.scheduler.cancel_stream(unrelated[2]);
         assert!(session.retire_stream(reset, false, true).unwrap());
         assert_eq!(session.pending(), pending);

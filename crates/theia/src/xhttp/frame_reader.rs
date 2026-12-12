@@ -61,11 +61,15 @@ impl FrameQueue {
     pub(crate) async fn next_h3<S, B: Buf>(
         &mut self,
         stream: &mut S,
-        mut data: impl FnMut(&mut S, &mut Context<'_>) -> Poll<Result<Option<B>, h3::error::StreamError>>,
+        mut data: impl FnMut(
+            &mut S,
+            &mut Context<'_>,
+        ) -> Poll<Result<Option<B>, h3::error::StreamError>>,
         mut trailers: impl FnMut(
             &mut S,
             &mut Context<'_>,
-        ) -> Poll<Result<Option<http::HeaderMap>, h3::error::StreamError>>,
+        )
+            -> Poll<Result<Option<http::HeaderMap>, h3::error::StreamError>>,
         trailer_timeout: Duration,
     ) -> Result<Option<Frame>, H3ReadError> {
         loop {
@@ -170,12 +174,14 @@ mod tests {
             chunks: &mut VecDeque<Bytes>,
             trailers: bool,
         ) -> Result<Option<Frame>, H3ReadError> {
-            reader.next_h3(
-                chunks,
-                |chunks, _| Poll::Ready(Ok(chunks.pop_front())),
-                |_, _| Poll::Ready(Ok(trailers.then(http::HeaderMap::new))),
-                Duration::from_secs(2),
-            ).await
+            reader
+                .next_h3(
+                    chunks,
+                    |chunks, _| Poll::Ready(Ok(chunks.pop_front())),
+                    |_, _| Poll::Ready(Ok(trailers.then(http::HeaderMap::new))),
+                    Duration::from_secs(2),
+                )
+                .await
         }
 
         let data = Frame::Data(vec![0x42; 8193]);
@@ -188,9 +194,15 @@ mod tests {
                 Bytes::copy_from_slice(&wire[3..end]),
             ]);
             let mut reader = FrameQueue::default();
-            assert_eq!(next(&mut reader, &mut chunks, trailers).await.unwrap(), Some(data.clone()));
+            assert_eq!(
+                next(&mut reader, &mut chunks, trailers).await.unwrap(),
+                Some(data.clone())
+            );
             if complete {
-                assert_eq!(next(&mut reader, &mut chunks, trailers).await.unwrap(), Some(Frame::Fin));
+                assert_eq!(
+                    next(&mut reader, &mut chunks, trailers).await.unwrap(),
+                    Some(Frame::Fin)
+                );
             }
             let result = next(&mut reader, &mut chunks, trailers).await;
             if complete && !trailers {
@@ -202,12 +214,14 @@ mod tests {
         }
         let mut reader = FrameQueue::default();
         assert!(matches!(
-            reader.next_h3(
-                &mut (),
-                |_, _| Poll::Ready(Ok(None::<Bytes>)),
-                |_, _| Poll::Pending,
-                Duration::from_secs(2),
-            ).await,
+            reader
+                .next_h3(
+                    &mut (),
+                    |_, _| Poll::Ready(Ok(None::<Bytes>)),
+                    |_, _| Poll::Pending,
+                    Duration::from_secs(2),
+                )
+                .await,
             Err(H3ReadError::Timeout)
         ));
         assert!(!reader.hello_silent());

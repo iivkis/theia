@@ -834,7 +834,8 @@ impl H2Client {
                 .map_err(|_| ClientError::Http2)?
                 .clone();
             let mut sender =
-                session::admission_wait(sender.ready(), &check_before_hello, &mut admission_error).await?;
+                session::admission_wait(sender.ready(), &check_before_hello, &mut admission_error)
+                    .await?;
             check_before_hello()?;
             let headers = session::AdmissionHeaders {
                 routes: self.identity_routes.as_ref().or(self.own_routes.as_ref()),
@@ -854,9 +855,12 @@ impl H2Client {
                 let (download, _) = sender
                     .send_request(headers.request(Some(Leg::Download))?, true)
                     .map_err(&mut admission_error)?;
-                let mut sender =
-                    session::admission_wait(sender.ready(), &check_before_hello, &mut admission_error)
-                        .await?;
+                let mut sender = session::admission_wait(
+                    sender.ready(),
+                    &check_before_hello,
+                    &mut admission_error,
+                )
+                .await?;
                 check_before_hello()?;
                 let (upload, mut tx) = sender
                     .send_request(headers.request(Some(Leg::Upload))?, false)
