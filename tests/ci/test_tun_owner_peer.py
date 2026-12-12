@@ -114,8 +114,11 @@ def guard_fixture(scenario="reboot"):
         "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
         "sleep": ("baseline", "connected", "post-event", "recovered"),
         "network": ("baseline", "connected", "post-event", "recovered"),
+        "retained": ("baseline", "retained", "connected", "recovered"),
     }
     for phase in matrices[scenario]:
+        if phase == "retained":
+            guest.append(dict(kind="retained-armed", run=run, boot=boot, owner="connected", pending=True, ticks=1300000000))
         if phase == "during-bfe":
             guest.append(dict(kind="transition", event="bfe", run=run, boot=boot,
                               stopped_ticks=900000000, restart_ticks=1200000000, bfe="running"))
@@ -138,18 +141,29 @@ def guard_fixture(scenario="reboot"):
             common = dict(run=run, boot=boot, sid=sid, phase=phase, interface=index, pid=1000+index)
             ticks = 1000000000 + index
             guest.append(dict(kind="worker-start", integrity="medium", ticks=ticks, **common))
+            held = []
             for family, protocol in ((4,"tcp"), (4,"udp"), (6,"tcp"), (6,"udp")):
                 n += 1
                 nonce = f"{n:032x}"
                 source = dict(family=family, protocol=protocol, source_port=28000+n,
                               source_ip=interface[f"source{family}"])
-                wanted = phase in ("baseline", "recovered")
+                wanted = phase in ("baseline", "recovered", "retained")
                 guest.append(dict(kind="probe", nonce=nonce, ticks=ticks, **source, **common))
                 guest.append(dict(kind="result", nonce=nonce, received=wanted, ticks=ticks+1000, **common))
                 ticks += 40000000
                 if wanted:
                     peer.append(dict(kind="receipt", nonce=nonce, **source))
-                    packets.append(dict(kind="packet", syn=protocol=="tcp", **source))
+                    packets.append(dict(kind="packet", syn=protocol=="tcp", payload_bytes=16, **source))
+                held.append(source)
+            if phase == "retained":
+                guest.append(dict(kind="retained-ready", ticks=ticks, **common))
+                ticks = 1300000001 + index
+                for source in held:
+                    n += 1
+                    nonce = f"{n:032x}"
+                    guest.append(dict(kind="retained-attempt", nonce=nonce, ticks=ticks, **source, **common))
+                    guest.append(dict(kind="result", nonce=nonce, received=False, ticks=ticks+1000, **common))
+                    ticks += 40000000
             guest.append(dict(kind="worker-complete", ticks=ticks, **common))
     guest.append(dict(kind="complete", run=run, boot=boot, owner="stopped", pending=False))
     peer.append(dict(kind="complete"))
@@ -427,6 +441,32 @@ class OwnerPeerTests(unittest.TestCase):
                     event["guid"] = "foreign"
                 with self.subTest(scenario=scenario, mutation=mutation), self.assertRaises(ValueError):
                     PEER.verify_guard(bad, peer, packets, "b"*64)
+
+
+    def test_retained_socket_matrix_rejects_reconnect_and_partial_leak(self):
+        guest, peer, packets = guard_fixture("retained")
+        self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
+        retained = next(row for row in guest if row["kind"] == "retained-attempt")
+        for mutation in ("new-socket", "before-arm", "wrong-nonce", "partial-payload", "second-syn", "missing-size"):
+            g, p, c = copy.deepcopy((guest, peer, packets))
+            attempt = next(row for row in g if row["kind"] == "retained-attempt")
+            captured = next(row for row in c if row.get("source_port") == retained["source_port"])
+            if mutation == "new-socket":
+                attempt["source_port"] += 500
+            elif mutation == "before-arm":
+                attempt["ticks"] = 1299999999
+            elif mutation == "wrong-nonce":
+                attempt["nonce"] = next(row["nonce"] for row in g if row["kind"] == "probe")
+            elif mutation == "missing-size":
+                del captured["payload_bytes"]
+            else:
+                leak = dict(captured, payload_bytes=1 if mutation == "partial-payload" else 0,
+                            syn=mutation == "second-syn")
+                c.insert(-1, leak)
+                c[-1]["packets"] += 1
+                c[-1]["received"] += 1
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_guard(g, p, c, "b"*64)
 
 
 if __name__ == "__main__":
