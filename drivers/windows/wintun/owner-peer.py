@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 
-def packet_tuple(frame, destinations, port, include_source=False):
+def packet_tuple(frame, destinations, port, include_source=False, include_payload=False):
     """Parse only the fixture's inbound Ethernet/IP/TCP/UDP envelope.
 
     No packet payload is retained. The test uses tiny, unfragmented frames;
@@ -101,14 +101,22 @@ def packet_tuple(frame, destinations, port, include_source=False):
             raise ValueError("invalid TCP capture header")
         syn = bool(data[offset + 13] & 2) and not bool(data[offset + 13] & 16)
         result = family, "tcp", source, syn
-        return (*result, source_ip) if include_source else result
+        if include_source:
+            result = (*result, source_ip)
+        if include_payload:
+            result = (*result, end - offset - (data[offset + 12] >> 4) * 4)
+        return result
     if end - offset < 8:
         raise ValueError("truncated UDP capture")
     length = int.from_bytes(data[offset + 4:offset + 6], "big")
     if not 8 <= length <= end - offset:
         raise ValueError("invalid UDP capture length")
     result = family, "udp", source, False
-    return (*result, source_ip) if include_source else result
+    if include_source:
+        result = (*result, source_ip)
+    if include_payload:
+        result = (*result, length - 8)
+    return result
 
 
 class PacketCapture:
@@ -145,15 +153,16 @@ class PacketCapture:
             self.seen += 1
             if address[2] == 4:  # Linux PACKET_OUTGOING
                 continue
-            observed = packet_tuple(frame, self.destinations, self.port, include_source=True)
+            observed = packet_tuple(frame, self.destinations, self.port, include_source=True, include_payload=True)
             if observed is None:
                 continue
             self.records += 1
             if self.records > 4096:
                 raise RuntimeError("packet evidence cap exceeded")
-            family, protocol, source_port, syn, source_ip = observed
+            family, protocol, source_port, syn, source_ip, payload_bytes = observed
             self.record(kind="packet", family=family, protocol=protocol,
-                        source_port=source_port, syn=syn, source_ip=source_ip)
+                        source_port=source_port, syn=syn, source_ip=source_ip,
+                        payload_bytes=payload_bytes)
         return count
 
     def finish(self):
@@ -461,11 +470,13 @@ def verify_guard(guest, peer, capture, sha256):
         "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
         "sleep": ("baseline", "connected", "post-event", "recovered"),
         "network": ("baseline", "connected", "post-event", "recovered"),
+        "retained": ("baseline", "retained", "connected", "recovered"),
     }
     phases = matrices.get(scenario, ())
-    markers = {"reboot": 3, "bfe": 2, "sleep": 2, "network": 2}.get(scenario, 0)
-    allowed = {"baseline", "recovered"}
-    if (not phases or len(guest) != 2 + 20*len(phases) + markers or guest[0].get("kind") != "start"
+    markers = {"reboot": 3, "bfe": 2, "sleep": 2, "network": 2, "retained": 1}.get(scenario, 0)
+    extra = 18 if scenario == "retained" else 0
+    allowed = {"baseline", "recovered", "retained"}
+    if (not phases or len(guest) != 2 + 20*len(phases) + markers + extra or guest[0].get("kind") != "start"
             or guest[-1].get("kind") != "complete"
             or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
         raise ValueError("incomplete guard guest evidence")
@@ -512,6 +523,7 @@ def verify_guard(guest, peer, capture, sha256):
     cursor = 1
     probes, results, ports = {}, {}, set()
     stopped_interval = None
+    held_keys, retired_nonces = set(), set()
     for phase in phases:
         if phase == "post-boot":
             marker, resumed = guest[cursor:cursor + 2]
@@ -558,10 +570,19 @@ def verify_guard(guest, peer, capture, sha256):
             if (marker.get("kind") != "recovery-refused" or marker.get("boot") != boot
                     or marker.get("owner") != "stopped" or marker.get("pending") is not True):
                 raise ValueError("missing rejected recovery evidence")
+        if phase == "retained":
+            marker = guest[cursor]
+            cursor += 1
+            armed = marker.get("ticks")
+            if (marker.get("kind") != "retained-armed" or marker.get("boot") != boot
+                    or marker.get("owner") != "connected" or marker.get("pending") is not True
+                    or type(armed) is not int or armed <= 0):
+                raise ValueError("missing retained socket Guard activation")
         workers = {}
         for _ in range(2):
-            rows = guest[cursor:cursor + 10]
-            cursor += 10
+            size = 19 if phase == "retained" else 10
+            rows = guest[cursor:cursor + size]
+            cursor += size
             first, last = rows[0], rows[-1]
             index, pid = first.get("interface"), first.get("pid")
             if (index not in interfaces or index in workers or type(pid) is not int or pid <= 0
@@ -581,7 +602,7 @@ def verify_guard(guest, peer, capture, sha256):
                         or probe.get("family") != family or probe.get("protocol") != protocol
                         or ipaddress.ip_address(probe.get("source_ip", "")) != interfaces[index][family]
                         or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)
-                        or nonce in probes or result.get("nonce") != nonce
+                        or nonce in probes or nonce in retired_nonces or result.get("nonce") != nonce
                         or type(port) is not int or not 1 <= port <= 65535 or port in ports
                         or result.get("received") is not (phase in allowed)):
                     raise ValueError("invalid standard-user probe")
@@ -591,6 +612,24 @@ def verify_guard(guest, peer, capture, sha256):
                 probes[nonce] = (family, protocol, port, interfaces[index][family])
                 results[nonce] = phase in allowed
                 timings.append(probe["ticks"])
+                if phase == "retained":
+                    held_keys.add(probes[nonce])
+            if phase == "retained":
+                ready = rows[9]
+                if ready.get("kind") != "retained-ready" or ready["ticks"] >= armed:
+                    raise ValueError("retained sockets were not established before activation")
+                for n in range(4):
+                    pre = rows[1+2*n]
+                    attempt, result = rows[10+2*n:12+2*n]
+                    nonce = attempt.get("nonce")
+                    if (attempt.get("kind") != "retained-attempt" or result.get("kind") != "result"
+                            or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+                            or nonce in probes or nonce in retired_nonces
+                            or result.get("nonce") != nonce or result.get("received") is not False
+                            or attempt["ticks"] < armed
+                            or any(attempt.get(field) != pre[field] for field in ("family", "protocol", "source_port", "source_ip"))):
+                        raise ValueError("invalid post-activation retained socket attempt")
+                    retired_nonces.add(nonce)
             workers[index] = (pid, timings)
         left, right = workers.values()
         if left[0] == right[0] or any(abs(a-b) > 5_000_000 for a, b in zip(left[1], right[1])):
@@ -620,6 +659,7 @@ def verify_guard(guest, peer, capture, sha256):
     if receipts != {nonce for nonce, wanted in results.items() if wanted}:
         raise ValueError("missing physical application controls")
     observed, syns = set(), set()
+    held_bytes, held_syns = collections.Counter(), collections.Counter()
     for row in capture[1:-1]:
         if row.get("kind") != "packet" or type(row.get("syn")) is not bool:
             raise ValueError("invalid guard packet record")
@@ -628,12 +668,23 @@ def verify_guard(guest, peer, capture, sha256):
             raise ValueError("blocked standard-user physical packet reached peer")
         if key not in positive or (key[1] == "udp" and row["syn"]):
             raise ValueError("unattributed physical packet reached peer")
+        if key in held_keys:
+            size = row.get("payload_bytes")
+            if type(size) is not int or size < 0:
+                raise ValueError("missing retained socket payload length")
+            held_bytes[key] += size
+            held_syns[key] += int(row["syn"])
         observed.add(key)
         if row["syn"]:
             syns.add(key)
     if observed != positive or syns != {key for key in positive if key[1] == "tcp"}:
         raise ValueError("missing independent physical packet controls")
-    return len(probes)
+    # Each retained tuple was allowed exactly one initial 16-byte request.
+    # Even a partial post-activation payload (no complete echo) invalidates
+    # the test. Retransmitted payload is conservatively a failure too.
+    if any(held_bytes[key] != 16 or held_syns[key] != int(key[1] == "tcp") for key in held_keys):
+        raise ValueError("unexpected retained socket packet payload or reconnect")
+    return len(probes) + len(retired_nonces)
 
 
 def main():

@@ -6,7 +6,7 @@
 param(
     [Parameter(Mandatory=$true)][switch]$IsolatedVm,
     [Parameter(Mandatory=$true)][ValidateSet('prepare','resume','transition')][string]$Stage,
-    [ValidateSet('bfe','sleep','network')][string]$Transition,
+    [ValidateSet('bfe','sleep','network','retained')][string]$Transition,
     [Parameter(Mandatory=$true)][string]$TheiaSha256,
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][string]$CheckpointPath,
@@ -185,11 +185,12 @@ function Quote-Arg([string]$Value) {
     if ($Value.Contains('"') -or $Value.EndsWith('\')) { throw 'Unsupported fixture argument.' }
     '"'+$Value+'"'
 }
-function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$During = $null) {
+function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$During = $null,[bool]$Retain = $false) {
     $start = [DateTime]::UtcNow.AddSeconds(12).Ticks
     $processes = @()
     $scratch = Join-Path ([IO.Path]::GetDirectoryName($EvidencePath)) ([Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($scratch) | Out-Null
+    $signal = Join-Path $scratch 'guard-armed'
     try {
         for ($i=0; $i -lt 2; $i++) {
             $stdout = Join-Path $scratch "$i.jsonl"
@@ -198,15 +199,30 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$Du
                 '-InterfaceIndex',$InterfaceIndex[$i],'-Source4',$Source4[$i].ToString(),'-Source6',$Source6[$i].ToString(),
                 '-Peer4',$Peer4.ToString(),'-Peer6',$Peer6.ToString(),'-Port',$Port,
                 '-SourcePortBase',($SourcePortBase+8*$Number+4*$i),'-StartTicks',$start,'-Expect',$Expect)
+            if ($Retain) { $argv += @('-RetainSignal',(Quote-Arg $signal)) }
             $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argv -Credential $StandardUser -WorkingDirectory $env:SystemRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
             $processes += @{process=$proc;stdout=$stdout;stderr=$stderr;index=$InterfaceIndex[$i]}
         }
-        if ($null -ne $During) { & $During $start }
+        if ($Retain) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(35)
+            do {
+                $ready = @($processes | Where-Object {
+                    (Test-Path -LiteralPath $_.stdout) -and (Select-String -LiteralPath $_.stdout -SimpleMatch '"kind":"retained-ready"' -Quiet)
+                }).Count
+                if ($ready -eq 2) { break }
+                if (@($processes | Where-Object { $_.process.HasExited }).Count -ne 0 -or [DateTime]::UtcNow -ge $deadline) { throw 'Pre-existing sockets not ready.' }
+                Start-Sleep -Milliseconds 50
+            } while ($true)
+            if ($null -eq $During) { throw 'Missing Guard activation callback.' }
+            & $During $start
+            [IO.File]::WriteAllText($signal,'armed')
+        } elseif ($null -ne $During) { & $During $start }
         foreach ($item in $processes) {
             if (!$item.process.WaitForExit(35000) -or $item.process.ExitCode -ne 0) { throw "Standard user worker failed: $Phase interface=$($item.index)" }
             if ((Get-Item -LiteralPath $item.stdout).Length -gt 65536 -or (Get-Item -LiteralPath $item.stderr).Length -ne 0) { throw 'Invalid worker output.' }
             $rows = @(Get-Content -LiteralPath $item.stdout | ForEach-Object { ConvertFrom-Json $_ })
-            if ($rows.Count -ne 10 -or $rows[0].kind -ne 'worker-start' -or $rows[-1].kind -ne 'worker-complete') { throw 'Incomplete worker evidence.' }
+            $count = if ($Retain) { 19 } else { 10 }
+            if ($rows.Count -ne $count -or $rows[0].kind -ne 'worker-start' -or $rows[-1].kind -ne 'worker-complete') { throw 'Incomplete worker evidence.' }
             foreach ($row in $rows) {
                 if ($row.run -cne $script:runId -or $row.sid -cne $sid -or $row.pid -ne $item.process.Id -or $row.interface -ne $item.index -or $row.phase -cne $Phase) { throw 'Worker identity mismatch.' }
                 $entry = @{}
@@ -222,6 +238,7 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$Du
         foreach ($item in $processes) {
             Remove-Item -LiteralPath $item.stdout,$item.stderr -Force -ErrorAction SilentlyContinue
         }
+        if (Test-Path -LiteralPath $signal) { Remove-Item -LiteralPath $signal -Force }
         Remove-Item -LiteralPath $scratch -Force
     }
 }
@@ -235,6 +252,23 @@ if ($Stage -in @('prepare','transition')) {
     $scenario = if ($Stage -eq 'transition') { $Transition } else { 'reboot' }
     Evidence @{kind='start';scenario=$scenario;sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
     Test-Phase 'baseline' 'allow' 0
+    if ($Stage -eq 'transition' -and $Transition -eq 'retained') {
+        Test-Phase 'retained' 'allow' 1 {
+            $preview = Run-Theia @('anti-dpi','connect','--config',$config)
+            Run-Theia @('anti-dpi','connect','--config',$config,'--confirm',(Policy-Digest $preview)) | Write-Host
+            if ((Run-Theia @('anti-dpi','status','--config',$config)) -notmatch ' connected 1$' -or !(Pending)) { throw 'Owner not admitting for retained socket test.' }
+            Evidence @{kind='retained-armed';ticks=[DateTime]::UtcNow.Ticks;pending=$true;owner='connected'}
+        } $true
+        Test-Phase 'connected' 'block' 2
+        $release = Run-Theia @('anti-dpi','tun-disconnect')
+        Run-Theia @('anti-dpi','tun-disconnect','--confirm',(Release-Digest $release 'tun-disconnect')) | Write-Host
+        if ((Pending) -or (Owner).State -ne 'Stopped' -or
+            @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' }).Count -ne 0 -or
+            (Settings) -cne $settings) { throw 'Retained socket test did not restore the guest.' }
+        Test-Phase 'recovered' 'allow' 3
+        Evidence @{kind='complete';owner='stopped';pending=$false}
+        return
+    }
     $preview = Run-Theia @('anti-dpi','connect','--config',$config)
     Run-Theia @('anti-dpi','connect','--config',$config,'--confirm',(Policy-Digest $preview)) | Write-Host
     $status = Run-Theia @('anti-dpi','status','--config',$config)
