@@ -508,6 +508,15 @@ class SpecContractTests(unittest.TestCase):
         self.assertRegex(operation, r"run_owned_tun\([\s\S]*?STOP\.load\(Ordering::Acquire\)")
         standalone = read("crates/theia/src/local_proxy/standalone.rs")
         self.assertIn("!stop_requested() && monitor.verify_live().is_ok()", standalone)
+        self.assertIn("explicit_release && !stop_requested()", standalone)
+        release = owner[owner.index("fn release(mut self"):]
+        self.assertIn("!cancelled()", release)
+        self.assertIn("Some(&authorized)", release)
+        actor = read("crates/theia/src/local_proxy/standalone/tun_actor.rs")
+        self.assertIn("cancelled_cleanup_retains_worker_handle_until_join", actor)
+        self.assertIn("panicked_worker_is_not_successful_cleanup", actor)
+        retire = actor[actor.index("async fn retire(&mut self"):actor.index("fn diagnostics(")]
+        self.assertLess(retire.index("job.stop().await?"), retire.index("self.jobs.remove(&id)"))
         fields = owner[owner.index("pub struct MachineOwner {"):owner.index("impl MachineOwner")]
         self.assertLess(fields.index("ring: Option<Ring>"), fields.index("reservation: MachineReservation"))
 

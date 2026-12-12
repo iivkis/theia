@@ -93,12 +93,19 @@ async fn completed<T>(task: &mut Option<Worker<T>>) -> Result<Option<T>, ClientE
     let task = task.take().ok_or_else(denied)?;
     task.await.map_err(|_| ClientError::Io)?.map(Some)
 }
-async fn cancel<T>(task: &mut Option<Worker<T>>) -> Result<(), ClientError> {
-    if let Some(task) = task.take() {
-        task.abort();
-        let _ = timeout(Duration::from_secs(2), task)
+// Keep ownership across timeout/cancellation of the cleanup future.
+// Only a successful join (including confirmed task cancellation) consumes
+// the handle. A failed cleanup must never authorize platform release.
+async fn cancel<T>(task: &mut Option<JoinHandle<T>>) -> Result<(), ClientError> {
+    if let Some(worker) = task.as_mut() {
+        worker.abort();
+        let result = timeout(Duration::from_secs(2), worker)
             .await
             .map_err(|_| ClientError::Timeout)?;
+        task.take();
+        if result.is_err_and(|error| !error.is_cancelled()) {
+            return Err(ClientError::Io);
+        }
     }
     Ok(())
 }
@@ -586,10 +593,14 @@ impl<R: PacketRing> Actor<'_, R> {
             job.cancellation.retire();
         }
         self.stack.revoke(id).map_err(stack_error)?;
-        if let Some(mut job) = self.jobs.remove(&id) {
+        if let Some(job) = self.jobs.get_mut(&id) {
             job.stop().await?;
         }
-        self.stack.reap(id).map_err(stack_error)
+        // Keep the job and its tuple reserved on a timed-out/cancelled
+        // join. Actor shutdown can retry cleanup, not reuse the tuple.
+        self.stack.reap(id).map_err(stack_error)?;
+        self.jobs.remove(&id);
+        Ok(())
     }
 
     fn diagnostics(&mut self) {
@@ -819,14 +830,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 Kind::Dns(dns) => abort(&dns.task),
             }
         }
-        let diagnostic_cleanup = if let Some(worker) = self.diagnostic_worker.take() {
-            timeout(Duration::from_secs(2), worker)
-                .await
-                .map(|_| ())
-                .map_err(|_| ClientError::Timeout)
-        } else {
-            Ok(())
-        };
+        let diagnostic_cleanup = cancel(&mut self.diagnostic_worker).await;
         let deadline = Instant::now() + Duration::from_secs(2);
         for id in self.stack.ids() {
             match tokio::time::timeout_at(deadline, self.retire(id)).await {
@@ -975,4 +979,40 @@ pub(super) async fn serve_owned<R: PacketRing>(
         Phase::Failed
     });
     result
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_cleanup_retains_worker_handle_until_join() {
+        let (entered, entered_rx) = oneshot::channel();
+        let (leave, leave_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            leave_rx.recv().unwrap();
+        });
+        let mut task = Some(worker);
+        entered_rx.await.unwrap();
+        // Blocking tasks cannot be interrupted after starting. Dropping
+        // the cleanup future must not detach the still-running worker.
+        let result = timeout(Duration::from_millis(10), cancel(&mut task)).await;
+        assert!(result.is_err());
+        assert!(task.as_ref().is_some_and(|worker| !worker.is_finished()));
+        leave.send(()).unwrap();
+        cancel(&mut task).await.unwrap();
+        assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    async fn panicked_worker_is_not_successful_cleanup() {
+        let mut task = Some(tokio::spawn(async { panic!("worker failure") }));
+        // Observe the actual panic, not a race with abort before first poll.
+        while !task.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cancel(&mut task).await, Err(ClientError::Io));
+        assert!(task.is_none());
+    }
 }

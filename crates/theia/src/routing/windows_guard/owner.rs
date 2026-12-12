@@ -150,13 +150,14 @@ impl MachineOwner {
 
     /// Only explicit Disconnect may call this, after the actor has stopped
     /// and all carrier work has drained. SCM STOP/SHUTDOWN is not release.
-    pub(crate) fn release(mut self) -> io::Result<()> {
+    pub(crate) fn release(mut self, cancelled: impl Fn() -> bool) -> io::Result<()> {
         io_stage("tun_owner", "revoke_carriers", || self.registrar.revoke())?;
         if self.reservation.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
         let guard = || {
-            super::continuity::live()
+            !cancelled()
+                && super::continuity::live()
                 && matches!(observe(self.record.guard()), Ok(Observation::Exact))
         };
         if !guard() {
@@ -192,6 +193,14 @@ impl MachineOwner {
             self.reservation.journal.authorize_release(&self.record)
         })?;
         if !guard() {
+            return Err(denied());
+        }
+        // The release marker is durable, not permission to ignore a later
+        // STOP. Recheck exact absence and cancellation before the WFP call.
+        if !self.record.capture_absent()?
+            || self.reservation.journal.read()?.as_ref() != Some(&authorized)
+            || !guard()
+        {
             return Err(denied());
         }
         io_stage("tun_owner", "wfp_release", || release(authorized.guard()))?;
