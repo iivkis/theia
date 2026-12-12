@@ -254,7 +254,7 @@ def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", 
                strategy=strategy, family=family, name=name, sha256="b"*64,
                transcript=transcript, success=phase=="modify", config_sha256="e"*64,
                policy_sha256="f"*64, revision=1, instance="a"*64, resolver="resolver.fixture.example",
-               resolver_bootstrap="192.0.2.53")
+               resolver_bootstrap="192.0.2.53", peer_capture=capture, owner_released=True)
     source = "192.0.2.10" if family==4 else "2001:db8::10"
     address = "192.0.2.2" if family==4 else "2001:db8::2"
     peer = [dict(kind="ready", run=run, phase=phase, ingress=ingress, strategy=strategy,
@@ -900,6 +900,22 @@ class OwnerPeerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 GUEST.review_digest(bad,pattern)
 
+    def test_native_guest_release_requires_exact_capture_and_reviewed_policy(self):
+        app, peer, _, _ = native_case()
+        capture = peer[0]["capture"]
+        NATIVE.check_guest_release(app, capture, app["policy_sha256"])
+        for field in ("owner_released", "peer_capture", "policy_sha256"):
+            bad = dict(app)
+            del bad[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                NATIVE.check_guest_release(bad, capture, app["policy_sha256"])
+        for field, value in (("owner_released", False), ("owner_released", 1),
+                             ("peer_capture", "0"*32), ("policy_sha256", "0"*64)):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                NATIVE.check_guest_release(dict(app, **{field:value}), capture, app["policy_sha256"])
+        with self.assertRaises(ValueError):
+            NATIVE.check_guest_release(app, None, app["policy_sha256"])
+
     def test_native_strategy_matrix_requires_all_48_unique_cases(self):
         cases = {}
         all_rows = {}
@@ -922,6 +938,17 @@ class OwnerPeerTests(unittest.TestCase):
                 for file,rows in (("app.json",[a]),("peer.jsonl",p),("packets.jsonl",c),("doh.jsonl",d)):
                     (target/file).write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
             self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
+            # Directly exercise the offline matrix entry point, which must
+            # not accept an application receipt from a still-active owner.
+            key="proxy-tcp_header-v4-direct"
+            target=Path(directory)/key/"app.json"
+            original_bytes=target.read_bytes()
+            for field, value in (("owner_released", False), ("peer_capture", "0"*32)):
+                bad=dict(all_rows[key][0], **{field:value})
+                target.write_text(json.dumps(bad)+"\n",encoding="utf-8")
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64)
+            target.write_bytes(original_bytes)
             with patch.object(NATIVE,"verify_case",side_effect=lambda path, _: cases[path.name]):
                 self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
                 key="proxy-tcp_header-v4-direct"
