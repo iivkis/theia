@@ -20,7 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable isolated guest only.' }
-if ($TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+if ($SourcePortBase -gt 65480 -or $TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
     $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2 -or
     $InterfaceIndex[0] -eq $InterfaceIndex[1] -or $Source4[0].Equals($Source4[1]) -or $Source6[0].Equals($Source6[1]) -or
     [Net.IPAddress]::IsLoopback($Peer4) -or [Net.IPAddress]::IsLoopback($Peer6) -or
@@ -86,7 +86,7 @@ function Settings {
 }
 function Evidence($entry) {
     $entry.run = $script:runId
-    $entry.boot = BootId
+    $entry.boot = $script:bootId
     [IO.File]::AppendAllText($EvidencePath,(ConvertTo-Json -InputObject $entry -Depth 6 -Compress)+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
 }
 function Assert-StoppedPending {
@@ -134,11 +134,12 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
     }
 }
 $settings = Settings
+$script:bootId = BootId
 $workerHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($Stage -eq 'prepare') {
     if ((Test-Path -LiteralPath $EvidencePath) -or (Test-Path -LiteralPath $CheckpointPath) -or (Pending) -or (Owner).StartMode -ne 'Manual' -or (Owner).State -ne 'Stopped') { throw 'Expected clean installed and enrolled guest.' }
     $script:runId = [Guid]::NewGuid().ToString('N')
-    $boot = BootId
+    $boot = $script:bootId
     Evidence @{kind='start';sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
     Test-Phase 'baseline' 'allow' 0
     $preview = Run-Theia @('anti-dpi','connect','--config',$config)
@@ -166,7 +167,7 @@ if ($Stage -eq 'prepare') {
 } else {
     $checkpoint = Get-Content -LiteralPath $CheckpointPath -Raw | ConvertFrom-Json
     $script:runId = $checkpoint.run
-    if ($script:runId -cnotmatch '^[0-9a-f]{32}$' -or $checkpoint.boot -eq (BootId) -or
+    if ($script:runId -cnotmatch '^[0-9a-f]{32}$' -or $checkpoint.boot -eq $script:bootId -or
         $checkpoint.sha256 -cne $TheiaSha256 -or $checkpoint.sid -cne $sid -or $checkpoint.settings -cne $settings -or
         $checkpoint.worker_sha256 -cne $workerHash -or $checkpoint.port -ne $Port -or $checkpoint.peer4 -ne $Peer4.ToString() -or
         $checkpoint.peer6 -ne $Peer6.ToString() -or $checkpoint.source_port_base -ne $SourcePortBase -or

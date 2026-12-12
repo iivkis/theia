@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 
-def packet_tuple(frame, destinations, port):
+def packet_tuple(frame, destinations, port, include_source=False):
     """Parse only the fixture's inbound Ethernet/IP/TCP/UDP envelope.
 
     No packet payload is retained. The test uses tiny, unfragmented frames;
@@ -51,6 +51,7 @@ def packet_tuple(frame, destinations, port):
             raise ValueError("truncated IPv4 capture")
         if data[16:20] != destinations[4]:
             return None
+        source_ip = str(ipaddress.IPv4Address(data[12:16]))
         offset = (data[0] & 15) * 4
         end = int.from_bytes(data[2:4], "big")
         protocol = data[9]
@@ -66,6 +67,7 @@ def packet_tuple(frame, destinations, port):
             raise ValueError("truncated IPv6 capture")
         if data[24:40] != destinations[6]:
             return None
+        source_ip = str(ipaddress.IPv6Address(data[8:24]))
         end = 40 + int.from_bytes(data[4:6], "big")
         offset, protocol = 40, data[6]
         if not offset <= end <= len(data):
@@ -98,13 +100,15 @@ def packet_tuple(frame, destinations, port):
         if end - offset < 20 or not 20 <= (data[offset + 12] >> 4) * 4 <= end - offset:
             raise ValueError("invalid TCP capture header")
         syn = bool(data[offset + 13] & 2) and not bool(data[offset + 13] & 16)
-        return family, "tcp", source, syn
+        result = family, "tcp", source, syn
+        return (*result, source_ip) if include_source else result
     if end - offset < 8:
         raise ValueError("truncated UDP capture")
     length = int.from_bytes(data[offset + 4:offset + 6], "big")
     if not 8 <= length <= end - offset:
         raise ValueError("invalid UDP capture length")
-    return family, "udp", source, False
+    result = family, "udp", source, False
+    return (*result, source_ip) if include_source else result
 
 
 class PacketCapture:
@@ -141,15 +145,15 @@ class PacketCapture:
             self.seen += 1
             if address[2] == 4:  # Linux PACKET_OUTGOING
                 continue
-            observed = packet_tuple(frame, self.destinations, self.port)
+            observed = packet_tuple(frame, self.destinations, self.port, include_source=True)
             if observed is None:
                 continue
             self.records += 1
             if self.records > 4096:
                 raise RuntimeError("packet evidence cap exceeded")
-            family, protocol, source_port, syn = observed
+            family, protocol, source_port, syn, source_ip = observed
             self.record(kind="packet", family=family, protocol=protocol,
-                        source_port=source_port, syn=syn)
+                        source_port=source_port, syn=syn, source_ip=source_ip)
         return count
 
     def finish(self):
@@ -233,7 +237,7 @@ def serve(args):
                             child.close()
                             raise RuntimeError("fixture client cap")
                         child.setblocking(False)
-                        clients[child] = (bytearray(), sender[1])
+                        clients[child] = (bytearray(), sender[1], sender[0])
                         selector.register(child, selectors.EVENT_READ, ("stream", family))
                     elif protocol == "udp":
                         data, sender = sock.recvfrom(1024)
@@ -245,12 +249,12 @@ def serve(args):
                                 continue
                             nonce, reply = data.hex(), data
                         record(kind="receipt", family=family, protocol="udp",
-                               nonce=nonce, source_port=sender[1])
+                               nonce=nonce, source_port=sender[1], source_ip=sender[0])
                         if sock.sendto(reply, sender) != len(reply):
                             raise RuntimeError("short fixture UDP reply")
                     else:
                         data = sock.recv(1024)
-                        pending, source_port = clients[sock]
+                        pending, source_port, source_ip = clients[sock]
                         if not data:
                             if pending:
                                 record(kind="malformed", family=family, protocol="tcp")
@@ -271,11 +275,11 @@ def serve(args):
                             else:
                                 nonce, reply = pending.hex(), bytes(pending)
                             record(kind="receipt", family=family, protocol="tcp",
-                                   nonce=nonce, source_port=source_port)
+                                   nonce=nonce, source_port=source_port, source_ip=source_ip)
                             if sock.send(reply) != len(reply):
                                 raise RuntimeError("short fixture TCP reply")
                             pending.clear()
-            if any(pending for pending, _ in clients.values()):
+            if any(pending for pending, _, _ in clients.values()):
                 raise RuntimeError("incomplete TCP fixture frames")
             if capture:
                 capture.finish()
@@ -443,6 +447,143 @@ def verify_lifecycle(echo_guest, echo_peer, echo_packets,
     return echo_count + dns_count
 
 
+def verify_guard(guest, peer, capture, sha256):
+    """Two independent standard-user workers, five phases, real reboot.
+
+    The external peer must observe both physical source addresses before
+    activation and after recovery. No SYN/datagram from the denied phases
+    may reach the controlled target, even without an application receipt.
+    """
+    phases = ("baseline", "connected", "killed", "post-boot", "recovered")
+    allowed = {"baseline", "recovered"}
+    if (len(guest) != 104 or guest[0].get("kind") != "start"
+            or guest[-1].get("kind") != "complete"
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
+        raise ValueError("incomplete guard guest evidence")
+    start = guest[0]
+    run, sid, boot = start["run"], start["sid"], start["boot"]
+    if (start["sha256"] != sha256 or not re.fullmatch(r"[0-9a-f]{32}", run)
+            or not re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+", sid)
+            or not re.fullmatch(r"[0-9a-f]{64}", start["worker_sha256"])
+            or not re.fullmatch(r"[0-9]{17,19}", boot)
+            or any(row.get("run") != run for row in guest)):
+        raise ValueError("invalid guest identity")
+    interfaces = {}
+    for row in start["interfaces"]:
+        index = row["index"]
+        if type(index) is not int or index <= 0 or index in interfaces:
+            raise ValueError("invalid interface identity")
+        addresses = {4: ipaddress.IPv4Address(row["source4"]),
+                     6: ipaddress.IPv6Address(row["source6"])}
+        if any(ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+               for ip in addresses.values()) or addresses[6].ipv4_mapped:
+            raise ValueError("invalid physical source")
+        interfaces[index] = addresses
+    if len(interfaces) != 2 or any(len({v[f] for v in interfaces.values()}) != 2 for f in (4, 6)):
+        raise ValueError("two distinct physical paths required")
+    if (not peer or peer[0].get("kind") != "ready" or peer[-1].get("kind") != "complete"
+            or peer[0].get("port") != start["port"]):
+        raise ValueError("incomplete or wrong peer evidence")
+    identity = peer[0].get("capture", "")
+    if (not re.fullmatch(r"[0-9a-f]{32}", identity) or len(capture) < 2
+            or capture[0] != {"kind": "ready", "capture": identity, "port": start["port"]}
+            or capture[-1].get("kind") != "complete"
+            or capture[-1].get("capture") != identity
+            or type(capture[-1].get("drops")) is not int or capture[-1]["drops"] != 0
+            or type(capture[-1].get("packets")) is not int
+            or type(capture[-1].get("received")) is not int
+            or capture[-1]["packets"] != capture[-1]["received"]
+            or capture[-1]["packets"] < len(capture) - 2):
+        raise ValueError("incomplete or lost guard packet evidence")
+
+    # Exact ordering, with a durable checkpoint between the two boot IDs.
+    cursor = 1
+    probes, results, ports = {}, {}, set()
+    for phase in phases:
+        if phase == "post-boot":
+            marker, resumed = guest[cursor:cursor + 2]
+            cursor += 2
+            new_boot = resumed.get("boot", "")
+            if (marker.get("kind") != "reboot-pending" or marker.get("boot") != boot
+                    or resumed.get("kind") != "post-boot"
+                    or not re.fullmatch(r"[0-9]{17,19}", new_boot)
+                    or int(new_boot) <= int(boot)
+                    or any(row.get("owner") != "stopped" or row.get("pending") is not True
+                           for row in (marker, resumed))):
+                raise ValueError("missing reboot boundary or stopped owner")
+            boot = new_boot
+        workers = {}
+        for _ in range(2):
+            rows = guest[cursor:cursor + 10]
+            cursor += 10
+            first, last = rows[0], rows[-1]
+            index, pid = first.get("interface"), first.get("pid")
+            if (index not in interfaces or index in workers or type(pid) is not int or pid <= 0
+                    or first.get("kind") != "worker-start" or first.get("integrity") != "medium"
+                    or last.get("kind") != "worker-complete"
+                    or any(row.get("phase") != phase or row.get("boot") != boot
+                           or row.get("sid") != sid or row.get("pid") != pid
+                           or row.get("interface") != index or type(row.get("ticks")) is not int
+                           for row in rows)
+                    or any(a["ticks"] > b["ticks"] for a, b in zip(rows, rows[1:]))):
+                raise ValueError("invalid standard-user worker evidence")
+            timings = []
+            for n, (family, protocol) in enumerate(((4, "tcp"), (4, "udp"), (6, "tcp"), (6, "udp"))):
+                probe, result = rows[1 + 2*n:3 + 2*n]
+                nonce, port = probe.get("nonce"), probe.get("source_port")
+                if (probe.get("kind") != "probe" or result.get("kind") != "result"
+                        or probe.get("family") != family or probe.get("protocol") != protocol
+                        or ipaddress.ip_address(probe.get("source_ip", "")) != interfaces[index][family]
+                        or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+                        or nonce in probes or result.get("nonce") != nonce
+                        or type(port) is not int or not 1 <= port <= 65535 or port in ports
+                        or result.get("received") is not (phase in allowed)):
+                    raise ValueError("invalid standard-user probe")
+                ports.add(port)
+                probes[nonce] = (family, protocol, port, interfaces[index][family])
+                results[nonce] = phase in allowed
+                timings.append(probe["ticks"])
+            workers[index] = (pid, timings)
+        left, right = workers.values()
+        if left[0] == right[0] or any(abs(a-b) > 5_000_000 for a, b in zip(left[1], right[1])):
+            raise ValueError("physical interface attempts were not concurrent")
+    end = guest[-1]
+    if cursor != len(guest)-1 or end.get("boot") != boot or end.get("pending") is not False or end.get("owner") != "stopped":
+        raise ValueError("incomplete recovery")
+    if len(probes) != 40:
+        raise ValueError("incomplete guard probe matrix")
+
+    def packet_key(row):
+        return row["family"], row["protocol"], row["source_port"], ipaddress.ip_address(row["source_ip"])
+
+    positive = {key for nonce, key in probes.items() if results[nonce]}
+    blocked = set(probes.values()) - positive
+    receipts = set()
+    for row in peer[1:-1]:
+        nonce = row.get("nonce")
+        if (row.get("kind") != "receipt" or nonce not in probes or not results[nonce]
+                or nonce in receipts or packet_key(row) != probes[nonce]):
+            raise ValueError("unexpected physical application receipt")
+        receipts.add(nonce)
+    if receipts != {nonce for nonce, wanted in results.items() if wanted}:
+        raise ValueError("missing physical application controls")
+    observed, syns = set(), set()
+    for row in capture[1:-1]:
+        if row.get("kind") != "packet" or type(row.get("syn")) is not bool:
+            raise ValueError("invalid guard packet record")
+        key = packet_key(row)
+        if key in blocked:
+            raise ValueError("blocked standard-user physical packet reached peer")
+        if key not in positive or (key[1] == "udp" and row["syn"]):
+            raise ValueError("unattributed physical packet reached peer")
+        observed.add(key)
+        if row["syn"]:
+            syns.add(key)
+    if observed != positive or syns != {key for key in positive if key[1] == "tcp"}:
+        raise ValueError("missing independent physical packet controls")
+    return len(probes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -465,8 +606,15 @@ def main():
         for source in ("guest", "peer", "packets"):
             both.add_argument(f"--{kind}-{source}", type=Path, required=True)
     both.add_argument("--sha256", required=True)
+    guard = sub.add_parser("verify-guard", help="require dual-interface reboot packet evidence")
+    for key in ("guest", "peer", "packets"):
+        guard.add_argument("--" + key, type=Path, required=True)
+    guard.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    if args.command == "verify-lifecycle":
+    if args.command == "verify-guard":
+        count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256)
+        print(f"OWNER_STANDARD_USER_REBOOT_PACKET_MATRIX_OK: {count} probes")
+    elif args.command == "verify-lifecycle":
         count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
                                  load(args.dns_guest), load(args.dns_peer), load(args.dns_packets),
                                  args.sha256)

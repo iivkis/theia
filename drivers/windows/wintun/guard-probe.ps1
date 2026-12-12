@@ -55,6 +55,7 @@ foreach ($family in @(4,6)) {
         $proto = if ($udp) { [Net.Sockets.ProtocolType]::Udp } else { [Net.Sockets.ProtocolType]::Tcp }
         $socket = [Net.Sockets.Socket]::new($source.AddressFamily,$type,$proto)
         $sourcePort = $SourcePortBase + $offset
+        $slot = $StartTicks + [long]$offset * 40000000
         $offset++
         $nonce = [Guid]::NewGuid().ToByteArray()
         $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
@@ -68,6 +69,8 @@ foreach ($family in @(4,6)) {
             if ([int]$socket.GetSocketOption($level,[Net.Sockets.SocketOptionName]31) -ne $index) { throw 'Interface pin readback failed.' }
             $socket.Bind([Net.IPEndPoint]::new($source,$sourcePort))
             if (!$socket.LocalEndPoint.Address.Equals($source) -or $socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Source bind mismatch.' }
+            if ([DateTime]::UtcNow.Ticks -gt ($slot+2500000)) { throw 'Missed per-probe concurrency barrier.' }
+            while ([DateTime]::UtcNow.Ticks -lt $slot) { Start-Sleep -Milliseconds 5 }
             Emit @{kind='probe';family=$family;protocol=$protocol;nonce=$hex;source_port=$sourcePort;source_ip=$source.ToString();ticks=[DateTime]::UtcNow.Ticks}
             try {
                 $pending = $socket.BeginConnect([Net.IPEndPoint]::new($peer,$Port),$null,$null)
@@ -96,6 +99,5 @@ foreach ($family in @(4,6)) {
         if ($received -ne ($Expect -eq 'allow')) { throw 'Unexpected probe result.' }
     }
 }
-# Keep the worker alive through a short common observation window, but record
-# actual probe intervals separately. No success is implied by a live process.
+# Actual per-probe timestamps are independently checked for concurrency.
 Emit @{kind='worker-complete';ticks=[DateTime]::UtcNow.Ticks}
