@@ -374,9 +374,23 @@ try {
     if ($code -ne 31 -or !(Test-Path -LiteralPath $rootOwner)) { throw "Live root transaction did not block repair: $code" }
     [IO.File]::Delete($rootOwner)
     Write-ProtectedFixtureFile $rootOwner "theia-setup-stage-v1 $staleId $($deadA.Id) $($deadB.Id)"
+    # The swap record must match both the backup and the subsequently
+    # verified installed image; an unrecorded or altered backup is retained.
+    $verifiedBackup = New-StageFixture $deadA.Id $deadB.Id 'backup'
+    $alteredBackup = New-StageFixture $deadA.Id $deadB.Id 'backup'
+    foreach ($stage in @($verifiedBackup,$alteredBackup)) {
+        [IO.File]::Delete((Join-Path $stage 'theia-client.exe'))
+        $backupHash = Hash (Join-Path $stage 'previous-theia-client.exe')
+        Write-ProtectedFixtureFile (Join-Path $stage 'repair-swap') "theia-repair-swap-v1 $backupHash $(Hash $Image)"
+    }
+    [IO.File]::AppendAllText((Join-Path $alteredBackup 'previous-theia-client.exe'), 'changed')
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 0) { throw "Repair failed: $code" }
     Assert-Complete $Image
+    if (Test-Path -LiteralPath $verifiedBackup) { throw 'Verified interrupted swap backup was not retired.' }
+    foreach ($stage in @($alteredBackup,$retained['backup'])) {
+        if (!(Test-Path -LiteralPath (Join-Path $stage 'previous-theia-client.exe'))) { throw 'Unverified backup was discarded.' }
+    }
     $version = Invoke-InstalledCli '--version'
     if ($version.Code -ne 0 -or $version.Output -cnotmatch '^theia-client ') { throw 'Installed SCM image is not the client product.' }
     if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
