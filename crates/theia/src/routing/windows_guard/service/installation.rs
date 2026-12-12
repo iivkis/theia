@@ -105,7 +105,11 @@ fn layout(root: &Path, pending: bool, update: bool) -> Result<(), super::SetupIs
         }
     }
     if update {
-        entry(&root.join(UPDATE_PENDING), false, SetupIssue::MaintenancePending)?;
+        entry(
+            &root.join(UPDATE_PENDING),
+            false,
+            SetupIssue::MaintenancePending,
+        )?;
     } else {
         for name in [UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP] {
             match std::fs::symlink_metadata(root.join(name)) {
@@ -429,27 +433,67 @@ impl ServiceHandle {
     // present until exact config, SID, ACL and package readback succeed.
     pub(super) fn restore_registration() -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{DELETE, WRITE_DAC, WRITE_OWNER};
-        if crate::windows_mode::recovery_pending()? { return Err(denied()); }
+        if crate::windows_mode::recovery_pending()? {
+            return Err(denied());
+        }
         let root = root()?;
         let image = root.join(INSTALLED_CLIENT_EXE);
         let _image = protected(&image, false)?;
         let _marker = protected(&root.join(RETIRED), false)?;
-        let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT) };
-        if manager.is_null() { return Err(io::Error::last_os_error()); }
+        let manager = unsafe {
+            OpenSCManagerW(
+                ptr::null(),
+                ptr::null(),
+                SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT,
+            )
+        };
+        if manager.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         let manager = Self(manager);
         let binary = command(&image)?;
         let binary: Vec<u16> = binary.encode_wide().chain([0]).collect();
         let name = wide(SERVICE_NAME);
         let display = wide("Theia Anti-DPI TUN Owner");
-        let service = unsafe { CreateServiceW(manager.0, name.as_ptr(), display.as_ptr(),
-            SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE,
-            SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-            binary.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null(), ptr::null(), ptr::null()) };
-        if service.is_null() { return Err(io::Error::last_os_error()); }
+        let service = unsafe {
+            CreateServiceW(
+                manager.0,
+                name.as_ptr(),
+                display.as_ptr(),
+                SERVICE_QUERY_CONFIG
+                    | SERVICE_QUERY_STATUS
+                    | SERVICE_CHANGE_CONFIG
+                    | READ_CONTROL
+                    | WRITE_DAC
+                    | WRITE_OWNER
+                    | DELETE,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                binary.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if service.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         let service = Self(service);
         let result = (|| {
-            let sid = SERVICE_SID_INFO { dwServiceSidType: SERVICE_SID_TYPE_UNRESTRICTED };
-            if unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_SERVICE_SID_INFO, (&sid as *const SERVICE_SID_INFO).cast()) } == 0 {
+            let sid = SERVICE_SID_INFO {
+                dwServiceSidType: SERVICE_SID_TYPE_UNRESTRICTED,
+            };
+            if unsafe {
+                ChangeServiceConfig2W(
+                    service.0,
+                    SERVICE_CONFIG_SERVICE_SID_INFO,
+                    (&sid as *const SERVICE_SID_INFO).cast(),
+                )
+            } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             let sd = Security::from_sddl("O:BAG:BAD:P(A;;0x000f01ff;;;SY)(A;;0x000f01ff;;;BA)")?;
@@ -458,13 +502,21 @@ impl ServiceHandle {
             }
             service.verify(&image)?;
             let status = service.status()?;
-            if status.dwCurrentState != SERVICE_STOPPED || status.dwProcessId != 0 { return Err(denied()); }
+            if status.dwCurrentState != SERVICE_STOPPED || status.dwProcessId != 0 {
+                return Err(denied());
+            }
             Ok(())
         })();
         // Roll back only a registration created by this call, via its exact
         // live handle. Never try to repair or delete an unknown service.
-        if result.is_err() && service.status().is_ok_and(|s| s.dwCurrentState == SERVICE_STOPPED && s.dwProcessId == 0) {
-            unsafe { DeleteService(service.0); }
+        if result.is_err()
+            && service
+                .status()
+                .is_ok_and(|s| s.dwCurrentState == SERVICE_STOPPED && s.dwProcessId == 0)
+        {
+            unsafe {
+                DeleteService(service.0);
+            }
         }
         result
     }
@@ -475,7 +527,8 @@ impl ServiceHandle {
         use windows_sys::Win32::Storage::FileSystem::DELETE;
         let service = Self::open(DELETE)?;
         let state = service.status()?;
-        if state.dwCurrentState != SERVICE_STOPPED || state.dwProcessId != 0
+        if state.dwCurrentState != SERVICE_STOPPED
+            || state.dwProcessId != 0
             || crate::windows_mode::recovery_pending()?
         {
             return Err(denied());
@@ -488,7 +541,14 @@ impl ServiceHandle {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match Self::open_for_status() {
-                Err(error) if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST as i32) => return Ok(()),
+                Err(error)
+                    if error.raw_os_error()
+                        == Some(
+                            windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST as i32,
+                        ) =>
+                {
+                    return Ok(())
+                }
                 _ if std::time::Instant::now() >= deadline => return Err(denied()),
                 _ => std::thread::sleep(std::time::Duration::from_millis(50)),
             }

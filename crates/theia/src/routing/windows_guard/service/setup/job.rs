@@ -5,14 +5,13 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::{Child, ExitStatus},
-    ptr,
-    thread,
+    ptr, thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
@@ -34,7 +33,8 @@ impl InstallerJob {
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of_val(&limits) as u32,
             )
-        } == 0 {
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
@@ -57,13 +57,19 @@ impl InstallerJob {
                 std::mem::size_of_val(&info) as u32,
                 ptr::null_mut(),
             )
-        } == 0 {
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(info.ActiveProcesses)
     }
 
-    pub(super) fn wait(&self, child: &mut Child, deadline: Instant, cancelled: impl Fn() -> bool) -> io::Result<ExitStatus> {
+    pub(super) fn wait(
+        &self,
+        child: &mut Child,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<ExitStatus> {
         let failure = loop {
             if cancelled() {
                 break io::ErrorKind::Interrupted.into();
@@ -81,7 +87,9 @@ impl InstallerJob {
         // confirms zero members, even if kernel cleanup exceeds the deadline.
         // Never reinterpret an uncertain shutdown as a successful install.
         while !matches!(self.active(), Ok(0)) {
-            unsafe { TerminateJobObject(self.0.as_raw_handle(), 43); }
+            unsafe {
+                TerminateJobObject(self.0.as_raw_handle(), 43);
+            }
             thread::sleep(Duration::from_millis(25));
         }
         let _ = child.wait();
@@ -92,13 +100,20 @@ impl InstallerJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, os::windows::process::CommandExt, process::{Command, Stdio}};
+    use std::{
+        io::Write,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
     use windows_sys::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Shell::FOLDERID_System};
 
     #[test]
     fn deadline_drains_spawned_descendants() {
         let system = crate::windows_mode::known_folder(&FOLDERID_System).unwrap();
-        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let powershell = system
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         let job = InstallerJob::new().unwrap();
         let mut child = Command::new(powershell)
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -116,7 +131,11 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
             thread::sleep(Duration::from_millis(25));
         }
-        let result = job.wait(&mut child, Instant::now() + Duration::from_millis(200), || false);
+        let result = job.wait(
+            &mut child,
+            Instant::now() + Duration::from_millis(200),
+            || false,
+        );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(job.active().unwrap(), 0);
     }
@@ -131,7 +150,8 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         job.attach(&child).unwrap();
         let result = job.wait(&mut child, Instant::now() + Duration::from_secs(5), || true);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -149,17 +169,23 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn().unwrap();
+                .spawn()
+                .unwrap();
             job.attach(&child).unwrap();
             let mut input = child.stdin.take().unwrap();
             if !timeout {
                 input.write_all(b"done\r\n").unwrap();
             }
-            let result = job.wait(&mut child, Instant::now() + if timeout {
-                Duration::from_millis(200)
-            } else {
-                Duration::from_secs(5)
-            }, || false);
+            let result = job.wait(
+                &mut child,
+                Instant::now()
+                    + if timeout {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(5)
+                    },
+                || false,
+            );
             assert_eq!(job.active().unwrap(), 0);
             if timeout {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);

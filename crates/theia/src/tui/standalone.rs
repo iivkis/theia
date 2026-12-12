@@ -1552,7 +1552,11 @@ impl Panel {
         if let Some(broker) = &self.broker {
             let view: tun_service::setup::BrokerView = broker.snapshot();
             let finished = broker.finished();
-            let revision = if broker.management_only() { None } else { view.revision };
+            let revision = if broker.management_only() {
+                None
+            } else {
+                view.revision
+            };
             let changed = self.tun_state != view.state || self.applied_revision != revision;
             if view.generation != self.broker_generation {
                 self.broker_generation = view.generation;
@@ -1858,7 +1862,11 @@ impl Panel {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 if self.tun_state == TunState::Connected {
-                    let pin = self.broker.as_ref().filter(|b| !b.management_only()).and_then(|b| b.snapshot().release);
+                    let pin = self
+                        .broker
+                        .as_ref()
+                        .filter(|b| !b.management_only())
+                        .and_then(|b| b.snapshot().release);
                     if pin.is_none() {
                         panel.message = "Сначала отключите TUN.".into();
                         self.routing =
@@ -1973,7 +1981,11 @@ impl Panel {
                 {
                     draft.tun_review = None;
                     if self.tun_state == TunState::Connected {
-                        let pin = self.broker.as_ref().filter(|b| !b.management_only()).and_then(|b| b.snapshot().release);
+                        let pin = self
+                            .broker
+                            .as_ref()
+                            .filter(|b| !b.management_only())
+                            .and_then(|b| b.snapshot().release);
                         if pin.is_none()
                             || next.anti_dpi.ingress_mode != draft.original.anti_dpi.ingress_mode
                             || !next.anti_dpi.consent.direct_egress
@@ -2444,21 +2456,45 @@ impl Panel {
                     {
                         actions.push(item('m', "Проверить владельца / восстановление TUN"));
                     }
-                    if self.session.is_none() && self.broker.is_none()
-                        && !matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery)
+                    if self.session.is_none()
+                        && self.broker.is_none()
+                        && !matches!(
+                            self.tun_state,
+                            TunState::Connected
+                                | TunState::Preparing
+                                | TunState::Stopping
+                                | TunState::Recovery
+                        )
                     {
                         // Known states expose only applicable operations. An
                         // ordinary-user unknown observation allows a reviewed
                         // privileged check, never direct mutation.
                         let options: &[(char, &'static str)] = match self.tun_state {
-                            TunState::Unavailable(SetupIssue::MissingInstallation | SetupIssue::IncompleteInstallation) => &[],
-                            TunState::Unavailable(SetupIssue::RetirementPending) => &[('x', "Завершить удаление TUN"), ('k', "Восстановить компоненты TUN")],
-                            TunState::Unavailable(SetupIssue::MaintenancePending) => &[('u', "Завершить обновление TUN")],
-                            TunState::Disconnected => &[('u', "Обновить компоненты TUN"), ('x', "Удалить компоненты TUN")],
-                            _ => &[('u', "Обновить компоненты TUN"), ('x', "Удалить компоненты TUN"), ('k', "Переустановить компоненты TUN")],
+                            TunState::Unavailable(
+                                SetupIssue::MissingInstallation
+                                | SetupIssue::IncompleteInstallation,
+                            ) => &[],
+                            TunState::Unavailable(SetupIssue::RetirementPending) => &[
+                                ('x', "Завершить удаление TUN"),
+                                ('k', "Восстановить компоненты TUN"),
+                            ],
+                            TunState::Unavailable(SetupIssue::MaintenancePending) => {
+                                &[('u', "Завершить обновление TUN")]
+                            }
+                            TunState::Disconnected => &[
+                                ('u', "Обновить компоненты TUN"),
+                                ('x', "Удалить компоненты TUN"),
+                            ],
+                            _ => &[
+                                ('u', "Обновить компоненты TUN"),
+                                ('x', "Удалить компоненты TUN"),
+                                ('k', "Переустановить компоненты TUN"),
+                            ],
                         };
                         for &(key, label) in options {
-                            if !actions.iter().any(|action| action.key == key) { actions.push(item(key, label)); }
+                            if !actions.iter().any(|action| action.key == key) {
+                                actions.push(item(key, label));
+                            }
                         }
                     }
                     if self.selected_tun()
@@ -2804,7 +2840,9 @@ impl Panel {
                 self.review_scroll = 0;
                 self.confirm_selected = false;
             }
-            Err(_) => self.notice = "Не удалось проверить исполняемый файл для управления TUN.".into(),
+            Err(_) => {
+                self.notice = "Не удалось проверить исполняемый файл для управления TUN.".into()
+            }
         }
     }
 
@@ -2817,7 +2855,9 @@ impl Panel {
             if code == KeyCode::Esc && self.tun_state == TunState::Preparing {
                 if let Some(broker) = &self.broker {
                     if broker.cancel_preparation() {
-                        self.notice = "Отмена подключения запрошена. Безопасное завершение подготовки…".into();
+                        self.notice =
+                            "Отмена подключения запрошена. Безопасное завершение подготовки…"
+                                .into();
                     }
                 }
             }
@@ -2876,33 +2916,29 @@ impl Panel {
         }
         if self.review.is_some() {
             match code {
-                KeyCode::Esc => {
-                    match self.review.take() {
-                        Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
-                        #[cfg(all(windows, target_arch = "x86_64"))]
-                        Some(Review::TunMaintenance(_, _)) => {
-                            self.broker = None;
-                            self.tun_checked = None;
-                            self.notice = "Обслуживание отменено до изменения компонентов.".into();
-                        }
-                        _ => {}
+                KeyCode::Esc => match self.review.take() {
+                    Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    Some(Review::TunMaintenance(_, _)) => {
+                        self.broker = None;
+                        self.tun_checked = None;
+                        self.notice = "Обслуживание отменено до изменения компонентов.".into();
                     }
-                }
+                    _ => {}
+                },
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
                     self.confirm_selected = !self.confirm_selected
                 }
-                KeyCode::Enter if !self.confirm_selected => {
-                    match self.review.take() {
-                        Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
-                        #[cfg(all(windows, target_arch = "x86_64"))]
-                        Some(Review::TunMaintenance(_, _)) => {
-                            self.broker = None;
-                            self.tun_checked = None;
-                            self.notice = "Обслуживание отменено до изменения компонентов.".into();
-                        }
-                        _ => {}
+                KeyCode::Enter if !self.confirm_selected => match self.review.take() {
+                    Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    Some(Review::TunMaintenance(_, _)) => {
+                        self.broker = None;
+                        self.tun_checked = None;
+                        self.notice = "Обслуживание отменено до изменения компонентов.".into();
                     }
-                }
+                    _ => {}
+                },
                 KeyCode::Up => self.review_scroll = self.review_scroll.saturating_sub(1),
                 KeyCode::Down => self.review_scroll = self.review_scroll.saturating_add(1),
                 KeyCode::PageUp => self.review_scroll = self.review_scroll.saturating_sub(10),
@@ -2938,8 +2974,11 @@ impl Panel {
                                 }
                                 #[cfg(all(windows, target_arch = "x86_64"))]
                                 {
-                                    let current =
-                                        self.broker.as_ref().filter(|b| !b.management_only()).and_then(|b| b.snapshot().release);
+                                    let current = self
+                                        .broker
+                                        .as_ref()
+                                        .filter(|b| !b.management_only())
+                                        .and_then(|b| b.snapshot().release);
                                     if (self.tun_state == TunState::Connected
                                         && (draft.tun_review.is_none()
                                             || current != draft.tun_review))
@@ -3181,7 +3220,9 @@ impl Panel {
                                     }
                                     return Ok(false);
                                 }
-                                self.notice = "Управляющий процесс завершился. Повторите проверку владельца.".into();
+                                self.notice =
+                                    "Управляющий процесс завершился. Повторите проверку владельца."
+                                        .into();
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunMaintenance(op, pin) => {
@@ -3191,7 +3232,10 @@ impl Panel {
                                         self.notice = "Выполняется обслуживание TUN…".into();
                                     }
                                     Some(Err(error)) => self.notice = error,
-                                    None => self.notice = "Подтверждение устарело; повторите проверку.".into(),
+                                    None => {
+                                        self.notice =
+                                            "Подтверждение устарело; повторите проверку.".into()
+                                    }
                                 }
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -3476,12 +3520,23 @@ impl Panel {
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char(ch @ ('u' | 'x' | 'k')) if self.page == CONNECTION => {
                 use tun_service::setup::MaintenanceOperation as Op;
-                if self.session.is_some() || self.broker.is_some()
-                    || matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery)
+                if self.session.is_some()
+                    || self.broker.is_some()
+                    || matches!(
+                        self.tun_state,
+                        TunState::Connected
+                            | TunState::Preparing
+                            | TunState::Stopping
+                            | TunState::Recovery
+                    )
                 {
                     self.notice = "Сначала отключите TUN и завершите восстановление сети.".into();
                 } else {
-                    let op = match ch { 'u' => Op::Update, 'x' => Op::Uninstall, _ => Op::Reinstall };
+                    let op = match ch {
+                        'u' => Op::Update,
+                        'x' => Op::Uninstall,
+                        _ => Op::Reinstall,
+                    };
                     match tun_service::setup::BrokerPlan::prepare_maintenance(op) {
                         Ok(plan) => {
                             self.review = Some(Review::TunBroker(plan));
@@ -3849,8 +3904,12 @@ impl Panel {
                 TunState::Preparing => return ConnectionView::Preparing,
                 TunState::Stopping => return ConnectionView::Stopping,
                 TunState::Recovery => return ConnectionView::Recovery,
-                TunState::Unavailable(SetupIssue::MaintenancePending) if self.selected_tun() => return ConnectionView::Maintenance,
-                TunState::Unavailable(SetupIssue::RetirementPending) if self.selected_tun() => return ConnectionView::Retired,
+                TunState::Unavailable(SetupIssue::MaintenancePending) if self.selected_tun() => {
+                    return ConnectionView::Maintenance
+                }
+                TunState::Unavailable(SetupIssue::RetirementPending) if self.selected_tun() => {
+                    return ConnectionView::Retired
+                }
                 _ => {}
             }
         }
@@ -5818,7 +5877,8 @@ mod tests {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn maintenance_review_requires_no_local_profile_and_decline_has_no_side_effects() {
-        let root = std::env::temp_dir().join(format!("theia-maintenance-review-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("theia-maintenance-review-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
@@ -5828,7 +5888,9 @@ mod tests {
         for key in ['u', 'x', 'k'] {
             assert!(panel.actions().iter().any(|a| a.key == key));
             panel.key(KeyCode::Char(key)).unwrap();
-            assert!(matches!(&panel.review, Some(Review::TunBroker(plan)) if plan.maintenance_operation().is_some()));
+            assert!(
+                matches!(&panel.review, Some(Review::TunBroker(plan)) if plan.maintenance_operation().is_some())
+            );
             panel.key(KeyCode::Esc).unwrap();
             assert!(panel.review.is_none());
             assert!(panel.broker.is_none());
@@ -5839,7 +5901,8 @@ mod tests {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn management_review_needs_no_local_profile_and_decline_has_no_side_effects() {
-        let root = std::env::temp_dir().join(format!("theia-management-review-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("theia-management-review-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();

@@ -38,7 +38,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
-    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -686,7 +689,12 @@ fn rename_component(source: &Path, destination: &Path, replace: bool) -> io::Res
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 },
+            MOVEFILE_WRITE_THROUGH
+                | if replace {
+                    MOVEFILE_REPLACE_EXISTING
+                } else {
+                    0
+                },
         )
     } == 0
     {
@@ -844,7 +852,9 @@ fn read_installer_output(
                         // cannot authorize another mutation and read EOF.
                     }
                 } else if !oversized {
-                    if let Some(SetupTrace::Phase(phase)) = std::str::from_utf8(&line).ok().and_then(setup_trace) {
+                    if let Some(SetupTrace::Phase(phase)) =
+                        std::str::from_utf8(&line).ok().and_then(setup_trace)
+                    {
                         progress(phase);
                     }
                     evidence.observe(&line);
@@ -873,7 +883,14 @@ fn read_installer_output(
     evidence
 }
 
-fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> io::Result<()> {
+fn install(
+    image: &Path,
+    image_hash: [u8; 32],
+    mut doc: Document,
+    repair: bool,
+    progress: Option<Arc<AtomicU32>>,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
@@ -968,7 +985,10 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         "installer_spawn",
         "repair" = Value::Flag(repair)
     );
-    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if cancelled
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
         return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
     }
     let job = job::InstallerJob::new()?;
@@ -995,17 +1015,26 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
     let swap_cancelled = cancelled.clone();
     let reader = std::thread::spawn(move || {
-        read_installer_output(stdout, input_receiver, |stage, old, new| {
-            if !repair || std::time::Instant::now() >= deadline
-                || swap_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return Err(denied());
-            }
-            native_swap(stage, old, new, image_hash)
-        }, |phase| {
-            if let Some(progress) = &progress {
-                progress.store(phase, Ordering::Release);
-            }
-        })
+        read_installer_output(
+            stdout,
+            input_receiver,
+            |stage, old, new| {
+                if !repair
+                    || std::time::Instant::now() >= deadline
+                    || swap_cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Err(denied());
+                }
+                native_swap(stage, old, new, image_hash)
+            },
+            |phase| {
+                if let Some(progress) = &progress {
+                    progress.store(phase, Ordering::Release);
+                }
+            },
+        )
     });
     let mut input = child.stdin.take().ok_or_else(denied)?;
     let writer = std::thread::spawn(move || -> io::Result<()> {
@@ -1020,7 +1049,11 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         Ok(())
     });
     // Supervise independently of both pipes, including a blocked initial write.
-    let status = job.wait(&mut child, deadline, || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let status = job.wait(&mut child, deadline, || {
+        cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    });
     let written = writer.join().unwrap_or_else(|_| Err(denied()));
     let evidence = reader.join().unwrap_or_else(|_| {
         crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
@@ -1051,7 +1084,10 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
-    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if cancelled
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
         return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
     }
     crate::diag!(Info, "tun_setup", "native_readback_started");
@@ -1087,7 +1123,10 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
     verify_installed_layout(image_hash, false)
 }
 
-fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> io::Result<(PathBuf, PathBuf)> {
+fn verify_installed_layout(
+    image_hash: Option<[u8; 32]>,
+    maintenance: bool,
+) -> io::Result<(PathBuf, PathBuf)> {
     fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         diagnostics::io_stage("tun_setup_readback", name, work)
     }
@@ -1109,7 +1148,12 @@ fn verify_installed_layout(image_hash: Option<[u8; 32]>, maintenance: bool) -> i
 
 // Offline package verification is independent of SCM registration. All
 // callers use fixed protected paths; the retirement marker gates runtime.
-fn verify_package(root: &Path, image: &Path, driver: &Path, image_hash: Option<[u8; 32]>) -> io::Result<PathBuf> {
+fn verify_package(
+    root: &Path,
+    image: &Path,
+    driver: &Path,
+    image_hash: Option<[u8; 32]>,
+) -> io::Result<PathBuf> {
     fn stage<T>(name: &'static str, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         diagnostics::io_stage("tun_setup_readback", name, work)
     }
@@ -1126,9 +1170,7 @@ fn verify_package(root: &Path, image: &Path, driver: &Path, image_hash: Option<[
         }
         Ok(())
     })?;
-    let mut dll = stage("driver_acl", || {
-        staging::protected_file(driver)
-    })?;
+    let mut dll = stage("driver_acl", || staging::protected_file(driver))?;
     let mut manifest = stage("manifest_acl", || {
         installation::protected(&root.join("install.toml"), false)
     })?;
@@ -1231,7 +1273,11 @@ pub fn dispatch(args: &[String]) -> u32 {
     code
 }
 
-fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> u32 {
+fn dispatch_inner(
+    args: &[String],
+    progress: Option<Arc<AtomicU32>>,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> u32 {
     if args.first().is_some_and(|verb| verb == "tun-ui-session") {
         return broker::dispatch(&args[1..]);
     }
@@ -1260,14 +1306,24 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: 
     let actual = hash(&bytes);
     match args {
         [verb, operation] if verb == "tun-maintenance-preview" => {
-            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
-            if image.starts_with(root) { return EXIT_CHANGED; }
+            let Ok(root) = installation::root() else {
+                return EXIT_INSTALL;
+            };
+            if image.starts_with(root) {
+                return EXIT_CHANGED;
+            }
             maintenance::dispatch(operation, None, actual, &bytes)
         }
         [verb, operation, confirmation] if verb == "tun-maintenance-commit" => {
-            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
-            if image.starts_with(root) { return EXIT_CHANGED; }
-            let Some(pin) = digest(confirmation) else { return EXIT_CHANGED; };
+            let Ok(root) = installation::root() else {
+                return EXIT_INSTALL;
+            };
+            if image.starts_with(root) {
+                return EXIT_CHANGED;
+            }
+            let Some(pin) = digest(confirmation) else {
+                return EXIT_CHANGED;
+            };
             maintenance::dispatch(operation, Some(pin), actual, &bytes)
         }
         [verb, expected] if verb == "tun-setup-open" && digest(expected) == Some(actual) => {
@@ -1878,13 +1934,18 @@ throw $e
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let reader = std::thread::spawn(move || {
             let mut calls = 0;
-            let evidence = read_installer_output(stdout, receiver, |stage, old, new| {
-                calls += 1;
-                assert_eq!(stage, "a".repeat(32));
-                assert_eq!(old, [0x11; 32]);
-                assert_eq!(new, [0x22; 32]);
-                Err(io::Error::from_raw_os_error(32))
-            }, |phase| assert_eq!(phase, 37));
+            let evidence = read_installer_output(
+                stdout,
+                receiver,
+                |stage, old, new| {
+                    calls += 1;
+                    assert_eq!(stage, "a".repeat(32));
+                    assert_eq!(old, [0x11; 32]);
+                    assert_eq!(new, [0x22; 32]);
+                    Err(io::Error::from_raw_os_error(32))
+                },
+                |phase| assert_eq!(phase, 37),
+            );
             assert_eq!(calls, 1);
             evidence
         });
