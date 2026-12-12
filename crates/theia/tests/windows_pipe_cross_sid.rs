@@ -3,8 +3,16 @@
 #![cfg(target_os = "windows")]
 
 use std::{
-    env, ffi::c_void, fs::OpenOptions, io::Read, mem::size_of, os::windows::fs::OpenOptionsExt,
-    path::PathBuf, process::{Command, Stdio}, ptr::null_mut, time::Duration,
+    env,
+    ffi::c_void,
+    fs::OpenOptions,
+    io::Read,
+    mem::size_of,
+    os::windows::fs::OpenOptionsExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    ptr::null_mut,
+    time::Duration,
 };
 use theia::{
     management::{StatusCommand, StatusReply},
@@ -79,13 +87,23 @@ fn cross_sid_native_child() {
         // OpenOptions uses CreateFileW with GENERIC_READ | GENERIC_WRITE
         // and OPEN_EXISTING. The raw Win32 error, not a higher-level
         // PermissionDenied classification, is the required kernel proof.
-        OpenOptions::new().read(true).write(true).share_mode(0).open(name)
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(name)
     };
-    assert!(open("THEIA_CROSS_SID_POSITIVE_PIPE").is_ok(),
-            "a different SID must open the Everyone positive control");
-    let denied = open("THEIA_CROSS_SID_TARGET_PIPE")
-        .expect_err("production DACL admitted a different SID");
-    assert_eq!(denied.raw_os_error(), Some(5), "expected ERROR_ACCESS_DENIED");
+    assert!(
+        open("THEIA_CROSS_SID_POSITIVE_PIPE").is_ok(),
+        "a different SID must open the Everyone positive control"
+    );
+    let denied =
+        open("THEIA_CROSS_SID_TARGET_PIPE").expect_err("production DACL admitted a different SID");
+    assert_eq!(
+        denied.raw_os_error(),
+        Some(5),
+        "expected ERROR_ACCESS_DENIED"
+    );
     println!("CROSS_SID_KERNEL_DENY_OK");
 }
 
@@ -129,7 +147,10 @@ async fn different_windows_sid_is_denied_by_kernel_dacl() {
     let mut child = Command::new("pwsh")
         .args(["-NoProfile", "-NonInteractive", "-File"])
         .arg(script)
-        .env("THEIA_CROSS_SID_HARNESS", env::current_exe().expect("compiled harness"))
+        .env(
+            "THEIA_CROSS_SID_HARNESS",
+            env::current_exe().expect("compiled harness"),
+        )
         .env("THEIA_CROSS_SID_OWNER", owner_sid)
         .env("THEIA_CROSS_SID_TARGET_PIPE", protected_name)
         .env("THEIA_CROSS_SID_POSITIVE_PIPE", positive_name)
@@ -160,7 +181,11 @@ async fn different_windows_sid_is_denied_by_kernel_dacl() {
         }
     };
     let mut stdout = String::new();
-    child.stdout.take().expect("probe stdout").read_to_string(&mut stdout)
+    child
+        .stdout
+        .take()
+        .expect("probe stdout")
+        .read_to_string(&mut stdout)
         .expect("probe output");
     task.abort();
     assert!(
