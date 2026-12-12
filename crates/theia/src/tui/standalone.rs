@@ -2423,7 +2423,8 @@ impl Panel {
                 });
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    if !self.owner_active() && self.broker.is_none()
+                    if !self.owner_active()
+                        && self.broker.as_ref().is_none_or(|b| b.management_only())
                         && !matches!(self.tun_state, TunState::Preparing | TunState::Stopping)
                     {
                         actions.push(item('m', "Проверить владельца / восстановление TUN"));
@@ -2758,7 +2759,10 @@ impl Panel {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn review_tun_management(&mut self) {
-        if self.session.is_some() || self.broker.is_some() {
+        if self.session.is_some()
+            || self.broker.as_ref().is_some_and(|b| !b.management_only())
+            || matches!(self.tun_state, TunState::Preparing | TunState::Stopping)
+        {
             self.notice = "Сначала завершите текущее управление.".into();
             return;
         }

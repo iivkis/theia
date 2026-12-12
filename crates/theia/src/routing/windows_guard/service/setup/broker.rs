@@ -765,7 +765,8 @@ async fn management_binding() -> Option<Binding> {
     if service::ui_state(&policy).await != UiState::Connected { return None; }
     let candidate = Candidate::read(&policy).ok()?;
     let binding = live_binding().await.ok()?;
-    (binding.digest == candidate.digest()).then_some(binding)
+    let confirmation = service::release_preview().await.ok()?;
+    (binding.digest == candidate.digest() && pipe::confirm(binding) == confirmation).then_some(binding)
 }
 
 async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String {
@@ -996,7 +997,11 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                     Some(pin) if observed_state(mode, &policy, owned).await == format!("state recovery {}", hex(pin)) => {
                         if crate::routing::windows_guard::recovery::review_or_release(Some(pin)).is_ok() {
                             owned = None;
-                            observed_state(mode, &policy, owned).await
+                            // Exact native recovery is complete, even when
+                            // the original service or policy is missing.
+                            // The parent closes the management session and
+                            // separately re-observes installation readiness.
+                            "state disconnected".into()
                         } else { "error 40".into() }
                     }
                     _ => "error 40".into(),

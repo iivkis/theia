@@ -36,6 +36,53 @@ function Invoke-Helper([string]$Executable, [string]$Verb, [string]$ConfigDigest
         return $proc.ExitCode
     } finally { $proc.Dispose() }
 }
+# Real elevated helper, kernel-pinned named pipe, stopped service.
+# No interactive UAC is needed on this disposable already-elevated runner.
+function Assert-ManagementSession([string]$Executable) {
+    $nonce = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $zero = '0' * 64
+    $pin = '1' * 64
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = "anti-dpi tun-ui-session manage - $zero $(Hash $Executable) $nonce $PID $sid"
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    $pipe = $null
+    $reader = $null
+    $writer = $null
+    try {
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.',('theia-anti-dpi-ui-'+$nonce),[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $pipe.Connect(10000)
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $reader = [IO.StreamReader]::new($pipe,$utf8,$false,1024,$true)
+        $writer = [IO.StreamWriter]::new($pipe,$utf8,1024,$true)
+        $writer.NewLine = "`n"
+        $writer.AutoFlush = $true
+        function Exchange([string]$Request, [string]$Expected) {
+            $writer.WriteLine($Request)
+            $response = $reader.ReadLineAsync()
+            if (!$response.Wait(10000) -or $response.Result -cne $Expected) {
+                throw "Management exchange failed for $($Request.Split(' ')[0])."
+            }
+        }
+        Exchange 'begin' 'prepared'
+        Exchange 'activate' 'state disconnected'
+        Exchange "apply $pin $pin" 'error 41'
+        Exchange "release $pin" 'error 40'
+        Exchange "recover $pin" 'error 40'
+        Exchange 'status' 'state disconnected'
+        $pipe.Dispose()
+        if (!$proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) { throw 'Management helper did not exit after disconnect.' }
+    } finally {
+        if ($null -ne $writer) { try { $writer.Dispose() } catch {} }
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $pipe) { $pipe.Dispose() }
+        if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+        $proc.Dispose()
+    }
+}
 # Read OS state independently of the embedded installer's finalizer.
 function Assert-AdminDacl([Security.AccessControl.RawSecurityDescriptor]$Descriptor, [int[]]$Masks, [string]$Label) {
     $present = [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent
@@ -331,6 +378,15 @@ try {
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
+
+    Write-Host 'Native installer E2E: management-only IPC without selected policy'
+    Assert-ManagementSession $old
+    Assert-Complete $old
+    if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
+        (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Management-only session changed installed state.'
+    }
 
     Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
     Write-PendingMarker 'invalid-marker'
