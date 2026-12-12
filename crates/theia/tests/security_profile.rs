@@ -77,7 +77,7 @@ impl Fixture {
         roots.add(ca.der().clone()).unwrap();
         let reference_roots = vec![ca.der().clone()];
         let tls = theia::server::TlsAcceptor::from_der(
-            &[der.clone()],
+            std::slice::from_ref(&der),
             &(PrivatePkcs8KeyDer::from(key.clone()).into()),
         )
         .unwrap();
