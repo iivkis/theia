@@ -11,9 +11,9 @@ from pathlib import Path
 
 def generate(directory, names):
     if (not 1 <= len(names) <= 64 or len(set(names)) != len(names)
-            or any(not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+fixture\.example", name)
+            or any(not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+fixture\.example\.org", name)
                    or len(name) > 253 for name in names)):
-        raise ValueError("unique canonical names below fixture.example required")
+        raise ValueError("unique canonical names below fixture.example.org required")
     directory = directory.resolve()
     os.umask(0o077)
     directory.mkdir(mode=0o700, exist_ok=False)
