@@ -34,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    sync::{atomic::{AtomicU32, Ordering}, Arc},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -64,6 +65,7 @@ const EXIT_CHANGED: u32 = 10;
 const EXIT_CONFLICT: u32 = 11;
 const EXIT_INSTALL: u32 = 12;
 const EXIT_OPEN: u32 = 13;
+const HELPER_WAIT_MS: u32 = 240_000;
 
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
@@ -408,8 +410,9 @@ fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
 
 fn elevate(image: &Path, args: &str) -> Result<u32, String> {
     let process = spawn_elevated(image, args)?;
-    // Keep the operation pending until the elevated helper exits.
-    if unsafe { WaitForSingleObject(process.0, u32::MAX) } != WAIT_OBJECT_0 {
+    // Do not kill an in-flight privileged transaction. A timeout is an
+    // unknown result, never permission to repeat setup or remove its Guard.
+    if unsafe { WaitForSingleObject(process.0, HELPER_WAIT_MS) } != WAIT_OBJECT_0 {
         return Err(
             "Установка ещё не подтверждена; не запускайте повторно до проверки состояния.".into(),
         );
@@ -775,6 +778,7 @@ fn read_installer_output(
     mut stdout: impl Read,
     input_receiver: std::sync::mpsc::Receiver<impl Write>,
     mut swap: impl FnMut(&str, [u8; 32], [u8; 32]) -> io::Result<()>,
+    mut progress: impl FnMut(u32),
 ) -> RepairEvidence {
     let mut evidence = RepairEvidence::default();
     let mut swap_attempted = false;
@@ -825,6 +829,9 @@ fn read_installer_output(
                         // cannot authorize another mutation and read EOF.
                     }
                 } else if !oversized {
+                    if let Some(SetupTrace::Phase(phase)) = std::str::from_utf8(&line).ok().and_then(setup_trace) {
+                        progress(phase);
+                    }
                     evidence.observe(&line);
                     record_setup_trace(&line);
                 } else if line.starts_with(b"THEIA_SETUP_SWAP") && !swap_attempted {
@@ -851,7 +858,7 @@ fn read_installer_output(
     evidence
 }
 
-fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) -> io::Result<()> {
+fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, progress: Option<Arc<AtomicU32>>) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
@@ -964,6 +971,10 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool) 
                 return Err(denied());
             }
             native_swap(stage, old, new, image_hash)
+        }, |phase| {
+            if let Some(progress) = &progress {
+                progress.store(phase, Ordering::Release);
+            }
         })
     });
     let written = (|| -> io::Result<()> {
@@ -1145,7 +1156,7 @@ pub fn dispatch(args: &[String]) -> u32 {
         "elevated_helper_started",
         "repair" = Value::Flag(args.first().is_some_and(|verb| verb == "tun-setup-repair"))
     );
-    let code = dispatch_inner(args);
+    let code = dispatch_inner(args, None);
     crate::diag!(
         Info,
         "tun_setup",
@@ -1157,7 +1168,7 @@ pub fn dispatch(args: &[String]) -> u32 {
     code
 }
 
-fn dispatch_inner(args: &[String]) -> u32 {
+fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>) -> u32 {
     if args.first().is_some_and(|verb| verb == "tun-ui-session") {
         return broker::dispatch(&args[1..]);
     }
@@ -1271,7 +1282,7 @@ fn dispatch_inner(args: &[String]) -> u32 {
             } else {
                 doc
             };
-            if let Err(error) = install(&image, actual, doc, repair) {
+            if let Err(error) = install(&image, actual, doc, repair, progress) {
                 crate::diag!(
                     Error,
                     "tun_setup",
@@ -1792,7 +1803,7 @@ throw $e
                 assert_eq!(old, [0x11; 32]);
                 assert_eq!(new, [0x22; 32]);
                 Err(io::Error::from_raw_os_error(32))
-            });
+            }, |phase| assert_eq!(phase, 37));
             assert_eq!(calls, 1);
             evidence
         });

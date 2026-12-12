@@ -16,7 +16,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -318,8 +318,18 @@ async fn initial_response(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     receiver: &mpsc::Receiver<Request>,
     activation: &ActivationGate,
+    mut progress: impl FnMut(u32),
 ) -> io::Result<String> {
-    let first = read_line(stream).await?;
+    let first = loop {
+        let line = read_line(stream).await?;
+        if let Some(raw) = line.strip_prefix("progress ") {
+            let phase = raw.parse::<u32>().ok().filter(|v| (20..=37).contains(v)).ok_or_else(denied)?;
+            if raw != phase.to_string() { return Err(denied()); }
+            progress(phase);
+        } else {
+            break line;
+        }
+    };
     if first != "prepared" {
         // Initial failures are legitimate, but a connected state
         // without the activation exchange is never authoritative.
@@ -399,6 +409,52 @@ fn create_server(name: &str, sid: &str) -> io::Result<NamedPipeServer> {
     }
     result
 }
+fn phase_notice(phase: u32) -> &'static str {
+    match phase {
+        20 | 30 => "Проверка компонентов и состояния установки…",
+        21 => "Получение официального Wintun…",
+        22 => "Проверка контрольной суммы Wintun…",
+        23 => "Подготовка защищённых файлов…",
+        24 => "Проверка цифровой подписи драйвера…",
+        25 => "Проверка конфигурации…",
+        26..=28 => "Настройка системной службы…",
+        29 => "Проверка результата установки…",
+        31..=36 => "Проверка незавершённой установки…",
+        37 => "Восстановление исполняемого файла…",
+        _ => "Подготовка TUN…",
+    }
+}
+
+async fn install_with_progress(
+    stream: &mut (impl AsyncWrite + Unpin),
+    args: Vec<String>,
+) -> Result<u32, u32> {
+    let phase = Arc::new(AtomicU32::new(20));
+    let observed = phase.clone();
+    let mut worker = tokio::task::spawn_blocking(move || dispatch_inner(&args, Some(observed)));
+    let mut last = 0;
+    let mut connected = true;
+    loop {
+        tokio::select! {
+            result = &mut worker => {
+                let code = result.map_err(|_| EXIT_INSTALL)?;
+                return if connected { Ok(code) } else { Err(42) };
+            }
+            _ = sleep(Duration::from_millis(150)), if connected => {
+                let next = phase.load(Ordering::Acquire);
+                if next != last {
+                    if !matches!(timeout(IO_WAIT, write_line(stream, &format!("progress {next}"))).await, Ok(Ok(()))) {
+                        // Never abandon the blocking transaction or drop its
+                        // machine lease while it may still be mutating state.
+                        connected = false;
+                    }
+                    last = next;
+                }
+            }
+        }
+    }
+}
+
 fn operation_error(code: u32) -> String {
     match code {
         10 => "Настройки или программа изменились после подтверждения.".into(),
@@ -511,7 +567,11 @@ fn parent(
             return Ok::<_, io::Error>(Some(operation_error(42)));
         }
         timeout(IO_WAIT, write_line(&mut client, "begin")).await.map_err(|_| denied())??;
-        let initial = timeout(OP_WAIT, initial_response(&mut client, &receiver, activation))
+        let initial = timeout(OP_WAIT, initial_response(&mut client, &receiver, activation, |phase| {
+            if !activation.cancelled() {
+                set_view(view, UiState::Preparing, None, None, Some(phase_notice(phase).into()));
+            }
+        }))
             .await
             .map_err(|_| denied())??;
         if let Some(code) = initial
@@ -752,7 +812,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             if !doc.anti_dpi.consent.direct_egress || doc.anti_dpi.resolver.is_none() { return Err(EXIT_CHANGED); }
             if mode != Mode::Existing {
                 let verb = if mode == Mode::Repair { "tun-setup-repair" } else { "tun-setup" };
-                let code = dispatch_inner(&[verb.into(), encode_path(&source).map_err(|_| EXIT_CHANGED)?, hex(expected), hex(image_hash)]);
+                let code = install_with_progress(&mut server, vec![verb.into(), encode_path(&source).map_err(|_| EXIT_CHANGED)?, hex(expected), hex(image_hash)]).await?;
                 if code != 0 { return Err(code); }
             }
             let (_, policy) = verify_installed(None).map_err(|_| EXIT_INSTALL)?;
@@ -885,7 +945,7 @@ mod tests {
                 let (response, authorized) = tokio::join!(
                     async {
                         let mut client = client;
-                        initial_response(&mut client, &receiver, &gate).await
+                        initial_response(&mut client, &receiver, &gate, |_| {}).await
                     },
                     async {
                         let mut server = server;
@@ -904,13 +964,29 @@ mod tests {
     }
 
     #[test]
+    fn progress_is_typed_and_does_not_authorize_activation() {
+        runtime().unwrap().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let (_sender, receiver) = mpsc::sync_channel(1);
+            let gate = ActivationGate::default();
+            write_line(&mut server, "progress 21").await.unwrap();
+            write_line(&mut server, "progress 37").await.unwrap();
+            write_line(&mut server, "progress 99").await.unwrap();
+            let mut phases = Vec::new();
+            assert!(initial_response(&mut client, &receiver, &gate, |phase| phases.push(phase)).await.is_err());
+            assert_eq!(phases, vec![21, 37]);
+            assert!(gate.cancel());
+        });
+    }
+
+    #[test]
     fn initial_exchange_rejects_unsolicited_state_and_dead_parent() {
         runtime().unwrap().block_on(async {
             let (mut client, mut server) = tokio::io::duplex(128);
             let (_sender, receiver) = mpsc::sync_channel(1);
             let gate = ActivationGate::default();
             write_line(&mut server, "state disconnected").await.unwrap();
-            assert!(initial_response(&mut client, &receiver, &gate).await.is_err());
+            assert!(initial_response(&mut client, &receiver, &gate, |_| {}).await.is_err());
             assert!(gate.cancel());
 
             let (mut client, mut server) = tokio::io::duplex(128);
