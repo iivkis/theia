@@ -464,7 +464,7 @@ contains(coverage_tui, '"cargo", "llvm-cov", "test", "--workspace", "--all-featu
          '"--no-report", "--test", "tui_real_terminal", "--"',
          '"compiled_dual_mode_tui_invitation_import_apply_and_rollback"',
          '"--ignored", "--exact", "--nocapture"',
-         'offline_resolution_miss(output)', 'and not ACTIVITY.search(output)',
+         'offline_resolution_miss(output)', 'CARGO_RESOLUTION_COMMAND.fullmatch(line)', 'and not ACTIVITY.search(activity)',
          '"cargo", "nextest", "run", "--workspace", "--test", "*", "--locked", "--no-fail-fast"',
          "execute(WINDOWS_INTEGRATION, env=dict(env), cwd=root, check=True)",
          '"cargo", "llvm-cov", "nextest", "--workspace", "--test", "*", "--all-features"',
