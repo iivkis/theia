@@ -45,7 +45,7 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let server = TlsAcceptor::new(
-        &[der.clone()],
+        std::slice::from_ref(&der),
         &PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
         b"h2",
     );
