@@ -186,6 +186,57 @@ class CoverageTests(unittest.TestCase):
                 with self.assertRaisesRegex(cov.EvidenceError, "Unclassified tracked Rust source"):
                     cov.inventory(ROOT)
 
+    def test_vendored_boringssl_is_dependency_not_product_coverage(self):
+        from unittest.mock import patch
+        sources = cov.inventory(ROOT)
+        expected = {
+            "vendor/btls-sys/build/config.rs",
+            "vendor/btls-sys/build/main.rs",
+            "vendor/btls-sys/build/prefix.rs",
+            "vendor/btls-sys/src/lib.rs",
+        }
+        self.assertEqual(cov.VENDORED_DEPENDENCY_SOURCES, expected)
+        for name in expected:
+            self.assertTrue((ROOT / name).is_file())
+            self.assertNotIn(name, sources)
+        for name in ("crates/theia/src/net/boringssl.rs",
+                     "crates/theia/src/net/boringssl_quic.rs",
+                     "crates/theia/src/reality_admission.rs",
+                     "crates/theia/src/h2_btls.rs",
+                     "crates/theia/build.rs"):
+            self.assertIn(name, sources)
+        for unknown in ("vendor/btls-sys/src/new.rs", "vendor/other/src/lib.rs"):
+            with patch.object(cov.subprocess, "check_output",
+                              return_value=unknown.encode() + bytes([0])):
+                with self.assertRaisesRegex(cov.EvidenceError, "Unclassified tracked Rust source"):
+                    cov.inventory(ROOT)
+
+    def test_exact_head_rejects_modified_vendored_boringssl_and_manifest(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            git("init", "-q")
+            paths = ("vendor/btls-sys/build/main.rs", "vendor/btls-sys/BORINGSSL_REVISION",
+                     "Cargo.toml", "Cargo.lock", "crates/theia/src/lib.rs")
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("original\n", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                "commit", "-qm", "fixture")
+            sha = git("rev-parse", "HEAD")
+            cov.exact_head(root, sha)
+            for name in paths:
+                with self.subTest(name=name):
+                    (root / name).write_text("changed\n", encoding="utf-8")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        cov.exact_head(root, sha)
+                    git("restore", "--", name)
+                    cov.exact_head(root, sha)
+
     def test_wintun_fixture_is_isolated_but_product_tun_sources_are_in_inventory(self):
         import tomllib
         spike = "spikes/wintun-stack"
