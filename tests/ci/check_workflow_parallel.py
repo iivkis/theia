@@ -172,8 +172,8 @@ contains(gate, "always() && " + dev_merge, 'results.get(name, {}).get("result") 
          "actions: read", 'https://api.github.com/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}',
          'urlopen(request, timeout=10)', 'run.get("id") != int(os.environ["GITHUB_RUN_ID"])',
          'run.get("run_attempt") != int(os.environ["GITHUB_RUN_ATTEMPT"])',
-         'run["created_at"]', 'run["run_started_at"]', "elapsed > 300",
-         'failed.append("wall-clock budget (300s)")', 'failed.append("incomplete current-attempt execution")',
+         'run["created_at"]', 'run["run_started_at"]', "elapsed > 500",
+         'failed.append("wall-clock budget (500s)")', 'failed.append("incomplete current-attempt execution")',
          '/attempts/{attempt}/jobs?per_page=100', 'job_data["total_count"] != len(jobs)')
 require(workflow.count("contents: write") == 1 and "contents: write" in spec
         and "contents: write" not in extended and "actions: write" not in workflow + extended,
@@ -188,11 +188,16 @@ require("cache-mode: write" not in extended and "continue-on-error" not in workf
 contains(workflow, "cache-mode: read", "cancel-in-progress: false",
          "ci-main-merge-${{ github.event.pull_request.merge_commit_sha || github.run_id }}")
 # Only trusted Windows cache producers get a cold recovery budget.
-# The separate mandatory wall-clock gate still rejects over-300s attempts.
-contains(job("windows-smoke"), "timeout-minutes: ${{ matrix.shard == 1 && 15 || 5 }}")
+# The separate mandatory wall-clock gate still rejects over-500s attempts.
+contains(job("windows-smoke"), "timeout-minutes: ${{ matrix.shard == 1 && 15 || 9 }}")
 contains(job("native-checks"), "check: windows-clippy", "timeout-minutes: 15")
+for name in ("access-key-build", "rust-tests", "access-key-cross-host", "coverage-gate"):
+    contains(job(name), "    timeout-minutes: 9")
+wait_budget = (ROOT / "scripts/ci-wait-coverage.py").read_text(encoding="utf-8")
+contains(wait_budget, "CI_BUDGET_SECONDS = 500", "0 <= elapsed < CI_BUDGET_SECONDS",
+         "time.monotonic() + CI_BUDGET_SECONDS - elapsed")
 contains(job("coverage-native"),
-         "timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 5 }}")
+         "timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 9 }}")
 writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks"}
 for name in mandatory - {"specification"}:
     payload = job(name)

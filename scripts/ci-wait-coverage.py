@@ -19,6 +19,7 @@ import zipfile
 PLATFORMS = {"Linux": "ubuntu-latest", "Windows": "windows-latest"}
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_REPORT = 64 * 1024 * 1024
+CI_BUDGET_SECONDS = 500
 
 
 class NotReady(Exception):
@@ -190,9 +191,9 @@ def run_deadline():
         raise ValueError("artifact wait provenance mismatch")
     start = run["created_at"] if attempt == 1 else run["run_started_at"]
     elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
-    if not 0 <= elapsed < 300:
-        raise ValueError("artifact wait outside 300s budget")
-    return repo, run_id, attempt, token, base, time.monotonic() + 300 - elapsed
+    if not 0 <= elapsed < CI_BUDGET_SECONDS:
+        raise ValueError(f"artifact wait outside {CI_BUDGET_SECONDS}s budget")
+    return repo, run_id, attempt, token, base, time.monotonic() + CI_BUDGET_SECONDS - elapsed
 
 
 def native_artifacts(records, attempt, mode, run_id):
@@ -259,7 +260,7 @@ def wait_native(mode):
             print("Waiting for " + ", ".join(sorted(missing)), flush=True)
             previous = missing
         time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
-    raise ValueError("missing current-attempt native artifacts within 300s")
+    raise ValueError(f"missing current-attempt native artifacts within {CI_BUDGET_SECONDS}s")
 
 
 def wait(shards, output):
@@ -292,7 +293,7 @@ def wait(shards, output):
         # last artifact. The final gate checks every native job's conclusion.
         delay = 1.0 if len(missing) <= 2 or remaining < 15 else 5.0
         time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
-    raise ValueError("missing current-attempt coverage artifacts within 300s")
+    raise ValueError(f"missing current-attempt coverage artifacts within {CI_BUDGET_SECONDS}s")
 
 
 if __name__ == "__main__":

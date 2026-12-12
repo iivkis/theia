@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("ci_coverage", ROOT / "scripts/ci-coverage.py")
@@ -28,6 +30,28 @@ def report(platform, files, sha=SHA):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_artifact_deadline_uses_absolute_500_second_attempt_budget(self):
+        env = {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "42",
+               "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "fixture-token"}
+        start = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        for attempt in (1, 2):
+            env["GITHUB_RUN_ATTEMPT"] = str(attempt)
+            run = {"id": 42, "run_attempt": attempt,
+                   "created_at": (start if attempt == 1 else start - timedelta(days=1)).isoformat(),
+                   "run_started_at": start.isoformat()}
+            for elapsed in (0, 300, 499, 500, 501, -1):
+                with self.subTest(attempt=attempt, elapsed=elapsed), \
+                        patch.dict(os.environ, env), \
+                        patch.object(wait_cov, "get_json", return_value=run), \
+                        patch.object(wait_cov, "datetime", wraps=datetime) as clock, \
+                        patch.object(wait_cov.time, "monotonic", return_value=1000.0):
+                    clock.now.return_value = start + timedelta(seconds=elapsed)
+                    if 0 <= elapsed < 500:
+                        self.assertEqual(wait_cov.run_deadline()[-1], 1500.0 - elapsed)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "outside 500s budget"):
+                            wait_cov.run_deadline()
+
     def test_native_wait_requires_exact_attempt_unique_artifacts_and_producers(self):
         names = ("access-key-linux-server-a2", "access-key-windows-compiled-a2", "access-key-windows-boringssl-a2")
         records = [{"name": name, "id": n + 1, "expired": False,
