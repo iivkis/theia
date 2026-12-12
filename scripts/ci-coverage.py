@@ -33,6 +33,16 @@ VISUAL_TEST_FIXTURES = frozenset({
 })
 
 
+# Pinned third-party btls-sys wrapper (including dependency-build glue).
+# Do not exclude vendor/** or new, unclassified Rust files. Theia runtime
+# TLS/QUIC/admission code under crates/theia/src remains in the denominator.
+VENDORED_DEPENDENCY_SOURCES = frozenset({
+    "vendor/btls-sys/build/config.rs",
+    "vendor/btls-sys/build/main.rs",
+    "vendor/btls-sys/build/prefix.rs",
+    "vendor/btls-sys/src/lib.rs",
+})
+
 class EvidenceError(ValueError):
     pass
 
@@ -52,7 +62,7 @@ def inventory(root: Path) -> dict[str, str]:
             pass
         elif len(parts) == 3 and parts[0] == "crates" and parts[2] == "build.rs":
             pass
-        elif name in VISUAL_TEST_FIXTURES or parts[:2] == ("vendor", "rustls") or parts[0] in {"spikes", "tests"} or (
+        elif name in VISUAL_TEST_FIXTURES or name in VENDORED_DEPENDENCY_SOURCES or parts[0] in {"spikes", "tests"} or (
             len(parts) >= 4 and parts[0] == "crates" and parts[2] in {"tests", "benches", "examples"}
         ):
             continue
@@ -72,7 +82,9 @@ def exact_head(root: Path, sha: str) -> None:
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     if not SHA.fullmatch(sha) or actual != sha:
         raise EvidenceError("Coverage does not belong to the checked-out merge SHA")
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "crates", "vendor/rustls"], cwd=root, check=True)
+    subprocess.run(["git", "diff", "--quiet", "--ignore-submodules=none", "HEAD", "--",
+                    "crates", "Cargo.toml", "Cargo.lock", "vendor/btls-sys"],
+                   cwd=root, check=True)
 
 
 def source_name(raw: str, root: Path) -> str | None:
