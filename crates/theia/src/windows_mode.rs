@@ -166,9 +166,8 @@ mod tests {
         use ring::rand::{SecureRandom, SystemRandom};
         let mut nonce = [0u8; 16];
         SystemRandom::new().fill(&mut nonce).unwrap();
-        let directory = std::env::temp_dir().join(format!(
-            "theia-mode-{:032x}", u128::from_le_bytes(nonce)
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("theia-mode-{:032x}", u128::from_le_bytes(nonce)));
         std::fs::create_dir(&directory).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
@@ -185,8 +184,13 @@ mod tests {
         let second = ModeLease::open_path(&path, false).unwrap();
         let sharing_violation = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
         let blocked = |machine| {
-            assert_eq!(ModeLease::open_path(&path, machine).err().unwrap().raw_os_error(),
-                       Some(sharing_violation));
+            assert_eq!(
+                ModeLease::open_path(&path, machine)
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(sharing_violation)
+            );
         };
         blocked(true);
         drop(first);

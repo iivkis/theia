@@ -160,10 +160,12 @@ impl Runtime {
         diagnostic: bool,
         cancellation: Option<&FlowCancellation>,
     ) -> Result<dns::Pins, dns::DnsError> {
-        let live = || self.live()
-            && active.live()
-            && cancellation.is_none_or(FlowCancellation::live)
-            && active.document().anti_dpi.consent.direct_egress;
+        let live = || {
+            self.live()
+                && active.live()
+                && cancellation.is_none_or(FlowCancellation::live)
+                && active.document().anti_dpi.consent.direct_egress
+        };
         let _permit = tokio::select! {
             biased;
             _ = revoked(&live) => return Err(dns::DnsError::Cancelled),
@@ -198,8 +200,16 @@ impl Runtime {
         family_v4: Option<bool>,
         cancellation: Option<&FlowCancellation>,
     ) -> Result<Target, ClientError> {
-        self.target_for(active, address, port, allow_modify, family_v4, false, cancellation)
-            .await
+        self.target_for(
+            active,
+            address,
+            port,
+            allow_modify,
+            family_v4,
+            false,
+            cancellation,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,15 +243,16 @@ impl Runtime {
                     Decision::Modify if !allow_modify => return Err(denied()),
                     _ => {}
                 }
-                let result = self.resolve_pins(active, &name, diagnostic, cancellation).await.map_err(
-                    |error| match error {
+                let result = self
+                    .resolve_pins(active, &name, diagnostic, cancellation)
+                    .await
+                    .map_err(|error| match error {
                         dns::DnsError::PolicyDenied | dns::DnsError::Cancelled => denied(),
                         dns::DnsError::Tls => ClientError::Tls,
                         dns::DnsError::Timeout => ClientError::Timeout,
                         dns::DnsError::Limit => ClientError::Open(ErrorCode::ResourceLimit),
                         _ => ClientError::Open(ErrorCode::DialFailed),
-                    },
-                )?;
+                    })?;
                 if !(result.decision() == Decision::Pass
                     || (allow_modify && result.decision() == Decision::Modify))
                     || !result.current()
@@ -311,7 +322,10 @@ impl Target {
     fn live(&self, runtime: &Runtime) -> bool {
         runtime.live()
             && self.active.live()
-            && self.cancellation.as_ref().is_none_or(FlowCancellation::live)
+            && self
+                .cancellation
+                .as_ref()
+                .is_none_or(FlowCancellation::live)
             && self.pins.as_ref().is_none_or(dns::Pins::current)
             && network_scope::observe(self.peer) == Some(self.scope)
             && self.diagnostic_live()
@@ -480,7 +494,8 @@ impl NativeTarget {
         incarnation: u64,
         cancellation: FlowCancellation,
     ) -> Result<Self, ClientError> {
-        if !cancellation.live() || incarnation == 0
+        if !cancellation.live()
+            || incarnation == 0
             || key.interface == 0
             || key.source.port() == 0
             || key.destination.port() == 0
@@ -1454,8 +1469,9 @@ async fn relay_udp(
     if runtime.native_tun != native.is_some() || native.is_some() != cancellation.is_some() {
         return Err(denied());
     }
-    let current = || runtime.live() && active.live()
-        && cancellation.as_ref().is_none_or(FlowCancellation::live);
+    let current = || {
+        runtime.live() && active.live() && cancellation.as_ref().is_none_or(FlowCancellation::live)
+    };
     let first = tokio::select! {
         biased;
         _ = revoked(&current) => return Err(denied()),
@@ -1716,7 +1732,8 @@ async fn association(
     .await
     .map_err(|_| ClientError::Timeout)?
     .map_err(|_| ClientError::Io)?;
-    let mut flows = HashMap::<(Address, u16), (mpsc::Sender<Vec<u8>>, udp_relay::FlowLifetime)>::new();
+    let mut flows =
+        HashMap::<(Address, u16), (mpsc::Sender<Vec<u8>>, udp_relay::FlowLifetime)>::new();
     let mut tasks = JoinSet::new();
     let mut buffer = vec![0; 65536];
     let mut control_byte = [0; 1];
@@ -2068,11 +2085,10 @@ pub(crate) async fn run_owned_tun(
     let (result, explicit_release) = {
         let (ring, capture, registrar) = owner.parts().map_err(|_| denied())?;
         let monitor = registrar.clone();
-        let guard: Arc<dyn Fn() -> bool + Send + Sync> =
-            Arc::new({
-                let stop_requested = stop_requested.clone();
-                move || !stop_requested() && monitor.verify_live().is_ok()
-            });
+        let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+            let stop_requested = stop_requested.clone();
+            move || !stop_requested() && monitor.verify_live().is_ok()
+        });
         let (diagnostics, diagnostic_rx) = mpsc::channel(1);
         let serving = tun_actor::serve_wintun(
             active,

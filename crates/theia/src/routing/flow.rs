@@ -1361,7 +1361,9 @@ mod tests {
                     life.retire();
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, Err(denied()));
         assert!(released.await.is_err());
         let never = std::future::poll_fn(|_| -> std::task::Poll<Result<(), ClientError>> {
@@ -1369,7 +1371,15 @@ mod tests {
         });
         assert_eq!(life.guard(never).await, Err(denied()));
         assert!(other.live());
-        assert_eq!(other.guard(async { other.retire(); Ok(()) }).await, Err(denied()));
+        assert_eq!(
+            other
+                .guard(async {
+                    other.retire();
+                    Ok(())
+                })
+                .await,
+            Err(denied())
+        );
     }
 
     #[tokio::test]
@@ -1392,7 +1402,9 @@ mod tests {
                     flow.retire();
                 }
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(result, Err(denied()));
         assert!(flow.check_pending().is_err());
         assert!(flow.commit(PacketAction::Redirect).is_err());

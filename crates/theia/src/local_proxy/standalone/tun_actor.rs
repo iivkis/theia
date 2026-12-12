@@ -79,7 +79,9 @@ fn spawn_scoped<T: Send + 'static>(
     let registrar = registrar.clone();
     let cancellation = cancellation.clone();
     tokio::spawn(async move {
-        cancellation.guard(carrier_socket::scope(Some(registrar), operation)).await
+        cancellation
+            .guard(carrier_socket::scope(Some(registrar), operation))
+            .await
     })
 }
 fn stack_error(_: StackError) -> ClientError {
@@ -523,7 +525,8 @@ impl<R: PacketRing> Actor<'_, R> {
             if [self.capture.dns4, self.capture.dns6].contains(&key.destination.ip()) {
                 return Err(denied());
             }
-            let mut target = NativeTarget::resolve(self.store, key, id.incarnation(), cancellation.clone())?;
+            let mut target =
+                NativeTarget::resolve(self.store, key, id.incarnation(), cancellation.clone())?;
             let name = match &target.address {
                 Address::Dns(name) => Some(name.as_str()),
                 _ => None,

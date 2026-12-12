@@ -30,12 +30,19 @@ pub(super) struct MachineReservation {
 
 impl MachineReservation {
     pub(super) fn acquire() -> io::Result<Self> {
-        let mode = io_stage("tun_owner", "mode_lease", crate::windows_mode::ModeLease::machine)?;
+        let mode = io_stage(
+            "tun_owner",
+            "mode_lease",
+            crate::windows_mode::ModeLease::machine,
+        )?;
         let journal = io_stage("tun_owner", "journal_acquire", MachineJournal::acquire)?;
         if journal.read()?.is_some() {
             return Err(denied());
         }
-        Ok(Self { journal, _mode: mode })
+        Ok(Self {
+            journal,
+            _mode: mode,
+        })
     }
 }
 
@@ -124,7 +131,10 @@ impl MachineOwner {
         io_stage("tun_owner", "authorize_capture", || {
             registrar.authorize_capture(&record, &capture, &ring)
         })?;
-        if cancelled() || journal.read()?.as_ref() != Some(&record) || registrar.verify_live().is_err() {
+        if cancelled()
+            || journal.read()?.as_ref() != Some(&record)
+            || registrar.verify_live().is_err()
+        {
             return Err(denied());
         }
         Ok(Self {
