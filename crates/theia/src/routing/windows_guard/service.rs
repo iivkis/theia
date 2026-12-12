@@ -5,7 +5,11 @@ mod diagnostic_pipe;
 mod installation;
 mod pipe;
 pub mod setup;
-use super::{denied, identity::INSTALLED_CLIENT_EXE, owner::MachineOwner};
+use super::{
+    denied,
+    identity::INSTALLED_CLIENT_EXE,
+    owner::{MachineOwner, MachineReservation},
+};
 use crate::{
     anti_dpi::{authority::Candidate, session::Control},
     config::IngressMode,
@@ -367,13 +371,11 @@ fn run_operation(
     {
         return Err(denied());
     }
+    // No publication or preparation may outlive this exact reservation.
+    // Even plain Connect acquires before activating the saved policy.
+    let reservation = MachineReservation::acquire()?;
     match action {
         Operation::Enroll => {
-            let _mode = crate::windows_mode::ModeLease::machine()?;
-            let journal = super::journal::MachineJournal::acquire()?;
-            if journal.read()?.is_some() {
-                return Err(denied());
-            }
             // Explicit initial enrollment; no missing-ledger reset on Connect.
             let store =
                 Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())?;
@@ -382,11 +384,6 @@ fn run_operation(
             return Ok(());
         }
         Operation::Apply => {
-            let _mode = crate::windows_mode::ModeLease::machine()?;
-            let journal = super::journal::MachineJournal::acquire()?;
-            if journal.read()?.is_some() {
-                return Err(denied());
-            }
             let _store = Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())?;
             candidate.apply(expected).map_err(|_| denied())?;
             return Ok(());
@@ -401,11 +398,6 @@ fn run_operation(
                 || settings.resolver.is_none()
                 || STOP.load(Ordering::Acquire)
             {
-                return Err(denied());
-            }
-            let _mode = crate::windows_mode::ModeLease::machine()?;
-            let journal = super::journal::MachineJournal::acquire()?;
-            if journal.read()?.is_some() {
                 return Err(denied());
             }
             if action == Operation::ConnectNew {
@@ -471,7 +463,7 @@ fn run_operation(
     runtime.block_on(async {
         let server = io_stage("tun_service", "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
         let diagnostics = io_stage("tun_service", "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
-        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(driver, &installed.image, physical, expected, &controls) })?;
+        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(reservation, driver, &installed.image, physical, expected, &controls) })?;
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
         tokio::pin!(work);
         let serving = server.serve();

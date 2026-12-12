@@ -20,13 +20,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub struct MachineOwner {
+/// Reserve both cross-mode exclusion and the machine journal before
+/// publishing a reviewed policy. Transfer this exact reservation into
+/// the capture owner rather than releasing and reopening either lock.
+pub(super) struct MachineReservation {
     journal: MachineJournal,
     _mode: crate::windows_mode::ModeLease,
-    record: Record,
+}
+
+impl MachineReservation {
+    pub(super) fn acquire() -> io::Result<Self> {
+        let mode = io_stage("tun_owner", "mode_lease", crate::windows_mode::ModeLease::machine)?;
+        let journal = io_stage("tun_owner", "journal_acquire", MachineJournal::acquire)?;
+        if journal.read()?.is_some() {
+            return Err(denied());
+        }
+        Ok(Self { journal, _mode: mode })
+    }
+}
+
+pub struct MachineOwner {
+    // Drop the ring and carrier resources before releasing the journal
+    // and finally the cross-mode exclusion, including on error.
+    ring: Option<Ring>,
     registrar: Arc<WindowsRegistrar>,
     capture: OwnedCapture,
-    ring: Option<Ring>,
+    record: Record,
+    reservation: MachineReservation,
 }
 
 impl MachineOwner {
@@ -39,7 +59,8 @@ impl MachineOwner {
     /// provenance, trusted physical scope, and absence of conflicting
     /// external/proxy owners. A failed prepare retains durable intent and
     /// any installed baseline for offline recovery.
-    pub unsafe fn prepare(
+    pub(super) unsafe fn prepare(
+        reservation: MachineReservation,
         driver: Driver,
         image: &Path,
         physical: PhysicalInterface,
@@ -54,12 +75,7 @@ impl MachineOwner {
         io_stage("tun_owner", "address_pool_conflicts", || {
             check_pool_conflicts(None)
         })?;
-        let mode = io_stage(
-            "tun_owner",
-            "mode_lease",
-            crate::windows_mode::ModeLease::machine,
-        )?;
-        let journal = io_stage("tun_owner", "journal_acquire", MachineJournal::acquire)?;
+        let journal = &reservation.journal;
         if journal.read()?.is_some() {
             return Err(denied());
         }
@@ -100,19 +116,18 @@ impl MachineOwner {
             return Err(denied());
         }
         Ok(Self {
-            journal,
-            _mode: mode,
-            record,
+            ring: Some(ring),
             registrar,
             capture,
-            ring: Some(ring),
+            record,
+            reservation,
         })
     }
 
     pub(crate) fn parts(
         &mut self,
     ) -> io::Result<(&mut Ring, &OwnedCapture, Arc<WindowsRegistrar>)> {
-        if self.journal.read()?.as_ref() != Some(&self.record) {
+        if self.reservation.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
         let ring = self.ring.as_mut().ok_or_else(denied)?;
@@ -125,7 +140,7 @@ impl MachineOwner {
     /// and all carrier work has drained. SCM STOP/SHUTDOWN is not release.
     pub(crate) fn release(mut self) -> io::Result<()> {
         io_stage("tun_owner", "revoke_carriers", || self.registrar.revoke())?;
-        if self.journal.read()?.as_ref() != Some(&self.record) {
+        if self.reservation.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
         let guard = || {
@@ -149,7 +164,7 @@ impl MachineOwner {
                 // Disconnect is already explicit; finish only exact owned
                 // cleanup with the same journal and retained Guard.
                 super::recovery::cleanup_capture(
-                    &self.journal,
+                    &self.reservation.journal,
                     &self.record,
                     self.record.observed_capture()?,
                     crate::routing::wintun::device::DeviceKind::Installed,
@@ -162,14 +177,14 @@ impl MachineOwner {
             return Err(denied());
         }
         let authorized = io_stage("tun_owner", "authorize_release", || {
-            self.journal.authorize_release(&self.record)
+            self.reservation.journal.authorize_release(&self.record)
         })?;
         if !guard() {
             return Err(denied());
         }
         io_stage("tun_owner", "wfp_release", || release(authorized.guard()))?;
         io_stage("tun_owner", "journal_finish", || {
-            self.journal.finish(&authorized)
+            self.reservation.journal.finish(&authorized)
         })
     }
 }

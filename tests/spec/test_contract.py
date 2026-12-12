@@ -482,6 +482,26 @@ class SpecContractTests(unittest.TestCase):
         self.assertRegex(standalone, r"flow\s*\.guard\(\s*connected_udp_loop\(")
         self.assertRegex(diagnostic, r"flow\s*\.guard\(\s*connected_udp_loop\(")
 
+    def test_machine_reservation_spans_policy_publication_and_capture_owner(self):
+        prefix = "crates/theia/src/routing/windows_guard/"
+        owner = read(prefix + "owner.rs")
+        service = read(prefix + "service.rs")
+        operation = service[service.index("fn run_operation("):service.index("fn machine_state_parent(")]
+        self.assertEqual(operation.count("MachineReservation::acquire()"), 1)
+        self.assertNotIn("ModeLease::machine()", operation)
+        self.assertNotIn("MachineJournal::acquire()", operation)
+        reservation = operation.index("MachineReservation::acquire()")
+        self.assertLess(reservation, operation.index("candidate.enroll("))
+        self.assertLess(reservation, operation.index("candidate.apply("))
+        self.assertLess(reservation, operation.index("candidate.activate()"))
+        self.assertIn("MachineOwner::prepare(reservation,", operation)
+        prepare = owner[owner.index("unsafe fn prepare("):owner.index("fn parts(")]
+        self.assertNotIn("ModeLease::machine", prepare)
+        self.assertNotIn("MachineJournal::acquire", prepare)
+        self.assertIn("let journal = &reservation.journal;", prepare)
+        fields = owner[owner.index("pub struct MachineOwner {"):owner.index("impl MachineOwner")]
+        self.assertLess(fields.index("ring: Option<Ring>"), fields.index("reservation: MachineReservation"))
+
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"
         policy = read(prefix + "routing.rs")
