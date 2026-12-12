@@ -403,7 +403,7 @@ jobs:
     # pin the Linux execution image to the supported LTS used by native build.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     # Trusted Windows dependency-cache producers (shared and TUI) may
-    # complete a cold recovery. All reports and the 300s gate remain required.
+    # complete a cold recovery. All reports and the 500s gate remain required.
     timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 9 }}
     env:
       CARGO_INCREMENTAL: "0"
