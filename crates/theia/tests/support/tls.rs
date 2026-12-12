@@ -84,12 +84,12 @@ impl Connector {
                 .add_cert(X509::from_der(root.as_ref()).unwrap())
                 .unwrap();
         }
-        let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+        let mut b = SslConnector::bare_builder(SslMethod::tls()).unwrap();
         b.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
         b.set_max_proto_version(Some(SslVersion::TLS1_3)).unwrap();
         b.set_session_cache_mode(SslSessionCacheMode::OFF);
         b.set_options(SslOptions::NO_TICKET);
-        b.set_verify_cert_store(store.build()).unwrap();
+        b.set_cert_store(store.build());
         b.set_verify(SslVerifyMode::PEER);
         b.set_alpn_protos(b"\x02h2").unwrap();
         Self(b.build())
@@ -103,7 +103,9 @@ impl Connector {
         config.set_verify_hostname(true);
         let ssl = config.into_ssl(name).map_err(|_| ())?;
         let mut stream = Box::pin(SslStream::new(ssl, socket).map_err(|_| ())?);
-        stream.as_mut().connect().await.map_err(|_| ())?;
+        stream.as_mut().connect().await.map_err(|error| {
+            eprintln!("independent loopback TLS handshake failed: {error}");
+        })?;
         Ok(stream)
     }
 }

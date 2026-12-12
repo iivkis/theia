@@ -2602,11 +2602,25 @@ mod tests {
                 ("localhost", Strategy::Balanced, true),
                 ("wrong.invalid", Strategy::Header, false),
             ] {
+                let (probe_done, keep_peer_open) = tokio::sync::oneshot::channel();
                 let server = async {
                     let (socket, _) = listener.accept().await.unwrap();
-                    acceptor.accept(socket).await.is_ok()
+                    match acceptor.accept(socket).await {
+                        Ok(stream) => {
+                            // The probe must deliver Finished, yet must not
+                            // wait for the authenticated peer to close.
+                            keep_peer_open.await.unwrap();
+                            drop(stream);
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 };
-                let client = tls::probe(name, address, None, strategy, config.clone());
+                let client = async {
+                    let result = tls::probe(name, address, None, strategy, config.clone()).await;
+                    let _ = probe_done.send(());
+                    result
+                };
                 let (server_ok, client_ok) = tokio::join!(server, client);
                 assert_eq!(client_ok.is_some(), expected);
                 assert_eq!(server_ok, expected);
