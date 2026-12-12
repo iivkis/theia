@@ -168,10 +168,17 @@ struct State {
     live: HashMap<u64, Entry>,
     capture: Option<CapturePermits>,
     link: Option<LinkControl>,
+    // Set only after owned adapter/routes/DNS have been installed.
+    network_epoch: Option<u64>,
 }
 impl State {
     fn check_continuity(&mut self) -> io::Result<()> {
-        self.require_continuity(super::continuity::live())
+        self.check_observation(super::continuity::live(), crate::network_scope::generation)
+    }
+
+    fn check_observation(&mut self, continuity: bool, generation: impl FnOnce() -> Option<u64>) -> io::Result<()> {
+        let network_live = self.network_epoch.is_none_or(|epoch| generation() == Some(epoch));
+        self.require_continuity(continuity && network_live)
     }
 
     fn require_continuity(&mut self, live: bool) -> io::Result<()> {
@@ -194,6 +201,7 @@ impl State {
         self.live.clear();
         self.capture = None;
         self.link = None;
+        self.network_epoch = None;
         Ok(())
     }
 }
@@ -335,6 +343,7 @@ impl WindowsRegistrar {
                     live: HashMap::new(),
                     capture: None,
                     link: None,
+                    network_epoch: None,
                 }),
             }),
         })
@@ -396,9 +405,12 @@ impl WindowsRegistrar {
         }
         let mut state = self.inner.lock()?;
         state.check_continuity()?;
-        if state.capture.is_some() {
+        if state.capture.is_some() || state.network_epoch.is_some() {
             return Err(denied());
         }
+        // Subscribe before the final native transaction and bracket it with
+        // the same OS generation. Unknown/delayed topology changes fail closed.
+        let epoch = crate::network_scope::generation().ok_or_else(denied)?;
         let rng = SystemRandom::new();
         let mut keys = [[0; 16]; 8];
         for key in &mut keys {
@@ -438,6 +450,7 @@ impl WindowsRegistrar {
             return Err(error);
         }
         state.capture = Some(CapturePermits { luid, keys });
+        state.network_epoch = Some(epoch);
         state.check_continuity()
     }
 
@@ -597,6 +610,25 @@ impl Registrar for WindowsRegistrar {
 mod continuity_tests {
     use super::*;
     #[test]
+    fn topology_change_or_observer_loss_retires_all_admission_permanently() {
+        for changed in [Some(20), None] {
+            let mut state = State {
+                engine: None,
+                retired: false,
+                next: 7,
+                live: HashMap::new(),
+                capture: Some(CapturePermits { luid: 42, keys: [[1; 16]; 8] }),
+                link: None,
+                network_epoch: Some(19),
+            };
+            assert!(state.check_observation(true, || Some(19)).is_ok());
+            assert!(state.check_observation(true, || changed).is_err());
+            assert!(state.retired && state.capture.is_none() && state.network_epoch.is_none());
+            assert!(state.check_observation(true, || Some(19)).is_err());
+        }
+    }
+
+    #[test]
     fn uncertainty_retires_capture_and_prevents_re_admission() {
         let mut state = State {
             engine: None,
@@ -608,11 +640,13 @@ mod continuity_tests {
                 keys: [[1; 16]; 8],
             }),
             link: None,
+            network_epoch: Some(19),
         };
         assert!(state.require_continuity(true).is_ok());
         assert!(state.require_continuity(false).is_err());
         assert!(state.retired);
         assert!(state.capture.is_none());
+        assert!(state.network_epoch.is_none());
         assert!(state.live.is_empty());
         assert!(state.require_continuity(true).is_err());
     }

@@ -55,6 +55,9 @@ static FENCE: Fence = Fence {
     invalid: AtomicBool::new(false),
 };
 static SUBSCRIBED: OnceLock<bool> = OnceLock::new();
+// The SCM handle is retained for process lifetime. Store its opaque value
+// rather than a borrowed pointer; QueryServiceStatusEx is thread-safe.
+static BFE: OnceLock<(usize, u32)> = OnceLock::new();
 
 unsafe extern "system" fn transition(_: *mut c_void, _: u32, _: *mut c_void) -> u32 {
     // All events from this registration invalidate the scope. Do not
@@ -88,12 +91,12 @@ impl Drop for Service {
     }
 }
 
-fn running_pid(service: &Service) -> Option<u32> {
+fn running_pid(handle: SC_HANDLE) -> Option<u32> {
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0;
     let ok = unsafe {
         QueryServiceStatusEx(
-            service.0,
+            handle,
             SC_STATUS_PROCESS_INFO,
             (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
             std::mem::size_of_val(&status) as u32,
@@ -122,7 +125,7 @@ fn subscribe_bfe() -> bool {
         return false;
     }
     let service = Service(handle);
-    let Some(before) = running_pid(&service) else {
+    let Some(before) = running_pid(service.0) else {
         return false;
     };
     let mut subscription: PSC_NOTIFICATION_REGISTRATION = 0;
@@ -138,11 +141,12 @@ fn subscribe_bfe() -> bool {
     if status != 0 || subscription == 0 {
         return false;
     }
-    let stable = running_pid(&service) == Some(before) && FENCE.live();
+    let stable = running_pid(service.0) == Some(before) && FENCE.live();
+    let published = stable && BFE.set((service.0 as usize, before)).is_ok();
     // The one-shot service keeps this subscription and handle until exit.
     // Even an event during arming makes the owner ineligible for admission.
     std::mem::forget(service);
-    stable
+    published
 }
 
 fn subscribe() -> bool {
@@ -158,7 +162,15 @@ pub(super) fn arm() -> io::Result<()> {
 }
 
 pub(super) fn live() -> bool {
-    SUBSCRIBED.get() == Some(&true) && FENCE.live()
+    if SUBSCRIBED.get() != Some(&true) || !FENCE.live() {
+        return false;
+    }
+    // Close the notification-delivery window: an unavailable SCM read or
+    // a different BFE process invalidates this one-shot owner permanently.
+    if !BFE.get().is_some_and(|&(handle, pid)| running_pid(handle as SC_HANDLE) == Some(pid)) {
+        FENCE.invalidate();
+    }
+    FENCE.live()
 }
 
 #[cfg(test)]
