@@ -393,11 +393,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Replay and independent interoperability are the longest lanes.
-        # Consolidate interop into one runner per OS to reuse the same
-        # instrumented lib and reduce competition for scarce runners.
+        # Replay remains first. Schedule the shared unit/cache producer
+        # before interop: on the measured warm run Windows shard 1 waited
+        # roughly 110s longer than shard 3 and missed coverage collection.
         # Matrix ordering is a scheduling hint, not a reservation.
-        shard: [3, 5, 1, 2, 4]
+        shard: [3, 1, 5, 2, 4]
         os: [ubuntu-latest, windows-latest]
     # Keep logical job names stable for exact artifact/gate contracts;
     # pin the Linux execution image to the supported LTS used by native build.
@@ -793,7 +793,10 @@ jobs:
           - os: windows-latest
             check: windows-clippy
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    # Let the trusted Clippy dependency-cache producer finish a cold
+    # recovery after the same-run bundle arrives. The mandatory final
+    # 300s wall-clock gate still rejects every over-budget attempt.
+    timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
