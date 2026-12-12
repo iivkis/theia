@@ -883,7 +883,15 @@ impl H2Client {
             let (upload, mut tx) = sender
                 .send_request(headers.request(Some(Leg::Upload))?, false)
                 .map_err(&mut admission_error)?;
-            let hello_sent = send_frame(&mut tx, &hello, false).await;
+            let hello_sent = crate::xhttp::h2_write::send(
+                &mut tx,
+                &hello,
+                false,
+                &check_admission,
+                ClientError::Protocol,
+                ClientError::Http2,
+            )
+            .await;
             let upload = upload.await.map_err(&mut admission_error)?;
             split_http::check_tunnel_status(upload.status())?;
             let mut empty = upload.into_body();
@@ -905,7 +913,15 @@ impl H2Client {
             let (response, mut tx) = sender
                 .send_request(headers.request(None)?, false)
                 .map_err(&mut admission_error)?;
-            let hello_sent = send_frame(&mut tx, &hello, false).await;
+            let hello_sent = crate::xhttp::h2_write::send(
+                &mut tx,
+                &hello,
+                false,
+                &check_admission,
+                ClientError::Protocol,
+                ClientError::Http2,
+            )
+            .await;
             (
                 response.await.map_err(&mut admission_error)?,
                 tx,

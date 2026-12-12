@@ -5,7 +5,7 @@ use crate::{
     diagnostics::{self, Value},
     protocol::{self, Address, Frame, Session},
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
-    xhttp::frame_reader::FrameQueue,
+    xhttp::frame_reader::{FrameQueue, H3ReadError},
 };
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
@@ -858,7 +858,8 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            download.finish().await.map_err(&mut admission_error)?;
+            session::admission_wait(download.finish(), &check_admission, &mut admission_error)
+                .await?;
             session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -874,18 +875,11 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            let hello_sent = match session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            ) {
-                Ok(()) => send(&mut upload, &hello).await,
-                Err(error) => Err(error),
-            };
+            let hello_sent = crate::relay_liveness::checked_future(
+                send(&mut upload, &hello),
+                &check_admission,
+            )
+            .await;
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
             split_http::check_tunnel_status(upload_response.status())?;
             if upload
@@ -915,18 +909,11 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            let hello_sent = match session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            ) {
-                Ok(()) => send(&mut stream, &hello).await,
-                Err(error) => Err(error),
-            };
+            let hello_sent = crate::relay_liveness::checked_future(
+                send(&mut stream, &hello),
+                &check_admission,
+            )
+            .await;
             let response = stream.recv_response().await.map_err(&mut admission_error)?;
             let (tx, rx) = stream.split();
             (response, tx, rx, hello_sent)
@@ -1287,26 +1274,19 @@ impl Incoming {
         &mut self,
         stream: &mut RequestStream<S, Bytes>,
     ) -> Result<Option<Frame>, ClientError> {
-        loop {
-            if let Some(frame) = self.frames.pop() {
-                return Ok(Some(frame));
-            }
-            let data = stream.recv_data().await.map_err(|_| ClientError::Http3)?;
-            let Some(data) = data else {
-                self.frames.finish().map_err(|_| ClientError::Protocol)?;
-                let trailers = timeout(IO_TIMEOUT, stream.recv_trailers())
-                    .await
-                    .map_err(|_| ClientError::Timeout)?
-                    .map_err(|_| ClientError::Http3)?;
-                if trailers.is_some() {
-                    return Err(ClientError::Protocol);
-                }
-                return Ok(None);
-            };
-            self.frames
-                .feed_buf(data)
-                .map_err(|_| ClientError::Protocol)?;
-        }
+        self.frames
+            .next_h3(
+                stream,
+                |stream, cx| stream.poll_recv_data(cx),
+                |stream, cx| stream.poll_recv_trailers(cx),
+                IO_TIMEOUT,
+            )
+            .await
+            .map_err(|error| match error {
+                H3ReadError::Protocol => ClientError::Protocol,
+                H3ReadError::Transport => ClientError::Http3,
+                H3ReadError::Timeout => ClientError::Timeout,
+            })
     }
 }
 

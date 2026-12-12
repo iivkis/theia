@@ -646,17 +646,19 @@ impl LabSession {
             }
             return Ok(true);
         }
-        if !self.receive.can_retire(id) {
+        let Some((grant, data)) = self.receive.retirement_credit(id) else {
             return Ok(false);
-        }
+        };
         // Terminal final size is known. Remove obsolete controls before
-        // reserving space for the cumulative credit update.
+        // reserving exactly the credit updates that change a limit.
+        // A locally initiated bidi with consumed FIN needs no credit frame.
         self.scheduler.cancel_receive_stream(id);
-        if !self.scheduler.can_queue_n(2) {
+        let slots = usize::from(grant.is_some()) + usize::from(data.is_some());
+        if !self.scheduler.can_queue_n(slots) {
             return Ok(false);
         }
         let Some((grant, data)) = self.receive.retire(id) else {
-            return Ok(false);
+            return Err(Error::Protocol);
         };
         if let Some(limit) = grant {
             let bidi = id & 2 == 0;
@@ -709,6 +711,11 @@ impl LabSession {
             return Err(Error::Receive(super::flow::Error::Receive(
                 super::stream::ReceiveError::Reset(code),
             )));
+        }
+        // A consumed or empty FIN needs no credit update. Report EOF even
+        // when an unrelated stream has filled every reliable-frame slot.
+        if self.receive.finished(id) {
+            return Ok(0);
         }
         if !self.scheduler.can_queue_n(2) {
             return Err(Error::Schedule(super::scheduler::Error::Limit));
@@ -1468,6 +1475,68 @@ mod tests {
         fn ready(&self) -> &Notify {
             &self.ready
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_receive_progress_does_not_require_unrelated_credit_slots() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1, &[7; 8], false,
+        ).unwrap();
+        let mut session = LabSession::connect(
+            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
+        ).await.unwrap();
+
+        let local = session.open_bidi().unwrap();
+        session.receive.insert(local, 0, b"", true).unwrap();
+        // Simulate an already acknowledged local send FIN.
+        session.send.encode(local, b"", true).unwrap();
+        let remote = 3;
+        session.receive.insert(remote, 0, b"", true).unwrap();
+        let reset = 7;
+        session.receive.reset(reset, 4, 17).unwrap();
+        let unrelated = [session.open_uni().unwrap(), session.open_uni().unwrap(), session.open_uni().unwrap()];
+        for id in unrelated {
+            session.queue(id, b"x", false).unwrap();
+        }
+        while session.scheduler.can_queue() {
+            session.scheduler.enqueue(vec![1]).unwrap();
+        }
+        let pending = session.pending();
+        assert_eq!(session.read_replenish(local, &mut [0; 1]).unwrap(), 0);
+        assert!(session.finished(local));
+        assert!(session.retire_stream(local, true, true).unwrap());
+        assert_eq!(session.pending(), pending);
+        assert_eq!(session.read_replenish(remote, &mut [0; 1]).unwrap(), 0);
+        assert!(!session.retire_stream(remote, false, true).unwrap());
+        // A terminal reset also bypasses the saturated credit queue.
+        assert!(matches!(
+            session.read_replenish(reset, &mut [0; 1]),
+            Err(Error::Receive(super::super::flow::Error::Receive(
+                super::super::stream::ReceiveError::Reset(17),
+            )))
+        ));
+        assert!(!session.retire_stream(reset, false, true).unwrap());
+
+        // Cancel one unrelated queued STREAM reference. The empty peer FIN
+        // needs exactly one cumulative MAX_STREAMS frame, not two.
+        session.scheduler.cancel_stream(unrelated[0]);
+        assert!(session.scheduler.can_queue_n(1));
+        assert!(!session.scheduler.can_queue_n(2));
+        assert!(session.retire_stream(remote, false, true).unwrap());
+        assert_eq!(session.pending(), pending);
+        assert!(!session.retire_stream(remote, false, true).unwrap());
+
+        // The unread reset requires both MAX_STREAMS and MAX_DATA. Do not
+        // commit its retirement when only one update fits.
+        session.scheduler.cancel_stream(unrelated[1]);
+        assert!(!session.retire_stream(reset, false, true).unwrap());
+        assert_eq!(session.receive.retirement_credit(reset), Some((Some(10), Some(FLOW_LIMIT + 4))));
+        session.scheduler.cancel_stream(unrelated[2]);
+        assert!(session.retire_stream(reset, false, true).unwrap());
+        assert_eq!(session.pending(), pending);
+        assert!(!session.retire_stream(reset, false, true).unwrap());
     }
 
     #[tokio::test]
