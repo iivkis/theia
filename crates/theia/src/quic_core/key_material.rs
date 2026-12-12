@@ -238,7 +238,7 @@ pub struct KeyPair {
     pub(crate) remote: CodecKeys,
 }
 
-pub(super) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<KeyPair, Error> {
+pub(crate) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<KeyPair, Error> {
     Ok(KeyPair {
         local: initial(version, dcid, server)?.keys()?.into(),
         remote: initial(version, dcid, !server)?.keys()?.into(),
@@ -359,6 +359,7 @@ impl PacketKey {
     ) -> Result<&'a [u8], Error> {
         self.key
             .open_in_place(self.nonce(number)?, aead::Aad::from(header), data)
+            .map(|plaintext| &*plaintext)
             .map_err(|_| Error)
     }
 

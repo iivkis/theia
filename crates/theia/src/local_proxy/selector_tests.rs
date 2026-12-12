@@ -213,21 +213,23 @@ async fn udp_socks_fixture(client: &ProxyClient) {
 
 #[cfg(test)]
 async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
+    use crate::quic_core::{dial, endpoint::LabSession, handshake_udp, listener::Listener, wire::Version};
+    use tokio::{net::UdpSocket, sync::oneshot};
+
+    // Both endpoints speak native QUIC; all packets still traverse the real
+    // SOCKS UDP relay, including Retry, TLS, stream data and FIN.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = cert.cert.der().clone();
     let mut roots = crate::pki::TrustRoots::empty();
     roots.add(der.clone()).unwrap();
-    let origin = crate::quinn_reference::server_endpoint(
-        "127.0.0.1:0".parse().unwrap(),
-        vec![der],
-        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
-    )
-    .unwrap();
-    let origin_port = origin.local_addr().unwrap().port();
-    let endpoint =
-        crate::quinn_reference::client_endpoint("127.0.0.1:0".parse().unwrap(), roots).unwrap();
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
+    let server_config = handshake_udp::Config::server(&[der], &key).unwrap();
+    let mut origin = Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 8).unwrap();
+    let origin_port = origin.local_addr().port();
+    let endpoint = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client_addr = endpoint.local_addr().unwrap();
     let bridge_addr = app.local_addr().unwrap();
+    endpoint.connect(bridge_addr).await.unwrap();
     let bridge = tokio::spawn(async move {
         let target = Address::V4([127, 0, 0, 1]);
         let mut buf = vec![0; 65536];
@@ -247,29 +249,61 @@ async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
             }
         }
     });
+    async fn drive(session: &mut LabSession) {
+        while session.flush(std::time::Instant::now()).await.unwrap() {}
+        session.recv(Duration::from_millis(20)).await.unwrap();
+    }
+    async fn read_stream(session: &mut LabSession, id: u64) -> Vec<u8> {
+        let mut data = Vec::new();
+        loop {
+            let mut chunk = [0; 64];
+            let n = session.read_replenish(id, &mut chunk).unwrap();
+            data.extend_from_slice(&chunk[..n]);
+            assert!(data.len() <= 64);
+            if session.finished(id) {
+                return data;
+            }
+            drive(session).await;
+        }
+    }
+    let (done, mut completed) = oneshot::channel();
     let server = async {
-        let connection = crate::quinn_reference::accept(origin.accept().await.unwrap())
+        let mut session = handshake_udp::accept(origin.accept().await.unwrap(), server_config)
             .await
             .unwrap();
-        let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
-        let bytes = rx.read_to_end(64).await.unwrap();
+        let id = loop {
+            if let Some(id) = session.peer_streams().into_iter().next() {
+                assert_eq!(id, 0);
+                break id;
+            }
+            drive(&mut session).await;
+        };
+        let bytes = read_stream(&mut session, id).await;
         assert_eq!(bytes, b"nested quic");
-        tx.write_all(&bytes).await.unwrap();
-        tx.finish().unwrap();
-        connection
+        session.queue(id, &bytes, true).unwrap();
+        // Keep ACK, recovery and retransmission alive until the client
+        // has observed the complete echo and FIN.
+        loop {
+            match completed.try_recv() {
+                Ok(()) => break,
+                Err(oneshot::error::TryRecvError::Empty) => drive(&mut session).await,
+                Err(oneshot::error::TryRecvError::Closed) => panic!("client abandoned nested QUIC"),
+            }
+        }
     };
     let client = async {
-        let connection = crate::quinn_reference::connect(&endpoint, bridge_addr, "localhost")
+        let config = handshake_udp::Config::client("localhost", roots).unwrap();
+        let mut session = handshake_udp::connect_diagnostic_socket(endpoint, bridge_addr, config, Version::V1)
             .await
             .unwrap();
-        let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-        tx.write_all(b"nested quic").await.unwrap();
-        tx.finish().unwrap();
-        assert_eq!(rx.read_to_end(64).await.unwrap(), b"nested quic");
-        connection
+        dial::confirm(&mut session).await.unwrap();
+        let id = session.open_bidi().unwrap();
+        session.queue(id, b"nested quic", true).unwrap();
+        assert_eq!(read_stream(&mut session, id).await, b"nested quic");
+        done.send(()).unwrap();
     };
-    let (_server, _client) = timeout(Duration::from_secs(10), async {
-        tokio::join!(server, client)
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(server, client);
     })
     .await
     .unwrap();
@@ -1168,13 +1202,17 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
     let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let server = crate::quinn_reference::server_endpoint(
-        "127.0.0.1:0".parse().unwrap(),
-        vec![cert.cert.der().clone()],
-        key.into(),
+    let config = crate::quic_core::handshake_udp::Config::server(
+        &[cert.cert.der().clone()],
+        &key.into(),
     )
     .unwrap();
-    let remote = server.local_addr().unwrap();
+    let mut server = crate::quic_core::listener::Listener::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        8,
+    )
+    .unwrap();
+    let remote = server.local_addr();
     let token = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
     let auto = AutoClient::new(
         Arc::new(H2Client::new(&remote.to_string(), "localhost", &token, roots.clone()).unwrap()),
@@ -1186,9 +1224,13 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
     let witness = async {
         // No local CONNECT or SOCKS request is made. Only maintenance
         // can initiate this connection.
-        let incoming = server.accept().await.unwrap();
-        let _ = incoming.await;
+        let mut session = crate::quic_core::handshake_udp::accept(
+            server.accept().await.unwrap(), config,
+        )
+        .await
+        .unwrap();
         loop {
+            assert!(session.peer_streams().is_empty(), "idle probe opened an application stream");
             {
                 let cache = auto.negative.lock().unwrap();
                 if cache.generation != generation.wrapping_add(1) && cache.expires.is_none() {
@@ -1196,7 +1238,12 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if session.shutdown_phase() == crate::quic_core::lifecycle::ShutdownPhase::Open {
+                while session.flush(std::time::Instant::now()).await.unwrap() {}
+                session.recv(Duration::from_millis(10)).await.unwrap();
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     };
     timeout(Duration::from_secs(15), async {
