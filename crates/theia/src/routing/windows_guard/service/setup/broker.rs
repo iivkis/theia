@@ -320,8 +320,24 @@ async fn initial_response(
     activation: &ActivationGate,
     mut progress: impl FnMut(u32),
 ) -> io::Result<String> {
+    let (mut reader, mut writer) = tokio::io::split(&mut *stream);
+    let mut cancel_sent = false;
     let first = loop {
-        let line = read_line(stream).await?;
+        let line = {
+            let read = read_line(&mut reader);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    line = &mut read => break line?,
+                    _ = sleep(Duration::from_millis(100)), if !cancel_sent => {
+                        if activation.cancelled() {
+                            write_line(&mut writer, "cancel").await?;
+                            cancel_sent = true;
+                        }
+                    }
+                }
+            }
+        };
         if let Some(raw) = line.strip_prefix("progress ") {
             let phase = raw.parse::<u32>().ok().filter(|v| (20..=37).contains(v)).ok_or_else(denied)?;
             if raw != phase.to_string() { return Err(denied()); }
@@ -341,8 +357,8 @@ async fn initial_response(
     if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) || !activation.commit() {
         return Ok("error 42".to_owned());
     }
-    write_line(stream, "activate").await?;
-    read_line(stream).await
+    write_line(&mut writer, "activate").await?;
+    read_line(&mut reader).await
 }
 
 async fn wait_for_activation(
@@ -426,26 +442,38 @@ fn phase_notice(phase: u32) -> &'static str {
 }
 
 async fn install_with_progress(
-    stream: &mut (impl AsyncWrite + Unpin),
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     args: Vec<String>,
 ) -> Result<u32, u32> {
     let phase = Arc::new(AtomicU32::new(20));
     let observed = phase.clone();
-    let mut worker = tokio::task::spawn_blocking(move || dispatch_inner(&args, Some(observed)));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move || dispatch_inner(&args, Some(observed), Some(worker_cancelled)));
+    let (mut reader, mut writer) = tokio::io::split(&mut *stream);
+    let mut early = [0u8; 1];
     let mut last = 0;
     let mut connected = true;
     loop {
         tokio::select! {
             result = &mut worker => {
                 let code = result.map_err(|_| EXIT_INSTALL)?;
-                return if connected { Ok(code) } else { Err(42) };
+                return if cancelled.load(Ordering::Acquire) { Err(42) } else { Ok(code) };
+            }
+            // Before "prepared", no input can authorize a mutation.
+            // Any early byte (including cancel) or EOF revokes preparation.
+            // Read of a single byte is cancellation-safe across progress polls.
+            _ = reader.read(&mut early), if connected => {
+                cancelled.store(true, Ordering::Release);
+                connected = false;
             }
             _ = sleep(Duration::from_millis(150)), if connected => {
                 let next = phase.load(Ordering::Acquire);
                 if next != last {
-                    if !matches!(timeout(IO_WAIT, write_line(stream, &format!("progress {next}"))).await, Ok(Ok(()))) {
+                    if !matches!(timeout(IO_WAIT, write_line(&mut writer, &format!("progress {next}"))).await, Ok(Ok(()))) {
                         // Never abandon the blocking transaction or drop its
                         // machine lease while it may still be mutating state.
+                        cancelled.store(true, Ordering::Release);
                         connected = false;
                     }
                     last = next;
@@ -464,7 +492,7 @@ fn operation_error(code: u32) -> String {
         39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
         40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
         41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
-        42 => "Подключение отменено до активации. Установка могла завершиться; состояние будет проверено.".into(),
+        42 => "Подготовка отменена до активации. Незавершённая установка может потребовать восстановления.".into(),
         43 => "Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.".into(),
         code if super::install_status(code).is_some() => {
             super::install_status_message(code).unwrap_or_default()

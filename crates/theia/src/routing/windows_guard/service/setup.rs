@@ -36,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
-    sync::{atomic::{AtomicU32, Ordering}, Arc},
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -69,6 +69,7 @@ const EXIT_INSTALL: u32 = 12;
 const EXIT_OPEN: u32 = 13;
 const HELPER_WAIT_MS: u32 = 240_000;
 const EXIT_TIMEOUT: u32 = 43;
+const EXIT_CANCELLED: u32 = 42;
 const INSTALLER_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn denied() -> io::Error {
@@ -865,7 +866,7 @@ fn read_installer_output(
     evidence
 }
 
-fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, progress: Option<Arc<AtomicU32>>) -> io::Result<()> {
+fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> io::Result<()> {
     let root = installation::root()?;
     let pair = if let Some(data) = &mut doc.anti_dpi.geodata {
         let pair = geodata::Store::new(PathBuf::from(&data.directory))
@@ -960,6 +961,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         "installer_spawn",
         "repair" = Value::Flag(repair)
     );
+    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
+    }
     let job = job::InstallerJob::new()?;
     let mut child = command.spawn()?;
     // The fixed loader cannot execute the installer until it receives stdin.
@@ -982,9 +986,11 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     // Keep the private stdin open until the single swap request. A channel
     // hands ownership to the reader only after all initial inputs were sent.
     let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
+    let swap_cancelled = cancelled.clone();
     let reader = std::thread::spawn(move || {
         read_installer_output(stdout, input_receiver, |stage, old, new| {
-            if !repair || std::time::Instant::now() >= deadline {
+            if !repair || std::time::Instant::now() >= deadline
+                || swap_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(denied());
             }
             native_swap(stage, old, new, image_hash)
@@ -1007,7 +1013,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         Ok(())
     });
     // Supervise independently of both pipes, including a blocked initial write.
-    let status = job.wait(&mut child, deadline);
+    let status = job.wait(&mut child, deadline, || cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)));
     let written = writer.join().unwrap_or_else(|_| Err(denied()));
     let evidence = reader.join().unwrap_or_else(|_| {
         crate::diag!(Warn, "tun_setup", "installer_trace_reader_failed");
@@ -1016,6 +1022,8 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     let status = status.map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
             io::Error::other(InstallFailure(EXIT_TIMEOUT))
+        } else if error.kind() == io::ErrorKind::Interrupted {
+            io::Error::other(InstallFailure(EXIT_CANCELLED))
         } else {
             error
         }
@@ -1036,6 +1044,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         return Err(code.map_or_else(denied, |code| io::Error::other(InstallFailure(code))));
     }
     written?;
+    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::other(InstallFailure(EXIT_CANCELLED)));
+    }
     crate::diag!(Info, "tun_setup", "native_readback_started");
     verify_installed(Some(image_hash)).map_err(|_| io::Error::other(InstallFailure(29)))?;
     crate::diag!(Info, "tun_setup", "native_readback_completed");
@@ -1183,7 +1194,7 @@ pub fn dispatch(args: &[String]) -> u32 {
         "elevated_helper_started",
         "repair" = Value::Flag(args.first().is_some_and(|verb| verb == "tun-setup-repair"))
     );
-    let code = dispatch_inner(args, None);
+    let code = dispatch_inner(args, None, None);
     crate::diag!(
         Info,
         "tun_setup",
@@ -1195,7 +1206,7 @@ pub fn dispatch(args: &[String]) -> u32 {
     code
 }
 
-fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>) -> u32 {
+fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: Option<Arc<AtomicBool>>) -> u32 {
     if args.first().is_some_and(|verb| verb == "tun-ui-session") {
         return broker::dispatch(&args[1..]);
     }
@@ -1316,7 +1327,7 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>) -> u32 {
             } else {
                 doc
             };
-            if let Err(error) = install(&image, actual, doc, repair, progress) {
+            if let Err(error) = install(&image, actual, doc, repair, progress, cancelled) {
                 crate::diag!(
                     Error,
                     "tun_setup",

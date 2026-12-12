@@ -63,8 +63,11 @@ impl InstallerJob {
         Ok(info.ActiveProcesses)
     }
 
-    pub(super) fn wait(&self, child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    pub(super) fn wait(&self, child: &mut Child, deadline: Instant, cancelled: impl Fn() -> bool) -> io::Result<ExitStatus> {
         let failure = loop {
+            if cancelled() {
+                break io::ErrorKind::Interrupted.into();
+            }
             if Instant::now() >= deadline {
                 break io::ErrorKind::TimedOut.into();
             }
@@ -113,8 +116,25 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
             thread::sleep(Duration::from_millis(25));
         }
-        let result = job.wait(&mut child, Instant::now() + Duration::from_millis(200));
+        let result = job.wait(&mut child, Instant::now() + Duration::from_millis(200), || false);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(job.active().unwrap(), 0);
+    }
+
+    #[test]
+    fn cancelled_installer_drains_before_return() {
+        let system = crate::windows_mode::known_folder(&FOLDERID_System).unwrap();
+        let job = InstallerJob::new().unwrap();
+        let mut child = Command::new(system.join("cmd.exe"))
+            .args(["/d", "/q", "/c", "set /p X= & exit /b 0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        job.attach(&child).unwrap();
+        let result = job.wait(&mut child, Instant::now() + Duration::from_secs(5), || true);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(job.active().unwrap(), 0);
     }
 
@@ -139,7 +159,7 @@ mod tests {
                 Duration::from_millis(200)
             } else {
                 Duration::from_secs(5)
-            });
+            }, || false);
             assert_eq!(job.active().unwrap(), 0);
             if timeout {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
