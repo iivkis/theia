@@ -1084,6 +1084,8 @@ enum Review {
     TunDisconnect([u8; 32]),
     #[cfg(all(windows, target_arch = "x86_64"))]
     TunRecover([u8; 32], String),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    TunMaintenance(tun_service::setup::MaintenanceOperation, [u8; 32]),
     #[cfg(windows)]
     Connect(Candidate, crate::windows_system_proxy::ApplyReview, bool),
     #[cfg(windows)]
@@ -1548,6 +1550,11 @@ impl Panel {
             if view.generation != self.broker_generation {
                 self.broker_generation = view.generation;
                 self.notice = view.notice;
+                if let (Some(op), Some(pin)) = (broker.maintenance_operation(), view.release) {
+                    self.review = Some(Review::TunMaintenance(op, pin));
+                    self.review_scroll = 0;
+                    self.confirm_selected = false;
+                }
             }
             self.tun_state = view.state;
             if broker.management_only() {
@@ -2430,6 +2437,13 @@ impl Panel {
                     {
                         actions.push(item('m', "Проверить владельца / восстановление TUN"));
                     }
+                    if self.session.is_none() && self.broker.is_none()
+                        && !matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery)
+                    {
+                        actions.push(item('u', "Обновить компоненты TUN"));
+                        actions.push(item('x', "Удалить компоненты TUN"));
+                        actions.push(item('k', "Переустановить компоненты TUN"));
+                    }
                     if self.selected_tun()
                         && state == ConnectionView::Unknown
                         && self.broker.is_none()
@@ -2846,16 +2860,30 @@ impl Panel {
         if self.review.is_some() {
             match code {
                 KeyCode::Esc => {
-                    if let Some(Review::Save(draft, _)) = self.review.take() {
-                        self.restore_save_draft(*draft);
+                    match self.review.take() {
+                        Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        Some(Review::TunMaintenance(_, _)) => {
+                            self.broker = None;
+                            self.tun_checked = None;
+                            self.notice = "Обслуживание отменено до изменения компонентов.".into();
+                        }
+                        _ => {}
                     }
                 }
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
                     self.confirm_selected = !self.confirm_selected
                 }
                 KeyCode::Enter if !self.confirm_selected => {
-                    if let Some(Review::Save(draft, _)) = self.review.take() {
-                        self.restore_save_draft(*draft);
+                    match self.review.take() {
+                        Some(Review::Save(draft, _)) => self.restore_save_draft(*draft),
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        Some(Review::TunMaintenance(_, _)) => {
+                            self.broker = None;
+                            self.tun_checked = None;
+                            self.notice = "Обслуживание отменено до изменения компонентов.".into();
+                        }
+                        _ => {}
                     }
                 }
                 KeyCode::Up => self.review_scroll = self.review_scroll.saturating_sub(1),
@@ -3139,6 +3167,17 @@ impl Panel {
                                 self.notice = "Управляющий процесс завершился. Повторите проверку владельца.".into();
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
+                            Review::TunMaintenance(op, pin) => {
+                                match self.broker.as_ref().map(|b| b.commit_maintenance(op, pin)) {
+                                    Some(Ok(())) => {
+                                        self.tun_state = TunState::Preparing;
+                                        self.notice = "Выполняется обслуживание TUN…".into();
+                                    }
+                                    Some(Err(error)) => self.notice = error,
+                                    None => self.notice = "Подтверждение устарело; повторите проверку.".into(),
+                                }
+                            }
+                            #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunRecover(pin, _) => {
                                 if let Some(broker) = &self.broker {
                                     match broker.recover(pin) {
@@ -3416,6 +3455,25 @@ impl Panel {
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('m') if self.page == CONNECTION => {
                 self.review_tun_management();
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            KeyCode::Char(ch @ ('u' | 'x' | 'k')) if self.page == CONNECTION => {
+                use tun_service::setup::MaintenanceOperation as Op;
+                if self.session.is_some() || self.broker.is_some()
+                    || matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery)
+                {
+                    self.notice = "Сначала отключите TUN и завершите восстановление сети.".into();
+                } else {
+                    let op = match ch { 'u' => Op::Update, 'x' => Op::Uninstall, _ => Op::Reinstall };
+                    match tun_service::setup::BrokerPlan::prepare_maintenance(op) {
+                        Ok(plan) => {
+                            self.review = Some(Review::TunBroker(plan));
+                            self.review_scroll = 0;
+                            self.confirm_selected = false;
+                        }
+                        Err(_) => self.notice = "Не удалось проверить исполняемый файл обслуживания.".into(),
+                    }
+                }
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
             KeyCode::Char('i') if self.page == CONNECTION && self.selected_tun() => {
@@ -4744,6 +4802,8 @@ impl Panel {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunSetup(_) => ("Установить TUN", "Theia скачает официальный Wintun 0.14.1, проверит SHA-256 и подпись, установит защищённую службу. Windows запросит права администратора. Служба останется остановленной.".into(), "Установить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
+                Review::TunBroker(plan) if plan.maintenance_operation().is_some() => ("Обслуживание TUN", "Запрос прав Windows для проверки установленного пакета. Компоненты пока не изменяются; после проверки требуется отдельное подтверждение.".into(), "Проверить"),
+                #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunBroker(plan) if plan.manages() => ("Управление существующим TUN", "Запрос прав Windows для проверки существующей службы и журнала восстановления. Не устанавливает компоненты, не подключает TUN и не меняет профиль. Отключение или восстановление сети требуют отдельного подтверждения.".into(), "Проверить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunBroker(plan) => ("Подключить TUN", format!("Весь TCP/UDP IPv4/IPv6 компьютера. При аварии сеть может оставаться заблокированной до восстановления.\n{}\nОдин запрос Windows предоставит права узкому управляющему процессу этой панели.\n\n{}", if plan.installs() { "Theia скачает и проверит официальный Wintun, установит службу и подключится." } else if plan.repairs() { "Theia восстановит собственную незавершённую установку и подключится только при совпадении профиля." } else { "Theia проверит установленную службу и выбранный профиль." }, plan.document().map(policy_text).unwrap_or_default()), "Подключить"),
@@ -4751,6 +4811,17 @@ impl Panel {
                 Review::TunDisconnect(_) => ("Отключить TUN", "Остановить потоки, восстановить принадлежащие Theia маршруты и DNS, снять Guard. После отключения сеть больше не защищена Theia.".into(), "Отключить"),
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Review::TunRecover(_, preview) => ("Восстановить TUN", preview.clone(), "Восстановить"),
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                Review::TunMaintenance(op, pin) => {
+                    use tun_service::setup::MaintenanceOperation as Op;
+                    let description = match op {
+                        Op::Update => "Заменить установленный EXE текущим запущенным клиентом. Сохранить профиль, драйвер и историю адресов.",
+                        Op::Uninstall => "Удалить регистрацию остановленной службы и переместить рабочие компоненты в защищённый архив. Настройки, история адресов и общие драйверы сохраняются.",
+                        Op::Reinstall => "Восстановить ранее сохранённый пакет и службу без подключения и сброса истории адресов.",
+                        Op::Unregister => "Удалить регистрацию остановленной службы.",
+                    };
+                    ("Подтвердить обслуживание", format!("{}\n\nПодтверждение: {}", description, pin.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")), "Выполнить")
+                },
                 #[cfg(windows)]
                 Review::Connect(candidate, review, enroll) => ("Подключение", format!("{}\n{}\n\n{}\nПрокси WinINet будет изменён только при совпадении проверенного снимка.\nПри отказе Modify трафик блокируется. Публичный IP виден получателям.\n{}", review.description(), "Системный прокси, не TUN и не полный перехват UDP.", if *enroll { "Первое подключение: зарегистрировать и применить эту политику." } else { "Применить сохранённую политику и подключиться." }, policy_text(candidate.document())), "Подключить"),
                 #[cfg(windows)]

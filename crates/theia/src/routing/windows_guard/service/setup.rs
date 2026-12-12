@@ -7,6 +7,7 @@ mod job;
 mod maintenance;
 mod staging;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
+pub(crate) use maintenance::Operation as MaintenanceOperation;
 
 use super::super::identity::{INSTALLED_CLIENT_EXE, PREVIOUS_CLIENT_EXE};
 use super::{

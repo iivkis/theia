@@ -8,6 +8,7 @@ use super::{
     spawn_elevated, verify_installed, Plan, Process, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL,
     MAX_CONFIG, MAX_IMAGE,
 };
+use super::maintenance::{self, Operation as MaintenanceOperation};
 use crate::anti_dpi::session::Binding;
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -70,6 +71,7 @@ enum Mode {
     Repair,
     Existing,
     Manage,
+    Maintenance(MaintenanceOperation),
 }
 impl Mode {
     fn token(self) -> &'static str {
@@ -78,6 +80,7 @@ impl Mode {
             Self::Repair => "repair",
             Self::Existing => "existing",
             Self::Manage => "manage",
+            Self::Maintenance(op) => op.name(),
         }
     }
     fn parse(value: &str) -> Option<Self> {
@@ -86,6 +89,7 @@ impl Mode {
             "repair" => Some(Self::Repair),
             "existing" => Some(Self::Existing),
             "manage" => Some(Self::Manage),
+            "update" | "uninstall" | "reinstall" => MaintenanceOperation::parse(value).map(Self::Maintenance),
             _ => None,
         }
     }
@@ -143,8 +147,17 @@ impl BrokerPlan {
         let (_, bytes) = read_pinned(&image, MAX_IMAGE)?;
         Ok(Self { plan: None, image, image_hash: hash(&bytes), mode: Mode::Manage, document: None })
     }
+    pub(crate) fn prepare_maintenance(op: MaintenanceOperation) -> io::Result<Self> {
+        if op == MaintenanceOperation::Unregister { return Err(denied()); }
+        let mut plan = Self::prepare_management()?;
+        plan.mode = Mode::Maintenance(op);
+        Ok(plan)
+    }
+    pub(crate) fn maintenance_operation(&self) -> Option<MaintenanceOperation> {
+        match self.mode { Mode::Maintenance(op) => Some(op), _ => None }
+    }
     pub(crate) fn manages(&self) -> bool {
-        self.mode == Mode::Manage
+        matches!(self.mode, Mode::Manage | Mode::Maintenance(_))
     }
     pub(crate) fn installs(&self) -> bool {
         self.mode == Mode::Install
@@ -181,6 +194,7 @@ enum Request {
     Release([u8; 32]),
     Apply([u8; 32], [u8; 32]),
     Recover([u8; 32]),
+    Maintenance([u8; 32]),
 }
 pub(crate) struct Broker {
     view: Arc<Mutex<BrokerView>>,
@@ -188,6 +202,7 @@ pub(crate) struct Broker {
     pending: Arc<AtomicBool>,
     activation: Arc<ActivationGate>,
     management: bool,
+    maintenance: Option<MaintenanceOperation>,
     thread: thread::JoinHandle<()>,
 }
 impl Broker {
@@ -200,6 +215,7 @@ impl Broker {
         let activation = Arc::new(ActivationGate::default());
         let gate = activation.clone();
         let management = plan.manages();
+        let maintenance = plan.maintenance_operation();
         let thread = thread::Builder::new()
             .name("theia-tun-ui-broker".into())
             .spawn(move || {
@@ -216,6 +232,7 @@ impl Broker {
             pending,
             activation,
             management,
+            maintenance,
             thread,
         })
     }
@@ -235,6 +252,17 @@ impl Broker {
         view
     }
     pub(crate) fn management_only(&self) -> bool { self.management }
+    pub(crate) fn maintenance_operation(&self) -> Option<MaintenanceOperation> { self.maintenance }
+    pub(crate) fn commit_maintenance(&self, op: MaintenanceOperation, pin: [u8; 32]) -> Result<(), String> {
+        if self.maintenance != Some(op) || self.snapshot().release != Some(pin)
+            || self.pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        { return Err("Проверка обслуживания устарела.".into()); }
+        if self.requests.try_send(Request::Maintenance(pin)).is_err() {
+            self.pending.store(false, Ordering::Release);
+            return Err("Управление TUN недоступно.".into());
+        }
+        Ok(())
+    }
     pub(crate) fn finished(&self) -> bool {
         self.thread.is_finished()
     }
@@ -634,6 +662,32 @@ fn parent(
         {
             return Ok::<_, io::Error>(Some(operation_error(code)));
         }
+        if let Some(op) = plan.maintenance_operation() {
+            let pin = initial.strip_prefix("maintenance ").and_then(digest).ok_or_else(denied)?;
+            set_view(view, UiState::Unknown, Some(pin), None, Some("Проверка обслуживания готова; подтвердите операцию.".into()));
+            loop {
+                match receiver.try_recv() {
+                    Ok(Request::Maintenance(expected)) if expected == pin => {
+                        set_view(view, UiState::Preparing, None, None, Some("Выполняется обслуживание TUN…".into()));
+                        timeout(IO_WAIT, write_line(&mut client, &format!("commit {}", hex(pin)))).await.map_err(|_| denied())??;
+                        let response = timeout(OP_WAIT, read_line(&mut client)).await.map_err(|_| denied())??;
+                        if response == "maintenance done" {
+                            set_view(view, UiState::Unknown, None, None, Some(format!("{}: операция завершена. Проверяется состояние TUN.", op.name())));
+                            return Ok(None);
+                        }
+                        let code = response.strip_prefix("error ").and_then(|v| v.parse::<u32>().ok()).ok_or_else(denied)?;
+                        return Ok(Some(operation_error(code)));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        timeout(IO_WAIT, write_line(&mut client, "status")).await.map_err(|_| denied())??;
+                        if timeout(IO_WAIT, read_line(&mut client)).await.map_err(|_| denied())?? != initial { return Err(denied()); }
+                    }
+                    _ => return Err(denied()),
+                }
+                sleep(POLL).await;
+            }
+        }
         let (state, pin, revision) = parse_state(&initial)?;
         set_view(
             view,
@@ -657,6 +711,7 @@ fn parent(
                     (format!("apply {} {}", hex(pin), hex(policy)), OP_WAIT)
                 }
                 Ok(Request::Recover(pin)) => (format!("recover {}", hex(pin)), OP_WAIT),
+                Ok(Request::Maintenance(_)) => return Err(denied()),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
                 Err(mpsc::TryRecvError::Empty) => ("status".into(), IO_WAIT),
             };
@@ -810,7 +865,7 @@ async fn observed_state(mode: Mode, policy: &Path, owned: Option<Binding>) -> St
 }
 
 fn reviewed_source(mode: Mode, token: &str, expected: [u8; 32]) -> io::Result<Option<PathBuf>> {
-    if mode == Mode::Manage {
+    if matches!(mode, Mode::Manage | Mode::Maintenance(_)) {
         return if token == "-" && expected == [0; 32] { Ok(None) } else { Err(denied()) };
     }
     if token == "-" || expected == [0; 32] { return Err(denied()); }
@@ -920,6 +975,32 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         let mut actual = 0;
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
         if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
+        if let Mode::Maintenance(op) = mode {
+            if wait_for_activation(&mut server, || unsafe { WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT }).await.is_err() { return 42; }
+            let pin = match maintenance::preview(op, image_hash) {
+                Ok(pin) => pin,
+                Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; }
+            };
+            let review = format!("maintenance {}", hex(pin));
+            if write_line(&mut server, &review).await.is_err() { return EXIT_CHANGED; }
+            loop {
+                if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT { return 0; }
+                let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await {
+                    Ok(Ok(line)) => line, _ => return 0,
+                };
+                if line == "status" {
+                    if write_line(&mut server, &review).await.is_err() { return 0; }
+                    continue;
+                }
+                if line.strip_prefix("commit ").and_then(digest) != Some(pin)
+                    || unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT
+                { return EXIT_CHANGED; }
+                let code = maintenance::commit(op, pin, image_hash, &executable);
+                let response = if code == 0 { "maintenance done".into() } else { format!("error {code}") };
+                let _ = write_line(&mut server, &response).await;
+                return code;
+            }
+        }
         let initial = async {
             if mode == Mode::Manage {
                 let policy = installation::root().map_err(|_| EXIT_INSTALL)?.join("anti-dpi.toml");
