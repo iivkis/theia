@@ -698,6 +698,11 @@ def peer(args):
                 log.flush()
         if af == socket.AF_INET6:
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if stream:
+            # Sequential matrix cells reuse the same isolated origin:443.
+            # TIME_WAIT from the preceding TLS session must not prevent
+            # rebinding. SO_REUSEPORT is deliberately never enabled.
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         sock.bind((args.origin,port))
         sock.settimeout(.05)
         if stream:

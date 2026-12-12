@@ -828,6 +828,7 @@ class OwnerPeerTests(unittest.TestCase):
 
     def test_native_strategy_matrix_requires_all_48_unique_cases(self):
         cases = {}
+        all_rows = {}
         index = 0
         for ingress in ("proxy","tun"):
             for strategy in NATIVE.STRATEGIES:
@@ -835,8 +836,18 @@ class OwnerPeerTests(unittest.TestCase):
                     for phase in ("direct","modify"):
                         index+=1
                         rows=native_case(ingress,strategy,family,phase,index)
-                        cases[f"{ingress}-{strategy}-v{family}-{phase}"]=(rows[0],rows[1][0])
+                        key=f"{ingress}-{strategy}-v{family}-{phase}"
+                        cases[key]=(rows[0],rows[1][0])
+                        all_rows[key]=rows
         with tempfile.TemporaryDirectory() as directory:
+            # Exercise actual JSONL I/O and every case verifier, not just
+            # a mocked return value from verify_case.
+            for key,(a,p,c,d) in all_rows.items():
+                target=Path(directory)/key
+                target.mkdir()
+                for file,rows in (("app.json",[a]),("peer.jsonl",p),("packets.jsonl",c),("doh.jsonl",d)):
+                    (target/file).write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
+            self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
             with patch.object(NATIVE,"verify_case",side_effect=lambda path, _: cases[path.name]):
                 self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
                 key="proxy-tcp_header-v4-direct"
