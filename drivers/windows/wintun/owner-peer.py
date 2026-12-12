@@ -195,10 +195,77 @@ def dns_reply(query, family):
     return nonce, query[:2] + bytes.fromhex("81830001000000000000") + query[12:]
 
 
+def system_dns_reply(query, domain, answers):
+    """Parse Windows DNS-client queries, including an optional bounded OPT.
+
+    Never forwards. Names are limited to this run's isolated fixture domain.
+    Record the connected-phase question even if its physical arrival is a
+    failure; the verifier, not the resolver's response, decides isolation.
+    """
+    if not 12 <= len(query) <= 4096:
+        raise ValueError("invalid system DNS message size")
+    txid, flags, qd, an, ns, ar = struct.unpack_from("!6H", query)
+    if flags & ~0x0110 or qd != 1 or an or ns or ar not in (0, 1):
+        raise ValueError("invalid system DNS header")
+    at, labels = 12, []
+    while True:
+        if at >= len(query):
+            raise ValueError("truncated system DNS name")
+        size = query[at]
+        at += 1
+        if not size:
+            break
+        if size > 63 or at + size > len(query) or at + size > 266:
+            raise ValueError("invalid system DNS label")
+        label = query[at:at+size].decode("ascii").lower()
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label):
+            raise ValueError("invalid system DNS label")
+        labels.append(label)
+        at += size
+    name = ".".join(labels)
+    if (name not in {f"{prefix}.{domain}" for prefix in ("baseline", "connected", "recovered")}
+            and not re.fullmatch(r"(?:baseline|recovered)-control[01]-v[46]\." + re.escape(domain), name)):
+        raise ValueError("unexpected physical DNS name")
+    if at + 4 > len(query):
+        raise ValueError("truncated DNS question")
+    kind, klass = struct.unpack_from("!HH", query, at)
+    at += 4
+    if kind not in (1, 28) or klass != 1:
+        raise ValueError("unexpected system DNS question type")
+    question = query[12:at]
+    if ar:
+        if at + 11 > len(query) or query[at] != 0:
+            raise ValueError("truncated EDNS OPT")
+        rr, size, ttl, length = struct.unpack_from("!HHIH", query, at+1)
+        if rr != 41 or size < 512 or ttl & ~0x8000 or at+11+length != len(query):
+            raise ValueError("invalid EDNS OPT")
+        at += 11
+        while at < len(query):
+            if at + 4 > len(query):
+                raise ValueError("truncated EDNS option")
+            _, length = struct.unpack_from("!HH", query, at)
+            at += 4 + length
+            if at > len(query):
+                raise ValueError("truncated EDNS option data")
+    if at != len(query):
+        raise ValueError("trailing system DNS bytes")
+    data = answers[kind].packed
+    response = (struct.pack("!6H", txid, 0x8080 | (flags & 0x0100), 1, 1, 0, 0)
+                + question + b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 0, len(data)) + data)
+    return name, kind, response
+
+
 def serve(args):
     addresses = (ipaddress.IPv4Address(args.ipv4), ipaddress.IPv6Address(args.ipv6))
     if any(a.is_loopback or a.is_unspecified or a.is_multicast for a in addresses):
         raise ValueError("isolated peer addresses must be explicit unicast")
+    system_dns = getattr(args, "system_dns_domain", None)
+    if system_dns:
+        answers = {1: ipaddress.IPv4Address(args.answer4), 28: ipaddress.IPv6Address(args.answer6)}
+        if (len(system_dns) > 225 or "." not in system_dns or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in system_dns.split("."))):
+            raise ValueError("invalid system DNS fixture domain")
     with contextlib.ExitStack() as stack:
         log = stack.enter_context(args.log.open("x", encoding="utf-8", buffering=1))
         selector = stack.enter_context(selectors.DefaultSelector())
@@ -210,6 +277,23 @@ def serve(args):
         def record(**fields):
             log.write(json.dumps(fields, separators=(",", ":")) + "\n")
             log.flush()
+
+        def respond(data, family, protocol, source_port, source_ip):
+            if system_dns:
+                name, kind, reply = system_dns_reply(data, system_dns, answers)
+                record(kind="system-dns", family=family, protocol=protocol, name=name, qtype=kind,
+                       source_port=source_port, source_ip=source_ip,
+                       query_bytes=len(data) + (2 if protocol == "tcp" else 0))
+                return reply
+            if args.port == 53:
+                nonce, reply = dns_reply(data, family)
+            else:
+                if len(data) != 16:
+                    raise ValueError("invalid echo fixture frame")
+                nonce, reply = data.hex(), data
+            record(kind="receipt", family=family, protocol=protocol, nonce=nonce,
+                   source_port=source_port, source_ip=source_ip)
+            return reply
 
         sockets = []
         clients = {}
@@ -228,9 +312,9 @@ def serve(args):
                     selector.register(sock, selectors.EVENT_READ, (protocol, address.version))
             if capture:
                 record(kind="ready", port=args.port, capture=capture.id,
-                       ipv4=str(addresses[0]), ipv6=str(addresses[1]))
+                       ipv4=str(addresses[0]), ipv6=str(addresses[1]), domain=system_dns)
             else:
-                record(kind="ready", port=args.port, ipv4=str(addresses[0]), ipv6=str(addresses[1]))
+                record(kind="ready", port=args.port, ipv4=str(addresses[0]), ipv6=str(addresses[1]), domain=system_dns)
             print("OWNER_PEER_READY", flush=True)
             deadline = time.monotonic() + args.seconds
             while time.monotonic() < deadline:
@@ -250,20 +334,12 @@ def serve(args):
                         clients[child] = (bytearray(), sender[1], sender[0])
                         selector.register(child, selectors.EVENT_READ, ("stream", family))
                     elif protocol == "udp":
-                        data, sender = sock.recvfrom(1024)
-                        if args.port == 53:
-                            nonce, reply = dns_reply(data, family)
-                        else:
-                            if len(data) != 16:
-                                record(kind="malformed", family=family, protocol="udp")
-                                continue
-                            nonce, reply = data.hex(), data
-                        record(kind="receipt", family=family, protocol="udp",
-                               nonce=nonce, source_port=sender[1], source_ip=sender[0])
+                        data, sender = sock.recvfrom(4097)
+                        reply = respond(data, family, "udp", sender[1], sender[0])
                         if sock.sendto(reply, sender) != len(reply):
                             raise RuntimeError("short fixture UDP reply")
                     else:
-                        data = sock.recv(1024)
+                        data = sock.recv(4098)
                         pending, source_port, source_ip = clients[sock]
                         if not data:
                             if pending:
@@ -273,19 +349,22 @@ def serve(args):
                             sock.close()
                             continue
                         pending.extend(data)
-                        size = 68 if args.port == 53 else 16
+                        if args.port == 53:
+                            if len(pending) < 2:
+                                continue
+                            size = int.from_bytes(pending[:2], "big") + 2
+                            if not 14 <= size <= 4098 or (not system_dns and size != 68):
+                                raise ValueError("invalid DNS/TCP frame length")
+                        else:
+                            size = 16
                         if len(pending) > size:
                             raise RuntimeError("invalid TCP fixture frame")
                         if len(pending) == size:
                             if args.port == 53:
-                                if pending[:2] != b"\x00\x42":
-                                    raise ValueError("invalid DNS/TCP frame length")
-                                nonce, answer = dns_reply(bytes(pending[2:]), family)
+                                answer = respond(bytes(pending[2:]), family, "tcp", source_port, source_ip)
                                 reply = len(answer).to_bytes(2, "big") + answer
                             else:
-                                nonce, reply = pending.hex(), bytes(pending)
-                            record(kind="receipt", family=family, protocol="tcp",
-                                   nonce=nonce, source_port=source_port, source_ip=source_ip)
+                                reply = respond(bytes(pending), family, "tcp", source_port, source_ip)
                             if sock.send(reply) != len(reply):
                                 raise RuntimeError("short fixture TCP reply")
                             pending.clear()
@@ -700,6 +779,9 @@ def main():
     listen.add_argument("--stop-file", type=Path)
     listen.add_argument("--capture-interface")
     listen.add_argument("--packet-log", type=Path)
+    listen.add_argument("--system-dns-domain", help="isolated Windows DNS client test domain")
+    listen.add_argument("--answer4")
+    listen.add_argument("--answer6")
     check = sub.add_parser("verify")
     check.add_argument("--guest", type=Path, required=True)
     check.add_argument("--peer", type=Path, required=True)
@@ -729,6 +811,11 @@ def main():
             parser.error("stop file must not already exist")
         if bool(args.capture_interface) != bool(args.packet_log):
             parser.error("capture interface and packet log must be specified together")
+        if args.system_dns_domain:
+            if args.port != 53 or not args.answer4 or not args.answer6 or not args.capture_interface:
+                parser.error("system DNS requires port 53, both fixed answers and packet capture")
+        elif args.answer4 or args.answer6:
+            parser.error("fixed answers require system DNS mode")
         serve(args)
     else:
         guest, peer = load(args.guest), load(args.peer)
