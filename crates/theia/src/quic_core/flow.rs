@@ -381,7 +381,7 @@ impl ReceiveFlow {
         }
         let grant = if id & 1 == self.peer_bit {
             let limit = if id & 2 == 0 { self.max_bidi } else { self.max_uni };
-            (limit < MAX_STREAM_COUNT).then(|| limit + 1)
+            (limit < MAX_STREAM_COUNT).then_some(limit + 1)
         } else {
             None
         };
