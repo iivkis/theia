@@ -766,6 +766,171 @@ def verify_guard(guest, peer, capture, sha256):
     return len(probes) + len(retired_nonces)
 
 
+def verify_system_dns(guest, observations, doh, sha256):
+    """Native system resolver, two independently observed physical DNS peers.
+
+    Every allowed physical query has an independently received DNS frame and
+    packet byte count. No physical query for the connected name is allowed,
+    even if the Windows resolver also obtained a valid virtual answer.
+    """
+    if (len(guest) != 23 or guest[0].get("kind") != "start"
+            or guest[-1].get("kind") != "complete"
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
+        raise ValueError("incomplete system DNS guest evidence")
+    start = guest[0]
+    run, sid, boot, domain = (start[key] for key in ("run", "sid", "boot", "domain"))
+    if (start.get("scenario") != "dns" or start.get("sha256") != sha256
+            or not re.fullmatch(r"[0-9a-f]{32}", run)
+            or not re.fullmatch(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+", sid)
+            or not re.fullmatch(r"[0-9a-f]{64}", start["worker_sha256"])
+            or not re.fullmatch(r"[0-9]{17,19}", boot)
+            or len(domain) > 225 or "." not in domain
+            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                   for label in domain.split("."))
+            or any(row.get("run") != run or row.get("boot") != boot for row in guest)
+            or guest[-1].get("owner") != "stopped" or guest[-1].get("pending") is not False):
+        raise ValueError("invalid system DNS guest identity or recovery")
+    if len(start["interfaces"]) != 2 or len(start["peers"]) != 2 or len(observations) != 2:
+        raise ValueError("two physical DNS paths required")
+    sources, destinations = [], []
+    for interface, peer in zip(start["interfaces"], start["peers"]):
+        sources.append({4: ipaddress.IPv4Address(interface["source4"]),
+                        6: ipaddress.IPv6Address(interface["source6"])})
+        destinations.append({4: ipaddress.IPv4Address(peer["ipv4"]),
+                             6: ipaddress.IPv6Address(peer["ipv6"])})
+    if (len({row["index"] for row in start["interfaces"]}) != 2
+            or any(len({path[f] for path in group}) != 2
+                   for group in (sources, destinations) for f in (4, 6))):
+        raise ValueError("physical DNS paths are not distinct")
+    real = {4: ipaddress.IPv4Address(start["real4"]), 6: ipaddress.IPv6Address(start["real6"])}
+    cursor = 1
+    expected_physical = set()
+    native_physical = set()
+    for phase in ("baseline", "connected", "recovered"):
+        if phase == "connected":
+            marker = guest[cursor]
+            cursor += 1
+            if (marker.get("kind") != "dns-connected" or marker.get("owner") != "connected"
+                    or marker.get("pending") is not True):
+                raise ValueError("missing active Guard DNS boundary")
+        cases = []
+        if phase != "connected":
+            for i, peer in enumerate(destinations):
+                for family in (4, 6):
+                    name = f"{phase}-control{i}-v{family}.{domain}"
+                    cases.append((name, family, str(peer[family])))
+                    expected_physical.add((i, name, 1 if family == 4 else 28, family))
+            native_physical.update((f"{phase}.{domain}", kind) for kind in (1, 28))
+        cases.extend((f"{phase}.{domain}", family, "") for family in (4, 6))
+        rows = guest[cursor:cursor + len(cases)+2]
+        cursor += len(rows)
+        first, last = rows[0], rows[-1]
+        pid = first.get("pid")
+        if (first.get("kind") != "worker-start" or first.get("integrity") != "medium"
+                or last.get("kind") != "worker-complete"
+                or type(pid) is not int or pid <= 0
+                or any(row.get("phase") != phase or row.get("sid") != sid or row.get("pid") != pid
+                       for row in rows)):
+            raise ValueError("invalid standard-user DNS worker")
+        for row, (name, family, server) in zip(rows[1:-1], cases):
+            if (row.get("kind") != "dns-result" or row.get("name") != name
+                    or row.get("family") != family
+                    or (ipaddress.ip_address(row["server"]) != ipaddress.ip_address(server)
+                        if server else row.get("server") != "")):
+                raise ValueError("wrong system DNS question or resolver selection")
+            address = ipaddress.ip_address(row["address"])
+            if phase == "connected":
+                pool = ipaddress.ip_network("198.18.0.0/17" if family == 4 else "fd54:6865:6961::/64")
+                slot = int(address) - int(pool.network_address) if address in pool else 0
+                if address.version != family or not 1 <= slot <= 4096:
+                    raise ValueError("system resolver returned a non-virtual address")
+            elif address != real[family]:
+                raise ValueError("physical DNS positive control answer mismatch")
+    if cursor != len(guest)-1:
+        raise ValueError("incomplete system DNS matrix")
+
+    capture_ids = set()
+    observed_controls, observed_native = set(), set()
+    for i, (peer, packets) in enumerate(observations):
+        if (not peer or peer[0].get("kind") != "ready" or peer[-1].get("kind") != "complete"
+                or peer[0].get("port") != 53 or peer[0].get("domain") != domain
+                or any(ipaddress.ip_address(peer[0][f"ipv{f}"]) != destinations[i][f] for f in (4, 6))):
+            raise ValueError("wrong physical DNS observer")
+        identity = peer[0].get("capture", "")
+        if (not re.fullmatch(r"[0-9a-f]{32}", identity) or identity in capture_ids
+                or len(packets) < 2 or packets[0] != {"kind": "ready", "capture": identity, "port": 53}
+                or packets[-1].get("kind") != "complete" or packets[-1].get("capture") != identity
+                or type(packets[-1].get("drops")) is not int or packets[-1]["drops"] != 0
+                or type(packets[-1].get("packets")) is not int or type(packets[-1].get("received")) is not int
+                or packets[-1]["packets"] != packets[-1]["received"]
+                or packets[-1]["packets"] < len(packets)-2):
+            raise ValueError("incomplete physical DNS packet evidence")
+        capture_ids.add(identity)
+
+        def key(row):
+            family, protocol, port = (row.get(k) for k in ("family", "protocol", "source_port"))
+            if (type(family) is not int or family not in (4, 6) or protocol not in ("tcp", "udp")
+                    or type(port) is not int or not 1 <= port <= 65535
+                    or ipaddress.ip_address(row.get("source_ip", "")) != sources[i][family]):
+                raise ValueError("wrong physical DNS path or tuple")
+            return family, protocol, port
+
+        expected_bytes, expected_datagrams = collections.Counter(), collections.Counter()
+        for row in peer[1:-1]:
+            if row.get("kind") != "system-dns":
+                raise ValueError("unexpected physical DNS receipt")
+            tuple_key = key(row)
+            name, kind = row.get("name"), row.get("qtype")
+            control = (i, name, kind, tuple_key[0])
+            native = (name, kind)
+            if control in expected_physical:
+                observed_controls.add(control)
+            elif native in native_physical:
+                observed_native.add(native)
+            else:
+                raise ValueError("unapproved physical DNS question reached resolver")
+            count = row.get("query_bytes")
+            if type(count) is not int or not 12 <= count <= 4098:
+                raise ValueError("invalid physical DNS receipt length")
+            expected_bytes[tuple_key] += count
+            if tuple_key[1] == "udp":
+                expected_datagrams[tuple_key] += 1
+        actual_bytes, actual_datagrams, syns = (collections.Counter() for _ in range(3))
+        for row in packets[1:-1]:
+            if row.get("kind") != "packet" or type(row.get("syn")) is not bool:
+                raise ValueError("invalid physical DNS packet")
+            tuple_key = key(row)
+            if tuple_key not in expected_bytes:
+                raise ValueError("unattributed physical DNS packet, including SYN without receipt")
+            count = row.get("payload_bytes")
+            if type(count) is not int or not 0 <= count <= 65535:
+                raise ValueError("invalid captured DNS payload length")
+            actual_bytes[tuple_key] += count
+            if tuple_key[1] == "udp":
+                if row["syn"]:
+                    raise ValueError("invalid DNS UDP SYN")
+                actual_datagrams[tuple_key] += 1
+            else:
+                syns[tuple_key] += int(row["syn"])
+        if (actual_bytes != expected_bytes or actual_datagrams != expected_datagrams
+                or syns != collections.Counter({k: 1 for k in expected_bytes if k[1] == "tcp"})):
+            raise ValueError("extra, missing or retransmitted physical DNS payload/packet")
+    if observed_controls != expected_physical or observed_native != native_physical:
+        raise ValueError("missing independent physical DNS positive controls")
+    if (len(doh) < 4 or doh[0].get("kind") != "ready" or doh[-1].get("kind") != "complete"
+            or doh[0].get("resolver") != start["resolver"]
+            or doh[0].get("domain") != f"connected.{domain}"):
+        raise ValueError("missing or mixed protected DoH evidence")
+    kinds = collections.Counter()
+    for row in doh[1:-1]:
+        if row.get("kind") != "query" or row.get("qtype") not in (1, 28):
+            raise ValueError("unexpected protected DoH query")
+        kinds[row["qtype"]] += 1
+    if not kinds[1] or not kinds[28] or doh[-1].get("a") != kinds[1] or doh[-1].get("aaaa") != kinds[28]:
+        raise ValueError("incomplete independent DoH A/AAAA controls")
+    return 14
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -795,8 +960,19 @@ def main():
     for key in ("guest", "peer", "packets"):
         guard.add_argument("--" + key, type=Path, required=True)
     guard.add_argument("--sha256", required=True)
+    system = sub.add_parser("verify-system-dns", help="require both physical DNS packet logs and protected DoH")
+    system.add_argument("--guest", type=Path, required=True)
+    system.add_argument("--doh", type=Path, required=True)
+    system.add_argument("--sha256", required=True)
+    for i in range(2):
+        for source in ("peer", "packets"):
+            system.add_argument(f"--{source}{i}", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "verify-guard":
+    if args.command == "verify-system-dns":
+        count = verify_system_dns(load(args.guest), [(load(args.peer0), load(args.packets0)),
+                                  (load(args.peer1), load(args.packets1))], load(args.doh), args.sha256)
+        print(f"OWNER_SYSTEM_DNS_MATRIX_OK: {count} queries")
+    elif args.command == "verify-guard":
         count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256)
         print(f"OWNER_STANDARD_USER_GUARD_PACKET_MATRIX_OK: {count} probes")
     elif args.command == "verify-lifecycle":
