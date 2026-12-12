@@ -118,7 +118,7 @@ async fn actual_chromium_h2_settings_and_pseudo_order_reference() {
             rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
                 .unwrap();
         let spki = STANDARD.encode(Sha256::digest(cert.key_pair.public_key_der()));
-        let config = tls_fixture::Acceptor::new(&[cert.cert.der().clone()], &(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into()), b"h2");
+        let config = tls_fixture::Acceptor::new(std::slice::from_ref(cert.cert.der()), &(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into()), b"h2");
         let tls_acceptor = config;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();

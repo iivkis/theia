@@ -494,7 +494,7 @@ async fn h2_scenario(split: bool) {
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
     let tls = tls_fixture::Acceptor::new(
-        &[certificate.cert.der().clone()],
+        std::slice::from_ref(certificate.cert.der()),
         &(PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into()),
         b"h2",
     );
@@ -532,7 +532,7 @@ async fn h3_scenario(split: bool) {
     let mut roots = RootCertStore::empty();
     roots.add(certificate.cert.der().clone()).unwrap();
     let tls = theia::quic_core::handshake_udp::Config::server(
-        &[certificate.cert.der().clone()],
+        std::slice::from_ref(certificate.cert.der()),
         &PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der()).into(),
     )
     .unwrap();

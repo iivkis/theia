@@ -28,7 +28,7 @@ async fn fixture(alpn: &[u8]) -> Fixture {
     let signed = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let tls = tls_fixture::Acceptor::new(&[cert.clone()], &(key.into()), alpn);
+    let tls = tls_fixture::Acceptor::new(std::slice::from_ref(&cert), &(key.into()), alpn);
     let acceptor = tls;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

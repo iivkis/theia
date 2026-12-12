@@ -139,7 +139,7 @@ fn configs(path: &Path) -> (TrustRoots, TrustRoots, handshake_udp::Config) {
     let mut wrong = TrustRoots::empty();
     wrong.add(unrelated.cert.der().clone()).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into();
-    let server = handshake_udp::Config::server(&[cert.cert.der().clone()], &key).unwrap();
+    let server = handshake_udp::Config::server(std::slice::from_ref(cert.cert.der()), &key).unwrap();
     (roots, wrong, server)
 }
 

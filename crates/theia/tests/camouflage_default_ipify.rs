@@ -50,7 +50,7 @@ async fn ipify_fixture(
     let signed = generate_simple_self_signed(vec![DEFAULT_EGRESS_SERVICE_HOST.into()]).unwrap();
     let cert = signed.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der());
-    let cfg = tls_fixture::Acceptor::new(&[cert.clone()], &(key.into()), b"http/1.1");
+    let cfg = tls_fixture::Acceptor::new(std::slice::from_ref(&cert), &(key.into()), b"http/1.1");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = cfg;

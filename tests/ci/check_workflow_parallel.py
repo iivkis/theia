@@ -190,6 +190,7 @@ contains(workflow, "cache-mode: read", "cancel-in-progress: false",
 # Only trusted Windows cache producers get a cold recovery budget.
 # The separate mandatory wall-clock gate still rejects over-300s attempts.
 contains(job("windows-smoke"), "timeout-minutes: ${{ matrix.shard == 1 && 15 || 5 }}")
+contains(job("native-checks"), "check: windows-clippy", "timeout-minutes: 15")
 contains(job("coverage-native"),
          "timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 5 }}")
 writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks"}
@@ -363,7 +364,7 @@ contains(cov, 'PYTHONIOENCODING: "utf-8"',
          "runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}",
          'CARGO_PROFILE_DEV_DEBUG: "line-tables-only"',
          'CARGO_PROFILE_TEST_DEBUG: "line-tables-only"')
-contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 5, 1, 2, 4]",
+contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 5, 2, 4]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
          "cargo llvm-cov clean --profraw-only", 'workspaces: ". -> target/llvm-cov-target"',
          "if: runner.os == 'Linux' && matrix.shard == 2",
@@ -406,7 +407,7 @@ contains(interop_source, '"cargo", "llvm-cov", "test", "--workspace", "--all-fea
 require("Install independent protocol fixtures for instrumented interoperability" not in cov,
         "protocol fixtures must overlap exact toolchain preparation")
 
-require(cov.index("shard: [3, 5, 1, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
+require(cov.index("shard: [3, 1, 5, 2, 4]") < cov.index("os: [ubuntu-latest, windows-latest]")
         and workflow.index("  access-key-build:\n") < workflow.index("  coverage-native:\n"),
         "submit the shared native artifact producer first without adding a gate")
 fixtures = {"client_binary_chromium_socks5": 4, "client_binary_chromium_socks5_over_h3": 4,
