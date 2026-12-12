@@ -150,6 +150,49 @@ def release(args, instance, revision):
             "--revision",str(revision),"--policy",args.policy_sha256)
 
 
+def stage_policy(args, candidate, previous):
+    """Replace only the exact stopped lab's protected policy contents.
+
+    Exclusive handle; no reparse point/hardlink, no ACL replacement and no
+    recovery reset. A failed write aborts the case, never resumes Connect.
+    """
+    import msvcrt
+    from ctypes import wintypes as w
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    create=kernel.CreateFileW
+    create.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,ctypes.c_void_p,w.DWORD,w.DWORD,w.HANDLE]
+    create.restype=w.HANDLE
+    close=kernel.CloseHandle
+    close.argtypes=[w.HANDLE]
+    close.restype=w.BOOL
+    handle=create(str(args.config),0xc0000000,0,None,3,0x00200000,None)
+    if handle==ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd=msvcrt.open_osfhandle(handle,os.O_RDWR|os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    with os.fdopen(fd,"r+b") as output:
+        st=os.fstat(output.fileno())
+        if st.st_nlink!=1 or st.st_file_attributes&0x400 or st.st_size>1024*1024:
+            raise ValueError("unsafe protected config handle")
+        old=output.read()
+        if NATIVE.digest(old)!=previous:
+            raise ValueError("protected config changed since reviewed case")
+        before=tomllib.loads(old.decode("utf-8"))["anti_dpi"]
+        after=tomllib.loads(candidate.decode("utf-8"))["anti_dpi"]
+        if before["id"]!=after["id"] or before["revision"]>=after["revision"]:
+            raise ValueError("candidate must keep policy identity and advance revision")
+        output.seek(0)
+        output.write(candidate)
+        output.truncate()
+        output.flush()
+        os.fsync(output.fileno())
+    if args.config.read_bytes()!=candidate:
+        raise RuntimeError("protected config write verification failed")
+
+
 def run(args):
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS","").lower()=="true":
         raise RuntimeError("run only in the explicitly isolated disposable Windows guest")
@@ -172,7 +215,12 @@ def run(args):
         raise ValueError("oversized readiness evidence")
     ready = json.loads(args.ready.read_text(encoding="utf-8"))
     check_ready(ready,args)
-    config_bytes=args.config.read_bytes()
+    if bool(args.candidate)!=bool(args.previous_config_sha256):
+        raise ValueError("candidate and previous config digest must be supplied together")
+    if args.candidate and (args.ingress!="tun" or not args.publish
+            or not re.fullmatch(r"[0-9a-f]{64}",args.previous_config_sha256)):
+        raise ValueError("only reviewed TUN publication permits staging")
+    config_bytes=(args.candidate or args.config).read_bytes()
     if len(config_bytes)>1024*1024:
         raise ValueError("oversized config")
     revision,_,_=NATIVE.policy_scope(tomllib.loads(config_bytes.decode("utf-8")),args.name,
@@ -187,6 +235,14 @@ def run(args):
         raise ValueError("clean direct-only WinINet baseline required")
     args.directory.mkdir(parents=True,exist_ok=False)
     args.log=args.directory/"application.pending.json"
+    if args.candidate:
+        # Validate/preview the candidate before changing the installed file.
+        preview=cli(args,args.publish,"--config",str(args.candidate))
+        if review_digest(preview,r"^Confirm policy SHA256=([0-9a-f]{64})\r?$")!=args.policy_sha256:
+            raise ValueError("candidate digest differs from reviewed case")
+        if pending():
+            raise RuntimeError("recovery state changed before staging")
+        stage_policy(args,config_bytes,args.previous_config_sha256)
     if args.publish:
         command=config_args(args,args.publish)
         pin=review_digest(cli(args,*command),r"^Confirm policy SHA256=([0-9a-f]{64})\r?$")
@@ -256,6 +312,8 @@ def main():
     parser.add_argument("--strategy",choices=NATIVE.STRATEGIES,required=True)
     parser.add_argument("--family",choices=(4,6),type=int,required=True)
     parser.add_argument("--publish",choices=("enroll","apply"))
+    parser.add_argument("--candidate",type=Path)
+    parser.add_argument("--previous-config-sha256")
     parser.add_argument("--http-port",type=int,default=8080)
     parser.add_argument("--socks-port",type=int,default=1080)
     run(parser.parse_args())

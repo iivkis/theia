@@ -858,6 +858,57 @@ def verify_matrix(directory, sha256):
     return count
 
 
+def matrix_plan(document):
+    """Validate the existing 48-case matrix before starting any observer."""
+    sha=document["sha256"]
+    cases=document["cases"]
+    if not re.fullmatch(r"[0-9a-f]{64}",sha) or not isinstance(cases,list) or len(cases)!=48:
+        raise ValueError("expected exact image and all 48 cases")
+    expected={(i,s,f,p) for i in ("proxy","tun") for s in STRATEGIES
+              for f in (4,6) for p in ("direct","modify")}
+    seen, runs, names, pairs = set(),set(),set(),{}
+    for case in cases:
+        key=tuple(case[k] for k in ("ingress","strategy","family","phase"))
+        if key not in expected or key in seen:
+            raise ValueError("duplicate or unknown matrix cell")
+        seen.add(key)
+        run,name=case["run"],case["name"]
+        if (not re.fullmatch(r"[0-9a-f]{32}",run) or not product_hostname(name)
+                or run not in name.split(".") or run in runs or name in names):
+            raise ValueError("invalid or reused case identity")
+        runs.add(run)
+        names.add(name)
+        origin=public_class_address(case["origin"])
+        source=ipaddress.ip_address(case["guest_source"])
+        resolver=public_class_address(case["resolver_bind"])
+        if (origin.version!=key[2] or source.version!=key[2] or origin==resolver
+                or source.is_unspecified or source.is_multicast or source.is_loopback
+                or not product_hostname(case["resolver"]) or name==case["resolver"]):
+            raise ValueError("invalid isolated path")
+        route=(origin,source,resolver,case["resolver"],case["capture_interface"])
+        if key[:3] in pairs and pairs[key[:3]]!=route:
+            raise ValueError("Direct/Modify path differs")
+        pairs[key[:3]]=route
+        if not re.fullmatch(r"[0-9a-f]{64}",case["policy_sha256"]):
+            raise ValueError("missing reviewed policy")
+    return sha,cases
+
+
+def peer_matrix(args):
+    if args.plan.stat().st_size>1024*1024 or not args.directory.is_dir():
+        raise ValueError("bounded matrix plan and existing out-of-band directory required")
+    sha,cases=matrix_plan(json.loads(args.plan.read_text(encoding="utf-8")))
+    for case in cases:
+        name=f"{case['ingress']}-{case['strategy']}-v{case['family']}-{case['phase']}"
+        fields={k:case[k] for k in ("run","name","origin","guest_source","ingress",
+                "phase","strategy","family","resolver","resolver_bind","capture_interface")}
+        fields.update({k:Path(case[k]) for k in ("cert","key","resolver_cert","resolver_key")})
+        peer_suite(argparse.Namespace(**fields,sha256=sha,seconds=args.seconds,
+                                       directory=args.directory/name))
+    print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {verify_matrix(args.directory,sha)} cases",
+          flush=True)
+
+
 def peer_suite(args):
     """Own both observers for one case; app.json is handed in from Windows."""
     if sys.platform != "linux":
@@ -1000,7 +1051,15 @@ def main():
     matrix = sub.add_parser("verify-matrix")
     matrix.add_argument("--directory",type=Path,required=True)
     matrix.add_argument("--sha256",required=True)
+    suite = sub.add_parser("peer-matrix")
+    suite.add_argument("--isolated-fixture",required=True,action="store_true")
+    suite.add_argument("--plan",type=Path,required=True)
+    suite.add_argument("--directory",type=Path,required=True)
+    suite.add_argument("--seconds",type=int,default=360)
     args = parser.parse_args()
+    if args.command=="peer-matrix":
+        peer_matrix(args)
+        return
     if args.command in ("verify","verify-matrix"):
         if not re.fullmatch(r"[0-9a-f]{64}",args.sha256):
             raise ValueError("invalid evidence")
