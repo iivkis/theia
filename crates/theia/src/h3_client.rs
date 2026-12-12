@@ -858,7 +858,8 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            download.finish().await.map_err(&mut admission_error)?;
+            session::admission_wait(download.finish(), &check_admission, &mut admission_error)
+                .await?;
             session::validate_handoff(
                 CarrierKind::H3,
                 operation,
@@ -874,18 +875,11 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            let hello_sent = match session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            ) {
-                Ok(()) => send(&mut upload, &hello).await,
-                Err(error) => Err(error),
-            };
+            let hello_sent = crate::relay_liveness::checked_future(
+                send(&mut upload, &hello),
+                &check_admission,
+            )
+            .await;
             let upload_response = upload.recv_response().await.map_err(&mut admission_error)?;
             split_http::check_tunnel_status(upload_response.status())?;
             if upload
@@ -915,18 +909,11 @@ impl H3Client {
                 &mut admission_error,
             )
             .await?;
-            let hello_sent = match session::validate_handoff(
-                CarrierKind::H3,
-                operation,
-                &lease,
-                route,
-                session::PreparedAdapter::route(self),
-                lease.connection().driver.is_finished(),
-                session::Handoff::HttpAdmission,
-            ) {
-                Ok(()) => send(&mut stream, &hello).await,
-                Err(error) => Err(error),
-            };
+            let hello_sent = crate::relay_liveness::checked_future(
+                send(&mut stream, &hello),
+                &check_admission,
+            )
+            .await;
             let response = stream.recv_response().await.map_err(&mut admission_error)?;
             let (tx, rx) = stream.split();
             (response, tx, rx, hello_sent)
