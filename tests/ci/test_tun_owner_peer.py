@@ -172,6 +172,62 @@ def guard_fixture(scenario="reboot"):
     return guest, peer, packets
 
 
+def system_dns_fixture():
+    run, sid, boot = "a"*32, "S-1-5-21-1-2-3-1001", "638000000000000000"
+    domain, resolver = "unique.fixture.example", "resolver.fixture.example"
+    real = {4: "192.0.2.20", 6: "2001:db8::20"}
+    interfaces = [{"index": 10, "source4": "192.0.2.10", "source6": "2001:db8::10"},
+                  {"index": 11, "source4": "192.0.2.11", "source6": "2001:db8::11"}]
+    destinations = [{"ipv4": "192.0.2.2", "ipv6": "2001:db8::2"},
+                    {"ipv4": "192.0.2.3", "ipv6": "2001:db8::3"}]
+    guest = [dict(kind="start", run=run, boot=boot, sid=sid, scenario="dns", sha256="b"*64,
+                  worker_sha256="d"*64, interfaces=interfaces, peers=destinations,
+                  domain=domain, resolver=resolver, real4=real[4], real6=real[6])]
+    observations = []
+    for i, peer in enumerate(destinations):
+        identity = ("c" if i == 0 else "e")*32
+        observations.append(([dict(kind="ready", port=53, capture=identity, domain=domain, **peer)],
+                             [dict(kind="ready", port=53, capture=identity)]))
+    port = 29000
+    for phase in ("baseline", "connected", "recovered"):
+        common = dict(run=run, boot=boot, sid=sid, phase=phase, pid=1000)
+        if phase == "connected":
+            guest.append(dict(kind="dns-connected", run=run, boot=boot, owner="connected", pending=True))
+        guest.append(dict(kind="worker-start", integrity="medium", **common))
+        cases = []
+        if phase != "connected":
+            for i, peer in enumerate(destinations):
+                for family in (4, 6):
+                    cases.append((f"{phase}-control{i}-v{family}.{domain}", family, peer[f"ipv{family}"], i))
+        cases.extend((f"{phase}.{domain}", family, "", 0) for family in (4, 6))
+        for name, family, server, i in cases:
+            address = ("198.18.0.1" if family == 4 else "fd54:6865:6961::1") if phase == "connected" else real[family]
+            guest.append(dict(kind="dns-result", name=name, family=family, server=server,
+                              address=address, **common))
+            if phase == "connected":
+                continue
+            port += 1
+            protocol = "tcp" if family == 6 else "udp"
+            source = dict(family=family, protocol=protocol, source_port=port,
+                          source_ip=interfaces[i][f"source{family}"])
+            peer, packets = observations[i]
+            peer.append(dict(kind="system-dns", name=name, qtype=1 if family == 4 else 28,
+                             query_bytes=60, **source))
+            if protocol == "tcp":
+                packets.append(dict(kind="packet", syn=True, payload_bytes=0, **source))
+            packets.append(dict(kind="packet", syn=False, payload_bytes=60, **source))
+        guest.append(dict(kind="worker-complete", **common))
+    guest.append(dict(kind="complete", run=run, boot=boot, owner="stopped", pending=False))
+    for peer, packets in observations:
+        peer.append(dict(kind="complete"))
+        packets.append(dict(kind="complete", capture=packets[0]["capture"], packets=len(packets)-1,
+                            received=len(packets)-1, drops=0))
+    doh = [dict(kind="ready", resolver=resolver, domain=f"connected.{domain}"),
+           dict(kind="query", qtype=1), dict(kind="query", qtype=28),
+           dict(kind="complete", a=1, aaaa=1)]
+    return guest, observations, doh
+
+
 def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
     transport = bytearray(20 if protocol == 6 else 8)
     struct.pack_into("!HH", transport, 26000, port)
@@ -467,6 +523,58 @@ class OwnerPeerTests(unittest.TestCase):
                 c[-1]["received"] += 1
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 PEER.verify_guard(g, p, c, "b"*64)
+
+
+    def test_system_dns_wire_accepts_only_controlled_names_and_bounded_edns(self):
+        domain = "unique.fixture.example"
+        name = f"baseline-control0-v4.{domain}"
+        question = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+        query = bytes.fromhex("123401000001000000000001") + question + bytes.fromhex("00002904d0000080000000")
+        addresses = {1: ipaddress.IPv4Address("192.0.2.20"), 28: ipaddress.IPv6Address("2001:db8::20")}
+        actual, kind, reply = PEER.system_dns_reply(query, domain, addresses)
+        self.assertEqual((actual, kind), (name, 1))
+        self.assertEqual(reply, bytes.fromhex("123481800001000100000000") + question
+                         + bytes.fromhex("c00c00010001000000000004") + addresses[1].packed)
+        for invalid in (query[:-1], query + b"\0", query[:12]+b"\xc0\x0c"+query[14:]):
+            with self.assertRaises(ValueError):
+                PEER.system_dns_reply(invalid, domain, addresses)
+        with self.assertRaises(ValueError):
+            PEER.system_dns_reply(query, "other.fixture.example", addresses)
+
+    def test_multihomed_dns_requires_native_positive_controls_and_protected_doh(self):
+        guest, observations, doh = system_dns_fixture()
+        self.assertEqual(PEER.verify_system_dns(guest, observations, doh, "b"*64), 14)
+        for mutation in ("physical-leak", "syn-only", "partial-leak", "wrong-path", "missing-control",
+                         "no-doh", "wrong-doh-name", "physical-answer", "explicit-connected-server"):
+            g, obs, d = copy.deepcopy((guest, observations, doh))
+            peer, packets = obs[0]
+            if mutation == "physical-leak":
+                peer[1]["name"] = "connected."+g[0]["domain"]
+            elif mutation in ("syn-only", "partial-leak"):
+                row = dict(packets[1])
+                row["syn"] = mutation == "syn-only"
+                row["payload_bytes"] = 1 if mutation == "partial-leak" else 0
+                if mutation == "syn-only":
+                    row["protocol"], row["source_port"] = "tcp", 42000
+                packets.insert(-1, row)
+                packets[-1]["packets"] += 1
+                packets[-1]["received"] += 1
+            elif mutation == "wrong-path":
+                peer[1]["source_ip"] = "192.0.2.11"
+            elif mutation == "missing-control":
+                del peer[1]
+            elif mutation == "no-doh":
+                del d[1]
+            elif mutation == "wrong-doh-name":
+                d[0]["domain"] = "other.fixture.example"
+            else:
+                row = next(row for row in g if row["kind"] == "dns-result" and row["phase"] == "connected")
+                if mutation == "physical-answer":
+                    row["address"] = g[0]["real4"]
+                else:
+                    row["server"] = g[0]["peers"][0]["ipv4"]
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_system_dns(g, obs, d, "b"*64)
 
 
 if __name__ == "__main__":
