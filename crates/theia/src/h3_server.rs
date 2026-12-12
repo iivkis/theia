@@ -2,7 +2,7 @@
 //! Reuses H2's inbound context, admission, authorization, quota and DNS ACL.
 use crate::{
     diagnostics::{self, Value},
-    protocol::{self, Frame},
+    protocol::Frame,
     server::{self, GenerationPhase, ServerContext, ServerError},
     xhttp::frame_reader::{FrameQueue, H3ReadError},
 };
@@ -848,11 +848,15 @@ async fn send<S: quic::SendStream<Bytes>>(
     stream: &mut RequestStream<S, Bytes>,
     frame: &Frame,
 ) -> Result<(), ServerError> {
-    let bytes = Bytes::from(protocol::encode(frame).map_err(|_| ServerError::Protocol)?);
-    timeout(IDLE_TIMEOUT, stream.send_data(bytes))
-        .await
-        .map_err(|_| ServerError::TimedOut)?
-        .map_err(|_| ServerError::Io)
+    crate::xhttp::h3_write::send(
+        frame,
+        IDLE_TIMEOUT,
+        move |bytes| async move { stream.send_data(bytes).await },
+        ServerError::Protocol,
+        ServerError::TimedOut,
+        ServerError::Io,
+    )
+    .await
 }
 
 struct H3Reader<'a, R> {

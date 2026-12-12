@@ -9,3 +9,6 @@ pub(crate) mod slots;
 
 #[cfg(any(feature = "client-runtime", feature = "server-runtime"))]
 pub(crate) mod h2_write;
+
+#[cfg(any(feature = "client-runtime", feature = "server-runtime"))]
+pub(crate) mod h3_write;

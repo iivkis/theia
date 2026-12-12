@@ -3,7 +3,7 @@ use crate::pki::TrustRoots;
 use crate::{
     client::{bearer_header, ClientError},
     diagnostics::{self, Value},
-    protocol::{self, Address, Frame, Session},
+    protocol::{Address, Frame, Session},
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
     xhttp::frame_reader::{FrameQueue, H3ReadError},
 };
@@ -1295,11 +1295,15 @@ async fn send<S: quic::SendStream<Bytes>>(
     stream: &mut RequestStream<S, Bytes>,
     frame: &Frame,
 ) -> Result<(), ClientError> {
-    let bytes = Bytes::from(protocol::encode(frame).map_err(|_| ClientError::Protocol)?);
-    timeout(IO_TIMEOUT, stream.send_data(bytes))
-        .await
-        .map_err(|_| ClientError::Timeout)?
-        .map_err(|_| ClientError::Http3)
+    crate::xhttp::h3_write::send(
+        frame,
+        IO_TIMEOUT,
+        move |bytes| async move { stream.send_data(bytes).await },
+        ClientError::Protocol,
+        ClientError::Timeout,
+        ClientError::Http3,
+    )
+    .await
 }
 
 #[cfg(test)]

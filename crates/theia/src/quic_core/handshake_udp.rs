@@ -5,7 +5,7 @@
 use super::listener::{Candidate, SessionIo};
 use super::{
     ack_tx::History,
-    endpoint::LabSession,
+    endpoint::{guarded_packet_send, LabSession, PacketGate},
     frames::{self, Frame},
     handshake::{ApplicationKeys, Driver, KeyChange, Level},
     initial::crypto_frame,
@@ -262,6 +262,13 @@ pub(crate) struct HandshakeTail {
     expires: Instant,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum TailFlush {
+    Idle,
+    Cancelled,
+    Sent { eliciting: bool, at: Instant },
+}
+
 pub(crate) enum TailEvent {
     Ignored,
     Authenticated,
@@ -276,14 +283,16 @@ impl HandshakeTail {
             .map_or(self.expires, |at| at.min(self.expires))
     }
 
-    /// Some indicates a sent Handshake packet; the boolean says whether
-    /// it is ACK-eliciting. Retransmissions allocate new packet numbers.
+    /// A selected Handshake packet is committed only after socket success.
+    /// Connection close cancels the unsent packet. A pending socket also
+    /// yields to stream cancellation, without retiring Handshake keys.
     pub(crate) async fn flush(
         &mut self,
         socket: &SessionIo,
         peer: SocketAddr,
         now: Instant,
-    ) -> Result<Option<bool>, Error> {
+        gate: Option<&dyn PacketGate>,
+    ) -> Result<TailFlush, Error> {
         if now >= self.expires {
             return Err(Error::Timeout);
         }
@@ -298,7 +307,7 @@ impl HandshakeTail {
         {
             (data, Some((id, probe)))
         } else {
-            return Ok(None);
+            return Ok(TailFlush::Idle);
         };
         let header = header(
             self.version,
@@ -314,17 +323,34 @@ impl HandshakeTail {
             .writer
             .seal(&header, &payload)
             .map_err(Error::Packet)?;
-        self.epoch
-            .schedule
-            .record(number, packet.len(), frame, now)
-            .map_err(Error::Schedule)?;
-        if socket.send_to(&packet, peer).await.map_err(Error::Io)? != packet.len() {
+        let result = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(self.expires),
+            guarded_packet_send(
+                async {
+                    socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
+                },
+                gate,
+                false,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?;
+        let at = Instant::now().max(now);
+        let Some(result) = result else {
+            self.epoch.schedule.burn_unsent(number, at).map_err(Error::Schedule)?;
+            return Ok(TailFlush::Cancelled);
+        };
+        if result.map_err(Error::Io)?.0 != packet.len() {
             return Err(Error::Protocol);
         }
+        self.epoch
+            .schedule
+            .record(number, packet.len(), frame, at)
+            .map_err(Error::Schedule)?;
         if frame.is_none() {
             self.epoch.ack.sent();
         }
-        Ok(Some(frame.is_some()))
+        Ok(TailFlush::Sent { eliciting: frame.is_some(), at })
     }
 
     pub(crate) fn receive(&mut self, packet: &[u8], now: Instant) -> Result<TailEvent, Error> {
@@ -494,6 +520,7 @@ impl Handshake {
             return Ok(false);
         }
         let mut datagram = Vec::with_capacity(total);
+        let mut committed = Vec::with_capacity(packets.len());
         let mut discard_initial = false;
         for packet in packets {
             let epoch = self.epochs[packet.index].as_mut().ok_or(Error::Protocol)?;
@@ -501,25 +528,26 @@ impl Handshake {
                 .writer
                 .seal(&packet.header, &packet.payload)
                 .map_err(Error::Packet)?;
-            if packet.padded_ack {
-                epoch
-                    .schedule
-                    .record_padded_ack(number, protected.len(), now)
-                    .map_err(Error::Schedule)?;
-            } else {
-                epoch
-                    .schedule
-                    .record(number, protected.len(), packet.frame, now)
-                    .map_err(Error::Schedule)?;
-            }
+            committed.push((packet.index, packet.padded_ack, packet.frame, number, protected.len()));
             datagram.extend_from_slice(&protected);
-            if packet.frame.is_none() {
-                epoch.ack.sent();
-            }
             discard_initial |= !self.server && packet.index == 1;
         }
         if socket.send_to(&datagram, peer).await.map_err(Error::Io)? != datagram.len() {
             return Err(Error::Protocol);
+        }
+        // Both independently protected packets share one actual datagram
+        // send time. Amplification was reserved before the syscall.
+        let at = Instant::now().max(now);
+        for (index, padded_ack, frame, number, bytes) in committed {
+            let epoch = self.epochs[index].as_mut().ok_or(Error::Protocol)?;
+            if padded_ack {
+                epoch.schedule.record_padded_ack(number, bytes, at).map_err(Error::Schedule)?;
+            } else {
+                epoch.schedule.record(number, bytes, frame, at).map_err(Error::Schedule)?;
+            }
+            if frame.is_none() {
+                epoch.ack.sent();
+            }
         }
         if discard_initial {
             self.epochs[0] = None;
@@ -639,7 +667,9 @@ impl Handshake {
         let mut sent = false;
         for mut packet in packets {
             self.pad_initial(&mut packet, MTU)?;
-            sent |= self.emit(socket, peer, vec![packet], now).await?;
+            // A previous standalone datagram may have advanced the shared
+            // pacing clock and PTO backoff while its socket was pending.
+            sent |= self.emit(socket, peer, vec![packet], Instant::now()).await?;
         }
         Ok(sent)
     }
@@ -1501,6 +1531,64 @@ async fn establish_inner(
 mod coalescing_tests {
     use super::*;
     #[tokio::test]
+    async fn cancelled_handshake_tail_preserves_crypto_and_burns_unsent_number() {
+        use super::super::endpoint::MarkedSend;
+        use std::task::Poll;
+
+        struct CancelGate(tokio::sync::Notify);
+        impl PacketGate for CancelGate {
+            fn poll_send(
+                &self,
+                stream_sensitive: bool,
+                _attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+            ) -> Poll<Option<MarkedSend>> {
+                assert!(!stream_sensitive);
+                Poll::Ready(None)
+            }
+
+            fn ready(&self) -> &tokio::sync::Notify {
+                &self.0
+            }
+        }
+
+        for version in [Version::V1, Version::V2] {
+            let client = [1; CID_LEN];
+            let server = [2; CID_LEN];
+            let keys = initial_keys(version, &server, false).unwrap();
+            let peer_keys = initial_keys(version, &server, true).unwrap();
+            let mut reader = Reader::new(peer_keys.remote);
+            let now = Instant::now();
+            let mut tail = HandshakeTail {
+                epoch: Epoch::new(keys),
+                version,
+                local: client,
+                remote: server.to_vec(),
+                consumed: 0,
+                expires: now + DEADLINE,
+            };
+            tail.epoch.schedule.enqueue(crypto_frame(0, b"finished").unwrap()).unwrap();
+            let socket = SessionIo::from(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            let gate = CancelGate(tokio::sync::Notify::new());
+            assert_eq!(tail.flush(&socket, addr, now, Some(&gate)).await.unwrap(), TailFlush::Cancelled);
+            assert_eq!(tail.epoch.schedule.pending(), 1);
+            assert!(tail.epoch.schedule.pto_deadline().is_none());
+            let mut buffer = [0; MTU];
+            assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer)).await.is_err());
+            assert!(matches!(tail.flush(&socket, addr, Instant::now(), None).await.unwrap(),
+                TailFlush::Sent { eliciting: true, .. }));
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer)).await.unwrap().unwrap();
+            let (_, offset) = parse_header(&buffer[..n], version, &server, &client, &[]).unwrap();
+            let opened = reader.open(&buffer[..n], offset).unwrap();
+            assert_eq!(opened.number, 1);
+            assert!(matches!(frames::decode(&opened.payload, Space::Handshake).unwrap().as_slice(),
+                [Frame::Crypto { offset: 0, data }] if *data == b"finished"));
+            assert!(tail.epoch.schedule.pto_deadline().is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn retained_handshake_space_retransmits_without_reusing_packet_numbers() {
         for version in [Version::V1, Version::V2] {
             let client = [1; CID_LEN];
@@ -1529,7 +1617,8 @@ mod coalescing_tests {
             let addr = peer.local_addr().unwrap();
             let mut buf = [0; MTU];
             for (pn, at) in [(0, now), (1, now + Duration::from_secs(2))] {
-                assert_eq!(tail.flush(&socket, addr, at).await.unwrap(), Some(true));
+                assert!(matches!(tail.flush(&socket, addr, at, None).await.unwrap(),
+                    TailFlush::Sent { eliciting: true, .. }));
                 let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
                     .await
                     .unwrap()
@@ -1561,7 +1650,8 @@ mod coalescing_tests {
                 tail.receive(&retransmitted, at),
                 Ok(TailEvent::Authenticated)
             ));
-            assert_eq!(tail.flush(&socket, addr, at).await.unwrap(), Some(false));
+            assert!(matches!(tail.flush(&socket, addr, at, None).await.unwrap(),
+                TailFlush::Sent { eliciting: false, .. }));
             let mut extra = crypto_frame(8, b"x").unwrap();
             let h = header(version, 1, &server, &client, &[], &mut extra, 0).unwrap();
             let (_, extra) = writer.seal(&h, &extra).unwrap();
