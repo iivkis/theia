@@ -371,8 +371,23 @@ impl ReceiveFlow {
         Ok((n, self.max_data, limit))
     }
 
-    pub(crate) fn can_retire(&self, id: u64) -> bool {
-        self.streams.get(&id).is_some_and(ReceiveBuffer::terminal)
+    /// Preview only the credit frames that actually change an advertised
+    /// limit. The sole session owner uses the same plan for queue admission
+    /// and retirement, including at the maximum cumulative limit.
+    pub(crate) fn retirement_credit(&self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
+        let stream = self.streams.get(&id)?;
+        if !stream.terminal() {
+            return None;
+        }
+        let grant = if id & 1 == self.peer_bit {
+            let limit = if id & 2 == 0 { self.max_bidi } else { self.max_uni };
+            (limit < MAX_STREAM_COUNT).then(|| limit + 1)
+        } else {
+            None
+        };
+        let released = stream.highest_offset().saturating_sub(stream.consumed_offset());
+        let next = self.max_data.saturating_add(released).min(MAX_VARINT);
+        Some((grant, (next > self.max_data).then_some(next)))
     }
 
     /// Return cumulative peer stream credit and connection credit only once,
@@ -380,29 +395,24 @@ impl ReceiveFlow {
     /// Active allocation stays bounded while cumulative IDs grow to the
     /// protocol maximum. Closed streams cannot be reopened by late frames.
     pub(crate) fn retire(&mut self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
-        let released = self.streams.get_mut(&id)?.release_terminal()?;
+        let (grant, data) = self.retirement_credit(id)?;
+        self.streams.get_mut(&id)?.release_terminal()?;
         let terminal = self.streams.remove(&id)?;
         self.recent_closed.insert(id, terminal);
         if self.recent_closed.len() > RECENT_CLOSED {
             self.recent_closed.pop_first();
         }
-        self.max_data = self.max_data.saturating_add(released).min(MAX_VARINT);
-        let grant = if id & 1 == self.peer_bit {
-            let limit = if id & 2 == 0 {
-                &mut self.max_bidi
+        if let Some(limit) = data {
+            self.max_data = limit;
+        }
+        if let Some(limit) = grant {
+            if id & 2 == 0 {
+                self.max_bidi = limit;
             } else {
-                &mut self.max_uni
-            };
-            if *limit < MAX_STREAM_COUNT {
-                *limit += 1;
-                Some(*limit)
-            } else {
-                None
+                self.max_uni = limit;
             }
-        } else {
-            None
-        };
-        Some((grant, (released != 0).then_some(self.max_data)))
+        }
+        Some((grant, data))
     }
 
     pub fn finished(&self, id: u64) -> bool {
@@ -547,6 +557,35 @@ mod tests {
         f.insert(10, 3, b"z", true).unwrap();
         assert_eq!(f.retire(10), Some((Some(4), Some(28))));
     }
+    #[test]
+    fn retirement_credit_preview_counts_only_changed_limits() {
+        let mut f = ReceiveFlow::new(true, 1, 1, 16, 16, 16).unwrap();
+        f.enable_local_bidi(1).unwrap();
+        f.register_local_bidi(1).unwrap();
+        assert_eq!(f.retirement_credit(1), None);
+        f.insert(1, 0, b"", true).unwrap();
+        assert_eq!(f.retirement_credit(1), Some((None, None)));
+        assert_eq!(f.retire(1), Some((None, None)));
+        assert_eq!(f.retirement_credit(1), None);
+
+        f.insert(2, 0, b"", true).unwrap();
+        assert_eq!(f.retirement_credit(2), Some((Some(2), None)));
+        assert_eq!(f.retire(2), Some((Some(2), None)));
+        f.reset(6, 3, 7).unwrap();
+        assert_eq!(f.retirement_credit(6), Some((Some(3), Some(19))));
+        assert_eq!(f.max_data, 16);
+        assert_eq!(f.retire(6), Some((Some(3), Some(19))));
+        assert_eq!(f.retirement_credit(6), None);
+
+        f.max_data = MAX_VARINT;
+        f.max_uni = MAX_STREAM_COUNT;
+        f.reset(10, 4, 7).unwrap();
+        assert_eq!(f.retirement_credit(10), Some((None, None)));
+        assert_eq!(f.retire(10), Some((None, None)));
+        assert_eq!(f.max_data, MAX_VARINT);
+        assert_eq!(f.max_uni, MAX_STREAM_COUNT);
+    }
+
     #[test]
     fn cumulative_stream_credit_reuses_memory_not_identifiers() {
         let mut f = ReceiveFlow::new(true, 1, 2, 16, 16, 16).unwrap();
