@@ -141,6 +141,29 @@ pub(crate) fn connector(
     let trust = trust.clone();
     let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
     full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
+    // The pinned BoringSSL default verify list omits Ed25519 even though
+    // its signer and TLS 1.3 verifier implement it. Explicitly advertise
+    // the supported modern CertificateVerify algorithms on our carriers.
+    // Keep external reference/application fingerprints unchanged.
+    let carrier = matches!(profile, Profile::Carrier(_));
+    #[cfg(any(feature = "client-runtime", test))]
+    let carrier = carrier || matches!(profile, Profile::Reality(_));
+    if carrier {
+        use btls::ssl::SslSignatureAlgorithm as Sig;
+        builder
+            .set_verify_algorithm_prefs(&[
+                Sig::ECDSA_SECP256R1_SHA256,
+                Sig::RSA_PSS_RSAE_SHA256,
+                Sig::RSA_PKCS1_SHA256,
+                Sig::ECDSA_SECP384R1_SHA384,
+                Sig::RSA_PSS_RSAE_SHA384,
+                Sig::RSA_PKCS1_SHA384,
+                Sig::RSA_PSS_RSAE_SHA512,
+                Sig::RSA_PKCS1_SHA512,
+                Sig::ED25519,
+            ])
+            .map_err(|_| ClientError::Tls)?;
+    }
     if profile.application() {
         builder
             .set_min_proto_version(Some(SslVersion::TLS1_2))
@@ -299,12 +322,59 @@ where
         tokio_btls::SslStream::new(ssl, socket).map_err(|_| std::io::Error::other(TlsFailure))?,
     );
     stream.as_mut().connect().await.map_err(|error| {
-        error
-            .into_io_error()
-            .unwrap_or_else(|_| std::io::Error::other(TlsFailure))
+        error.into_io_error().unwrap_or_else(|error| {
+            // BoringSSL reports transport EOF as SSL_ERROR_SYSCALL with
+            // neither an underlying io::Error nor an SSL error stack.
+            // Do not turn that into a certificate/security rejection.
+            // All SSL alerts and actual library errors remain TLS failures.
+            if error.code() == btls::ssl::ErrorCode::SYSCALL && error.ssl_error().is_none() {
+                std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
+            } else {
+                std::io::Error::other(TlsFailure)
+            }
+        })
     })?;
     if !stream.ssl().is_init_finished() || stream.ssl().session_reused() {
         return Err(std::io::Error::other(TlsFailure));
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn raw_transport_eof_is_not_a_certificate_rejection() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = crate::pki::TrustRoots::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let connector = connector(
+            "localhost",
+            &crate::own_tls::Trust::Roots(roots),
+            Profile::ApplicationHttp11,
+        )
+        .unwrap();
+        let ssl = client_ssl(&connector, "localhost").unwrap();
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(connect(ssl, client), async move {
+                // Consume an actual ClientHello record, then close without
+                // any TLS response or alert. No identity evidence exists.
+                let mut header = [0; 5];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 22);
+                let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                assert!((1..=16_384).contains(&length));
+                let mut body = vec![0; length];
+                peer.read_exact(&mut body).await.unwrap();
+                assert_eq!(body[0], 1);
+            })
+        })
+        .await
+        .unwrap();
+        let error = result.err().expect("EOF must never authenticate a peer");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }
