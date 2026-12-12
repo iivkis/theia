@@ -371,7 +371,11 @@ struct DriverPacketGate<'a> {
 }
 
 impl PacketGate for DriverPacketGate<'_> {
-    fn poll_send(&self, attempt: &mut dyn FnMut() -> Poll<MarkedSend>) -> Poll<Option<MarkedSend>> {
+    fn poll_send(
+        &self,
+        stream_sensitive: bool,
+        attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+    ) -> Poll<Option<MarkedSend>> {
         let Some(shared) = self.weak.upgrade() else {
             return Poll::Ready(None);
         };
@@ -380,10 +384,8 @@ impl PacketGate for DriverPacketGate<'_> {
         let state = shared.lock().expect("bridge mutex");
         if state.error.is_some()
             || state.close.is_some()
-            || state
-                .streams
-                .values()
-                .any(|s| s.tx && s.reset.is_some() && !s.reset_sent)
+            || (stream_sensitive
+                && state.streams.values().any(|s| s.tx && s.reset.is_some() && !s.reset_sent))
         {
             return Poll::Ready(None);
         }
@@ -476,7 +478,7 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
             })
         };
         burst = 0;
-        if session.recv_with_wake(wait, Some(&ready)).await.is_err() {
+        if session.recv_with_wake(wait, Some(&ready), Some(&gate)).await.is_err() {
             fail(&weak, internal());
             return;
         }
@@ -1208,7 +1210,7 @@ mod tests {
         };
         let mut polls = 0;
         assert!(gate
-            .poll_send(&mut || {
+            .poll_send(true, &mut || {
                 polls += 1;
                 Poll::Pending
             })
@@ -1216,13 +1218,15 @@ mod tests {
         let mut send = SendSide::new(shared.clone(), 0);
         quic::SendStream::reset(&mut send, CANCEL);
         assert!(matches!(
-            gate.poll_send(&mut || {
+            gate.poll_send(true, &mut || {
                 polls += 1;
                 Poll::Pending
             }),
             Poll::Ready(None)
         ));
         assert_eq!(polls, 1);
+        // ACK/path/Handshake controls remain independent of stream RESET.
+        assert!(gate.poll_send(false, &mut || Poll::Pending).is_pending());
         shared
             .lock()
             .unwrap()
@@ -1230,7 +1234,50 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .reset_sent = true;
-        assert!(gate.poll_send(&mut || Poll::Pending).is_pending());
+        assert!(gate.poll_send(true, &mut || Poll::Pending).is_pending());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_close_fences_pending_control_socket_poll() {
+        use super::super::{endpoint::guarded_packet_send, listener::SessionIo};
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let socket = SessionIo::from(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        let weak = Arc::downgrade(&shared);
+        let gate = DriverPacketGate {
+            weak: &weak,
+            ready: &shared.ready,
+        };
+        let entered = Notify::new();
+        let release = Notify::new();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                guarded_packet_send(
+                    async {
+                        entered.notify_one();
+                        release.notified().await;
+                        socket.send_marked(b"control", target, false).await
+                    },
+                    Some(&gate),
+                    false,
+                ),
+                async {
+                    entered.notified().await;
+                    Opener::new(shared.clone()).close_inner(Code::H3_NO_ERROR);
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        let mut bytes = [0; 32];
+        assert!(tokio::time::timeout(Duration::from_millis(40), receiver.recv_from(&mut bytes))
+            .await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1257,7 +1304,7 @@ mod tests {
             };
             // Establish that the actual native socket and destination work.
             let baseline =
-                guarded_packet_send(socket.send_marked(b"committed", target, false), Some(&gate))
+                guarded_packet_send(socket.send_marked(b"committed", target, false), Some(&gate), true)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1299,6 +1346,7 @@ mod tests {
                         socket.send_marked(b"cancelled", target, false).await
                     },
                     Some(&gate),
+                    true,
                 ),
             )
             .await

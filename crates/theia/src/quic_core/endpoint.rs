@@ -15,7 +15,7 @@ use super::{
     spaces::Space,
 };
 use super::{
-    handshake_udp::{HandshakeTail, TailEvent},
+    handshake_udp::{HandshakeTail, TailEvent, TailFlush},
     key_update,
     lifecycle::{Idle, Shutdown, ShutdownPhase},
     path::{ConnectionId, Paths, PeerIds},
@@ -77,6 +77,7 @@ pub(crate) type MarkedSend = io::Result<(usize, super::ecn::Mark)>;
 pub(crate) trait PacketGate: Sync {
     fn poll_send(
         &self,
+        stream_sensitive: bool,
         attempt: &mut dyn FnMut() -> std::task::Poll<MarkedSend>,
     ) -> std::task::Poll<Option<MarkedSend>>;
     fn ready(&self) -> &tokio::sync::Notify;
@@ -85,6 +86,7 @@ pub(crate) trait PacketGate: Sync {
 pub(super) async fn guarded_packet_send(
     send: impl std::future::Future<Output = MarkedSend>,
     gate: Option<&dyn PacketGate>,
+    stream_sensitive: bool,
 ) -> Option<MarkedSend> {
     let Some(gate) = gate else {
         return Some(send.await);
@@ -94,7 +96,9 @@ pub(super) async fn guarded_packet_send(
         tokio::select! {
             biased;
             result = std::future::poll_fn(|cx| {
-                gate.poll_send(&mut || std::future::Future::poll(send.as_mut(), cx))
+                gate.poll_send(stream_sensitive, &mut || {
+                    std::future::Future::poll(send.as_mut(), cx)
+                })
             }) => return result,
             _ = gate.ready().notified() => {}
         }
@@ -470,7 +474,7 @@ impl LabSession {
             self.scheduler.disable_mtu();
         }
         let peer = self.paths.active();
-        if let Err(e) = self.send_path(peer, &[1], now).await {
+        if let Err(e) = self.send_path(peer, &[1], now, None).await {
             self.abort();
             return Err(e);
         }
@@ -482,8 +486,9 @@ impl LabSession {
         peer: SocketAddr,
         frame: &[u8],
         now: Instant,
+        gate: Option<&dyn PacketGate>,
     ) -> Result<(), Error> {
-        self.send_path_sized(peer, frame, MTU, now).await
+        self.send_path_sized(peer, frame, MTU, now, gate).await
     }
 
     async fn send_path_sized(
@@ -492,6 +497,7 @@ impl LabSession {
         frame: &[u8],
         size: usize,
         now: Instant,
+        gate: Option<&dyn PacketGate>,
     ) -> Result<(), Error> {
         if !self.scheduler.can_send_path() {
             return Err(Error::Protocol);
@@ -507,8 +513,22 @@ impl LabSession {
         }
         payload.resize(capacity, 0);
         let (number, packet) = self.seal(&payload)?;
-        match self.socket.send_to(&packet, peer).await {
-            Ok(n) if n == packet.len() => {
+        let result = guarded_packet_send(
+            async {
+                self.socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
+            },
+            gate,
+            false,
+        )
+        .await;
+        let now = Instant::now().max(now);
+        let Some(result) = result else {
+            // Path reservations stay charged; the packet was never sent.
+            self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+            return Ok(());
+        };
+        match result {
+            Ok((n, _)) if n == packet.len() => {
                 self.scheduler
                     .record_path(number, n, now)
                     .map_err(Error::Schedule)?;
@@ -894,16 +914,23 @@ impl LabSession {
                          // CONNECTION_CLOSE is not ACK-eliciting. Once closing, no normal
                          // recovery or application frames are driven, but PN never resets.
         let (_, packet) = self.seal(&payload)?;
-        if self
-            .socket
-            .send_to(&packet, self.paths.active())
-            .await
-            .map_err(Error::Io)?
-            != packet.len()
+        // A permanently non-writable socket must not extend closing past
+        // the existing three-PTO shutdown deadline.
+        let deadline = self.shutdown.deadline().ok_or(Error::Protocol)?;
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.socket.send_to(&packet, self.paths.active()),
+        )
+        .await
         {
-            return Err(Error::Protocol);
+            Ok(Ok(n)) if n == packet.len() => Ok(true),
+            Ok(Ok(_)) => Err(Error::Protocol),
+            Ok(Err(error)) => Err(Error::Io(error)),
+            Err(_) => {
+                self.tick(Instant::now());
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 
     fn seal(&mut self, payload: &[u8]) -> Result<(u64, Vec<u8>), Error> {
@@ -924,15 +951,19 @@ impl LabSession {
         gate: Option<&dyn PacketGate>,
     ) -> Result<bool, Error> {
         if let Some(tail) = self.handshake_tail.as_mut() {
-            if let Some(eliciting) = tail
-                .flush(&self.socket, self.paths.active(), now)
+            match tail
+                .flush(&self.socket, self.paths.active(), now, gate)
                 .await
                 .map_err(|_| Error::Protocol)?
             {
-                if eliciting {
-                    self.idle.sent(now);
+                TailFlush::Idle => {}
+                TailFlush::Cancelled => return Ok(true),
+                TailFlush::Sent { eliciting, at } => {
+                    if eliciting {
+                        self.idle.sent(at);
+                    }
+                    return Ok(true);
                 }
-                return Ok(true);
             }
         }
         self.scheduler.on_timer(now).map_err(Error::Schedule)?;
@@ -943,7 +974,7 @@ impl LabSession {
                 if self.paths.reserve_challenge(peer, MTU as u64, now, pto) {
                     let mut frame = vec![0x1a];
                     frame.extend_from_slice(&challenge);
-                    self.send_path(peer, &frame, now).await?;
+                    self.send_path(peer, &frame, now, gate).await?;
                     return Ok(true);
                 }
             }
@@ -957,8 +988,21 @@ impl LabSession {
                 let mut payload = vec![1];
                 payload.resize(size - overhead, 0);
                 let (number, packet) = self.seal(&payload)?;
-                match self.socket.send_to(&packet, self.paths.active()).await {
-                    Ok(n) if n == packet.len() => {
+                let result = guarded_packet_send(
+                    async {
+                        self.socket.send_to(&packet, self.paths.active()).await.map(|n| (n, super::ecn::Mark::NotEct))
+                    },
+                    gate,
+                    false,
+                )
+                .await;
+                let now = Instant::now().max(now);
+                let Some(result) = result else {
+                    self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
+                    return Ok(true);
+                };
+                match result {
+                    Ok((n, _)) if n == packet.len() => {
                         self.scheduler
                             .record_mtu_probe(number, n, now)
                             .map_err(Error::Schedule)?;
@@ -988,15 +1032,19 @@ impl LabSession {
         };
         let (number, packet) = self.seal(&payload)?;
         let ect = self.confirmed && !ids.is_empty() && !probe && self.scheduler.should_mark_ecn();
-        // ACK-only, path and handshake traffic are independent of stream
-        // cancellation. For reliable application packets, a cancelled
-        // socket wait is definitively unsent; burn its PN, retain the
-        // unaffected ready frames and let the next driver turn process RESET.
+        // ACK-only, path and handshake traffic ignore stream cancellation,
+        // but all normal packets are fenced by connection close. A rejected
+        // socket poll is definitively unsent; burn the PN without flight
+        // accounting and let the next driver turn process terminal state.
         let result = guarded_packet_send(
             self.socket.send_marked(&packet, self.paths.active(), ect),
-            if ids.is_empty() { None } else { gate },
+            gate,
+            !ids.is_empty(),
         )
         .await;
+        // A writable wait is not time in flight. Use the actual completion
+        // time for RTT, pacing, PTO, ECN and idle accounting.
+        let now = Instant::now().max(now);
         let Some(result) = result else {
             self.scheduler
                 .burn_unsent(number, now)
@@ -1032,7 +1080,7 @@ impl LabSession {
     /// Read at most one datagram. Malformed unauthenticated packets are
     /// dropped; authenticated protocol errors terminate this lab session.
     pub async fn recv(&mut self, wait: Duration) -> Result<bool, Error> {
-        self.recv_with_wake(wait, None).await
+        self.recv_with_wake(wait, None, None).await
     }
 
     /// Wake only while waiting for UDP, never cancel an authenticated packet
@@ -1041,6 +1089,7 @@ impl LabSession {
         &mut self,
         wait: Duration,
         wake: Option<&tokio::sync::Notify>,
+        gate: Option<&dyn PacketGate>,
     ) -> Result<bool, Error> {
         if self.closed {
             return Err(Error::Closed);
@@ -1059,7 +1108,7 @@ impl LabSession {
             .into_iter()
             .flatten()
             .fold(wait, |wait, at| wait.min(at.saturating_duration_since(now)));
-        let result = self.recv_inner(wait, wake).await;
+        let result = self.recv_inner(wait, wake, gate).await;
         if result.is_err() {
             self.abort();
         } else {
@@ -1100,6 +1149,7 @@ impl LabSession {
         &mut self,
         wait: Duration,
         wake: Option<&tokio::sync::Notify>,
+        gate: Option<&dyn PacketGate>,
     ) -> Result<bool, Error> {
         let mut buf = [0; super::mtu::MAX_UDP_PAYLOAD + 1];
         let (n, source, mark) = if let Some(packet) = self.early_application.pop_front() {
@@ -1261,7 +1311,7 @@ impl LabSession {
                         if let Some(size) = size {
                             let mut frame = vec![0x1b];
                             frame.extend_from_slice(value);
-                            self.send_path_sized(source, &frame, size, now).await?;
+                            self.send_path_sized(source, &frame, size, now, gate).await?;
                         }
                     }
                 }
@@ -1275,7 +1325,7 @@ impl LabSession {
                 {
                     let mut frame = vec![0x1a];
                     frame.extend_from_slice(&challenge);
-                    self.send_path(source, &frame, now).await?;
+                    self.send_path(source, &frame, now, gate).await?;
                 }
                 return Ok(false);
             }
@@ -1317,7 +1367,7 @@ impl LabSession {
                     if self.scheduler.can_send_path() {
                         let mut response = vec![0x1b];
                         response.extend_from_slice(&value);
-                        self.send_path(source, &response, now).await?;
+                        self.send_path(source, &response, now, gate).await?;
                     }
                 }
                 Frame::NewConnectionId {
@@ -1463,6 +1513,7 @@ mod tests {
     impl PacketGate for TestGate {
         fn poll_send(
             &self,
+            _stream_sensitive: bool,
             attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
         ) -> Poll<Option<MarkedSend>> {
             if self.cancelled.load(Ordering::Acquire) {
@@ -1568,7 +1619,7 @@ mod tests {
             Poll::Pending::<MarkedSend>
         });
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(guarded_packet_send(send, Some(&gate)), async {
+            tokio::join!(guarded_packet_send(send, Some(&gate), true), async {
                 entered.notified().await;
                 gate.cancelled.store(true, Ordering::Release);
                 gate.ready.notify_one();
