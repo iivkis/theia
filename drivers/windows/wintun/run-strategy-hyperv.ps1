@@ -44,7 +44,9 @@ function Assert-Topology {
 $topology=Assert-Topology
 $Plan=(Resolve-Path -LiteralPath $Plan).Path
 if ((Get-Item -LiteralPath $Plan).Length -gt 1MB) { throw 'Oversized matrix plan.' }
+$planHash=(Get-FileHash -LiteralPath $Plan -Algorithm SHA256).Hash.ToLowerInvariant()
 $document=Get-Content -LiteralPath $Plan -Raw | ConvertFrom-Json
+if ((Get-FileHash -LiteralPath $Plan -Algorithm SHA256).Hash.ToLowerInvariant() -cne $planHash) { throw 'Plan changed while reading.' }
 $sha=[string]$document.sha256
 if ($sha -cnotmatch '^[0-9a-f]{64}$' -or @($document.cases).Count -ne 48) { throw 'Expected exact image and 48 cases.' }
 $strategies=@('tcp_header','tcp_middle','tcp_balanced','quic_v1_initial_split','quic_v2_initial_split','stun_fingerprint')
@@ -68,6 +70,7 @@ foreach ($case in $document.cases) {
     }
 }
 $ExchangeDirectory=(Resolve-Path -LiteralPath $ExchangeDirectory).Path
+if (Test-Path -LiteralPath (Join-Path $ExchangeDirectory 'matrix-complete.json')) { throw 'Stale matrix completion.' }
 $run=[Guid]::NewGuid().ToString('N')
 $guestRoot="C:\ProgramData\TheiaStrategyFixture-$run"
 $repo=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
@@ -171,7 +174,11 @@ try {
             $done.app_sha256 -cne $hash -or $done.verified -ne $true) { throw 'Independent case verifier did not accept exact evidence.' }
         Write-Host "Verified native case $name"
     }
-    Write-Host 'All 48 case handoffs verified. Observer must complete verify-matrix independently.'
+    $matrix=Wait-Evidence (Join-Path $ExchangeDirectory 'matrix-complete.json') 60
+    if ($matrix.sha256 -cne $sha -or $matrix.plan_sha256 -cne $planHash -or $matrix.cases -ne 48) {
+        throw 'Independent combined matrix verifier did not accept the exact plan.'
+    }
+    Write-Host 'All 48 native case handoffs and independent matrix verified.'
 } finally {
     if ($job) {
         # No automatic Guard release, recovery, foreign process kill or retry.

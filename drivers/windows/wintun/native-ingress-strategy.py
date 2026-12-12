@@ -897,7 +897,10 @@ def matrix_plan(document):
 def peer_matrix(args):
     if args.plan.stat().st_size>1024*1024 or not args.directory.is_dir():
         raise ValueError("bounded matrix plan and existing out-of-band directory required")
-    sha,cases=matrix_plan(json.loads(args.plan.read_text(encoding="utf-8")))
+    plan_bytes=args.plan.read_bytes()
+    sha,cases=matrix_plan(json.loads(plan_bytes))
+    if (args.directory/"matrix-complete.json").exists():
+        raise ValueError("stale matrix completion")
     for case in cases:
         name=f"{case['ingress']}-{case['strategy']}-v{case['family']}-{case['phase']}"
         fields={k:case[k] for k in ("run","name","origin","guest_source","ingress",
@@ -905,8 +908,13 @@ def peer_matrix(args):
         fields.update({k:Path(case[k]) for k in ("cert","key","resolver_cert","resolver_key")})
         peer_suite(argparse.Namespace(**fields,sha256=sha,seconds=args.seconds,
                                        directory=args.directory/name))
-    print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {verify_matrix(args.directory,sha)} cases",
-          flush=True)
+    count=verify_matrix(args.directory,sha)
+    temporary=args.directory/"matrix-complete.pending"
+    with temporary.open("x",encoding="utf-8") as output:
+        json.dump(dict(sha256=sha,plan_sha256=digest(plan_bytes),cases=count),output)
+        output.write("\n")
+    temporary.rename(args.directory/"matrix-complete.json")
+    print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {count} cases",flush=True)
 
 
 def peer_suite(args):

@@ -24,6 +24,9 @@ NATIVE_SOURCE = SOURCE.with_name("native-ingress-strategy.py")
 NATIVE_SPEC = importlib.util.spec_from_file_location("native_ingress", NATIVE_SOURCE)
 NATIVE = importlib.util.module_from_spec(NATIVE_SPEC)
 NATIVE_SPEC.loader.exec_module(NATIVE)
+GUEST_SPEC = importlib.util.spec_from_file_location("native_guest", SOURCE.with_name("native-strategy-guest.py"))
+GUEST = importlib.util.module_from_spec(GUEST_SPEC)
+GUEST_SPEC.loader.exec_module(GUEST)
 
 
 def fixture():
@@ -779,6 +782,49 @@ class OwnerPeerTests(unittest.TestCase):
                             c[1]["source_ip"]="127.0.0.1" if family==4 else "::1"
                         with self.subTest(strategy=strategy,family=family,phase=phase,mutation=mutation), self.assertRaises(ValueError):
                             NATIVE.verify(a,p,c,d,"b"*64)
+
+    def test_native_matrix_plan_and_guest_handoff(self):
+        from argparse import Namespace
+        cases=[]
+        for ingress in ("proxy","tun"):
+            for strategy in NATIVE.STRATEGIES:
+                for family in (4,6):
+                    for phase in ("direct","modify"):
+                        run=f"{len(cases)+1:032x}"
+                        cases.append(dict(ingress=ingress,strategy=strategy,family=family,phase=phase,
+                            run=run,name=f"{run}.fixture.example.org",origin="93.184.216.34" if family==4 else "2606:4700::1234",
+                            guest_source="192.0.2.10" if family==4 else "2001:db8::10",
+                            resolver="resolver.fixture.example.org",resolver_bind="93.184.216.35",
+                            capture_interface="lab0",policy_sha256="b"*64))
+        document=dict(sha256="a"*64,cases=cases)
+        self.assertEqual(NATIVE.matrix_plan(document),("a"*64,cases))
+        for mutation in ("duplicate","route","resolver","run","missing"):
+            bad=copy.deepcopy(document)
+            if mutation=="duplicate":
+                bad["cases"][1]=bad["cases"][0]
+            elif mutation=="route":
+                bad["cases"][1]["origin"]="93.184.216.99"
+            elif mutation=="resolver":
+                bad["cases"][1]["resolver_bind"]="93.184.216.36"
+            elif mutation=="run":
+                bad["cases"][1]["run"]=bad["cases"][0]["run"]
+            else:
+                bad["cases"].pop()
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):
+                NATIVE.matrix_plan(bad)
+        case=cases[0]
+        ready=dict(case,kind="ready",capture="c"*32)
+        GUEST.check_ready(ready,Namespace(**case))
+        for field in ("run","name","origin","capture"):
+            bad=dict(ready,**{field:"bad"})
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                GUEST.check_ready(bad,Namespace(**case))
+        pattern=r"^Confirm policy SHA256=([0-9a-f]{64})\r?$"
+        line="Confirm policy SHA256="+"f"*64
+        self.assertEqual(GUEST.review_digest(line,pattern),"f"*64)
+        for bad in ("",line+"\n"+line):
+            with self.assertRaises(ValueError):
+                GUEST.review_digest(bad,pattern)
 
     def test_native_strategy_matrix_requires_all_48_unique_cases(self):
         cases = {}
