@@ -1477,6 +1477,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_receive_progress_does_not_require_unrelated_credit_slots() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::packet::Version::V1, &[7; 8], false,
+        ).unwrap();
+        let mut session = LabSession::connect(
+            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
+        ).await.unwrap();
+
+        let local = session.open_bidi().unwrap();
+        session.receive.insert(local, 0, b"", true).unwrap();
+        // Simulate an already acknowledged local send FIN.
+        session.send.encode(local, b"", true).unwrap();
+        let remote = 3;
+        session.receive.insert(remote, 0, b"", true).unwrap();
+        while session.scheduler.can_queue() {
+            session.scheduler.enqueue(vec![1]).unwrap();
+        }
+        let pending = session.pending();
+        assert_eq!(session.read_replenish(local, &mut [0; 1]).unwrap(), 0);
+        assert!(session.finished(local));
+        assert!(session.retire_stream(local, true, true).unwrap());
+        assert_eq!(session.pending(), pending);
+        assert_eq!(session.read_replenish(remote, &mut [0; 1]).unwrap(), 0);
+        assert!(!session.retire_stream(remote, false, true).unwrap());
+        // Retiring a peer stream still needs its cumulative MAX_STREAMS.
+        // Free exactly one ordinary slot, not two.
+        session.scheduler = Scheduler::default();
+        while session.scheduler.can_queue_n(2) {
+            session.scheduler.enqueue(vec![1]).unwrap();
+        }
+        assert!(session.scheduler.can_queue_n(1));
+        assert!(session.retire_stream(remote, false, true).unwrap());
+        assert!(!session.scheduler.can_queue());
+        assert!(!session.retire_stream(remote, false, true).unwrap());
+    }
+
+    #[tokio::test]
     async fn cancellation_wakes_pending_packet_without_socket_readiness() {
         let gate = TestGate {
             cancelled: AtomicBool::new(false),
