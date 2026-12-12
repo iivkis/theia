@@ -13,6 +13,7 @@ application exchange. It does not observe other destinations or arbitrary egress
 import argparse
 import collections
 import contextlib
+import hashlib
 import ipaddress
 import json
 import re
@@ -852,6 +853,61 @@ def verify_guard(guest, peer, capture, sha256, require_link_scope=False):
     return len(probes) + len(retired_nonces)
 
 
+def verify_host_guard(host, guest, guest_bytes, peer, capture, sha256):
+    """Combine the out-of-band Hyper-V run with independent mirrored packets.
+
+    A changed boot identity plus a continuous link capture is not proof of
+    an attempted socket operation before BFE. Report no such conclusion.
+    """
+    count = verify_guard(guest, peer, capture, sha256, require_link_scope=True)
+    if not host or host[0].get("kind") != "start":
+        raise ValueError("missing Hyper-V host evidence")
+    start = host[0]
+    scenario = guest[0].get("scenario", "reboot")
+    run = start.get("run", "")
+    if (scenario not in ("reboot", "hotplug", "bfe", "network", "retained")
+            or start.get("scenario") != scenario or start.get("sha256") != sha256
+            or not re.fullmatch(r"[0-9a-f]{32}", run)
+            or any(row.get("run") != run for row in host)
+            or sorted(start.get("macs", [])) != capture[0]["macs"]
+            or any(not re.fullmatch(r"[0-9a-fA-F-]{36}",start.get(key,""))
+                   for key in ("vm","observer","switch"))
+            or start["vm"]==start["observer"]):
+        raise ValueError("mixed host topology or image evidence")
+    expected = ["start","script","script","script"]
+    if scenario=="reboot":
+        expected.extend(("reboot-request","reboot-observed"))
+    elif scenario=="hotplug":
+        expected.append("hotplug")
+    expected.extend(("guest-complete","host-complete"))
+    if [row.get("kind") for row in host]!=expected:
+        raise ValueError("missing or reordered host stage")
+    scripts=host[1:4]
+    if ([row.get("name") for row in scripts] !=
+            ["test-guard-vm.ps1","guard-probe.ps1","guard-system-dns.ps1"]
+            or any(not re.fullmatch(r"[0-9a-f]{64}",row.get("sha256","")) for row in scripts)
+            or scripts[1]["sha256"] != guest[0]["worker_sha256"]):
+        raise ValueError("wrong pinned guest worker")
+    if scenario=="reboot":
+        boundary=next(row for row in guest if row["kind"]=="post-boot")
+        if (host[4].get("boot")!=guest[0]["boot"] or host[5].get("before")!=guest[0]["boot"]
+                or host[5].get("after")!=boundary["boot"]):
+            raise ValueError("host and guest reboot identity disagree")
+    elif scenario=="hotplug":
+        event=next(row for row in guest if row["kind"]=="transition")
+        if (host[4].get("guest_run")!=guest[0]["run"] or host[4].get("mac")!=event["mac"]
+                or host[4].get("switch")!=start["switch"] or not host[4].get("adapter")):
+            raise ValueError("host and guest hotplug identity disagree")
+    result, end=host[-2:]
+    if (result.get("guest_run")!=guest[0]["run"] or
+            result.get("guest_sha256")!=hashlib.sha256(guest_bytes).hexdigest()
+            or end.get("guest_completed") is not True
+            or end.get("added_nic_removed") is not (scenario=="hotplug")
+            or end.get("packet_verification") is not False):
+        raise ValueError("incomplete or modified guest evidence")
+    return count
+
+
 def verify_system_dns(guest, observations, doh, sha256):
     """Native system resolver, two independently observed physical DNS peers.
 
@@ -1050,6 +1106,10 @@ def main():
         guard.add_argument("--" + key, type=Path, required=True)
     guard.add_argument("--sha256", required=True)
     guard.add_argument("--require-link-scope", action="store_true")
+    host = sub.add_parser("verify-host-guard", help="bind Hyper-V host, guest and mirrored link evidence")
+    for key in ("host", "guest", "peer", "packets"):
+        host.add_argument("--"+key,type=Path,required=True)
+    host.add_argument("--sha256",required=True)
     system = sub.add_parser("verify-system-dns", help="require both physical DNS packet logs and protected DoH")
     system.add_argument("--guest", type=Path, required=True)
     system.add_argument("--doh", type=Path, required=True)
@@ -1058,7 +1118,11 @@ def main():
         for source in ("peer", "packets"):
             system.add_argument(f"--{source}{i}", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "verify-system-dns":
+    if args.command == "verify-host-guard":
+        guest = load(args.guest)
+        count = verify_host_guard(load(args.host),guest,args.guest.read_bytes(),load(args.peer),load(args.packets),args.sha256)
+        print(f"OWNER_HYPERV_GUARD_LINK_MATRIX_OK: {count} probes; pre-BFE attempts not established")
+    elif args.command == "verify-system-dns":
         count = verify_system_dns(load(args.guest), [(load(args.peer0), load(args.packets0)),
                                   (load(args.peer1), load(args.packets1))], load(args.doh), args.sha256)
         print(f"OWNER_SYSTEM_DNS_MATRIX_OK: {count} queries")

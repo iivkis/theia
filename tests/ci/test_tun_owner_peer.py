@@ -1,8 +1,10 @@
 """The independent TUN peer oracle must reject incomplete or false-green evidence."""
 import base64
 import copy
+import hashlib
 import importlib.util
 import ipaddress
+import json
 import struct
 import tempfile
 import unittest
@@ -676,6 +678,53 @@ class OwnerPeerTests(unittest.TestCase):
                         del row[field]
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):
                 PEER.verify_guard(g,p,c,"b"*64,require_link_scope=True)
+
+
+
+    def test_host_guard_requires_same_reboot_and_unmodified_guest_log(self):
+        guest,peer,packets=guard_fixture("reboot")
+        macs=["00155D123450","00155D123451"]
+        sources={}
+        for row,mac in zip(guest[0]["interfaces"],macs):
+            row["mac"]=mac
+            sources.update({row["source4"]:mac,row["source6"]:mac})
+        for row in (peer[0],packets[0]):
+            row.update(scope="guest-mac-tcp-udp",macs=macs,interface="mirror0")
+        for row in packets[1:-1]:
+            row.update(source_mac=sources[row["source_ip"]],
+                       destination=guest[0][f"peer{row['family']}"],destination_port=49003)
+        raw="".join(json.dumps(row)+"\n" for row in guest).encode()
+        before=guest[0]["boot"]
+        after=next(row["boot"] for row in guest if row["kind"]=="post-boot")
+        run="f"*32
+        host=[dict(kind="start",scenario="reboot",sha256="b"*64,macs=macs,
+                   vm="11111111-1111-1111-1111-111111111111",
+                   observer="22222222-2222-2222-2222-222222222222",
+                   switch="33333333-3333-3333-3333-333333333333"),
+              dict(kind="script",name="test-guard-vm.ps1",sha256="c"*64),
+              dict(kind="script",name="guard-probe.ps1",sha256=guest[0]["worker_sha256"]),
+              dict(kind="script",name="guard-system-dns.ps1",sha256="e"*64),
+              dict(kind="reboot-request",boot=before),
+              dict(kind="reboot-observed",before=before,after=after),
+              dict(kind="guest-complete",guest_run=guest[0]["run"],guest_sha256=hashlib.sha256(raw).hexdigest()),
+              dict(kind="host-complete",guest_completed=True,added_nic_removed=False,packet_verification=False)]
+        for row in host:
+            row["run"]=run
+        self.assertEqual(PEER.verify_host_guard(host,guest,raw,peer,packets,"b"*64),48)
+        for mutation in ("wrong-boot","changed-log","wrong-worker","no-cleanup","fake-packet-pass"):
+            h=copy.deepcopy(host)
+            if mutation=="wrong-boot":
+                h[5]["after"]=before
+            elif mutation=="changed-log":
+                h[-2]["guest_sha256"]="0"*64
+            elif mutation=="wrong-worker":
+                h[2]["sha256"]="0"*64
+            elif mutation=="no-cleanup":
+                del h[-1]
+            else:
+                h[-1]["packet_verification"]=True
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):
+                PEER.verify_host_guard(h,guest,raw,peer,packets,"b"*64)
 
     def test_hotplug_requires_a_new_third_path_and_recovery_controls(self):
         guest, peer, packets = guard_fixture("hotplug")

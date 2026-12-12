@@ -90,24 +90,24 @@ function Boot-Identity($Session) {
     }
 }
 function Start-Stage([string]$Stage) {
-    $args = @{
+    $options = @{
         IsolatedVm=$true;Stage=$Stage;TheiaSha256=$TheiaSha256
         EvidencePath=(Join-Path $guestDir 'guest.jsonl');CheckpointPath=(Join-Path $guestDir 'checkpoint.json')
         StandardUser=$StandardUser;InterfaceIndex=$InterfaceIndex;Source4=$Source4;Source6=$Source6
         Peer4=$Peer4;Peer6=$Peer6;Port=$Port;SourcePortBase=$SourcePortBase
     }
     if ($Stage -eq 'transition') {
-        $args.Transition=$Scenario
+        $options.Transition=$Scenario
         if ($Scenario -eq 'hotplug') {
-            $args.HotplugReadyPath=Join-Path $guestDir 'hotplug.ready'
-            $args.HotplugMac=$HotplugMac
-            $args.HotplugSource4=$HotplugSource4
-            $args.HotplugSource6=$HotplugSource6
-            $args.HotplugPrefix4=$HotplugPrefix4
-            $args.HotplugPrefix6=$HotplugPrefix6
+            $options.HotplugReadyPath=Join-Path $guestDir 'hotplug.ready'
+            $options.HotplugMac=$HotplugMac
+            $options.HotplugSource4=$HotplugSource4
+            $options.HotplugSource6=$HotplugSource6
+            $options.HotplugPrefix4=$HotplugPrefix4
+            $options.HotplugPrefix6=$HotplugPrefix6
         }
     }
-    Invoke-Command -Session $session -AsJob -ArgumentList $guestDir,$args -ScriptBlock {
+    Invoke-Command -Session $session -AsJob -ArgumentList $guestDir,$options -ScriptBlock {
         param($dir,$options)
         $ErrorActionPreference='Stop'
         & (Join-Path $dir 'test-guard-vm.ps1') @options

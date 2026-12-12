@@ -140,10 +140,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for GuardedIo<'_, T> {
                 }
             }
         }
-        // First-send commitment is not a new grant. Its validation may
-        // itself cross an asynchronous OS/policy observation boundary.
-        if let Err(error) = this.check() {
-            return Poll::Ready(Err(error));
+        // First-send commitment is not a new grant. Recheck after its
+        // policy/OS observation before the transport is polled. Do not
+        // duplicate the external check on transports without a flow.
+        #[cfg(any(feature = "client-runtime", test))]
+        if this.first_send.is_some() && !buf.is_empty() {
+            if let Err(error) = this.check() {
+                return Poll::Ready(Err(error));
+            }
         }
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &result {
@@ -255,6 +259,10 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let live = || calls.fetch_add(1, Ordering::AcqRel) == 0;
         let mut guarded = GuardedIo::new(ForbiddenWriter, &live);
+        guarded.first_send = Some(crate::routing::flow::FirstSend::new(
+            None,
+            crate::routing::PacketAction::Pass,
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_write(&mut cx, b"late")
         else {
