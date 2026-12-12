@@ -481,6 +481,26 @@ impl LabSession {
         Ok(())
     }
 
+    /// Bound an unwritable UDP socket by the existing idle deadline.
+    /// No new timer policy: idle expiry is terminal and silent.
+    async fn send_before_idle(
+        &self,
+        send: impl std::future::Future<Output = MarkedSend>,
+        gate: Option<&dyn PacketGate>,
+        stream_sensitive: bool,
+    ) -> Result<Option<MarkedSend>, Error> {
+        let operation = guarded_packet_send(send, gate, stream_sensitive);
+        if let Some(deadline) = self.idle.deadline(self.scheduler.base_pto()) {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(Error::Closed),
+                result = operation => Ok(result),
+            }
+        } else {
+            Ok(operation.await)
+        }
+    }
+
     async fn send_path(
         &mut self,
         peer: SocketAddr,
@@ -513,14 +533,14 @@ impl LabSession {
         }
         payload.resize(capacity, 0);
         let (number, packet) = self.seal(&payload)?;
-        let result = guarded_packet_send(
+        let result = self.send_before_idle(
             async {
                 self.socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
             },
             gate,
             false,
         )
-        .await;
+        .await?;
         let now = Instant::now().max(now);
         let Some(result) = result else {
             // Path reservations stay charged; the packet was never sent.
@@ -988,14 +1008,14 @@ impl LabSession {
                 let mut payload = vec![1];
                 payload.resize(size - overhead, 0);
                 let (number, packet) = self.seal(&payload)?;
-                let result = guarded_packet_send(
+                let result = self.send_before_idle(
                     async {
                         self.socket.send_to(&packet, self.paths.active()).await.map(|n| (n, super::ecn::Mark::NotEct))
                     },
                     gate,
                     false,
                 )
-                .await;
+                .await?;
                 let now = Instant::now().max(now);
                 let Some(result) = result else {
                     self.scheduler.burn_unsent(number, now).map_err(Error::Schedule)?;
@@ -1036,12 +1056,12 @@ impl LabSession {
         // cancellation, but must yield if blocked. All normal packets are
         // fenced by connection close. A rejected poll is definitively
         // unsent: burn the PN without flight accounting.
-        let result = guarded_packet_send(
+        let result = self.send_before_idle(
             self.socket.send_marked(&packet, self.paths.active(), ect),
             gate,
             !ids.is_empty(),
         )
-        .await;
+        .await?;
         // A writable wait is not time in flight. Use the actual completion
         // time for RTT, pacing, PTO, ECN and idle accounting.
         let now = Instant::now().max(now);
@@ -1359,16 +1379,15 @@ impl LabSession {
         let eliciting = parsed
             .iter()
             .any(|f| !matches!(f, Frame::Ack(_) | Frame::Padding | Frame::Close { .. }));
-        let now = Instant::now();
+        // The entire authenticated datagram arrived before any response
+        // sent while handling it. Defer outbound PATH_RESPONSE so a later
+        // ACK cannot see a newly committed PN or a newer send timestamp.
+        let mut path_responses = Vec::new();
         for frame in parsed {
             match frame {
                 Frame::Padding | Frame::Ping | Frame::PathResponse(_) => {}
                 Frame::PathChallenge(value) if self.confirmed => {
-                    if self.scheduler.can_send_path() {
-                        let mut response = vec![0x1b];
-                        response.extend_from_slice(&value);
-                        self.send_path(source, &response, now, gate).await?;
-                    }
+                    path_responses.push(value);
                 }
                 Frame::NewConnectionId {
                     sequence,
@@ -1492,6 +1511,16 @@ impl LabSession {
         }
         self.acknowledgments
             .record_marked(opened.number, eliciting, mark);
+        // Bounded by the authenticated frame decoder's limit. No send
+        // occurs until all inbound ACK/STOP/RESET validation has completed.
+        for value in path_responses {
+            if !self.scheduler.can_send_path() {
+                break;
+            }
+            let mut response = vec![0x1b];
+            response.extend_from_slice(&value);
+            self.send_path(source, &response, Instant::now(), gate).await?;
+        }
         Ok(true)
     }
 }
@@ -1605,6 +1634,73 @@ mod tests {
         assert!(session.retire_stream(reset, false, true).unwrap());
         assert_eq!(session.pending(), pending);
         assert!(!session.retire_stream(reset, false, true).unwrap());
+    }
+
+    #[tokio::test]
+    async fn path_challenge_before_ack_cannot_ack_a_future_response() {
+        for forged in [false, true] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1, &[7; 8], false,
+            ).unwrap();
+            let peer_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1, &[7; 8], true,
+            ).unwrap();
+            let mut session = LabSession::connect(
+                socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], local_keys,
+            ).await.unwrap();
+            session.confirmed = true;
+            let stream = session.open_uni().unwrap();
+            session.queue(stream, b"x", false).unwrap();
+            assert!(session.flush(Instant::now()).await.unwrap());
+            let mut buffer = [0; MTU];
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                .await.unwrap().unwrap();
+
+            let mut writer = Writer::new(peer_keys.local);
+            let mut header = vec![0x43];
+            header.extend_from_slice(&[1; 8]);
+            header.extend_from_slice(&[0; 4]);
+            let mut payload = vec![0x1a];
+            payload.extend_from_slice(&[3; 8]);
+            // ACK PN 0 (sent) or PN 1 (the not-yet-sent response).
+            payload.extend_from_slice(&[2, u8::from(forged), 0, 0, 0]);
+            let (_, packet) = writer.seal(&header, &payload).unwrap();
+            peer.send_to(&packet, local).await.unwrap();
+            let result = session.recv(Duration::from_secs(1)).await;
+            if forged {
+                assert!(matches!(result, Err(Error::Schedule(super::super::scheduler::Error::Ledger))));
+                assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+                    .await.is_err());
+            } else {
+                assert!(result.unwrap());
+                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                    .await.unwrap().unwrap();
+                assert_eq!(session.pending(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_deadline_cancels_pending_socket_poll() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1, &[7; 8], false,
+        ).unwrap();
+        let mut session = LabSession::connect(
+            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
+        ).await.unwrap();
+        let start = Instant::now();
+        // Expire the original idle policy without extending the deadline
+        // or waiting thirty seconds in the mandatory native suite.
+        session.idle = Idle::new(start - Duration::from_secs(40), Duration::from_secs(30));
+        let result = session.send_before_idle(
+            std::future::pending::<MarkedSend>(), None, true,
+        ).await;
+        assert!(matches!(result, Err(Error::Closed)));
     }
 
     #[tokio::test]

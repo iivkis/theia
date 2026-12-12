@@ -666,7 +666,9 @@ impl Handshake {
         let mut sent = false;
         for mut packet in packets {
             self.pad_initial(&mut packet, MTU)?;
-            sent |= self.emit(socket, peer, vec![packet], now).await?;
+            // A previous standalone datagram may have advanced the shared
+            // pacing clock and PTO backoff while its socket was pending.
+            sent |= self.emit(socket, peer, vec![packet], Instant::now()).await?;
         }
         Ok(sent)
     }

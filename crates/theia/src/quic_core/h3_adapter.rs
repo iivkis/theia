@@ -392,11 +392,14 @@ impl PacketGate for DriverPacketGate<'_> {
         if stream_sensitive && reset_pending {
             return Poll::Ready(None);
         }
-        // Independent controls may still commit immediately, but an
-        // unwritable control socket must not stall processing a RESET.
-        // Returning None is safe only while the syscall is still pending.
+        let stop_pending = state.streams.values().any(|s| {
+            s.rx && !s.eof && s.stop.is_some() && !s.stop_sent
+        });
+        // Receive STOP does not revoke the independent send half. Allow
+        // an immediately writable packet, but yield a pending socket
+        // poll to the driver so either terminal half can progress.
         match attempt() {
-            Poll::Pending if reset_pending => Poll::Ready(None),
+            Poll::Pending if reset_pending || stop_pending => Poll::Ready(None),
             other => other.map(Some),
         }
     }
@@ -1252,6 +1255,34 @@ mod tests {
             .unwrap()
             .reset_sent = true;
         assert!(gate.poll_send(true, &mut || Poll::Pending).is_pending());
+    }
+
+    #[test]
+    fn receive_stop_yields_pending_socket_without_revoking_send_half() {
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        shared.lock().unwrap().streams.insert(0, StreamState::new(true, true));
+        let weak = Arc::downgrade(&shared);
+        let gate = DriverPacketGate {
+            weak: &weak,
+            ready: &shared.ready,
+        };
+        let recv = RecvSide::new(shared.clone(), 0);
+        recv.stop(CANCEL);
+        for stream_sensitive in [false, true] {
+            assert!(matches!(
+                gate.poll_send(stream_sensitive, &mut || Poll::Pending),
+                Poll::Ready(None)
+            ));
+            assert!(matches!(
+                gate.poll_send(stream_sensitive, &mut || Poll::Ready(Ok((1, super::super::ecn::Mark::NotEct)))),
+                Poll::Ready(Some(Ok((1, _))))
+            ));
+        }
+        let state = shared.lock().unwrap();
+        assert!(state.streams[&0].reset.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
