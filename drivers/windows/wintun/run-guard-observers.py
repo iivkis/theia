@@ -64,6 +64,34 @@ def run(args):
     mirror_addresses = [a for row in nics if row["ifname"] == interface for a in row.get("addr_info", [])]
     if any(not ipaddress.ip_address(a["local"]).is_link_local for a in mirror_addresses):
         raise ValueError("capture NIC is not a dedicated mirror")
+    network_digest = None
+    if args.network_evidence:
+        evidence_path = args.network_evidence
+        if (evidence_path.is_symlink() or not evidence_path.is_file()
+                or evidence_path.stat().st_size > 16384
+                or not re.fullmatch(r"[0-9a-f]{64}", args.network_sha256 or "")):
+            raise ValueError("bounded pinned observer network evidence required")
+        evidence_bytes = evidence_path.read_bytes()
+        network_digest = hashlib.sha256(evidence_bytes).hexdigest()
+        if len(evidence_bytes) > 16384 or network_digest != args.network_sha256:
+            raise ValueError("observer network evidence digest mismatch")
+        evidence = json.loads(evidence_bytes)
+        by_name = {row["ifname"]: row for row in nics}
+        assigned = {str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}"))
+                    for row in nics if row["ifname"] != interface
+                    for a in row.get("addr_info", [])
+                    if not ipaddress.ip_address(a["local"]).is_link_local}
+        if (evidence.get("schema") != 1 or evidence.get("native_tested") is not False
+                or not re.fullmatch(r"[0-9a-f]{32}", evidence.get("run") or "")
+                or not re.fullmatch(r"[0-9a-f]{64}", evidence.get("handoff_sha256") or "")
+                or evidence.get("mirror") != interface
+                or evidence.get("data") not in by_name or evidence["data"] == interface
+                or by_name[interface]["address"].replace(":", "").upper() != evidence.get("mirror_mac")
+                or by_name[evidence["data"]]["address"].replace(":", "").upper() != evidence.get("data_mac")
+                or assigned != set(evidence.get("addresses", []))):
+            raise ValueError("observer network state differs from pinned handoff readback")
+    elif args.network_sha256:
+        raise ValueError("network digest requires network evidence")
     peer_addresses = []
     for peer in peers:
         pair = tuple(ipaddress.ip_address(peer[f"ipv{family}"]) for family in (4, 6))
@@ -145,7 +173,8 @@ def run(args):
             temp = directory / "ready.pending"
             with temp.open("x", encoding="utf-8") as stream:
                 json.dump({"plan_sha256": hashlib.sha256(data).hexdigest(),
-                           "mode": plan["mode"], "native_tested": False, "records": records}, stream)
+                           "mode": plan["mode"], "native_tested": False, "records": records,
+                           "network_sha256": network_digest}, stream)
                 stream.write("\n")
             temp.rename(directory / "ready.json")
             while not stop.exists():
@@ -181,6 +210,8 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--network-evidence", type=Path)
+    parser.add_argument("--network-sha256")
     run(parser.parse_args())
 
 
