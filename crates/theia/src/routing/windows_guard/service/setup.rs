@@ -4,6 +4,7 @@
 //! protected demand-start owner. Neither setup nor opening the panel Connects.
 mod broker;
 mod job;
+mod staging;
 pub(crate) use broker::{Broker, BrokerPlan, BrokerView};
 
 use super::super::identity::{INSTALLED_CLIENT_EXE, PREVIOUS_CLIENT_EXE};
@@ -924,6 +925,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("ProgramFiles", root.parent().ok_or_else(denied)?)
         .env("THEIA_SETUP_ROOT", &root)
+        .env("THEIA_SETUP_OWNER_PID", std::process::id().to_string())
         .env("THEIA_SETUP_REPAIR", if repair { "1" } else { "0" })
         .env("PSModulePath", modules)
         .env("TEMP", windows.join("Temp"))
@@ -1069,6 +1071,10 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         }
     })?;
     let _directory = stage("root_acl", || installation::protected(&root, true))?;
+    match std::fs::symlink_metadata(root.join(staging::MARKER)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(denied()),
+    }
     let image = root.join(INSTALLED_CLIENT_EXE);
     let mut file = stage("image_acl", || installation::protected(&image, false))?;
     stage("image_digest", || {
@@ -1255,6 +1261,17 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>) -> u32 {
                     .map_or(EXIT_CONFLICT, |failure| failure.0);
             }
             crate::diag!(Info, "tun_setup", "setup_admitted");
+            let root = match installation::root() {
+                Ok(root) => root,
+                Err(_) => return EXIT_INSTALL,
+            };
+            if repair && staging::clear_published_marker(&root).is_err() {
+                return 31;
+            }
+            // Only native transactions with an exact owner marker and no
+            // surviving owner/child process may be cleaned. Foreign and
+            // backup-containing stages remain untouched.
+            staging::cleanup_orphans(&root);
             let doc = if repair {
                 let root = match installation::root() {
                     Ok(root) => root,

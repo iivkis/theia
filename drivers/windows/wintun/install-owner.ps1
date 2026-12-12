@@ -131,7 +131,7 @@ function Assert-ExactNames([string]$Path, [string[]]$Names) {
 # Never recurse and never use this helper to sweep arbitrary old directories.
 function Remove-SetupStage([string]$Path, [string[]]$GeoNames) {
     Assert-ProtectedEntry $Path $true
-    $allowed = @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml','setup-pending')
+    $allowed = @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml','setup-pending','stage-owner')
     $files = @()
     $dirs = @()
     foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force)) {
@@ -154,8 +154,10 @@ function Remove-SetupStage([string]$Path, [string[]]$GeoNames) {
             throw 'Unexpected setup stage entry; retained without cleanup.'
         }
     }
-    foreach ($file in $files) { [IO.File]::Delete($file) }
+    $ownerMarker = Join-Path $Path 'stage-owner'
+    foreach ($file in $files) { if ($file -cne $ownerMarker) { [IO.File]::Delete($file) } }
     foreach ($dir in $dirs) { [IO.Directory]::Delete($dir,$false) }
+    if ($files -ccontains $ownerMarker) { [IO.File]::Delete($ownerMarker) }
     [IO.Directory]::Delete($Path,$false)
 }
 
@@ -339,6 +341,13 @@ if (Test-Path -LiteralPath $stage) { throw 'Unexpected setup staging path.' }
 [void][IO.Directory]::CreateDirectory($stage, (New-ProtectedAcl $true))
 $published = $false
 try {
+    # Only the native owner, holding a machine lease and a kill-on-close
+    # job, creates a durable identity for subsequent orphan cleanup.
+    if ($NativeReplace -and $DeferFinalize -and $env:THEIA_SETUP_OWNER_PID -cmatch '^[1-9][0-9]{0,9}$') {
+        $stageId = $stage.Substring($root.Length + 7)
+        $ownerMarker = "theia-setup-stage-v1 $stageId $($env:THEIA_SETUP_OWNER_PID) $PID"
+        Write-Protected (Join-Path $stage 'stage-owner') ([Text.Encoding]::ASCII.GetBytes($ownerMarker))
+    }
     $image = Join-Path $stage 'theia-client.exe'
     $backupImage = Join-Path $stage 'previous-theia-client.exe'
     $dll = Join-Path $stage 'wintun.dll'
@@ -526,6 +535,14 @@ try {
     } else {
         [IO.Directory]::Move($stage, $root)
         $published = $true
+        # A crash here leaves both pending and owner markers in the root.
+        # Reviewed native Repair clears the owner marker only after proving
+        # the previous processes are gone and no service was created.
+        $ownerMarker = Join-Path $root 'stage-owner'
+        if (Test-Path -LiteralPath $ownerMarker) {
+            Assert-ProtectedEntry $ownerMarker $false
+            [IO.File]::Delete($ownerMarker)
+        }
     }
     $phase = 25
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
