@@ -1,11 +1,12 @@
-# Two-stage destructive fixture for an already installed, enrolled, clean
+# Reboot/continuity fixture for an already installed, enrolled, clean
 # disposable guest. The standard account must be a pre-existing LOCAL user;
 # credentials are supplied interactively at each stage, never persisted.
 # Keep the independent peer capture running across a real guest reboot.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][switch]$IsolatedVm,
-    [Parameter(Mandatory=$true)][ValidateSet('prepare','resume')][string]$Stage,
+    [Parameter(Mandatory=$true)][ValidateSet('prepare','resume','transition')][string]$Stage,
+    [ValidateSet('bfe','sleep','network')][string]$Transition,
     [Parameter(Mandatory=$true)][string]$TheiaSha256,
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][string]$CheckpointPath,
@@ -20,6 +21,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable isolated guest only.' }
+if (($Stage -eq 'transition') -ne [bool]$Transition) { throw 'Select exactly one transition for the transition stage.' }
 if ($TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
     $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2 -or
     $InterfaceIndex[0] -eq $InterfaceIndex[1] -or $Source4[0].Equals($Source4[1]) -or $Source6[0].Equals($Source6[1]) -or
@@ -94,11 +96,96 @@ function Assert-StoppedPending {
     if ((Get-Service BFE).Status -ne 'Running') { throw 'Post-BFE persistent Guard observation requires running BFE.' }
     if ($owner.StartMode -ne 'Manual' -or $owner.State -ne 'Stopped' -or $owner.ProcessId -ne 0 -or !(Pending)) { throw 'Expected stopped manual owner with retained protection.' }
 }
+function Wait-StoppedPending {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((Owner).State -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Assert-StoppedPending
+}
+function Invoke-Transition([string]$Event) {
+    $phase = 2
+    if ($Event -eq 'bfe') {
+        # The independent workers must actually attempt both transports and
+        # address families inside a read-back stopped BFE interval.
+        Test-Phase 'during-bfe' 'block' $phase {
+            param([long]$StartTicks)
+            $service = Get-Service BFE
+            if ($service.Status -ne 'Running') { throw 'BFE not running before transition.' }
+            try {
+                Stop-Service -Name BFE -Force -ErrorAction Stop
+                $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(10))
+                $down = [DateTime]::UtcNow.Ticks
+                if ($down -ge $StartTicks -or (Settings) -cne $settings) { throw 'BFE interval missed or fixture physical paths changed.' }
+                $end = $StartTicks + 160000000
+                while ([DateTime]::UtcNow.Ticks -lt $end) {
+                    if ((Get-Service BFE).Status -ne 'Stopped') { throw 'BFE restarted before observation completed.' }
+                    Start-Sleep -Milliseconds 100
+                }
+                $up = [DateTime]::UtcNow.Ticks
+                if ((Settings) -cne $settings) { throw 'Physical paths changed during BFE stop.' }
+            } finally {
+                Start-Service BFE -ErrorAction Stop
+                (Get-Service BFE).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(15))
+            }
+            Evidence @{kind='transition';event='bfe';stopped_ticks=$down;restart_ticks=$up;bfe='running'}
+        }
+        $phase++
+    } elseif ($Event -eq 'sleep') {
+        # Wake must be supplied by the isolated VM/host. Do not synthesize
+        # callbacks or use an ordinary timer as proof of actual sleep.
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class FixturePower {
+    [DllImport("powrprof.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    public static extern bool SetSuspendState(
+        [MarshalAs(UnmanagedType.U1)] bool hibernate,
+        [MarshalAs(UnmanagedType.U1)] bool force,
+        [MarshalAs(UnmanagedType.U1)] bool disableWakeEvent);
+}
+'@
+        $before = [DateTime]::UtcNow
+        if (![FixturePower]::SetSuspendState($false,$false,$false)) { throw 'Native suspend was refused.' }
+        $sleepEvents = @(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-Power';Id=42,107;StartTime=$before} -ErrorAction SilentlyContinue)
+        $enter = $sleepEvents | Where-Object Id -eq 42 | Sort-Object RecordId | Select-Object -First 1
+        $exit = $sleepEvents | Where-Object Id -eq 107 | Sort-Object RecordId | Select-Object -Last 1
+        if (!$enter -or !$exit -or $exit.RecordId -le $enter.RecordId -or $exit.TimeCreated -lt $enter.TimeCreated -or (BootId) -ne $script:bootId) { throw 'No ordered native sleep/resume events in this boot.' }
+        Evidence @{kind='transition';event='sleep';sleep_record=[long]$enter.RecordId;resume_record=[long]$exit.RecordId}
+    } else {
+        # Reappearance of the second, previously verified physical NIC.
+        # This is not a claim about a newly enumerated third device.
+        $adapter = Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]
+        $guid = $adapter.InterfaceGuid.ToString()
+        try {
+            Disable-NetAdapter -InterfaceIndex $InterfaceIndex[1] -Confirm:$false
+            $down = Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]
+            if ($down.Status -ne 'Disabled' -or $down.InterfaceGuid.ToString() -ne $guid) { throw 'Physical interface disable not observed.' }
+        } finally {
+            Enable-NetAdapter -InterfaceIndex $InterfaceIndex[1] -Confirm:$false
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while ((Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]).Status -ne 'Up' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        $up = Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]
+        if ($up.Status -ne 'Up' -or $up.InterfaceGuid.ToString() -ne $guid -or (Settings) -cne $settings) { throw 'Physical interface reappearance not verified.' }
+        Evidence @{kind='transition';event='network';interface=$InterfaceIndex[1];guid=$guid;disabled=$true;up=$true}
+    }
+    Wait-StoppedPending
+    if ((BootId) -ne $script:bootId -or (Settings) -cne $settings) { throw 'Transition changed boot or fixture settings.' }
+    Evidence @{kind='post-event';owner='stopped';pending=$true;bfe='running'}
+    Test-Phase 'post-event' 'block' $phase
+    $phase++
+    $preview = Run-Theia @('anti-dpi','tun-recover')
+    Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $preview 'tun-recover')) | Write-Host
+    if ((Pending) -or (Owner).State -ne 'Stopped' -or
+        @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' }).Count -ne 0 -or
+        (Settings) -cne $settings) { throw 'Transition recovery did not restore the guest.' }
+    Test-Phase 'recovered' 'allow' $phase
+    Evidence @{kind='complete';owner='stopped';pending=$false}
+}
 function Quote-Arg([string]$Value) {
     if ($Value.Contains('"') -or $Value.EndsWith('\')) { throw 'Unsupported fixture argument.' }
     '"'+$Value+'"'
 }
-function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
+function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$During = $null) {
     $start = [DateTime]::UtcNow.AddSeconds(12).Ticks
     $processes = @()
     $scratch = Join-Path ([IO.Path]::GetDirectoryName($EvidencePath)) ([Guid]::NewGuid().ToString('N'))
@@ -114,6 +201,7 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
             $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argv -Credential $StandardUser -WorkingDirectory $env:SystemRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
             $processes += @{process=$proc;stdout=$stdout;stderr=$stderr;index=$InterfaceIndex[$i]}
         }
+        if ($null -ne $During) { & $During $start }
         foreach ($item in $processes) {
             if (!$item.process.WaitForExit(35000) -or $item.process.ExitCode -ne 0) { throw "Standard user worker failed: $Phase interface=$($item.index)" }
             if ((Get-Item -LiteralPath $item.stdout).Length -gt 65536 -or (Get-Item -LiteralPath $item.stderr).Length -ne 0) { throw 'Invalid worker output.' }
@@ -140,17 +228,22 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
 $settings = Settings
 $script:bootId = BootId
 $workerHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($Stage -eq 'prepare') {
+if ($Stage -in @('prepare','transition')) {
     if ((Test-Path -LiteralPath $EvidencePath) -or (Test-Path -LiteralPath $CheckpointPath) -or (Pending) -or (Owner).StartMode -ne 'Manual' -or (Owner).State -ne 'Stopped') { throw 'Expected clean installed and enrolled guest.' }
     $script:runId = [Guid]::NewGuid().ToString('N')
     $boot = $script:bootId
-    Evidence @{kind='start';sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
+    $scenario = if ($Stage -eq 'transition') { $Transition } else { 'reboot' }
+    Evidence @{kind='start';scenario=$scenario;sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
     Test-Phase 'baseline' 'allow' 0
     $preview = Run-Theia @('anti-dpi','connect','--config',$config)
     Run-Theia @('anti-dpi','connect','--config',$config,'--confirm',(Policy-Digest $preview)) | Write-Host
     $status = Run-Theia @('anti-dpi','status','--config',$config)
     if ($status -notmatch ' connected 1$' -or !(Pending)) { throw 'Owner not admitting.' }
     Test-Phase 'connected' 'block' 1
+    if ($Stage -eq 'transition') {
+        Invoke-Transition $Transition
+        return
+    }
     $stale = Release-Digest (Run-Theia @('anti-dpi','tun-disconnect')) 'tun-disconnect'
     $owner = Owner
     if ($owner.State -ne 'Running' -or $owner.ProcessId -eq 0) { throw 'Missing live owner.' }
