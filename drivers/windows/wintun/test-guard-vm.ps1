@@ -6,7 +6,7 @@
 param(
     [Parameter(Mandatory=$true)][switch]$IsolatedVm,
     [Parameter(Mandatory=$true)][ValidateSet('prepare','resume','transition')][string]$Stage,
-    [ValidateSet('bfe','sleep','network','retained','dns')][string]$Transition,
+    [ValidateSet('bfe','sleep','network','retained','dns','hotplug')][string]$Transition,
     [Parameter(Mandatory=$true)][string]$TheiaSha256,
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][string]$CheckpointPath,
@@ -23,6 +23,12 @@ param(
     [Net.IPAddress]$DnsAnswer6,
     [string]$DnsFixtureDomain,
     [string]$DnsResolverHost,
+    [string]$HotplugReadyPath,
+    [string]$HotplugMac,
+    [Net.IPAddress]$HotplugSource4,
+    [Net.IPAddress]$HotplugSource6,
+    [ValidateRange(1,32)][int]$HotplugPrefix4 = 24,
+    [ValidateRange(1,128)][int]$HotplugPrefix6 = 64,
     [ValidateRange(1024,65480)][int]$SourcePortBase = 28000
 )
 $ErrorActionPreference = 'Stop'
@@ -233,6 +239,38 @@ public static class FixturePower {
         $exit = $sleepEvents | Where-Object Id -eq 107 | Sort-Object RecordId | Select-Object -Last 1
         if (!$enter -or !$exit -or $exit.RecordId -le $enter.RecordId -or $exit.TimeCreated -lt $enter.TimeCreated -or (BootId) -ne $script:bootId) { throw 'No ordered native sleep/resume events in this boot.' }
         Evidence @{kind='transition';event='sleep';sleep_record=[long]$enter.RecordId;resume_record=[long]$exit.RecordId}
+    } elseif ($Event -eq 'hotplug') {
+        # The host adds a genuinely new synthetic NIC only after this barrier.
+        # No enable/disable of an already enumerated adapter is accepted.
+        [IO.File]::WriteAllText($HotplugReadyPath,$script:runId)
+        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        do {
+            $matches = @(Get-NetAdapter -IncludeHidden | Where-Object { ($_.MacAddress -replace '-','') -ceq $HotplugMac })
+            if ($matches.Count -eq 1 -and $matches[0].Status -eq 'Up') { break }
+            if ($matches.Count -gt 1 -or [DateTime]::UtcNow -ge $deadline) { throw 'New physical NIC did not arrive.' }
+            Start-Sleep -Milliseconds 200
+        } while ($true)
+        $adapter = $matches[0]
+        $guid = $adapter.InterfaceGuid.ToString()
+        if ($script:initialAdapterGuids -contains $guid -or $InterfaceIndex -contains $adapter.ifIndex -or
+            $adapter.Name -like 'Theia-*') { throw 'Previously enumerated or owned adapter cannot be used as hotplug.' }
+        $index = $adapter.ifIndex
+        New-NetIPAddress -InterfaceIndex $index -IPAddress $HotplugSource4.ToString() -PrefixLength $HotplugPrefix4 | Out-Null
+        New-NetIPAddress -InterfaceIndex $index -IPAddress $HotplugSource6.ToString() -PrefixLength $HotplugPrefix6 | Out-Null
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        do {
+            $assigned = @(Get-NetIPAddress -InterfaceIndex $index | Where-Object AddressState -eq 'Preferred' | ForEach-Object { [Net.IPAddress]::Parse($_.IPAddress) })
+            if ($assigned -contains $HotplugSource4 -and $assigned -contains $HotplugSource6) { break }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Hotplug source addresses not ready.' }
+            Start-Sleep -Milliseconds 200
+        } while ($true)
+        # Keep the original settings snapshot limited to the original two NICs.
+        # Add the third path only to the independently observed probe matrix.
+        $script:InterfaceIndex += $index
+        $script:Source4 += $HotplugSource4
+        $script:Source6 += $HotplugSource6
+        Evidence @{kind='transition';event='hotplug';index=$index;guid=$guid;mac=$HotplugMac;
+            source4=$HotplugSource4.ToString();source6=$HotplugSource6.ToString();initial_guids=$script:initialAdapterGuids}
     } else {
         # Reappearance of the second, previously verified physical NIC.
         # This is not a claim about a newly enumerated third device.
@@ -275,13 +313,14 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$Du
     [IO.Directory]::CreateDirectory($scratch) | Out-Null
     $signal = Join-Path $scratch 'guard-armed'
     try {
-        for ($i=0; $i -lt 2; $i++) {
+        $stride = if ($Transition -eq 'hotplug') { 12 } else { 8 }
+        for ($i=0; $i -lt $InterfaceIndex.Count; $i++) {
             $stdout = Join-Path $scratch "$i.jsonl"
             $stderr = Join-Path $scratch "$i.err"
             $argv = @('-NoProfile','-NonInteractive','-File',(Quote-Arg $worker),'-Run',$script:runId,'-Phase',$Phase,'-Sid',$sid,
                 '-InterfaceIndex',$InterfaceIndex[$i],'-Source4',$Source4[$i].ToString(),'-Source6',$Source6[$i].ToString(),
                 '-Peer4',$Peer4.ToString(),'-Peer6',$Peer6.ToString(),'-Port',$Port,
-                '-SourcePortBase',($SourcePortBase+8*$Number+4*$i),'-StartTicks',$start,'-Expect',$Expect)
+                '-SourcePortBase',($SourcePortBase+$stride*$Number+4*$i),'-StartTicks',$start,'-Expect',$Expect)
             if ($Retain) { $argv += @('-RetainSignal',(Quote-Arg $signal)) }
             $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argv -Credential $StandardUser -WorkingDirectory $env:SystemRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
             $processes += @{process=$proc;stdout=$stdout;stderr=$stderr;index=$InterfaceIndex[$i]}
@@ -326,6 +365,20 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number,[scriptblock]$Du
     }
 }
 $settings = Settings
+if ($Transition -eq 'hotplug') {
+    if (!$HotplugReadyPath -or $HotplugMac -cnotmatch '^[0-9A-F]{12}$' -or
+        !$HotplugSource4 -or !$HotplugSource6 -or $HotplugSource4.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+        $HotplugSource6.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetworkV6 -or
+        $HotplugSource6.IsIPv6LinkLocal -or $HotplugSource6.IsIPv4MappedToIPv6 -or
+        $Source4 -contains $HotplugSource4 -or $Source6 -contains $HotplugSource6 -or
+        $HotplugSource4.Equals($Peer4) -or $HotplugSource6.Equals($Peer6) -or $SourcePortBase -gt 65480) {
+        throw 'Invalid fresh third-adapter fixture.'
+    }
+    $HotplugReadyPath = [IO.Path]::GetFullPath($HotplugReadyPath)
+    if ($HotplugReadyPath -in @($EvidencePath,$CheckpointPath) -or (Test-Path -LiteralPath $HotplugReadyPath)) { throw 'New hotplug barrier path required.' }
+    $script:initialAdapterGuids = @(Get-NetAdapter -IncludeHidden | ForEach-Object { $_.InterfaceGuid.ToString() })
+    if (@(Get-NetAdapter -IncludeHidden | Where-Object { ($_.MacAddress -replace '-','') -ceq $HotplugMac }).Count -ne 0) { throw 'Hotplug NIC already exists.' }
+}
 $script:bootId = BootId
 $workerHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($Stage -in @('prepare','transition')) {
