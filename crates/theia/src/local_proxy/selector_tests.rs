@@ -213,7 +213,9 @@ async fn udp_socks_fixture(client: &ProxyClient) {
 
 #[cfg(test)]
 async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
-    use crate::quic_core::{dial, endpoint::LabSession, handshake_udp, listener::Listener, wire::Version};
+    use crate::quic_core::{
+        dial, endpoint::LabSession, handshake_udp, listener::Listener, wire::Version,
+    };
     use tokio::{net::UdpSocket, sync::oneshot};
 
     // Both endpoints speak native QUIC; all packets still traverse the real
@@ -293,9 +295,10 @@ async fn udp_quic_fixture(app: Arc<tokio::net::UdpSocket>, relay: SocketAddr) {
     };
     let client = async {
         let config = handshake_udp::Config::client("localhost", roots).unwrap();
-        let mut session = handshake_udp::connect_diagnostic_socket(endpoint, bridge_addr, config, Version::V1)
-            .await
-            .unwrap();
+        let mut session =
+            handshake_udp::connect_diagnostic_socket(endpoint, bridge_addr, config, Version::V1)
+                .await
+                .unwrap();
         dial::confirm(&mut session).await.unwrap();
         let id = session.open_bidi().unwrap();
         session.queue(id, b"nested quic", true).unwrap();
@@ -1202,11 +1205,9 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
     let mut roots = crate::pki::TrustRoots::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let config = crate::quic_core::handshake_udp::Config::server(
-        &[cert.cert.der().clone()],
-        &key.into(),
-    )
-    .unwrap();
+    let config =
+        crate::quic_core::handshake_udp::Config::server(&[cert.cert.der().clone()], &key.into())
+            .unwrap();
     let mut server = crate::quic_core::listener::Listener::new(
         tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         8,
@@ -1224,13 +1225,15 @@ async fn idle_profile_rechecks_quic_without_opening_an_application_tunnel() {
     let witness = async {
         // No local CONNECT or SOCKS request is made. Only maintenance
         // can initiate this connection.
-        let mut session = crate::quic_core::handshake_udp::accept(
-            server.accept().await.unwrap(), config,
-        )
-        .await
-        .unwrap();
+        let mut session =
+            crate::quic_core::handshake_udp::accept(server.accept().await.unwrap(), config)
+                .await
+                .unwrap();
         loop {
-            assert!(session.peer_streams().is_empty(), "idle probe opened an application stream");
+            assert!(
+                session.peer_streams().is_empty(),
+                "idle probe opened an application stream"
+            );
             {
                 let cache = auto.negative.lock().unwrap();
                 if cache.generation != generation.wrapping_add(1) && cache.expires.is_none() {
