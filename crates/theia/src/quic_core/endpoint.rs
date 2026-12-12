@@ -1494,6 +1494,12 @@ mod tests {
         session.send.encode(local, b"", true).unwrap();
         let remote = 3;
         session.receive.insert(remote, 0, b"", true).unwrap();
+        let reset = 7;
+        session.receive.reset(reset, 4, 17).unwrap();
+        let unrelated = [session.open_uni().unwrap(), session.open_uni().unwrap(), session.open_uni().unwrap()];
+        for id in unrelated {
+            session.queue(id, b"x", false).unwrap();
+        }
         while session.scheduler.can_queue() {
             session.scheduler.enqueue(vec![1]).unwrap();
         }
@@ -1504,16 +1510,33 @@ mod tests {
         assert_eq!(session.pending(), pending);
         assert_eq!(session.read_replenish(remote, &mut [0; 1]).unwrap(), 0);
         assert!(!session.retire_stream(remote, false, true).unwrap());
-        // Retiring a peer stream still needs its cumulative MAX_STREAMS.
-        // Free exactly one ordinary slot, not two.
-        session.scheduler = Scheduler::default();
-        while session.scheduler.can_queue_n(2) {
-            session.scheduler.enqueue(vec![1]).unwrap();
-        }
+        // A terminal reset also bypasses the saturated credit queue.
+        assert!(matches!(
+            session.read_replenish(reset, &mut [0; 1]),
+            Err(Error::Receive(super::super::flow::Error::Receive(
+                super::super::stream::ReceiveError::Reset(17),
+            )))
+        ));
+        assert!(!session.retire_stream(reset, false, true).unwrap());
+
+        // Cancel one unrelated queued STREAM reference. The empty peer FIN
+        // needs exactly one cumulative MAX_STREAMS frame, not two.
+        session.scheduler.cancel_stream(unrelated[0]);
         assert!(session.scheduler.can_queue_n(1));
+        assert!(!session.scheduler.can_queue_n(2));
         assert!(session.retire_stream(remote, false, true).unwrap());
-        assert!(!session.scheduler.can_queue());
+        assert_eq!(session.pending(), pending);
         assert!(!session.retire_stream(remote, false, true).unwrap());
+
+        // The unread reset requires both MAX_STREAMS and MAX_DATA. Do not
+        // commit its retirement when only one update fits.
+        session.scheduler.cancel_stream(unrelated[1]);
+        assert!(!session.retire_stream(reset, false, true).unwrap());
+        assert_eq!(session.receive.retirement_credit(reset), Some((Some(10), Some(FLOW_LIMIT + 4))));
+        session.scheduler.cancel_stream(unrelated[2]);
+        assert!(session.retire_stream(reset, false, true).unwrap());
+        assert_eq!(session.pending(), pending);
+        assert!(!session.retire_stream(reset, false, true).unwrap());
     }
 
     #[tokio::test]
