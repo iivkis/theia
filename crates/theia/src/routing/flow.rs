@@ -629,7 +629,11 @@ mod tests {
     use super::*;
 
     fn setup() -> (Arc<FlowTable>, Arc<PolicyState>) {
-        let table = Arc::new(FlowTable::new(1));
+        setup_with_capacity(1)
+    }
+
+    fn setup_with_capacity(capacity: usize) -> (Arc<FlowTable>, Arc<PolicyState>) {
+        let table = Arc::new(FlowTable::new(capacity));
         let engine = Arc::new(PolicyState::default());
         engine.authorize_policy(Some(super::super::client_state::LocalPolicy::fixture(
             [1; 32],
@@ -1384,7 +1388,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_retirement_revokes_only_owned_flow_and_wakes_pending_relay() {
-        let (table, engine) = setup();
+        let (table, engine) = setup_with_capacity(2);
         let flow = begin(&table, &engine, PacketAction::Redirect).unwrap();
         let sibling = begin(&table, &engine, PacketAction::Redirect).unwrap();
         flow.commit(PacketAction::Redirect).unwrap();
@@ -1409,6 +1413,17 @@ mod tests {
         assert!(flow.check_pending().is_err());
         assert!(flow.commit(PacketAction::Redirect).is_err());
         assert!(flow.check_delivery().is_err());
+        assert!(sibling.check_delivery().is_ok());
+        assert_eq!(table.counts().unwrap().iter().sum::<u16>(), 2);
+        // Retirement revokes authority, not ownership. The full table
+        // rejects a third flow until the retired lease actually drops.
+        assert!(matches!(
+            begin(&table, &engine, PacketAction::Redirect),
+            Err(ClientError::Open(ErrorCode::ResourceLimit))
+        ));
+        drop(flow);
+        let replacement = begin(&table, &engine, PacketAction::Redirect).unwrap();
+        assert!(replacement.check_pending().is_ok());
         assert!(sibling.check_delivery().is_ok());
         assert_eq!(table.counts().unwrap().iter().sum::<u16>(), 2);
     }
