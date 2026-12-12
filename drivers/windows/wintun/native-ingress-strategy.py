@@ -474,7 +474,7 @@ def app(args):
         out.write("\n")
 
 
-def tls_peer(sock, args, record):
+def tls_peer(sock, args, record, ready):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     helper = load_module("tls_fixture", "scripts/anti-dpi-tls-peer.py")
@@ -544,6 +544,7 @@ def tls_peer(sock, args, record):
 
     deadline = time.monotonic()+args.seconds
     with ThreadPoolExecutor(max_workers=8) as pool:
+        ready()
         while not args.stop_file.exists():
             if errors or time.monotonic() >= deadline:
                 raise ValueError("TLS fixture errors or deadline")
@@ -565,11 +566,12 @@ def check_source(args, addr):
         raise ValueError("unexpected physical source")
 
 
-def stun_peer(sock, args, record):
+def stun_peer(sock, args, record, ready):
     stun = load_module("stun_fixture", "tests/e2e/independent_stun_live_modify.py")
     app_tx = bytes.fromhex(args.run)[:12]
     deadline = time.monotonic()+args.seconds
     count = 0
+    ready()
     while not args.stop_file.exists():
         if time.monotonic() >= deadline:
             raise TimeoutError("STUN fixture deadline")
@@ -598,7 +600,7 @@ def stun_peer(sock, args, record):
             record(kind="receipt", transcript=transcript, run=args.run)
 
 
-def quic_peer(sock, args, record):
+def quic_peer(sock, args, record, ready):
     from aioquic.h3.connection import H3_ALPN, H3Connection
     from aioquic.h3.events import HeadersReceived, DataReceived
     from aioquic.quic.configuration import QuicConfiguration
@@ -609,6 +611,7 @@ def quic_peer(sock, args, record):
                                supported_versions=[version], connection_id_length=12)
     config.load_cert_chain(str(args.cert), str(args.key))
     sessions, denied = {}, set()
+    ready()
     deadline = time.monotonic()+args.seconds
     while not args.stop_file.exists():
         if time.monotonic() >= deadline:
@@ -699,19 +702,21 @@ def peer(args):
         sock.settimeout(.05)
         if stream:
             sock.listen(16)
-        record(kind="ready", run=args.run, strategy=args.strategy, family=args.family,
-               phase=args.phase, ingress=args.ingress, name=args.name,
-               origin=args.origin, guest_source=args.guest_source, capture=capture.id)
+        def ready():
+            record(kind="ready", run=args.run, strategy=args.strategy, family=args.family,
+                   phase=args.phase, ingress=args.ingress, name=args.name,
+                   origin=args.origin, guest_source=args.guest_source, capture=capture.id)
+            print("NATIVE_STRATEGY_PEER_READY",flush=True)
+
         worker = threading.Thread(target=observe)
         worker.start()
         try:
-            print("NATIVE_STRATEGY_PEER_READY",flush=True)
             if stream:
-                tls_peer(sock,args,record)
+                tls_peer(sock,args,record,ready)
             elif args.strategy.startswith("quic_"):
-                quic_peer(sock,args,record)
+                quic_peer(sock,args,record,ready)
             else:
-                stun_peer(sock,args,record)
+                stun_peer(sock,args,record,ready)
         finally:
             stop.set()
             worker.join()
@@ -853,10 +858,95 @@ def verify_matrix(directory, sha256):
     return count
 
 
+def peer_suite(args):
+    """Own both observers for one case; app.json is handed in from Windows."""
+    if sys.platform != "linux":
+        raise ValueError("peer suite requires the isolated Linux observer")
+    if not 10 <= args.seconds <= 840 or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+        raise ValueError("invalid suite deadline or image digest")
+    origin = public_class_address(args.origin)
+    resolver = public_class_address(args.resolver_bind)
+    if origin == resolver or not product_hostname(args.resolver) or args.resolver == args.name:
+        raise ValueError("resolver and origin must have distinct identities")
+    directory = args.directory.resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    stop_file = directory / "stop"
+    common = ["--isolated-fixture", "--stop-file", str(stop_file),
+              "--seconds", str(args.seconds+30)]
+    peer_cmd = [sys.executable, str(Path(__file__).resolve()), "peer", *common]
+    for key in ("run", "phase", "ingress", "strategy", "family", "name",
+                "origin", "guest_source", "capture_interface", "cert", "key"):
+        peer_cmd.extend(["--"+key.replace("_","-"), str(getattr(args,key))])
+    peer_cmd += ["--log", str(directory/"peer.jsonl"),
+                 "--packet-log", str(directory/"packets.jsonl")]
+    # The unselected answer is syntactically valid but suppressed by only-family.
+    doh_cmd = [sys.executable, str(Path(__file__).with_name("owner-doh.py").resolve()),
+               *common, "--bind", str(resolver), "--resolver", args.resolver,
+               "--domain", args.name, "--only-family", str(args.family),
+               "--answer4", str(origin) if args.family==4 else "0.0.0.0",
+               "--answer6", str(origin) if args.family==6 else "::",
+               "--cert", str(args.resolver_cert), "--key", str(args.resolver_key),
+               "--log", str(directory/"doh.jsonl")]
+    deadline = time.monotonic()+args.seconds
+    with contextlib.ExitStack() as stack:
+        processes = []
+        try:
+            for label, command in (("peer",peer_cmd),("doh",doh_cmd)):
+                output = stack.enter_context((directory/(label+".stderr")).open("xb"))
+                processes.append(subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT))
+            while True:
+                if any(process.poll() is not None for process in processes):
+                    raise RuntimeError("observer exited before completion; inspect observer logs")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("peer suite readiness deadline")
+                ready = []
+                for filename in ("peer.jsonl","packets.jsonl","doh.jsonl"):
+                    path = directory/filename
+                    if path.exists():
+                        with path.open(encoding="utf-8") as handle:
+                            line = handle.readline()
+                        if line.endswith("\n"):
+                            ready.append(json.loads(line).get("kind")=="ready")
+                if ready == [True,True,True]:
+                    break
+                time.sleep(.05)
+            print("NATIVE_PEER_SUITE_READY",flush=True)
+            # Transfer app.json atomically into this fresh directory only after
+            # the Windows app exits successfully and the owner is disconnected.
+            while not (directory/"app.json").is_file():
+                if any(process.poll() is not None for process in processes):
+                    raise RuntimeError("observer exited while waiting for Windows evidence")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Windows evidence deadline")
+                time.sleep(.05)
+            application = read_rows(directory/"app.json")
+            if len(application)!=1 or any(application[0].get(key)!=getattr(args,key)
+                    for key in ("run","phase","ingress","strategy","family","name","sha256")):
+                raise ValueError("unexpected Windows case evidence")
+            if any(process.poll() is not None for process in processes):
+                raise RuntimeError("observer exited before explicit stop")
+            stop_file.touch(exist_ok=False)
+            for process in processes:
+                if process.wait(timeout=20)!=0:
+                    raise RuntimeError("observer failed; inspect observer logs")
+            verify_case(directory,args.sha256)
+            print("NATIVE_PEER_SUITE_OK",flush=True)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes:
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command",required=True)
-    for command in ("app","peer"):
+    for command in ("app","peer","peer-suite"):
         item = sub.add_parser(command)
         item.add_argument("--isolated-fixture",required=True,action="store_true")
         item.add_argument("--run",required=True)
@@ -866,7 +956,8 @@ def main():
         item.add_argument("--family",choices=(4,6),type=int,required=True)
         for key in ("name","origin","guest-source"):
             item.add_argument("--"+key,required=True)
-        item.add_argument("--log",type=Path,required=True)
+        if command != "peer-suite":
+            item.add_argument("--log",type=Path,required=True)
         if command == "app":
             item.add_argument("--image",type=Path,required=True)
             item.add_argument("--config",type=Path,required=True)
@@ -876,11 +967,18 @@ def main():
             item.add_argument("--http-port",type=int,default=8080)
             item.add_argument("--socks-port",type=int,default=1080)
         else:
-            for key in ("cert","key","stop-file"):
+            for key in ("cert","key"):
                 item.add_argument("--"+key,type=Path,required=True)
             item.add_argument("--seconds",type=int,default=120)
             item.add_argument("--capture-interface",required=True)
-            item.add_argument("--packet-log",type=Path,required=True)
+            if command == "peer":
+                for key in ("stop-file","packet-log"):
+                    item.add_argument("--"+key,type=Path,required=True)
+            else:
+                for key in ("directory","resolver-cert","resolver-key"):
+                    item.add_argument("--"+key,type=Path,required=True)
+                for key in ("resolver","resolver-bind","sha256"):
+                    item.add_argument("--"+key,required=True)
     item = sub.add_parser("verify")
     item.add_argument("--directory",type=Path,required=True)
     item.add_argument("--sha256",required=True)
@@ -906,6 +1004,8 @@ def main():
     public_class_address(args.origin)
     if args.command == "app":
         app(args)
+    elif args.command == "peer-suite":
+        peer_suite(args)
     else:
         if not 1 <= args.seconds <= 900 or args.stop_file.exists():
             raise ValueError("invalid fixture deadline or stale stop file")
