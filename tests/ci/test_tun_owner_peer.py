@@ -110,7 +110,7 @@ def guard_fixture(scenario="reboot"):
                   {"index": 11, "guid": "guid11", "source4": "192.0.2.11", "source6": "2001:db8::11"}]
     port, identity = 49003, "c"*32
     guest = [dict(kind="start", scenario=scenario, run=run, boot=boot, sid=sid, sha256="b"*64,
-                  worker_sha256="d"*64, interfaces=interfaces, port=port,
+                  worker_sha256="d"*64, interfaces=copy.deepcopy(interfaces), port=port,
                   peer4="192.0.2.2", peer6="2001:db8::2")]
     peer = [dict(kind="ready", port=port, capture=identity, ipv4="192.0.2.2", ipv6="2001:db8::2")]
     packets = [dict(kind="ready", port=port, capture=identity)]
@@ -120,6 +120,7 @@ def guard_fixture(scenario="reboot"):
         "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
         "sleep": ("baseline", "connected", "post-event", "recovered"),
         "network": ("baseline", "connected", "post-event", "recovered"),
+        "hotplug": ("baseline", "connected", "post-event", "recovered"),
         "retained": ("baseline", "retained", "connected", "recovered"),
     }
     for phase in matrices[scenario]:
@@ -135,6 +136,12 @@ def guard_fixture(scenario="reboot"):
             elif scenario == "network":
                 guest.append(dict(kind="transition", event="network", run=run, boot=boot,
                                   interface=11, guid="guid11", disabled=True, up=True))
+            elif scenario == "hotplug":
+                fresh = dict(index=12, guid="12345678-1234-1234-1234-123456789012",
+                             source4="192.0.2.12", source6="2001:db8::12")
+                guest.append(dict(kind="transition", event="hotplug", run=run, boot=boot,
+                                  mac="00155D123456", initial_guids=[x["guid"] for x in interfaces], **fresh))
+                interfaces.append(fresh)
             guest.append(dict(kind="post-event", run=run, boot=boot, owner="stopped", pending=True, bfe="running"))
         if phase == "post-boot":
             guest.append(dict(kind="reboot-pending", run=run, boot=boot, owner="stopped", pending=True))
@@ -614,6 +621,29 @@ class OwnerPeerTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 PEER.verify_system_dns(g, obs, d, "b"*64)
 
+
+    def test_hotplug_requires_a_new_third_path_and_recovery_controls(self):
+        guest, peer, packets = guard_fixture("hotplug")
+        self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
+        for mutation in ("old-guid","old-index","old-source","third-path-leak","third-path-no-control"):
+            g,p,c = copy.deepcopy((guest,peer,packets))
+            event = next(row for row in g if row["kind"]=="transition")
+            if mutation=="old-guid":
+                event["initial_guids"].append(event["guid"])
+            elif mutation=="old-index":
+                event["index"]=10
+            elif mutation=="old-source":
+                event["source4"]="192.0.2.10"
+            elif mutation=="third-path-leak":
+                probe=next(row for row in g if row["kind"]=="probe" and row["interface"]==12 and row["phase"]=="post-event")
+                c.insert(-1,dict(kind="packet",syn=probe["protocol"]=="tcp",
+                                **{key:probe[key] for key in ("family","protocol","source_port","source_ip")}))
+                c[-1]["packets"]+=1
+                c[-1]["received"]+=1
+            else:
+                c.remove(next(row for row in c if row.get("source_ip")=="192.0.2.12"))
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_guard(g,p,c,"b"*64)
 
     def test_native_ingress_evidence_requires_full_scope(self):
         for strategy in NATIVE.STRATEGIES:

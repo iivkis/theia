@@ -549,11 +549,12 @@ def verify_guard(guest, peer, capture, sha256):
         "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
         "sleep": ("baseline", "connected", "post-event", "recovered"),
         "network": ("baseline", "connected", "post-event", "recovered"),
+        "hotplug": ("baseline", "connected", "post-event", "recovered"),
         "retained": ("baseline", "retained", "connected", "recovered"),
     }
     phases = matrices.get(scenario, ())
-    markers = {"reboot": 3, "bfe": 2, "sleep": 2, "network": 2, "retained": 1}.get(scenario, 0)
-    extra = 18 if scenario == "retained" else 0
+    markers = {"reboot": 3, "bfe": 2, "sleep": 2, "network": 2, "retained": 1, "hotplug": 2}.get(scenario, 0)
+    extra = {"retained": 18, "hotplug": 20}.get(scenario, 0)
     allowed = {"baseline", "recovered", "retained"}
     if (not phases or len(guest) != 2 + 20*len(phases) + markers + extra or guest[0].get("kind") != "start"
             or guest[-1].get("kind") != "complete"
@@ -636,6 +637,23 @@ def verify_guard(guest, peer, capture, sha256):
                 if (index not in interfaces or event.get("disabled") is not True or event.get("up") is not True
                         or not event.get("guid") or not any(row["index"] == index and row.get("guid") == event["guid"] for row in start["interfaces"])):
                     raise ValueError("missing physical interface reappearance")
+            elif scenario == "hotplug":
+                index, guid, mac = event.get("index"), event.get("guid"), event.get("mac")
+                initial = event.get("initial_guids")
+                old_guids = {row.get("guid") for row in start["interfaces"]}
+                if (type(index) is not int or index <= 0 or index in interfaces
+                        or not isinstance(guid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", guid)
+                        or not isinstance(mac, str) or not re.fullmatch(r"[0-9A-F]{12}", mac)
+                        or not isinstance(initial, list) or not all(isinstance(x, str) for x in initial)
+                        or not old_guids <= set(initial) or guid.lower() in {x.lower() for x in initial}):
+                    raise ValueError("new physical NIC was not independently identified")
+                new = {4: ipaddress.IPv4Address(event["source4"]),
+                       6: ipaddress.IPv6Address(event["source6"])}
+                if any(ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+                       for ip in new.values()) or new[6].ipv4_mapped or any(
+                           new[f] in {v[f] for v in interfaces.values()} for f in (4, 6)):
+                    raise ValueError("invalid new physical source")
+                interfaces[index] = new
         if phase == "post-event":
             marker = guest[cursor]
             cursor += 1
@@ -658,7 +676,7 @@ def verify_guard(guest, peer, capture, sha256):
                     or type(armed) is not int or armed <= 0):
                 raise ValueError("missing retained socket Guard activation")
         workers = {}
-        for _ in range(2):
+        for _ in range(len(interfaces)):
             size = 19 if phase == "retained" else 10
             rows = guest[cursor:cursor + size]
             cursor += size
@@ -710,13 +728,14 @@ def verify_guard(guest, peer, capture, sha256):
                         raise ValueError("invalid post-activation retained socket attempt")
                     retired_nonces.add(nonce)
             workers[index] = (pid, timings)
-        left, right = workers.values()
-        if left[0] == right[0] or any(abs(a-b) > 5_000_000 for a, b in zip(left[1], right[1])):
+        if len({worker[0] for worker in workers.values()}) != len(interfaces) or any(
+                max(times) - min(times) > 5_000_000
+                for times in zip(*(worker[1] for worker in workers.values()))):
             raise ValueError("physical interface attempts were not concurrent")
     end = guest[-1]
     if cursor != len(guest)-1 or end.get("boot") != boot or end.get("pending") is not False or end.get("owner") != "stopped":
         raise ValueError("incomplete recovery")
-    if len(probes) != 8*len(phases):
+    if len(probes) != 8*len(phases) + (8 if scenario == "hotplug" else 0):
         raise ValueError("incomplete guard probe matrix")
 
     def packet_key(row):
