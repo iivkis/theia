@@ -119,7 +119,11 @@ def stage(events, directory, expected, package_id):
             require(stream.read(8) == b"!<arch>\n", f"{name} is not a COFF archive")
         sources[name] = source
     # Match the include-path order of the locked btls-sys build script.
-    includes = [out / "boringssl" / "include", out / "boringssl" / "src" / "include"]
+    cached = out / "theia-ci-native"
+    if any(path.is_relative_to(cached) for path in search):
+        includes = [cached / "include"]
+    else:
+        includes = [out / "boringssl" / "include", out / "boringssl" / "src" / "include"]
     header = next((p for p in includes if (p / "openssl" / "x509v3.h").is_file()), None)
     require(header is not None, "patched BoringSSL headers missing")
     regular_files(header)
