@@ -1,4 +1,5 @@
 """The independent TUN peer oracle must reject incomplete or false-green evidence."""
+import base64
 import copy
 import importlib.util
 import ipaddress
@@ -10,6 +11,11 @@ SOURCE = Path(__file__).resolve().parents[2] / "drivers/windows/wintun/owner-pee
 SPEC = importlib.util.spec_from_file_location("owner_peer", SOURCE)
 PEER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PEER)
+
+DOH_SOURCE = SOURCE.with_name("owner-doh.py")
+DOH_SPEC = importlib.util.spec_from_file_location("owner_doh", DOH_SOURCE)
+DOH = importlib.util.module_from_spec(DOH_SPEC)
+DOH_SPEC.loader.exec_module(DOH)
 
 
 def fixture():
@@ -260,6 +266,33 @@ class OwnerPeerTests(unittest.TestCase):
             row["run"] = "e" * 32
         with self.assertRaises(ValueError):
             PEER.verify_lifecycle(*echo, *mixed, "b" * 64)
+
+
+    def test_independent_doh_wire_and_request_scope(self):
+        domain = "target.fixture.example"
+        resolver = "resolver.fixture.example"
+        addresses = {1: ipaddress.IPv4Address("192.0.2.2"),
+                     28: ipaddress.IPv6Address("2001:db8::2")}
+        for kind in (1, 28):
+            question = (bytes.fromhex("000001000001000000000000")
+                        + b"\x06target\x07fixture\x07example\x00" + struct.pack("!HH", kind, 1))
+            self.assertEqual(DOH.question(domain, kind), question)
+            path = b"/dns-query?dns=" + base64.urlsafe_b64encode(question).rstrip(b"=")
+            headers = [(b":method", b"GET"), (b":scheme", b"https"),
+                       (b":authority", resolver.encode()), (b":path", path),
+                       (b"accept", b"application/dns-message")]
+            actual_kind, response = DOH.reply(headers, resolver, domain, addresses)
+            self.assertEqual(actual_kind, kind)
+            self.assertEqual(response, bytes.fromhex("000081800001000100000000") + question[12:]
+                             + b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 30, len(addresses[kind].packed))
+                             + addresses[kind].packed)
+            for invalid in (headers + [headers[0]], headers[:-1],
+                            [(key, b"/dns-query?dns=AAAA" if key == b":path" else value)
+                             for key, value in headers]):
+                with self.assertRaises(ValueError):
+                    DOH.reply(invalid, resolver, domain, addresses)
+            with self.assertRaises(ValueError):
+                DOH.reply(headers, resolver, "other.fixture.example", addresses)
 
 
 if __name__ == "__main__":
