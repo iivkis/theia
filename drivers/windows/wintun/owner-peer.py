@@ -169,6 +169,18 @@ class PacketCapture:
                     received=self.seen, drops=drops)
 
 
+def dns_reply(query, family):
+    """Independent, non-forwarding DNS fixture for fresh physical probes."""
+    if len(query) != 66 or query[2:12] != bytes.fromhex("01000001000000000000"):
+        raise ValueError("invalid DNS fixture header")
+    nonce = query[13:45].decode("ascii")
+    qtype = 1 if family == 4 else 28
+    if (query[12] != 32 or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+            or query[45:] != b"\x07fixture\x07invalid\x00" + struct.pack("!HH", qtype, 1)):
+        raise ValueError("invalid DNS fixture question")
+    return nonce, query[:2] + bytes.fromhex("81830001000000000000") + query[12:]
+
+
 def serve(args):
     addresses = (ipaddress.IPv4Address(args.ipv4), ipaddress.IPv6Address(args.ipv6))
     if any(a.is_loopback or a.is_unspecified or a.is_multicast for a in addresses):
@@ -224,12 +236,16 @@ def serve(args):
                         selector.register(child, selectors.EVENT_READ, ("stream", family))
                     elif protocol == "udp":
                         data, sender = sock.recvfrom(1024)
-                        if len(data) != 16:
-                            record(kind="malformed", family=family, protocol="udp")
-                            continue
+                        if args.port == 53:
+                            nonce, reply = dns_reply(data, family)
+                        else:
+                            if len(data) != 16:
+                                record(kind="malformed", family=family, protocol="udp")
+                                continue
+                            nonce, reply = data.hex(), data
                         record(kind="receipt", family=family, protocol="udp",
-                               nonce=data.hex(), source_port=sender[1])
-                        if sock.sendto(data, sender) != len(data):
+                               nonce=nonce, source_port=sender[1])
+                        if sock.sendto(reply, sender) != len(reply):
                             raise RuntimeError("short fixture UDP reply")
                     else:
                         data = sock.recv(1024)
@@ -242,13 +258,20 @@ def serve(args):
                             sock.close()
                             continue
                         pending.extend(data)
-                        if len(pending) > 16:
-                            record(kind="malformed", family=family, protocol="tcp")
+                        size = 68 if args.port == 53 else 16
+                        if len(pending) > size:
                             raise RuntimeError("invalid TCP fixture frame")
-                        if len(pending) == 16:
+                        if len(pending) == size:
+                            if args.port == 53:
+                                if pending[:2] != b"\x00\x42":
+                                    raise ValueError("invalid DNS/TCP frame length")
+                                nonce, answer = dns_reply(bytes(pending[2:]), family)
+                                reply = len(answer).to_bytes(2, "big") + answer
+                            else:
+                                nonce, reply = pending.hex(), bytes(pending)
                             record(kind="receipt", family=family, protocol="tcp",
-                                   nonce=pending.hex(), source_port=source_port)
-                            if sock.send(pending) != len(pending):
+                                   nonce=nonce, source_port=source_port)
+                            if sock.send(reply) != len(reply):
                                 raise RuntimeError("short fixture TCP reply")
                             pending.clear()
             if any(pending for pending, _ in clients.values()):
@@ -309,6 +332,9 @@ def verify(guest, peer):
     if matrix != expected or results.keys() != probes.keys():
         raise ValueError("incomplete probe matrix")
     receipts = collections.Counter()
+    dns = peer[0].get("port") == 53
+    aliases = {}
+    result_rows = {row["nonce"]: row for row in guest if row["kind"] == "result"}
     for row in peer[1:-1]:
         if row["kind"] != "receipt" or row["nonce"] not in probes:
             raise ValueError("unexpected or malformed peer receipt")
@@ -318,8 +344,17 @@ def verify(guest, peer):
         receipts[row["nonce"]] += 1
     for nonce, probe in probes.items():
         wanted = probe["expected"]
-        if results[nonce] is not wanted or receipts[nonce] != int(wanted):
+        virtual = dns and not probe["physical"]
+        if results[nonce] is not wanted or receipts[nonce] != int(wanted and not virtual):
             raise ValueError(f"oracle mismatch: {probe['phase']} IPv{probe['family']} {probe['protocol']}")
+        if virtual:
+            address = ipaddress.ip_address(result_rows[nonce]["alias"])
+            pool = ipaddress.ip_network("198.18.0.0/17" if probe["family"] == 4 else "fd54:6865:6961::/64")
+            slot = int(address) - int(pool.network_address) if address in pool else 0
+            if not 1 <= slot <= 4096:
+                raise ValueError("invalid virtual DNS alias")
+            if aliases.setdefault(probe["family"], address) != address:
+                raise ValueError("virtual DNS identity changed across transport or reconnect")
     return len(probes)
 
 
@@ -356,7 +391,7 @@ def verify_packets(guest, peer, capture):
         if attempted in guest_tuples:
             raise ValueError("guest reused a probe source tuple")
         guest_tuples.add(attempted)
-        if not probe["expected"]:
+        if not probe["expected"] or (peer[0]["port"] == 53 and not probe["physical"]):
             blocked.add(attempted)
             continue
         actual = tuple_for(receipts[nonce])
@@ -417,7 +452,8 @@ def main():
         guest, peer = load(args.guest), load(args.peer)
         if args.packets:
             count = verify_packets(guest, peer, load(args.packets))
-            print(f"OWNER_PACKET_MATRIX_OK: {count} probes")
+            label = "OWNER_DNS_PACKET_MATRIX_OK" if peer[0]["port"] == 53 else "OWNER_PACKET_MATRIX_OK"
+            print(f"{label}: {count} probes")
         else:
             count = verify(guest, peer)
             print(f"OWNER_PAYLOAD_MATRIX_OK: {count} probes")
