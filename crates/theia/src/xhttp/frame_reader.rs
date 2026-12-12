@@ -2,7 +2,18 @@
 //! Transport adapters retain ownership of HTTP trailers and flow control.
 use crate::protocol::{Decoder, Frame, ProtocolError};
 use bytes::Buf;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum H3ReadError {
+    Protocol,
+    Transport,
+    Timeout,
+}
 
 #[derive(Default)]
 pub(crate) struct FrameQueue {
@@ -42,6 +53,51 @@ impl FrameQueue {
     #[cfg(any(feature = "client-runtime", test))]
     pub(crate) fn hello_silent(&self) -> bool {
         !self.eof && self.decoder.pending_len() == 0
+    }
+
+    /// H3 client and server expose the same body/trailer poll contract.
+    /// Consume the borrowed body buffer inside the poll; no buffer or
+    /// transport-specific error is held across an await.
+    pub(crate) async fn next_h3<S, B: Buf>(
+        &mut self,
+        stream: &mut S,
+        mut data: impl FnMut(&mut S, &mut Context<'_>) -> Poll<Result<Option<B>, h3::error::StreamError>>,
+        mut trailers: impl FnMut(
+            &mut S,
+            &mut Context<'_>,
+        ) -> Poll<Result<Option<http::HeaderMap>, h3::error::StreamError>>,
+        trailer_timeout: Duration,
+    ) -> Result<Option<Frame>, H3ReadError> {
+        loop {
+            if let Some(frame) = self.pop() {
+                return Ok(Some(frame));
+            }
+            let more = std::future::poll_fn(|cx| match data(stream, cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(_)) => Poll::Ready(Err(H3ReadError::Transport)),
+                Poll::Ready(Ok(None)) => Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(chunk))) => Poll::Ready(
+                    self.feed_buf(chunk)
+                        .map(|()| true)
+                        .map_err(|_| H3ReadError::Protocol),
+                ),
+            })
+            .await?;
+            if !more {
+                self.finish().map_err(|_| H3ReadError::Protocol)?;
+                let received = tokio::time::timeout(
+                    trailer_timeout,
+                    std::future::poll_fn(|cx| trailers(stream, cx)),
+                )
+                .await
+                .map_err(|_| H3ReadError::Timeout)?
+                .map_err(|_| H3ReadError::Transport)?;
+                if received.is_some() {
+                    return Err(H3ReadError::Protocol);
+                }
+                return Ok(None);
+            }
+        }
     }
 
     pub(crate) async fn next_h2<E: Copy>(
@@ -105,6 +161,45 @@ mod tests {
             reader.finish().unwrap();
             assert!(!reader.hello_silent());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_reader_keeps_order_and_rejects_trailers_and_truncated_eof() {
+        let wire = protocol::encode(&Frame::Fin).unwrap();
+        for (complete, trailers) in [(true, false), (true, true), (false, false)] {
+            let end = if complete { wire.len() } else { wire.len() - 1 };
+            let mut chunks = VecDeque::from([Bytes::copy_from_slice(&wire[..end])]);
+            let mut reader = FrameQueue::default();
+            let next = async |reader: &mut FrameQueue, chunks: &mut VecDeque<Bytes>| {
+                reader.next_h3(
+                    chunks,
+                    |chunks, _| Poll::Ready(Ok(chunks.pop_front())),
+                    |_, _| Poll::Ready(Ok(trailers.then(http::HeaderMap::new))),
+                    Duration::from_secs(2),
+                ).await
+            };
+            if complete {
+                assert_eq!(next(&mut reader, &mut chunks).await.unwrap(), Some(Frame::Fin));
+            }
+            let result = next(&mut reader, &mut chunks).await;
+            if complete && !trailers {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(matches!(result, Err(H3ReadError::Protocol)));
+            }
+            assert!(!reader.hello_silent());
+        }
+        let mut reader = FrameQueue::default();
+        assert!(matches!(
+            reader.next_h3(
+                &mut (),
+                |_, _| Poll::Ready(Ok(None::<Bytes>)),
+                |_, _| Poll::Pending,
+                Duration::from_secs(2),
+            ).await,
+            Err(H3ReadError::Timeout)
+        ));
+        assert!(!reader.hello_silent());
     }
 
     #[test]
