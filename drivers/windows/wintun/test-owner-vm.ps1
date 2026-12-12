@@ -15,9 +15,13 @@ param(
     [Parameter(Mandatory=$true)][System.Net.IPAddress]$TestPeerV6,
     [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$TestPort,
     [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$PhysicalInterfaceIndex,
-    [Parameter(Mandatory=$true)][string]$EvidencePath
+    [Parameter(Mandatory=$true)][string]$EvidencePath,
+    [Parameter(Mandatory=$true)][string]$DnsEvidencePath,
+    [Parameter(Mandatory=$true)][string]$DnsFixtureDomain,
+    [ValidateRange(1024,65480)][int]$SourcePortBase = 26000
 )
 $ErrorActionPreference = 'Stop'
+if ($TestPort -eq 53 -or $SourcePortBase -gt 65479) { throw 'Distinct echo port and 56 source ports required.' }
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') {
     throw 'Run within a disposable isolated guest, never on the CI controller.'
 }
@@ -28,19 +32,24 @@ if ($TestPeer.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
     throw 'Distinct IPv4 and IPv6 fixture addresses outside the guest are required.'
 }
 $EvidencePath = [IO.Path]::GetFullPath($EvidencePath)
-if (Test-Path -LiteralPath $EvidencePath) { throw 'Evidence must be a new file.' }
+$DnsEvidencePath = [IO.Path]::GetFullPath($DnsEvidencePath)
+if ($EvidencePath -eq $DnsEvidencePath -or (Test-Path -LiteralPath $EvidencePath) -or (Test-Path -LiteralPath $DnsEvidencePath)) { throw 'Evidence files must be distinct and new.' }
+if ($DnsFixtureDomain.Length -gt 253 -or $DnsFixtureDomain -cne $DnsFixtureDomain.ToLowerInvariant() -or $DnsFixtureDomain -notmatch '\.') { throw 'Provide a controlled canonical DNS fixture domain.' }
 # The operator must supply addresses assigned to the isolated peer, never
 # arbitrary public hosts. Production rejects private/documentation targets.
 $peers = @($TestPeer, $TestPeerV6)
 $physical = Get-NetAdapter -InterfaceIndex $PhysicalInterfaceIndex
 if ($physical.Status -ne 'Up' -or $physical.Name -like 'Theia-*') { throw 'Invalid fixture physical interface.' }
 $runId = [Guid]::NewGuid().ToString('N')
-function Evidence($entry) {
+$script:sourcePortOffset = 0
+function Evidence($entry, [bool]$Dns = $false) {
     $entry.run = $runId
     $json = ConvertTo-Json -InputObject $entry -Compress
-    [IO.File]::AppendAllText($EvidencePath, $json+[Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+    $path = if ($Dns) { $DnsEvidencePath } else { $EvidencePath }
+    [IO.File]::AppendAllText($path, $json+[Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 }
 Evidence @{ kind = 'start'; sha256 = $TheiaSha256.ToLowerInvariant() }
+Evidence @{ kind = 'start'; sha256 = $TheiaSha256.ToLowerInvariant() } $true
 $root = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'TheiaAntiDpi'
 $image = Join-Path $root 'theia-client.exe'
 $policy = Join-Path $root 'anti-dpi.toml'
@@ -63,25 +72,87 @@ function Release-Digest([string]$Preview, [string]$Command) {
 function Pending {
     (Test-Path -LiteralPath $record) -and $null -ne (Get-ItemProperty -LiteralPath $record -Name RecoveryV1 -ErrorAction SilentlyContinue)
 }
-function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$Phase, [bool]$Expected) {
+# DnsFixtureDomain must resolve to allowed A and AAAA records through the
+# isolated protected DoH fixture. The physical DNS peer never forwards names.
+function New-DnsQuery([string]$Name, [int]$Family, [byte[]]$Nonce) {
+    $query = [Collections.Generic.List[byte]]::new()
+    $query.AddRange([byte[]]@($Nonce[0],$Nonce[1],1,0,0,1,0,0,0,0,0,0))
+    foreach ($label in $Name.Split('.')) {
+        if ($label -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') { throw 'Invalid fixture DNS label.' }
+        $query.Add([byte]$label.Length)
+        $query.AddRange([Text.Encoding]::ASCII.GetBytes($label))
+    }
+    $kind = if ($Family -eq 4) { 1 } else { 28 }
+    $query.AddRange([byte[]]@(0,0,$kind,0,1))
+    return ,($query.ToArray())
+}
+function Read-Exact([Net.Sockets.Socket]$Socket, [int]$Length) {
+    $data = [byte[]]::new($Length)
+    $read = 0
+    while ($read -lt $Length) {
+        $n = $Socket.Receive($data,$read,$Length-$read,[Net.Sockets.SocketFlags]::None)
+        if ($n -eq 0) { throw 'Truncated fixture stream.' }
+        $read += $n
+    }
+    return ,$data
+}
+function Assert-DnsReply([byte[]]$Query, [byte[]]$Reply, [bool]$Physical, [int]$Family) {
+    if ($Reply.Length -lt $Query.Length) { throw 'Truncated DNS response.' }
+    $expected = [byte[]]$Query.Clone()
+    $expected[2] = 0x81
+    $expected[3] = if ($Physical) { 0x83 } else { 0x80 }
+    $expected[7] = if ($Physical) { 0 } else { 1 }
+    if ([BitConverter]::ToString($Reply,0,$Query.Length) -cne [BitConverter]::ToString($expected)) {
+        throw 'DNS transaction, question or response flags mismatch.'
+    }
+    if ($Physical) {
+        if ($Reply.Length -ne $Query.Length) { throw 'Unexpected physical DNS answers.' }
+        return $null
+    }
+    $length = if ($Family -eq 4) { 4 } else { 16 }
+    $kind = if ($Family -eq 4) { 1 } else { 28 }
+    $rr = [byte[]]@(0xc0,0x0c,0,$kind,0,1,0,0,0,0,0,$length)
+    if ($Reply.Length -ne ($Query.Length+12+$length) -or
+        [BitConverter]::ToString($Reply,$Query.Length,12) -cne [BitConverter]::ToString($rr)) {
+        throw 'Invalid virtual DNS answer shape, family or TTL.'
+    }
+    $address = [Net.IPAddress]::new([byte[]]$Reply[($Query.Length+12)..($Reply.Length-1)])
+    return $address.ToString()
+}
+function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$Phase, [bool]$Expected, [bool]$Dns = $false) {
     $family = if ($Peer.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 4 } else { 6 }
     $kind = if ($Udp) { 'udp' } else { 'tcp' }
     $nonce = [Guid]::NewGuid().ToByteArray()
     $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
-    # Persist the attempted nonce before contacting the peer; a failed
-    # socket call alone is not proof of no physical delivery.
-    Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex }
+    # Allocate distinct source ports so the independent peer can identify
+    # even a leaked SYN or datagram without a matching application nonce.
+    $sourcePort = $SourcePortBase + $script:sourcePortOffset
+    $script:sourcePortOffset++
+    $destination = $Peer
+    $port = $TestPort
+    if ($Dns) {
+        $port = 53
+        if (!$Physical) {
+            $destination = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.2') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::2') }
+        }
+        $name = if ($Physical) { "$hex.fixture.invalid" } else { $DnsFixtureDomain }
+        $query = New-DnsQuery $name $family $nonce
+    }
     $socket = if ($Udp) {
         [Net.Sockets.Socket]::new($Peer.AddressFamily, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
     } else {
         [Net.Sockets.Socket]::new($Peer.AddressFamily, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
     }
     $received = $false
+    $alias = $null
     try {
         $socket.SendTimeout = 1500
-        $socket.ReceiveTimeout = 1500
+        $socket.ReceiveTimeout = if ($Dns -and !$Physical) { 8000 } else { 1500 }
+        $wildcard = if ($family -eq 4) { [Net.IPAddress]::Any } else { [Net.IPAddress]::IPv6Any }
+        $socket.Bind([Net.IPEndPoint]::new($wildcard, $sourcePort))
+        if ($socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Fixture source port bind mismatch.' }
         if ($Physical) {
-            # WinSock IP_UNICAST_IF uses network byte order; IPv6 uses host order.
+            # IPv4 SET uses network byte order; both families GET host order.
             # Do not silently fall back if pinning fails.
             $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
             $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($PhysicalInterfaceIndex) } else { $PhysicalInterfaceIndex }
@@ -90,8 +161,10 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                 throw 'Physical socket pin readback failed.'
             }
         }
+        # Persist the source tuple and nonce before the actual connect/send.
+        Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex; source_port = $sourcePort } $Dns
         try {
-            $endpoint = [Net.IPEndPoint]::new($Peer, $TestPort)
+            $endpoint = [Net.IPEndPoint]::new($destination, $port)
             $pending = $socket.BeginConnect($endpoint, $null, $null)
             try {
                 if ($pending.AsyncWaitHandle.WaitOne(1500)) {
@@ -100,20 +173,38 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                         $wanted = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.1') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::1') }
                         if (!$socket.LocalEndPoint.Address.Equals($wanted)) { throw 'Application did not select TUN source.' }
                     }
-                    $sent = $socket.Send($nonce)
-                    if ($sent -ne $nonce.Length) { throw 'Partial fixture send.' }
-                    $reply = [byte[]]::new(17)
-                    $count = 0
-                    do {
-                        $n = $socket.Receive($reply, $count, $reply.Length-$count, [Net.Sockets.SocketFlags]::None)
-                        if ($n -eq 0) { break }
-                        $count += $n
-                    } while (!$Udp -and $count -lt 16)
-                    if ($count -gt 0) {
-                        if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count).Replace('-','').ToLowerInvariant() -cne $hex) {
-                            throw 'Fixture echo differs from transmitted bytes.'
+                    if ($Dns) {
+                        $wire = if ($Udp) { $query } else { [byte[]](@([byte]($query.Length -shr 8),[byte]($query.Length -band 255)) + $query) }
+                        if ($socket.Send([byte[]]$wire) -ne $wire.Length) { throw 'Partial DNS send.' }
+                        if ($Udp) {
+                            $buf = [byte[]]::new(4097)
+                            $n = $socket.Receive($buf)
+                            if ($n -lt 12 -or $n -gt 4096) { throw 'Invalid DNS datagram size.' }
+                            $reply = [byte[]]$buf[0..($n-1)]
+                        } else {
+                            $prefix = Read-Exact $socket 2
+                            $size = ([int]$prefix[0] -shl 8) -bor [int]$prefix[1]
+                            if ($size -lt 12 -or $size -gt 4096) { throw 'Invalid DNS/TCP size.' }
+                            $reply = Read-Exact $socket $size
                         }
+                        $alias = Assert-DnsReply $query $reply $Physical $family
                         $received = $true
+                    } else {
+                        $sent = $socket.Send($nonce)
+                        if ($sent -ne $nonce.Length) { throw 'Partial fixture send.' }
+                        $reply = [byte[]]::new(17)
+                        $count = 0
+                        do {
+                            $n = $socket.Receive($reply, $count, $reply.Length-$count, [Net.Sockets.SocketFlags]::None)
+                            if ($n -eq 0) { break }
+                            $count += $n
+                        } while (!$Udp -and $count -lt 16)
+                        if ($count -gt 0) {
+                            if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count).Replace('-','').ToLowerInvariant() -cne $hex) {
+                                throw 'Fixture echo differs from transmitted bytes.'
+                            }
+                            $received = $true
+                        }
                     }
                 }
             } finally { $pending.AsyncWaitHandle.Close() }
@@ -121,20 +212,36 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
         }
     } finally { $socket.Dispose() }
-    Evidence @{ kind = 'result'; nonce = $hex; received = $received }
-    if ($received -ne $Expected) { throw "Unexpected echo result: $Phase IPv$family $kind physical=$Physical" }
+    Evidence @{ kind = 'result'; nonce = $hex; received = $received; alias = $alias } $Dns
+    if ($received -ne $Expected) { throw "Unexpected fixture result: $Phase IPv$family $kind physical=$Physical DNS=$Dns" }
 }
 function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
     foreach ($peer in $peers) {
         foreach ($udp in @($false, $true)) {
             Test-Echo $peer $udp $Physical $Phase $Expected
+            Test-Echo $peer $udp $Physical $Phase $Expected $true
         }
     }
+}
+# Compare only the persistent settings of the supplied physical adapter;
+# DHCP lifetimes and dynamic neighbour state are deliberately excluded.
+function Physical-Settings {
+    $adapter = Get-NetAdapter -InterfaceIndex $PhysicalInterfaceIndex
+    $dns = @(Get-DnsClientServerAddress -InterfaceIndex $PhysicalInterfaceIndex |
+        Sort-Object AddressFamily | ForEach-Object { "$($_.AddressFamily):$($_.ServerAddresses -join ',')" })
+    $routes = @(Get-NetRoute -InterfaceIndex $PhysicalInterfaceIndex -PolicyStore ActiveStore |
+        Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
+        ForEach-Object { "$($_.DestinationPrefix)|$($_.NextHop)|$($_.RouteMetric)" } | Sort-Object)
+    [ordered]@{ guid = $adapter.InterfaceGuid.ToString(); dns = $dns; defaults = $routes } | ConvertTo-Json -Compress
+}
+function Assert-PhysicalSettings {
+    if ((Physical-Settings) -cne $script:physicalBefore) { throw 'Physical adapter default routes or DNS settings changed.' }
 }
 function Capture-Adapters {
     @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' })
 }
 if ((Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaAntiDpiOwner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
+$script:physicalBefore = Physical-Settings
 Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
 $preview = Run-Theia @('anti-dpi','enroll','--config',$policy)
@@ -167,6 +274,7 @@ Run-Theia @('anti-dpi','tun-disconnect','--confirm',$releasePin) | Write-Host
 if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Explicit disconnect did not restore the guest.'
 }
+Assert-PhysicalSettings
 Test-Matrix 'disconnected' $true $true
 # Hard-kill the exact SCM owner. No service Stop/Disconnect confirmation.
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Host
@@ -189,6 +297,8 @@ Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $recovery 'tun-
 if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Offline recovery did not restore the guest.'
 }
+Assert-PhysicalSettings
 Test-Matrix 'recovered' $true $true
 Evidence @{ kind = 'complete' }
-Write-Host 'Guest lifecycle completed; compare evidence with the isolated peer log before concluding no payload leakage. This does not certify six-strategy behavior, DNS or boot-time handoff.'
+Evidence @{ kind = 'complete' } $true
+Write-Host 'Guest lifecycle completed; verify guest, peer and independent packet logs. Run separate peer observers on echo port and port 53. Evidence covers only fixture endpoints, not arbitrary egress, all six strategies or boot-time handoff.'

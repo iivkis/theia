@@ -78,6 +78,10 @@ impl MachineOwner {
         let preparing = || if cancelled() { Err(denied()) } else { Ok(()) };
         preparing()?;
         io_stage("tun_owner", "continuity_arm", super::continuity::arm)?;
+        // Establish the OS topology observer before mutating any machine state.
+        // Owned setup notifications are not a live admission epoch; the
+        // registrar pins a fresh epoch only when capture becomes ready.
+        crate::network_scope::generation().ok_or_else(denied)?;
         io_stage("tun_owner", "service_image", || {
             WindowsRegistrar::check_service_image(image)
         })?;
