@@ -81,6 +81,24 @@ class CoverageTuiTests(unittest.TestCase):
             self.assertEqual(execute.call_count, 2)
             self.assertEqual(execute.call_args.args[0]["CARGO_NET_OFFLINE"], "false")
 
+    def test_verbose_llvm_cov_cargo_child_can_resolve_cold_index_once(self):
+        command = (
+            r"     Running `C:\Users\runneradmin\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe"
+            r" test --manifest-path D:\a\theia\theia\Cargo.toml --target-dir D:\a\theia\theia\target\llvm-cov-target"
+            r" --workspace --all-features --locked --test tui_real_terminal -- compiled_dual_mode_tui_invitation_import_apply_and_rollback --ignored --exact --nocapture`"
+        )
+        output = command + "\n" + MISS
+        execute = Mock(side_effect=[(101, output), (0, OK)])
+        tui.run({"RUNNER_OS": "Windows"}, execute)
+        self.assertEqual(execute.call_count, 2)
+        for launched in (r"     Running `C:\tools\rustc.exe --crate-name theia`",
+                         r"     Running `D:\target\debug\build\btls-sys\build-script-build.exe`",
+                         "     Running tests/tui_real_terminal.rs (fixture.exe)"):
+            execute = Mock(return_value=(101, output + "\n" + launched))
+            with self.assertRaises(ValueError):
+                tui.run({"RUNNER_OS": "Windows"}, execute)
+            execute.assert_called_once()
+
     def test_compile_or_test_failure_never_retries(self):
         for output in (MISS + "\n   Compiling fixture v1.0.0",
                        MISS + "\n     Running tests/fixture.rs",

@@ -110,6 +110,13 @@ jobs:
         run: |
           python3 scripts/ci-rust-toolchain.py record
           python3 -m unittest discover -s tests/ci -p 'test_ci_rust_toolchain.py'
+      - name: Verify committed Cargo.lock before native fan-out
+        if: steps.detect.outputs.rust_ready == 'true' && steps.scope.outputs.native_required == 'true'
+        env:
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          python3 -m unittest discover -s tests/ci -p 'test_ci_cargo_lock.py'
+          python3 scripts/ci-cargo-lock.py
       - name: Verify exhaustive Cargo target groups before fan-out
         if: steps.detect.outputs.rust_ready == 'true' && steps.scope.outputs.native_required == 'true'
         run: |

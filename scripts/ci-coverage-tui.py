@@ -41,9 +41,20 @@ ACTIVITY = re.compile(
 )
 
 
+# llvm-cov --verbose reports its child Cargo invocation before dependency
+# resolution. It is not a compiler or test launch. Only this exact class of
+# command is excluded; rustc, build scripts and test binaries remain activity.
+CARGO_RESOLUTION_COMMAND = re.compile(
+    r"^\s*Running `[^\x60\r\n]*[/\\]cargo(?:\.exe)?\x27?\x22?\s+"
+    r"(?:test|nextest run)\s+[^\x60\r\n]*\x60\s*$"
+)
+
+
 def offline_resolution_miss(output):
+    activity = "\n".join(line for line in output.splitlines()
+                         if not CARGO_RESOLUTION_COMMAND.fullmatch(line))
     return bool(CACHE_MISS.search(output) and OFFLINE.search(output)
-                and not ACTIVITY.search(output))
+                and not ACTIVITY.search(activity))
 
 
 def emit_child_line(line, stream=None):
