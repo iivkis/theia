@@ -1369,7 +1369,7 @@ mod tests {
         let mut roots = TrustRoots::empty();
         roots.add(cert.clone()).unwrap();
         let acceptor =
-            crate::test_tls::Acceptor::new(&[cert.clone()], &key.clone_key().into(), b"h2");
+            crate::test_tls::Acceptor::new(std::slice::from_ref(&cert), &key.clone_key().into(), b"h2");
         let (listener, udp_socket) = crate::shared_port::reserve_shared_port();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
