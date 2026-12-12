@@ -227,8 +227,7 @@ mod tests {
         let mut buf = ReadBuf::new(&mut storage);
         buf.put_slice(b"old");
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_read(&mut cx, &mut buf)
-        else {
+        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_read(&mut cx, &mut buf) else {
             panic!("revoked read must fail");
         };
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -264,8 +263,7 @@ mod tests {
             crate::routing::PacketAction::Pass,
         ));
         let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_write(&mut cx, b"late")
-        else {
+        let Poll::Ready(Err(error)) = Pin::new(&mut guarded).poll_write(&mut cx, b"late") else {
             panic!("revoked write must fail");
         };
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

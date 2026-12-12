@@ -49,7 +49,12 @@ fn independent_aioquic_live_modify_v1_v2() {
     private_pem::write_new_key(&scratch.0.join("key.pem"), cert.key_pair.serialize_pem());
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/e2e/independent_quic_live_modify.py");
-    for (version, family) in [(1u32, "4"), (1, "6"), (0x6b33_43cf, "4"), (0x6b33_43cf, "6")] {
+    for (version, family) in [
+        (1u32, "4"),
+        (1, "6"),
+        (0x6b33_43cf, "4"),
+        (0x6b33_43cf, "6"),
+    ] {
         let mut peer = Peer(
             Command::new("python")
                 .arg(&script)
