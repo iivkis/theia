@@ -374,7 +374,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let error = result.err().expect("EOF must never authenticate a peer");
+        let error = result.expect_err("EOF must never authenticate a peer");
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
