@@ -18,8 +18,12 @@ def request(transaction):
 
 def response(transaction, address):
     port = address[1] ^ (COOKIE >> 16)
-    ip = int.from_bytes(socket.inet_aton(address[0]), "big") ^ COOKIE
-    attr = struct.pack("!HHBBHI", 0x20, 8, 0, 1, port, ip)
+    family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+    packed = socket.inet_pton(family, address[0])
+    mask = COOKIE.to_bytes(4, "big") + transaction
+    encoded = bytes(a ^ b for a, b in zip(packed, mask))
+    attr = struct.pack("!HHBBH", 0x20, 4 + len(encoded), 0,
+                       1 if family == socket.AF_INET else 2, port) + encoded
     return struct.pack("!HHI12s", 0x101, len(attr), COOKIE, transaction) + attr
 
 
@@ -33,11 +37,15 @@ def fingerprint_ok(data, original):
     return int.from_bytes(data[-4:], "big") == (zlib.crc32(data[:-8]) ^ 0x5354554E)
 
 
-def main():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as origin, \
-         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as app:
+def main(version=4):
+    family = socket.AF_INET if version == 4 else socket.AF_INET6
+    host = "127.0.0.1" if version == 4 else "::1"
+    with socket.socket(family, socket.SOCK_DGRAM) as origin, \
+         socket.socket(family, socket.SOCK_DGRAM) as app:
         for sock in (origin, app):
-            sock.bind(("127.0.0.1", 0))
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((host, 0))
             sock.settimeout(3)
         dest = origin.getsockname()
         # Positive baseline without the filter.
@@ -68,7 +76,8 @@ def main():
         sys.stdout.buffer.flush()
         raw = sys.stdin.buffer.read(2)
         assert len(raw) == 2
-        ingress = ("127.0.0.1", int.from_bytes(raw, "big"))
+        port = int.from_bytes(raw, "big")
+        ingress = (host, port) if version == 4 else (host, port, 0, 0)
         first = request(b"modified0001")
         app.sendto(first, ingress)
         actual, relay_peer = origin.recvfrom(512)
@@ -79,7 +88,15 @@ def main():
         origin.sendto(response(b"unrelated001", relay_peer), relay_peer)
         origin.sendto(reply, relay_peer)
         assert app.recvfrom(512) == (reply, ingress)
+        app.settimeout(.1)
+        try:
+            app.recvfrom(512)
+            raise AssertionError("unexpected duplicate or unrelated STUN response")
+        except socket.timeout:
+            pass
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2 or sys.argv[1] not in ("4", "6"):
+        raise SystemExit("expected IP family 4 or 6")
+    main(int(sys.argv[1]))

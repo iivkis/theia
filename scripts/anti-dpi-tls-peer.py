@@ -6,6 +6,7 @@ in one TLS record. It is not a model or claim about any commercial DPI.
 The observer shares no parsing or transformation code with Theia.
 """
 import argparse
+import ipaddress
 import socket
 import ssl
 import sys
@@ -121,6 +122,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
+    parser.add_argument("--family", choices=(4, 6), type=int, default=4)
     args = parser.parse_args()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -128,8 +130,12 @@ def main():
     context.num_tickets = 0
     context.set_alpn_protocols(["http/1.1"])
     context.load_cert_chain(args.cert, args.key)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
+    family = socket.AF_INET if args.family == 4 else socket.AF_INET6
+    host = "127.0.0.1" if args.family == 4 else "::1"
+    with socket.socket(family, socket.SOCK_STREAM) as listener:
+        if family == socket.AF_INET6:
+            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        listener.bind((host, 0))
         listener.listen(4)
         listener.settimeout(12)
         print(f"READY {listener.getsockname()[1]}", flush=True)
@@ -137,7 +143,7 @@ def main():
             sock, address = listener.accept()
             with sock:
                 sock.settimeout(8)
-                if address[0] != "127.0.0.1":
+                if ipaddress.ip_address(address[0]) != ipaddress.ip_address(host):
                     raise ValueError("non-loopback client")
                 wire, records = first_flight(sock)
                 if records != expected_records:

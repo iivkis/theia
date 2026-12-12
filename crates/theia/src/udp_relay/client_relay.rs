@@ -1005,6 +1005,7 @@ mod tests {
     async fn run_independent_udp_peer(
         mut command: std::process::Command,
         strategy: crate::routing::dpi::UdpStrategy,
+        ip: IpAddr,
     ) {
         use std::{
             io::{Read, Write},
@@ -1038,9 +1039,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let target: SocketAddr = ([127, 0, 0, 1], u16::from_be_bytes([ports[0], ports[1]])).into();
-        let app: SocketAddr = ([127, 0, 0, 1], u16::from_be_bytes([ports[2], ports[3]])).into();
-        let ingress = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = SocketAddr::new(ip, u16::from_be_bytes([ports[0], ports[1]]));
+        let app = SocketAddr::new(ip, u16::from_be_bytes([ports[2], ports[3]]));
+        let ingress = Arc::new(UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap());
         ingress.connect(app).await.unwrap();
         let (verified, flow) = crate::routing::dpi::VerifiedUdp::active_fixture(
             connect(target).await.unwrap(),
@@ -1140,11 +1141,16 @@ mod tests {
     #[tokio::test]
     async fn independent_stun_product_relay_binding_exchange() {
         use crate::routing::dpi::{udp::BindingStrategy, UdpStrategy};
-        run_independent_udp_peer(
-            independent_python("independent_stun_live_modify.py"),
-            UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
-        )
-        .await;
+        for (family, ip) in [("4", "127.0.0.1"), ("6", "::1")] {
+            let mut command = independent_python("independent_stun_live_modify.py");
+            command.arg(family);
+            run_independent_udp_peer(
+                command,
+                UdpStrategy::StunBinding(BindingStrategy::Fingerprint),
+                ip.parse().unwrap(),
+            )
+            .await;
+        }
     }
 
     #[cfg(any(
@@ -1171,12 +1177,17 @@ mod tests {
         std::fs::write(directory.0.join("cert.pem"), cert.cert.pem()).unwrap();
         std::fs::write(directory.0.join("key.pem"), cert.key_pair.serialize_pem()).unwrap();
         for version in [Version::V1, Version::V2] {
-            let mut command = independent_python("independent_quic_live_modify.py");
-            command
-                .arg(&directory.0)
-                .arg(version.wire().to_string())
-                .arg("--relay");
-            run_independent_udp_peer(command, UdpStrategy::Quic(version)).await;
+            for (family, ip) in [("4", "127.0.0.1"), ("6", "::1")] {
+                let mut command = independent_python("independent_quic_live_modify.py");
+                command
+                    .arg(&directory.0)
+                    .arg(version.wire().to_string())
+                    .arg("--relay")
+                    .arg("--family")
+                    .arg(family);
+                run_independent_udp_peer(command, UdpStrategy::Quic(version), ip.parse().unwrap())
+                    .await;
+            }
         }
     }
 

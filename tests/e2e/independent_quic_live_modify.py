@@ -128,15 +128,20 @@ def transform_first(datagrams, version):
 
 
 class Pair:
-    def __init__(self, directory, version, tickets, received_tickets, ticket=None):
+    def __init__(self, directory, version, tickets, received_tickets, ticket=None, family=4):
         self.version = version
         self.tickets = tickets
         self.directory = directory
         self.resumed = ticket is not None
-        self.client_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.family = family
+        af = socket.AF_INET if family == 4 else socket.AF_INET6
+        self.host = "127.0.0.1" if family == 4 else "::1"
+        self.client_socket = socket.socket(af, socket.SOCK_DGRAM)
+        self.server_socket = socket.socket(af, socket.SOCK_DGRAM)
         for sock in (self.client_socket, self.server_socket):
-            sock.bind(("127.0.0.1", 0))
+            if af == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((self.host, 0))
             sock.settimeout(1)
         self.client_addr = self.client_socket.getsockname()
         self.server_addr = self.server_socket.getsockname()
@@ -267,7 +272,8 @@ class RelayPair(Pair):
         sys.stdout.buffer.flush()
         raw = sys.stdin.buffer.read(2)
         assert len(raw) == 2
-        ingress = ("127.0.0.1", int.from_bytes(raw, "big"))
+        port = int.from_bytes(raw, "big")
+        ingress = (self.host, port) if self.family == 4 else (self.host, port, 0, 0)
         assert ingress[1]
         deadline = time.monotonic() + 10
         first = True
@@ -320,18 +326,55 @@ class RelayPair(Pair):
         raise AssertionError("independent product QUIC relay timed out")
 
 
-def main(directory, version, relay=False):
-    tickets = {}
-    received = []
-    warm = Pair(directory, version, tickets, received)
+def warm_ticket(directory, version, family, tickets, received):
+    warm = Pair(directory, version, tickets, received, family=family)
     try:
         warm.exchange(lambda: warm.client_handshake is not None and warm.server_handshake is not None and bool(received))
         assert not warm.client_handshake.session_resumed
         ticket = received[-1]
         assert ticket.max_early_data_size and ticket.ticket in tickets
+        warm.start_request()
+        warm.exchange(lambda: warm.done)
+        assert warm.requests == 1 and warm.status == b"200" and bytes(warm.body) == RESPONSE
+        return ticket
     finally:
         warm.close()
-    resumed = (RelayPair if relay else Pair)(directory, version, tickets, received, ticket)
+
+
+def reject_direct(directory, version, family, tickets, received, ticket):
+    # Separate TLS resumption and sockets; the rejected flight is never
+    # replayed through the relay. The controlled observer drops it before
+    # passing any bytes to an origin QUIC connection.
+    control = Pair(directory, version, tickets, received, ticket, family=family)
+    try:
+        control.start_request()
+        outgoing = control.client.datagrams_to_send(now=time.monotonic())
+        initial, early = originate_first(outgoing, version)
+        original = initial + early
+        assert control.client_socket.sendto(original, control.server_addr) == len(original)
+        actual, source = control.server_socket.recvfrom(65535)
+        assert actual == original and source == control.client_addr
+        assert header(actual)[0].packet_length < len(actual)
+        assert control.server is None and control.requests == 0
+        control.client_socket.settimeout(.1)
+        try:
+            control.client_socket.recvfrom(65535)
+            raise AssertionError("unmodified control unexpectedly received a response")
+        except socket.timeout:
+            pass
+        tickets.pop(ticket.ticket, None)
+    finally:
+        control.close()
+
+
+def main(directory, version, relay=False, family=4):
+    tickets = {}
+    received = []
+    if relay:
+        control_ticket = warm_ticket(directory, version, family, tickets, received)
+        reject_direct(directory, version, family, tickets, received, control_ticket)
+    ticket = warm_ticket(directory, version, family, tickets, received)
+    resumed = (RelayPair if relay else Pair)(directory, version, tickets, received, ticket, family=family)
     try:
         resumed.start_request()
         resumed.exchange(lambda: resumed.done and resumed.client_handshake is not None and resumed.server_handshake is not None)
@@ -343,4 +386,11 @@ def main(directory, version, relay=False):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), QuicProtocolVersion(int(sys.argv[2])), relay="--relay" in sys.argv[3:])
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("version", type=int)
+    parser.add_argument("--relay", action="store_true")
+    parser.add_argument("--family", type=int, choices=(4, 6), default=4)
+    args = parser.parse_args()
+    main(args.directory, QuicProtocolVersion(args.version), relay=args.relay, family=args.family)

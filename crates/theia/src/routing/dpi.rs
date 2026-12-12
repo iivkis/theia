@@ -2639,6 +2639,15 @@ mod tests {
     ))]
     #[tokio::test]
     async fn independent_openssl_record_filter_and_application_exchange() {
+        independent_openssl_family("127.0.0.1", "4").await;
+        independent_openssl_family("::1", "6").await;
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
+    async fn independent_openssl_family(host: &str, family: &str) {
         use std::{
             io::{BufRead, BufReader},
             process::{Child, Command, Stdio},
@@ -2689,6 +2698,8 @@ mod tests {
                 .arg(&cert_path)
                 .arg("--key")
                 .arg(&key_path)
+                .arg("--family")
+                .arg(family)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
@@ -2706,7 +2717,7 @@ mod tests {
         });
         let ready = incoming.recv_timeout(Duration::from_secs(10)).unwrap();
         let port: u16 = ready.strip_prefix("READY ").unwrap().parse().unwrap();
-        let address: SocketAddr = ([127, 0, 0, 1], port).into();
+        let address = SocketAddr::new(host.parse().unwrap(), port);
 
         async fn application(
             socket: TcpStream,
@@ -2762,7 +2773,9 @@ mod tests {
             )
             .await;
             assert_eq!(verdict, tls::ProbeVerdict::Verified);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::bind(SocketAddr::new(address.ip(), 0))
+                .await
+                .unwrap();
             let (app, accepted) = tokio::join!(
                 TcpStream::connect(listener.local_addr().unwrap()),
                 listener.accept()
