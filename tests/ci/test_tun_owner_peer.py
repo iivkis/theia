@@ -109,11 +109,13 @@ def guard_fixture():
     peer = [dict(kind="ready", port=port, capture=identity, ipv4="192.0.2.2", ipv6="2001:db8::2")]
     packets = [dict(kind="ready", port=port, capture=identity)]
     n = 0
-    for phase in ("baseline", "connected", "killed", "post-boot", "recovered"):
+    for phase in ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered"):
         if phase == "post-boot":
             guest.append(dict(kind="reboot-pending", run=run, boot=boot, owner="stopped", pending=True))
             boot = next_boot
-            guest.append(dict(kind="post-boot", run=run, boot=boot, owner="stopped", pending=True))
+            guest.append(dict(kind="post-boot", run=run, boot=boot, owner="stopped", pending=True, bfe="running"))
+        if phase == "recovery-refused":
+            guest.append(dict(kind="recovery-refused", run=run, boot=boot, owner="stopped", pending=True))
         for interface in interfaces:
             index = interface["index"]
             common = dict(run=run, boot=boot, sid=sid, phase=phase, interface=index, pid=1000+index)
@@ -339,9 +341,9 @@ class OwnerPeerTests(unittest.TestCase):
 
     def test_guard_standard_user_reboot_matrix(self):
         guest, peer, packets = guard_fixture()
-        self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
+        self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 48)
         for mutation in ("wrong-sid", "high-integrity", "same-boot", "sequential",
-                         "wrong-source", "missing-control", "wrong-peer", "bad-recovery"):
+                         "wrong-source", "missing-control", "wrong-peer", "bad-recovery", "no-bfe", "bad-refusal"):
             g, p, c = copy.deepcopy((guest, peer, packets))
             if mutation == "wrong-sid":
                 g[1]["sid"] = "S-1-5-18"
@@ -358,6 +360,10 @@ class OwnerPeerTests(unittest.TestCase):
                 del c[1]
             elif mutation == "wrong-peer":
                 p[0]["ipv4"] = "192.0.2.3"
+            elif mutation == "no-bfe":
+                next(row for row in g if row["kind"] == "post-boot")["bfe"] = "stopped"
+            elif mutation == "bad-refusal":
+                next(row for row in g if row["kind"] == "recovery-refused")["pending"] = False
             else:
                 g[-1]["pending"] = True
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):

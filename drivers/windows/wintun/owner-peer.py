@@ -449,15 +449,15 @@ def verify_lifecycle(echo_guest, echo_peer, echo_packets,
 
 
 def verify_guard(guest, peer, capture, sha256):
-    """Two independent standard-user workers, five phases, real reboot.
+    """Two independent standard-user workers, six phases, real reboot.
 
     The external peer must observe both physical source addresses before
     activation and after recovery. No SYN/datagram from the denied phases
     may reach the controlled target, even without an application receipt.
     """
-    phases = ("baseline", "connected", "killed", "post-boot", "recovered")
+    phases = ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered")
     allowed = {"baseline", "recovered"}
-    if (len(guest) != 104 or guest[0].get("kind") != "start"
+    if (len(guest) != 125 or guest[0].get("kind") != "start"
             or guest[-1].get("kind") != "complete"
             or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
         raise ValueError("incomplete guard guest evidence")
@@ -509,13 +509,19 @@ def verify_guard(guest, peer, capture, sha256):
             cursor += 2
             new_boot = resumed.get("boot", "")
             if (marker.get("kind") != "reboot-pending" or marker.get("boot") != boot
-                    or resumed.get("kind") != "post-boot"
+                    or resumed.get("kind") != "post-boot" or resumed.get("bfe") != "running"
                     or not re.fullmatch(r"[0-9]{17,19}", new_boot)
                     or int(new_boot) <= int(boot)
                     or any(row.get("owner") != "stopped" or row.get("pending") is not True
                            for row in (marker, resumed))):
                 raise ValueError("missing reboot boundary or stopped owner")
             boot = new_boot
+        if phase == "recovery-refused":
+            marker = guest[cursor]
+            cursor += 1
+            if (marker.get("kind") != "recovery-refused" or marker.get("boot") != boot
+                    or marker.get("owner") != "stopped" or marker.get("pending") is not True):
+                raise ValueError("missing rejected recovery evidence")
         workers = {}
         for _ in range(2):
             rows = guest[cursor:cursor + 10]
@@ -554,7 +560,7 @@ def verify_guard(guest, peer, capture, sha256):
     end = guest[-1]
     if cursor != len(guest)-1 or end.get("boot") != boot or end.get("pending") is not False or end.get("owner") != "stopped":
         raise ValueError("incomplete recovery")
-    if len(probes) != 40:
+    if len(probes) != 48:
         raise ValueError("incomplete guard probe matrix")
 
     def packet_key(row):

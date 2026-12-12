@@ -20,7 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable isolated guest only.' }
-if ($SourcePortBase -gt 65480 -or $TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+if ($TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
     $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2 -or
     $InterfaceIndex[0] -eq $InterfaceIndex[1] -or $Source4[0].Equals($Source4[1]) -or $Source6[0].Equals($Source6[1]) -or
     [Net.IPAddress]::IsLoopback($Peer4) -or [Net.IPAddress]::IsLoopback($Peer6) -or
@@ -91,6 +91,7 @@ function Evidence($entry) {
 }
 function Assert-StoppedPending {
     $owner = Owner
+    if ((Get-Service BFE).Status -ne 'Running') { throw 'Post-BFE persistent Guard observation requires running BFE.' }
     if ($owner.StartMode -ne 'Manual' -or $owner.State -ne 'Stopped' -or $owner.ProcessId -ne 0 -or !(Pending)) { throw 'Expected stopped manual owner with retained protection.' }
 }
 function Quote-Arg([string]$Value) {
@@ -130,7 +131,10 @@ function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
             if (!$item.process.HasExited) { $item.process.Kill(); $item.process.WaitForExit() }
             $item.process.Dispose()
         }
-        Remove-Item -LiteralPath $scratch -Recurse -Force
+        foreach ($item in $processes) {
+            Remove-Item -LiteralPath $item.stdout,$item.stderr -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $scratch -Force
     }
 }
 $settings = Settings
@@ -173,17 +177,27 @@ if ($Stage -eq 'prepare') {
         $checkpoint.peer6 -ne $Peer6.ToString() -or $checkpoint.source_port_base -ne $SourcePortBase -or
         $checkpoint.evidence_sha256 -cne (Get-FileHash -LiteralPath $EvidencePath -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Mixed or incomplete reboot checkpoint.' }
     Assert-StoppedPending
-    Evidence @{kind='post-boot';owner='stopped';pending=$true}
+    Evidence @{kind='post-boot';owner='stopped';pending=$true;bfe='running'}
     Test-Phase 'post-boot' 'block' 3
     $null = & $image anti-dpi tun-disconnect --confirm $checkpoint.stale 2>&1
     if ($LASTEXITCODE -eq 0) { throw 'Stale live-owner release accepted after reboot.' }
     Assert-StoppedPending
     $preview = Run-Theia @('anti-dpi','tun-recover')
-    Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $preview 'tun-recover')) | Write-Host
+    $recoveryPin = Release-Digest $preview 'tun-recover'
+    $last = if ($recoveryPin.EndsWith('0')) { '1' } else { '0' }
+    $wrongPin = $recoveryPin.Substring(0,63)+$last
+    $null = & $image anti-dpi tun-recover --confirm $wrongPin 2>&1
+    if ($LASTEXITCODE -eq 0) { throw 'Incorrect recovery confirmation accepted.' }
+    Assert-StoppedPending
+    Evidence @{kind='recovery-refused';owner='stopped';pending=$true}
+    Test-Phase 'recovery-refused' 'block' 4
+    $freshPin = Release-Digest (Run-Theia @('anti-dpi','tun-recover')) 'tun-recover'
+    if ($freshPin -cne $recoveryPin) { throw 'Refused recovery mutated reviewed ownership.' }
+    Run-Theia @('anti-dpi','tun-recover','--confirm',$freshPin) | Write-Host
     if ((Pending) -or (Owner).State -ne 'Stopped' -or
         @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' }).Count -ne 0 -or
         (Settings) -cne $checkpoint.settings) { throw 'Recovery did not restore exact physical settings.' }
-    Test-Phase 'recovered' 'allow' 4
+    Test-Phase 'recovered' 'allow' 5
     Evidence @{kind='complete';owner='stopped';pending=$false}
     Write-Host 'Guest completed. Independently verify packet and peer evidence. This does not observe pre-BFE boot traffic.'
 }
