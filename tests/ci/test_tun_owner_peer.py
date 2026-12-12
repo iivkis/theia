@@ -281,7 +281,7 @@ def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", 
 
 def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
     transport = bytearray(20 if protocol == 6 else 8)
-    struct.pack_into("!HH", transport, 26000, port)
+    struct.pack_into("!HH", transport, 0, 26000, port)
     if protocol == 6:
         transport[12:14] = bytes([0x50, 2 if syn else 16])
     else:
