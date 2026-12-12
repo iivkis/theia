@@ -674,6 +674,10 @@ fn protected_image_hash(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
+    rename_component(source, destination, true)
+}
+
+fn rename_component(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: NUL-terminated paths live throughout the call. No COPY_ALLOWED:
@@ -682,7 +686,7 @@ fn atomic_image_rename(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW(
             source.as_ptr(),
             destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 },
         )
     } == 0
     {
@@ -1256,9 +1260,13 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>, cancelled: 
     let actual = hash(&bytes);
     match args {
         [verb, operation] if verb == "tun-maintenance-preview" => {
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
             maintenance::dispatch(operation, None, actual, &bytes)
         }
         [verb, operation, confirmation] if verb == "tun-maintenance-commit" => {
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
             let Some(pin) = digest(confirmation) else { return EXIT_CHANGED; };
             maintenance::dispatch(operation, Some(pin), actual, &bytes)
         }

@@ -270,7 +270,9 @@ fn move_component(root: &Path, active: &str, retained: &str, restoring: bool) ->
         let _pin = staging::protected_file(&source)?;
         drop(_pin);
         if exists(&target)? { return Err(denied()); }
-        fs::rename(source, target)?;
+        // No replace or cross-volume copy: a duplicate or failed rename
+        // leaves the durable retirement marker for a new exact review.
+        super::rename_component(&source, &target, false)?;
     }
     Ok(())
 }
