@@ -473,6 +473,31 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
     Ok(file)
 }
 
+// A matching generated name is not ownership evidence. In machine
+// storage validate ACL, regular type and single-link identity before
+// rotation/retention; never normalize or overwrite unexpected files.
+fn existing_trace(path: &Path, protected: bool) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !crate::bounded_input::regular_file(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    if protected {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        crate::bounded_input::no_follow(&mut options);
+        let file = options.open(path)?;
+        crate::routing::windows_guard::service::verify_machine_file(&file)?;
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test))))]
+    let _ = protected;
+    Ok(true)
+}
+
 fn reserve_session(
     directory: &Path,
     base: &str,
@@ -524,17 +549,23 @@ fn reserve_session(
         if lease.try_lock().is_err() {
             continue; // a live writer owns this session
         }
-        let mut removed = true;
+        let mut inventory = Vec::new();
+        let mut verified = true;
         for suffix in [".log", ".log.1"] {
             let path = directory.join(format!("{old}{suffix}"));
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if crate::bounded_input::regular_file(&meta) => {
-                    if fs::remove_file(path).is_err() {
-                        removed = false;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => removed = false,
+            match existing_trace(&path, protected) {
+                Ok(true) => inventory.push(path),
+                Ok(false) => {}
+                Err(_) => verified = false,
+            }
+        }
+        if !verified {
+            continue;
+        }
+        let mut removed = true;
+        for path in inventory {
+            if fs::remove_file(path).is_err() {
+                removed = false;
             }
         }
         drop(lease);
@@ -808,7 +839,10 @@ impl RotatingFile {
                 file.flush()?;
             }
             drop(self.file.take());
-            if fs::symlink_metadata(&self.previous).is_ok() {
+            if !existing_trace(&self.active, self.protected)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if existing_trace(&self.previous, self.protected)? {
                 fs::remove_file(&self.previous)?;
             }
             fs::rename(&self.active, &self.previous)?;
@@ -876,6 +910,25 @@ mod tests {
         let dir = env::temp_dir().join(format!("theia-trace-test-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn retention_preserves_complete_inventory_when_a_segment_is_foreign() {
+        let dir = directory();
+        let old = "theia-1-1.trace";
+        let lease = reserve_session(&dir, old, 2, UNIX_EPOCH, false).unwrap();
+        let active = dir.join(format!("{old}.log"));
+        let foreign = dir.join(format!("{old}.log.1"));
+        fs::write(&active, b"old\n").unwrap();
+        fs::create_dir(&foreign).unwrap();
+        drop(lease);
+        let now = UNIX_EPOCH + Duration::from_secs(9 * 24 * 60 * 60);
+        let lease = reserve_session(&dir, "theia-2-777600000000000.trace", 2, now, false).unwrap();
+        assert_eq!(fs::read(&active).unwrap(), b"old\n");
+        assert!(foreign.is_dir());
+        assert!(dir.join(format!("{old}.lease")).is_file());
+        drop(lease);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
