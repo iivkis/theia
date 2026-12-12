@@ -322,9 +322,17 @@ where
         tokio_btls::SslStream::new(ssl, socket).map_err(|_| std::io::Error::other(TlsFailure))?,
     );
     stream.as_mut().connect().await.map_err(|error| {
-        error
-            .into_io_error()
-            .unwrap_or_else(|_| std::io::Error::other(TlsFailure))
+        error.into_io_error().unwrap_or_else(|error| {
+            // BoringSSL reports transport EOF as SSL_ERROR_SYSCALL with
+            // neither an underlying io::Error nor an SSL error stack.
+            // Do not turn that into a certificate/security rejection.
+            // All SSL alerts and actual library errors remain TLS failures.
+            if error.code() == btls::ssl::ErrorCode::SYSCALL && error.ssl_error().is_none() {
+                std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
+            } else {
+                std::io::Error::other(TlsFailure)
+            }
+        })
     })?;
     if !stream.ssl().is_init_finished() || stream.ssl().session_reused() {
         return Err(std::io::Error::other(TlsFailure));
