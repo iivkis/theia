@@ -5,7 +5,7 @@ use crate::{
     diagnostics::{self, Value},
     protocol::{self, Address, Frame, Session},
     quic_core::{dial, h3_adapter, handshake_udp, negotiation::VersionPolicy, wire::Version},
-    xhttp::frame_reader::FrameQueue,
+    xhttp::frame_reader::{FrameQueue, H3ReadError},
 };
 use bytes::{Buf, Bytes};
 use h3::{client::RequestStream, quic};
@@ -1287,26 +1287,19 @@ impl Incoming {
         &mut self,
         stream: &mut RequestStream<S, Bytes>,
     ) -> Result<Option<Frame>, ClientError> {
-        loop {
-            if let Some(frame) = self.frames.pop() {
-                return Ok(Some(frame));
-            }
-            let data = stream.recv_data().await.map_err(|_| ClientError::Http3)?;
-            let Some(data) = data else {
-                self.frames.finish().map_err(|_| ClientError::Protocol)?;
-                let trailers = timeout(IO_TIMEOUT, stream.recv_trailers())
-                    .await
-                    .map_err(|_| ClientError::Timeout)?
-                    .map_err(|_| ClientError::Http3)?;
-                if trailers.is_some() {
-                    return Err(ClientError::Protocol);
-                }
-                return Ok(None);
-            };
-            self.frames
-                .feed_buf(data)
-                .map_err(|_| ClientError::Protocol)?;
-        }
+        self.frames
+            .next_h3(
+                stream,
+                |stream, cx| stream.poll_recv_data(cx),
+                |stream, cx| stream.poll_recv_trailers(cx),
+                IO_TIMEOUT,
+            )
+            .await
+            .map_err(|error| match error {
+                H3ReadError::Protocol => ClientError::Protocol,
+                H3ReadError::Transport => ClientError::Http3,
+                H3ReadError::Timeout => ClientError::Timeout,
+            })
     }
 }
 
