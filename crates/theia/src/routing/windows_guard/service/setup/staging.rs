@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
-pub(super) const MARKER: &str = "stage-owner";
+pub(super) const MARKER: &str = installation::SETUP_STAGE_OWNER;
 const PREFIX: &str = "theia-setup-stage-v1";
 const MAX_STAGES: usize = 64;
 
@@ -90,6 +90,17 @@ pub(super) fn clear_published_marker(root: &Path) -> io::Result<()> {
     // validate any partial SCM service and every original component.
     verify_owner(&marker_text(&path)?, None)?;
     fs::remove_file(path)
+}
+
+pub(super) fn verify_swap_marker(root: &Path, stage: &Path, id: &str) -> io::Result<()> {
+    let text = marker_text(&root.join(MARKER))?;
+    let owner = owner(&text).ok_or_else(denied)?;
+    if owner.helper != std::process::id() || owner.id != id
+        || marker_text(&stage.join(MARKER))? != text
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 pub(super) fn finalize_owner_marker(root: &Path, child: u32) -> io::Result<()> {

@@ -694,12 +694,14 @@ fn native_swap(stage: &str, old: [u8; 32], new: [u8; 32], expected: [u8; 32]) ->
     }
     setup_allowed(true)?;
     let root = installation::root()?;
+    let stage_id = stage;
     let stage = root.parent().ok_or_else(denied)?.join(format!(
-        "{}.setup-{stage}",
+        "{}.setup-{stage_id}",
         crate::windows_paths::MACHINE_DIR
     ));
     let _root = installation::protected(&root, true)?;
     let _stage = installation::protected(&stage, true)?;
+    staging::verify_swap_marker(&root, &stage, stage_id)?;
     let ledger = root.join("ledger");
     let _ledger = installation::protected(&ledger, true)?;
     if std::fs::read_dir(&ledger)?.next().is_some() {
@@ -1074,12 +1076,6 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         }
     })?;
     let _directory = stage("root_acl", || installation::protected(&root, true))?;
-    if image_hash.is_none() {
-        match std::fs::symlink_metadata(root.join(staging::MARKER)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(denied()),
-        }
-    }
     let image = root.join(INSTALLED_CLIENT_EXE);
     let mut file = stage("image_acl", || installation::protected(&image, false))?;
     stage("image_digest", || {

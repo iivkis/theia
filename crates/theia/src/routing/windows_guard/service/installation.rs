@@ -30,6 +30,7 @@ use windows_sys::Win32::{
 };
 
 pub(super) use super::super::identity::{SERVICE_NAME, SETUP_PENDING_MARKER};
+pub(super) const SETUP_STAGE_OWNER: &str = "stage-owner";
 const SECURITY_INFO: u32 =
     OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 
@@ -79,10 +80,12 @@ fn layout(root: &Path, pending: bool) -> Result<(), super::SetupIssue> {
     if pending {
         entry(&marker, false, SetupIssue::IncompleteInstallation)?;
     } else {
-        match std::fs::symlink_metadata(&marker) {
-            Ok(_) => return Err(SetupIssue::IncompleteInstallation),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(SetupIssue::from_layout_error(error)),
+        for marker in [&marker, &root.join(SETUP_STAGE_OWNER)] {
+            match std::fs::symlink_metadata(marker) {
+                Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(SetupIssue::from_layout_error(error)),
+            }
         }
     }
     let missing = if pending {

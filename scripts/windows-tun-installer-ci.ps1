@@ -132,7 +132,7 @@ function Assert-MachineStateInventory {
     }
 }
 function Assert-Complete([string]$Expected) {
-    if ((Test-Path -LiteralPath $marker) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
+    if ((Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath (Join-Path $root 'stage-owner')) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
     }
     # Preserve the protected service image filename for existing repair/recovery contracts.
@@ -222,15 +222,35 @@ function Assert-NoInstallation {
         throw 'Rejected setup mutated the machine.'
     }
 }
-function Write-PendingMarker([string]$Contents = 'theia-anti-dpi-setup-v1') {
+function Write-ProtectedFixtureFile([string]$Path, [string]$Contents) {
     $acl = [Security.AccessControl.FileSecurity]::new()
     $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
-    $file = [IO.FileStream]::new($marker, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
+    $file = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $acl)
     try {
         $bytes = [Text.Encoding]::ASCII.GetBytes($Contents)
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }
+}
+function Write-PendingMarker([string]$Contents = 'theia-anti-dpi-setup-v1') {
+    Write-ProtectedFixtureFile $marker $Contents
+}
+function New-StageFixture([uint32]$HelperPid, [uint32]$ChildPid, [string]$Kind) {
+    $id = [Guid]::NewGuid().ToString('N')
+    $path = $root + '.setup-' + $id
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($path,$acl)
+    $identity = if ($Kind -eq 'invalid') { 'invalid-owner' } else { "theia-setup-stage-v1 $id $HelperPid $ChildPid" }
+    Write-ProtectedFixtureFile (Join-Path $path 'stage-owner') $identity
+    if ($Kind -eq 'hardlink') {
+        New-Item -ItemType HardLink -Path (Join-Path $path 'theia-client.exe') -Value $linkSource | Out-Null
+    } else {
+        Write-ProtectedFixtureFile (Join-Path $path 'theia-client.exe') 'partial image'
+    }
+    if ($Kind -eq 'foreign') { Write-ProtectedFixtureFile (Join-Path $path 'foreign') 'retain' }
+    if ($Kind -eq 'backup') { Write-ProtectedFixtureFile (Join-Path $path 'previous-theia-client.exe') 'retain backup' }
+    return $path
 }
 $primaryError = $null
 $cleanupErrors = [Collections.Generic.List[string]]::new()
@@ -260,6 +280,20 @@ try {
     Assert-NoInstallation
     [IO.File]::WriteAllText($config, $policy, [Text.UTF8Encoding]::new($false))
 
+    Write-Host 'Native installer E2E: abandoned and foreign staging inventory'
+    $cmd = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+    $deadA = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
+    $deadB = Start-Process -FilePath $cmd -ArgumentList '/d /c exit /b 0' -NoNewWindow -PassThru
+    if (!$deadA.WaitForExit(5000) -or !$deadB.WaitForExit(5000) -or $deadA.Id -eq $deadB.Id) { throw 'Could not establish exited process identities.' }
+    $linkSource = Join-Path $work 'protected-link-source'
+    Write-ProtectedFixtureFile $linkSource 'retain linked file'
+    $abandoned = New-StageFixture $deadA.Id $deadB.Id 'owned'
+    $retained = @{}
+    foreach ($kind in @('foreign','backup','invalid','hardlink','live')) {
+        $helper = if ($kind -eq 'live') { $PID } else { $deadA.Id }
+        $retained[$kind] = New-StageFixture $helper $deadB.Id $kind
+    }
+
     Write-Host 'Native installer E2E: clean install with official pinned Wintun'
     $code = Invoke-Helper $old 'tun-setup'
     if ($code -ne 0) {
@@ -281,6 +315,18 @@ try {
         throw "Clean install failed: $code"
     }
     Assert-Complete $old
+    if (Test-Path -LiteralPath $abandoned) { throw 'Verified abandoned stage was not removed.' }
+    foreach ($kind in $retained.Keys) {
+        $stage = $retained[$kind]
+        if (!(Test-Path -LiteralPath (Join-Path $stage 'stage-owner')) -or !(Test-Path -LiteralPath (Join-Path $stage 'theia-client.exe'))) {
+            throw "Unverified stage was mutated: $kind"
+        }
+    }
+    if ([IO.File]::ReadAllText($linkSource) -cne 'retain linked file' -or
+        [IO.File]::ReadAllText((Join-Path $retained['foreign'] 'foreign')) -cne 'retain' -or
+        [IO.File]::ReadAllText((Join-Path $retained['backup'] 'previous-theia-client.exe')) -cne 'retain backup') {
+        throw 'Staging cleanup modified foreign or retained bytes.'
+    }
     Assert-ProtectedTraceFiles $bootstrap
     $policyHash = Hash (Join-Path $root 'anti-dpi.toml')
     $manifestHash = Hash (Join-Path $root 'install.toml')
@@ -319,6 +365,15 @@ try {
     Remove-Item -LiteralPath $foreign
 
     Write-Host 'Native installer E2E: repair with actual native EXE replacement'
+    # Simulate the durable root identity left by a dead installer during
+    # the partial SCM transaction. The original policy and driver survive.
+    $staleId = [Guid]::NewGuid().ToString('N')
+    $rootOwner = Join-Path $root 'stage-owner'
+    Write-ProtectedFixtureFile $rootOwner "theia-setup-stage-v1 $staleId $PID $($deadB.Id)"
+    $code = Invoke-Helper $Image 'tun-setup-repair'
+    if ($code -ne 31 -or !(Test-Path -LiteralPath $rootOwner)) { throw "Live root transaction did not block repair: $code" }
+    [IO.File]::Delete($rootOwner)
+    Write-ProtectedFixtureFile $rootOwner "theia-setup-stage-v1 $staleId $($deadA.Id) $($deadB.Id)"
     $code = Invoke-Helper $Image 'tun-setup-repair'
     if ($code -ne 0) { throw "Repair failed: $code" }
     Assert-Complete $Image
@@ -329,6 +384,8 @@ try {
         (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Repair mutated original policy, lineage or driver.'
     }
+    $deadA.Dispose()
+    $deadB.Dispose()
     # Completed-installation rejection checks run last: the helper opens
     # protected installed logs for a completed installation, unlike pending setup.
     Write-Host 'Native installer E2E: completed installation cannot be repaired'
