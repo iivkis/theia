@@ -105,6 +105,34 @@ Run verify-system-dns --guest <file> --peer0 <file> --packets0 <file>
 It requires 14 native DNS-client queries, physical positives before and
 after protection, and both protected DoH qtypes during Connect.
 
-These are isolated VM scenarios, not confirmed native results. None
-observes the pre-BFE boot-time interval, arbitrary physical traffic,
-or a newly enumerated third adapter.
+## Hyper-V orchestration
+
+On a pre-provisioned disposable two-guest private switch, use
+run-guard-hyperv.ps1 with -IsolatedVm, exact VM IDs, local credentials,
+image digest, physical address/index arrays, scenario and a fresh host
+evidence directory. The observer must already be running. Use the same
+parameters for sleep as for the other echo transitions. Native sleep
+requires a guest/platform that actually supports suspend and an
+out-of-band wake within the 240-second stage deadline. Hyper-V pause,
+save/restore and an ordinary timer are not evidence of native sleep.
+If the platform refuses sleep or the guest cannot resume, preserve the
+failed lab; do not retry by releasing Guard or substituting a fake event.
+
+For -Scenario dns use -Port 53 and the six DNS-specific arguments above.
+Both physical DNS peers and protected DoH must be ready before starting
+the host runner. Keep their captures active through recovered controls.
+After the runner completes, stop the independent observers and use the
+same verify-system-dns command with --host <host.jsonl> in addition to
+--guest and both packet/peer pairs and DoH log. This binds the exact guest
+log, native DNS worker digest, image and physical guest MAC inventory to
+the host transfer. It is not the strict arbitrary-destination echo
+observer and must not be interpreted as whole-link DNS isolation.
+
+For echo transitions including sleep, use verify-host-guard with the
+host/guest logs and independent strict mirrored packet/peer evidence.
+Neither the runner exit status nor host-complete alone is acceptance.
+
+These are isolated VM scenarios, not confirmed native results. They do
+not establish the pre-BFE boot-time interval or arbitrary physical
+traffic outside the measured topology. The network reappearance scenario
+is not a newly enumerated third adapter; hotplug is a separate scenario.
