@@ -165,7 +165,11 @@ def stage(entry, identity, names, build, include, subdir):
             source = candidates.pop()
             require(source.is_relative_to(build.resolve()), "foreign native archive")
             shutil.copyfile(source, staging / "lib" / name)
-        shutil.copytree(include, staging / "include")
+        # Only header inputs, never documentation, executables or counters.
+        def ignore_non_headers(directory, names):
+            return [name for name in names if (Path(directory) / name).is_file()
+                    and Path(name).suffix not in {".h", ".inc"}]
+        shutil.copytree(include, staging / "include", ignore=ignore_non_headers)
         (staging / "manifest.json").write_text(
             json.dumps({**identity, "files": files(staging)}, sort_keys=True), encoding="utf-8")
         verify(staging, identity, names)
