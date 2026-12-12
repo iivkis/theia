@@ -195,10 +195,17 @@ struct UdpJob {
 }
 impl Drop for UdpJob {
     fn drop(&mut self) {
+        self.revoke_receipt();
         abort(&self.task);
     }
 }
 impl UdpJob {
+    fn revoke_receipt(&self) {
+        if let Some(reply) = &self.pending {
+            reply.flow.retire();
+        }
+    }
+
     fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
         // The relay needs the first datagram for classification; no output
         // is admitted until it has an actual committed flow receipt.
@@ -414,7 +421,10 @@ impl Job {
                 }
                 cancel(&mut job.task).await
             }
-            Kind::Udp(job) => cancel(&mut job.task).await,
+            Kind::Udp(job) => {
+                job.revoke_receipt();
+                cancel(&mut job.task).await
+            }
             Kind::Dns(job) => cancel(&mut job.task).await,
         }
     }
@@ -768,7 +778,10 @@ impl<R: PacketRing> Actor<'_, R> {
                     }
                     abort(&tcp.task);
                 }
-                Kind::Udp(udp) => abort(&udp.task),
+                Kind::Udp(udp) => {
+                    udp.revoke_receipt();
+                    abort(&udp.task);
+                }
                 Kind::Dns(dns) => abort(&dns.task),
             }
         }

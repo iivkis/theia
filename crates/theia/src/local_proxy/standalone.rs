@@ -577,6 +577,7 @@ impl NativeTcpPermit {
 
     fn retire(&self) {
         self.live.store(false, Ordering::Release);
+        self.flow.retire();
     }
 }
 
