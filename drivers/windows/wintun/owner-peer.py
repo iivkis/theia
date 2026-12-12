@@ -449,15 +449,23 @@ def verify_lifecycle(echo_guest, echo_peer, echo_packets,
 
 
 def verify_guard(guest, peer, capture, sha256):
-    """Two independent standard-user workers, six phases, real reboot.
+    """Two standard-user workers, native reboot or continuity transition.
 
     The external peer must observe both physical source addresses before
     activation and after recovery. No SYN/datagram from the denied phases
     may reach the controlled target, even without an application receipt.
     """
-    phases = ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered")
+    scenario = guest[0].get("scenario", "reboot") if guest else None
+    matrices = {
+        "reboot": ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered"),
+        "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
+        "sleep": ("baseline", "connected", "post-event", "recovered"),
+        "network": ("baseline", "connected", "post-event", "recovered"),
+    }
+    phases = matrices.get(scenario, ())
+    markers = {"reboot": 3, "bfe": 2, "sleep": 2, "network": 2}.get(scenario, 0)
     allowed = {"baseline", "recovered"}
-    if (len(guest) != 125 or guest[0].get("kind") != "start"
+    if (not phases or len(guest) != 2 + 20*len(phases) + markers or guest[0].get("kind") != "start"
             or guest[-1].get("kind") != "complete"
             or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
         raise ValueError("incomplete guard guest evidence")
@@ -503,6 +511,7 @@ def verify_guard(guest, peer, capture, sha256):
     # Exact ordering, with a durable checkpoint between the two boot IDs.
     cursor = 1
     probes, results, ports = {}, {}, set()
+    stopped_interval = None
     for phase in phases:
         if phase == "post-boot":
             marker, resumed = guest[cursor:cursor + 2]
@@ -516,6 +525,33 @@ def verify_guard(guest, peer, capture, sha256):
                            for row in (marker, resumed))):
                 raise ValueError("missing reboot boundary or stopped owner")
             boot = new_boot
+        if phase == "during-bfe" or (phase == "post-event" and scenario != "bfe"):
+            event = guest[cursor]
+            cursor += 1
+            if event.get("kind") != "transition" or event.get("event") != scenario or event.get("boot") != boot:
+                raise ValueError("missing native transition evidence")
+            if scenario == "bfe":
+                down, up = event.get("stopped_ticks"), event.get("restart_ticks")
+                if (type(down) is not int or type(up) is not int or down <= 0 or up <= down
+                        or event.get("bfe") != "running"):
+                    raise ValueError("invalid stopped BFE interval")
+                stopped_interval = (down, up)
+            elif scenario == "sleep":
+                enter, resume = event.get("sleep_record"), event.get("resume_record")
+                if type(enter) is not int or type(resume) is not int or not 0 < enter < resume:
+                    raise ValueError("missing ordered native sleep events")
+            elif scenario == "network":
+                index = event.get("interface")
+                if (index not in interfaces or event.get("disabled") is not True or event.get("up") is not True
+                        or not event.get("guid") or not any(row["index"] == index and row.get("guid") == event["guid"] for row in start["interfaces"])):
+                    raise ValueError("missing physical interface reappearance")
+        if phase == "post-event":
+            marker = guest[cursor]
+            cursor += 1
+            if (marker.get("kind") != "post-event" or marker.get("boot") != boot
+                    or marker.get("owner") != "stopped" or marker.get("pending") is not True
+                    or marker.get("bfe") != "running"):
+                raise ValueError("owner did not retire after native transition")
         if phase == "recovery-refused":
             marker = guest[cursor]
             cursor += 1
@@ -549,6 +585,8 @@ def verify_guard(guest, peer, capture, sha256):
                         or type(port) is not int or not 1 <= port <= 65535 or port in ports
                         or result.get("received") is not (phase in allowed)):
                     raise ValueError("invalid standard-user probe")
+                if phase == "during-bfe" and not stopped_interval[0] <= probe["ticks"] <= result["ticks"] <= stopped_interval[1]:
+                    raise ValueError("probe did not execute entirely inside stopped BFE interval")
                 ports.add(port)
                 probes[nonce] = (family, protocol, port, interfaces[index][family])
                 results[nonce] = phase in allowed
@@ -560,7 +598,7 @@ def verify_guard(guest, peer, capture, sha256):
     end = guest[-1]
     if cursor != len(guest)-1 or end.get("boot") != boot or end.get("pending") is not False or end.get("owner") != "stopped":
         raise ValueError("incomplete recovery")
-    if len(probes) != 48:
+    if len(probes) != 8*len(phases):
         raise ValueError("incomplete guard probe matrix")
 
     def packet_key(row):
@@ -620,14 +658,14 @@ def main():
         for source in ("guest", "peer", "packets"):
             both.add_argument(f"--{kind}-{source}", type=Path, required=True)
     both.add_argument("--sha256", required=True)
-    guard = sub.add_parser("verify-guard", help="require dual-interface reboot packet evidence")
+    guard = sub.add_parser("verify-guard", help="require dual-interface reboot/transition packet evidence")
     for key in ("guest", "peer", "packets"):
         guard.add_argument("--" + key, type=Path, required=True)
     guard.add_argument("--sha256", required=True)
     args = parser.parse_args()
     if args.command == "verify-guard":
         count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256)
-        print(f"OWNER_STANDARD_USER_REBOOT_PACKET_MATRIX_OK: {count} probes")
+        print(f"OWNER_STANDARD_USER_GUARD_PACKET_MATRIX_OK: {count} probes")
     elif args.command == "verify-lifecycle":
         count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
                                  load(args.dns_guest), load(args.dns_peer), load(args.dns_packets),

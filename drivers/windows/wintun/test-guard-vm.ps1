@@ -112,7 +112,7 @@ function Invoke-Transition([string]$Event) {
             if ($service.Status -ne 'Running') { throw 'BFE not running before transition.' }
             try {
                 Stop-Service -Name BFE -Force -ErrorAction Stop
-                $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(10))
+                $service.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(10))
                 $down = [DateTime]::UtcNow.Ticks
                 if ($down -ge $StartTicks -or (Settings) -cne $settings) { throw 'BFE interval missed or fixture physical paths changed.' }
                 $end = $StartTicks + 160000000
@@ -124,7 +124,7 @@ function Invoke-Transition([string]$Event) {
                 if ((Settings) -cne $settings) { throw 'Physical paths changed during BFE stop.' }
             } finally {
                 Start-Service BFE -ErrorAction Stop
-                (Get-Service BFE).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(15))
+                (Get-Service BFE).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(15))
             }
             Evidence @{kind='transition';event='bfe';stopped_ticks=$down;restart_ticks=$up;bfe='running'}
         }
@@ -156,11 +156,11 @@ public static class FixturePower {
         $adapter = Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]
         $guid = $adapter.InterfaceGuid.ToString()
         try {
-            Disable-NetAdapter -InterfaceIndex $InterfaceIndex[1] -Confirm:$false
+            $adapter | Disable-NetAdapter -Confirm:$false
             $down = Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]
             if ($down.Status -ne 'Disabled' -or $down.InterfaceGuid.ToString() -ne $guid) { throw 'Physical interface disable not observed.' }
         } finally {
-            Enable-NetAdapter -InterfaceIndex $InterfaceIndex[1] -Confirm:$false
+            Get-NetAdapter -InterfaceIndex $InterfaceIndex[1] | Enable-NetAdapter -Confirm:$false
         }
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         while ((Get-NetAdapter -InterfaceIndex $InterfaceIndex[1]).Status -ne 'Up' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }

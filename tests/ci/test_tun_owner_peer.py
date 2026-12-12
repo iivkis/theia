@@ -97,19 +97,36 @@ def dns_fixture():
     return guest, peer, packets
 
 
-def guard_fixture():
+def guard_fixture(scenario="reboot"):
     run, sid, boot = "a"*32, "S-1-5-21-1-2-3-1001", "638000000000000000"
     next_boot = "638000000100000000"
-    interfaces = [{"index": 10, "source4": "192.0.2.10", "source6": "2001:db8::10"},
-                  {"index": 11, "source4": "192.0.2.11", "source6": "2001:db8::11"}]
+    interfaces = [{"index": 10, "guid": "guid10", "source4": "192.0.2.10", "source6": "2001:db8::10"},
+                  {"index": 11, "guid": "guid11", "source4": "192.0.2.11", "source6": "2001:db8::11"}]
     port, identity = 49003, "c"*32
-    guest = [dict(kind="start", run=run, boot=boot, sid=sid, sha256="b"*64,
+    guest = [dict(kind="start", scenario=scenario, run=run, boot=boot, sid=sid, sha256="b"*64,
                   worker_sha256="d"*64, interfaces=interfaces, port=port,
                   peer4="192.0.2.2", peer6="2001:db8::2")]
     peer = [dict(kind="ready", port=port, capture=identity, ipv4="192.0.2.2", ipv6="2001:db8::2")]
     packets = [dict(kind="ready", port=port, capture=identity)]
     n = 0
-    for phase in ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered"):
+    matrices = {
+        "reboot": ("baseline", "connected", "killed", "post-boot", "recovery-refused", "recovered"),
+        "bfe": ("baseline", "connected", "during-bfe", "post-event", "recovered"),
+        "sleep": ("baseline", "connected", "post-event", "recovered"),
+        "network": ("baseline", "connected", "post-event", "recovered"),
+    }
+    for phase in matrices[scenario]:
+        if phase == "during-bfe":
+            guest.append(dict(kind="transition", event="bfe", run=run, boot=boot,
+                              stopped_ticks=900000000, restart_ticks=1200000000, bfe="running"))
+        if phase == "post-event":
+            if scenario == "sleep":
+                guest.append(dict(kind="transition", event="sleep", run=run, boot=boot,
+                                  sleep_record=100, resume_record=101))
+            elif scenario == "network":
+                guest.append(dict(kind="transition", event="network", run=run, boot=boot,
+                                  interface=11, guid="guid11", disabled=True, up=True))
+            guest.append(dict(kind="post-event", run=run, boot=boot, owner="stopped", pending=True, bfe="running"))
         if phase == "post-boot":
             guest.append(dict(kind="reboot-pending", run=run, boot=boot, owner="stopped", pending=True))
             boot = next_boot
@@ -388,6 +405,28 @@ class OwnerPeerTests(unittest.TestCase):
             frame = ethernet_ip(family, 6, source, destination, 49003, syn=True)
             self.assertEqual(PEER.packet_tuple(frame, {family: destination.packed}, 49003, include_source=True),
                              (family, "tcp", 26000, True, src))
+
+
+    def test_native_transition_matrix_requires_event_and_retirement(self):
+        for scenario, count in (("bfe", 40), ("sleep", 32), ("network", 32)):
+            guest, peer, packets = guard_fixture(scenario)
+            self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), count)
+            for mutation in ("wrong-event", "no-owner-retirement", "invalid-native-observation"):
+                bad = copy.deepcopy(guest)
+                event = next(row for row in bad if row["kind"] == "transition")
+                marker = next(row for row in bad if row["kind"] == "post-event")
+                if mutation == "wrong-event":
+                    event["event"] = "reboot"
+                elif mutation == "no-owner-retirement":
+                    marker["owner"] = "running"
+                elif scenario == "bfe":
+                    event["stopped_ticks"] = 1100000000
+                elif scenario == "sleep":
+                    event["resume_record"] = event["sleep_record"]
+                else:
+                    event["guid"] = "foreign"
+                with self.subTest(scenario=scenario, mutation=mutation), self.assertRaises(ValueError):
+                    PEER.verify_guard(bad, peer, packets, "b"*64)
 
 
 if __name__ == "__main__":
