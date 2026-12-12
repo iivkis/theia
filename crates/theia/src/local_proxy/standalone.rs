@@ -2063,12 +2063,13 @@ pub(crate) async fn run_owned_tun(
     mut store: routing::tun_ledger::store::Store,
     control: Arc<Control>,
     mut commands: mpsc::Receiver<Command>,
+    stop_requested: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     let (result, explicit_release) = {
         let (ring, capture, registrar) = owner.parts().map_err(|_| denied())?;
         let monitor = registrar.clone();
         let guard: Arc<dyn Fn() -> bool + Send + Sync> =
-            Arc::new(move || monitor.verify_live().is_ok());
+            Arc::new(move || !stop_requested() && monitor.verify_live().is_ok());
         let (diagnostics, diagnostic_rx) = mpsc::channel(1);
         let serving = tun_actor::serve_wintun(
             active,

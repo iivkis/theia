@@ -505,6 +505,9 @@ class SpecContractTests(unittest.TestCase):
         self.assertLess(prepare.index("install(record.guard())"), prepare.index("driver.create_adapter("))
         self.assertIn("!cancelled() && registrar.verify_live().is_ok()", prepare)
         self.assertIn("if cancelled()", prepare)
+        self.assertRegex(operation, r"run_owned_tun\([\s\S]*?STOP\.load\(Ordering::Acquire\)")
+        standalone = read("crates/theia/src/local_proxy/standalone.rs")
+        self.assertIn("!stop_requested() && monitor.verify_live().is_ok()", standalone)
         fields = owner[owner.index("pub struct MachineOwner {"):owner.index("impl MachineOwner")]
         self.assertLess(fields.index("ring: Option<Ring>"), fields.index("reservation: MachineReservation"))
 

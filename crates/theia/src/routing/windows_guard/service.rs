@@ -468,7 +468,7 @@ fn run_operation(
             // Drop retains durable Guard/intent; no admission after STOP.
             return Err(denied());
         }
-        let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands);
+        let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands, || STOP.load(Ordering::Acquire));
         tokio::pin!(work);
         let serving = server.serve();
         tokio::pin!(serving);
