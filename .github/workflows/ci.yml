@@ -289,7 +289,7 @@ jobs:
           # Suppress only workspace-package debug tables on this E2E build.
           # Dependency profiles, exact source and native test execution stay intact.
           $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
-          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --test windows_pipe_cross_sid --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
             Tee-Object -FilePath $eventFile |
             ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
@@ -297,6 +297,16 @@ jobs:
             $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'access_key_cross_host' -and $_.executable
           })
           if ($tests.Count -ne 1) { throw 'Expected exactly one compiled native access-key test harness' }
+          $sidTests = @($testEvents | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'windows_pipe_cross_sid' -and
+              $_.target.kind -contains 'test' -and $_.executable
+          })
+          if ($sidTests.Count -ne 1 -or !(Test-Path -LiteralPath $sidTests[0].executable -PathType Leaf)) {
+            throw 'Expected exactly one compiled native Cross-SID harness'
+          }
+          # Retain the actual workspace path so the disposable user can
+          # execute the same binary without an extra build or copied image.
+          "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           # Integration-test compilation normally builds the executable too.
           # Reuse only a real non-harness bin from this exact Cargo invocation.
           $bins = @($testEvents | Where-Object {
@@ -343,6 +353,10 @@ jobs:
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: powershell
         run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe"
+      - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        shell: pwsh
+        run: ./scripts/windows-cross-sid-ci.ps1 -Harness "$env:THEIA_CROSS_SID_IMAGE"
       # Type-check both roles on each native OS, checking the compiler's exact
       # source list. No test or coverage exclusions.
       - name: Compile-check isolated Linux profiles
@@ -749,14 +763,12 @@ jobs:
         run: python -m pip install --disable-pip-version-check --no-input pywinpty==3.0.5 pyte==0.8.2
       - name: Native Windows unit and binary tests
         if: matrix.shard == 1
+        env:
+          CARGO_TERM_VERBOSE: "true"
         run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast
       - name: Native Windows integration tests
         if: matrix.shard == 2
         run: python scripts/ci-coverage-tui.py --native-windows-integration
-      - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
-        if: matrix.shard == 1
-        shell: pwsh
-        run: ./scripts/windows-cross-sid-ci.ps1
       - name: Detect source-built native dependency archives
         if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
         id: boringssl-native-ready
