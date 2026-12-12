@@ -296,7 +296,11 @@ pub(super) fn preview(op: Operation, source: [u8; 32]) -> Result<[u8; 32], u32> 
 fn review_pin(root: &Path, op: Operation, source: [u8; 32]) -> io::Result<[u8; 32]> {
     if matches!(op, Operation::Uninstall | Operation::Reinstall) {
         let value = retirement_review(root, op)?;
-        Ok(hash(format!("theia-maintenance-v1 {} {} {}", op.name(), value.encode(), hex(source)).as_bytes()))
+        let registered = service_present()?;
+        let marked = exists(&root.join(RETIRED))?;
+        let image_retained = exists(&root.join(RETIRED_IMAGE))?;
+        let driver_retained = exists(&root.join(RETIRED_DLL))?;
+        Ok(hash(format!("theia-maintenance-v1 {} {} {} {registered} {marked} {image_retained} {driver_retained}", op.name(), value.encode(), hex(source)).as_bytes()))
     } else {
         Ok(reviewed(root, op, source)?.0.confirmation(op))
     }
@@ -316,7 +320,13 @@ pub(super) fn commit(op: Operation, pin: [u8; 32], source: [u8; 32], image: &[u8
             _ => Err(denied()),
         })
     };
-    if result.is_ok() { 0 } else { EXIT_INSTALL }
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::diag!(Warn, "tun_setup", "maintenance_failed", "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+            EXIT_INSTALL
+        }
+    }
 }
 
 pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: [u8; 32], image: &[u8]) -> u32 {
@@ -366,6 +376,14 @@ pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retirement_marker_requires_canonical_hashes() {
+        let marker = Retirement { image: [1;32], state: [2;32] };
+        assert_eq!(Retirement::parse(&marker.encode()), Some(marker));
+        assert!(Retirement::parse(&(marker.encode() + "\n")).is_none());
+        assert!(Retirement::parse(&marker.encode().replace("theia-uninstall-v1", "other")).is_none());
+        assert!(Retirement::parse(&Retirement { image: [0;32], ..marker }.encode()).is_none());
+    }
     #[test]
     fn maintenance_review_binds_operation_image_and_machine_state() {
         let review = Pending { old: [1;32], new: [2;32], state: [3;32] };

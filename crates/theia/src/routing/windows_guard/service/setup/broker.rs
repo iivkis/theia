@@ -150,6 +150,9 @@ impl BrokerPlan {
     pub(crate) fn prepare_maintenance(op: MaintenanceOperation) -> io::Result<Self> {
         if op == MaintenanceOperation::Unregister { return Err(denied()); }
         let mut plan = Self::prepare_management()?;
+        let root = installation::root()?;
+        // Never try to replace or retire the executable hosting this UI.
+        if plan.image.starts_with(&root) { return Err(denied()); }
         plan.mode = Mode::Maintenance(op);
         Ok(plan)
     }
@@ -976,6 +979,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
         if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
         if let Mode::Maintenance(op) = mode {
+            if installation::root().is_err() || installation::root().is_ok_and(|root| image.starts_with(root)) { return EXIT_CHANGED; }
             if wait_for_activation(&mut server, || unsafe { WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT }).await.is_err() { return 42; }
             let pin = match maintenance::preview(op, image_hash) {
                 Ok(pin) => pin,
@@ -1141,6 +1145,17 @@ mod tests {
         assert!(attached_state(Some(binding), None).is_none());
     }
 
+    #[test]
+    fn maintenance_modes_are_separate_from_activation_and_management() {
+        for op in [MaintenanceOperation::Update, MaintenanceOperation::Uninstall, MaintenanceOperation::Reinstall] {
+            let mode = Mode::Maintenance(op);
+            assert!(Mode::parse(mode.token()) == Some(mode));
+            assert!(reviewed_source(mode, "-", [0;32]).unwrap().is_none());
+            assert!(reviewed_source(mode, "-", [1;32]).is_err());
+            assert!(reviewed_source(mode, "YQ", [0;32]).is_err());
+        }
+        assert!(Mode::parse("unregister").is_none());
+    }
     #[test]
     fn management_wire_form_cannot_carry_a_connect_policy() {
         assert!(matches!(Mode::parse("manage"), Some(Mode::Manage)));

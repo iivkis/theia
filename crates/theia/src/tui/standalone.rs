@@ -3471,7 +3471,7 @@ impl Panel {
                             self.review_scroll = 0;
                             self.confirm_selected = false;
                         }
-                        Err(_) => self.notice = "Не удалось проверить исполняемый файл обслуживания.".into(),
+                        Err(_) => self.notice = "Запустите отдельный экземпляр theia-client.exe вне папки установленного TUN для обслуживания.".into(),
                     }
                 }
             }
@@ -5795,6 +5795,27 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn maintenance_review_requires_no_local_profile_and_decline_has_no_side_effects() {
+        let root = std::env::temp_dir().join(format!("theia-maintenance-review-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("anti-dpi.toml");
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.draft = None;
+        panel.open_page(CONNECTION);
+        panel.tun_state = TunState::Unknown;
+        for key in ['u', 'x', 'k'] {
+            assert!(panel.actions().iter().any(|a| a.key == key));
+            panel.key(KeyCode::Char(key)).unwrap();
+            assert!(matches!(&panel.review, Some(Review::TunBroker(plan)) if plan.maintenance_operation().is_some()));
+            panel.key(KeyCode::Esc).unwrap();
+            assert!(panel.review.is_none());
+            assert!(panel.broker.is_none());
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn management_review_needs_no_local_profile_and_decline_has_no_side_effects() {

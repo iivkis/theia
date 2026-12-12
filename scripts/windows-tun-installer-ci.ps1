@@ -623,6 +623,37 @@ try {
     Assert-NoCapture
     Assert-MachineStateInventory
 
+    Write-Host 'Native maintenance E2E: uninstall and reinstall the exact enrolled package'
+    $uninstallPin = Get-MaintenancePin $Image 'uninstall'
+    if ((Invoke-Maintenance $Image 'uninstall' ('1'*64)).Code -ne 10) { throw 'Stale uninstall was accepted.' }
+    $result = Invoke-Maintenance $Image 'uninstall' $uninstallPin
+    if ($result.Code -ne 0) { throw "Uninstall failed: $($result.Code)" }
+    Assert-NoCapture -Unregistered
+    foreach ($name in @('theia-client.exe','wintun.dll')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Active runtime file survived uninstall: $name" }
+    }
+    $retiredExe = Join-Path $root 'retained-client.exe'
+    $retiredDll = Join-Path $root 'retained-wintun.dll'
+    if ((Hash $retiredExe) -ne (Hash $Image) -or (Hash $retiredDll) -ne $dllHash) { throw 'Retired package is not exact.' }
+    if ((Invoke-Maintenance $Image 'uninstall' $uninstallPin).Code -ne 10) { throw 'Completed uninstall reused a stale confirmation.' }
+    $restorePin = Get-MaintenancePin $Image 'reinstall'
+    # Resume after an interruption between restoring the two components.
+    [IO.File]::Move($retiredExe, (Join-Path $root 'theia-client.exe'))
+    if ((Invoke-Maintenance $Image 'reinstall' $restorePin).Code -ne 10) { throw 'Reinstall accepted an obsolete layout confirmation.' }
+    $result = Invoke-Maintenance $Image 'reinstall' (Get-MaintenancePin $Image 'reinstall')
+    if ($result.Code -ne 0) { throw "Reinstall failed: $($result.Code)" }
+    Assert-Complete $Image
+    Assert-NoCapture
+    foreach ($name in @('uninstall-state','retained-client.exe','retained-wintun.dll')) {
+        if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Reinstall left retirement state: $name" }
+    }
+    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
+        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Uninstall/reinstall changed durable machine state.'
+    }
+    Assert-MachineStateInventory
+
     Write-Host 'Native maintenance E2E: unregister exact stopped service, retain machine data'
     $unregisterPin = Get-MaintenancePin $Image 'unregister'
     $stale = Invoke-Maintenance $Image 'unregister' ('1'*64)
