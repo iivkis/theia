@@ -88,7 +88,8 @@ fn listener_with_pem_bound_mode(
     let pem = cert.cert.pem();
     let der = cert.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let config = theia::server::TlsAcceptor::from_der(std::slice::from_ref(&der), &(key.into())).unwrap();
+    let config =
+        theia::server::TlsAcceptor::from_der(std::slice::from_ref(&der), &(key.into())).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(der).unwrap();
     let inbound = Inbound {
@@ -1302,8 +1303,11 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let tls = theia::server::TlsAcceptor::from_der(std::slice::from_ref(&der), &(key.clone_key().into()))
-            .unwrap();
+        let tls = theia::server::TlsAcceptor::from_der(
+            std::slice::from_ref(&der),
+            &(key.clone_key().into()),
+        )
+        .unwrap();
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved
         // before starting either transport, retrying only local port choice.

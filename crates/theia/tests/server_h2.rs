@@ -64,7 +64,8 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
         .expect("test-only in-memory certificate");
     let cert = generated.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
-    let server = theia::server::TlsAcceptor::from_der(std::slice::from_ref(&cert), &(key.into())).unwrap();
+    let server =
+        theia::server::TlsAcceptor::from_der(std::slice::from_ref(&cert), &(key.into())).unwrap();
     (server, TlsConnector::new(&[cert]))
 }
 
