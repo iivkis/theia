@@ -22,8 +22,10 @@ try {
     # Account is intentionally only in the default Users group.
     $env:THEIA_CROSS_SID_USERNAME = "$env:COMPUTERNAME\$account"
     $env:THEIA_CROSS_SID_PASSWORD = $password
-    & $Harness --ignored --exact different_windows_sid_is_denied_by_kernel_dacl --nocapture
-    if ($LASTEXITCODE -ne 0) { throw 'Cross-logon kernel ACL E2E failed' }
+    & $Harness --ignored --exact different_windows_sid_is_denied_by_kernel_dacl --nocapture | Tee-Object -Variable result
+    if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed') {
+        throw 'Cross-logon kernel ACL E2E failed or did not run exactly one owner test'
+    }
 }
 finally {
     Remove-Item Env:THEIA_CROSS_SID_USERNAME, Env:THEIA_CROSS_SID_PASSWORD -ErrorAction SilentlyContinue
