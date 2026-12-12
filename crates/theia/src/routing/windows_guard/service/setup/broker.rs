@@ -633,7 +633,8 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         _ => Err(denied()),
     }
 }
-fn observation(line: &str) -> io::Result<(UiState, Option<[u8;32]>, Option<u64>, Option<TunCounters>)> {
+type Observation = (UiState, Option<[u8; 32]>, Option<u64>, Option<TunCounters>);
+fn observation(line: &str) -> io::Result<Observation> {
     let (base, metrics) = match line.split_once(" metrics ") {
         Some((base, raw)) => (base, Some(TunCounters::parse(raw).ok_or_else(denied)?)),
         None => (line, None),

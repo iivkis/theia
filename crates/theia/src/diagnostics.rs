@@ -86,6 +86,8 @@ struct Logger {
     level: Level,
     sender: SyncSender<Message>,
     dropped: std::sync::Arc<AtomicU64>,
+    dropped_total: AtomicU64,
+    queued_total: AtomicU64,
 }
 
 pub fn init() {
@@ -224,9 +226,12 @@ pub fn emit(
     }
     record.push('\n');
     match logger.sender.try_send(Message::Line(record)) {
-        Ok(()) => {}
+        Ok(()) => {
+            logger.queued_total.fetch_add(1, Ordering::Relaxed);
+        }
         Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
             logger.dropped.fetch_add(1, Ordering::Relaxed);
+            logger.dropped_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -334,6 +339,12 @@ fn open_logger() -> io::Result<Logger> {
 }
 
 fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result<Logger> {
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    let directory_pin = if protected {
+        Some(crate::routing::windows_guard::service::pin_machine_directory(directory)?)
+    } else {
+        None
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -361,6 +372,8 @@ fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result
         .spawn(move || {
             // Held until the writer and its files are closed, even after panic.
             let _lease = lease;
+            #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+            let _directory_pin = directory_pin;
             let mut sink = sink;
             while let Ok(message) = receiver.recv() {
                 let count = lost.swap(0, Ordering::Relaxed);
@@ -400,6 +413,8 @@ fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result
         level,
         sender,
         dropped,
+        dropped_total: AtomicU64::new(0),
+        queued_total: AtomicU64::new(0),
     })
 }
 
@@ -558,6 +573,13 @@ pub fn trace_status() -> String {
         .collect();
     let result =
         format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
+    let result = if let Some(Some(logger)) = LOGGER.get() {
+        format!("{result}\nОчередь журнала (этот процесс): принято {}, отброшено {}. Принято не означает записано на диск.",
+            logger.queued_total.load(Ordering::Relaxed),
+            logger.dropped_total.load(Ordering::Relaxed))
+    } else {
+        result
+    };
     #[cfg(all(
         windows,
         target_arch = "x86_64",
@@ -652,6 +674,12 @@ pub(crate) fn export_message() -> String {
 }
 
 pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathBuf> {
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    let _directory_pin = if protected {
+        Some(crate::routing::windows_guard::service::pin_machine_directory(directory)?)
+    } else {
+        None
+    };
     private_directory(directory)?;
     let mut sources = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -691,6 +719,10 @@ pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathB
             let Ok(mut source) = options.open(directory.join(&name)) else {
                 continue;
             };
+            #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+            if protected && crate::routing::windows_guard::service::verify_machine_file(&source).is_err() {
+                continue;
+            }
             let meta = source.metadata()?;
             if !crate::bounded_input::regular_file(&meta) {
                 continue;

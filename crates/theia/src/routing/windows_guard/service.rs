@@ -248,6 +248,21 @@ fn protected_trace_directory() -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Retain the checked directory handle across protected trace operations.
+pub(crate) fn pin_machine_directory(path: &std::path::Path) -> io::Result<std::fs::File> {
+    installation::protected(path, true)
+}
+
+/// Validate the actual regular-file handle, including callers that need
+/// shared read access to a live writer instead of an exclusive read pin.
+pub(crate) fn verify_machine_file(file: &std::fs::File) -> io::Result<()> {
+    if !crate::bounded_input::regular_file(&file.metadata()?) {
+        return Err(denied());
+    }
+    installation::verify_file_acl(file)?;
+    installation::verify_single_link(file)
+}
+
 /// Atomically create machine trace files with the same explicit admin/SYSTEM
 /// security as the non-inheriting protected directory. A default process
 /// DACL would otherwise make interactive and LocalSystem traces incompatible.
@@ -260,6 +275,10 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
             FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
         },
     };
+    if !crate::bounded_input::explicit_file_path(path) {
+        return Err(denied());
+    }
+    let _parent = pin_machine_directory(path.parent().ok_or_else(denied)?)?;
     let security = super::Security::from_sddl("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
     let attrs = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -285,11 +304,7 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
         return Err(io::Error::last_os_error());
     }
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    if !crate::bounded_input::regular_file(&file.metadata()?) {
-        return Err(denied());
-    }
-    installation::verify_file_acl(&file)?;
-    installation::verify_single_link(&file)?;
+    verify_machine_file(&file)?;
     Ok(file)
 }
 
