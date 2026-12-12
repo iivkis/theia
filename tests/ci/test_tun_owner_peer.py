@@ -1,6 +1,8 @@
 """The independent TUN peer oracle must reject incomplete or false-green evidence."""
 import copy
 import importlib.util
+import ipaddress
+import struct
 import unittest
 from pathlib import Path
 
@@ -36,6 +38,49 @@ def fixture():
     guest.append(dict(kind="complete", run=run))
     peer.append(dict(kind="complete"))
     return guest, peer
+
+
+def packet_fixture():
+    guest, peer = fixture()
+    identity = "c" * 32
+    peer[0]["capture"] = identity
+    packets = [{"kind": "ready", "capture": identity, "port": peer[0]["port"]}]
+    receipts = {row["nonce"]: row for row in peer if row["kind"] == "receipt"}
+    for index, probe in enumerate(row for row in guest if row["kind"] == "probe"):
+        probe["source_port"] = 26000 + index
+        if probe["expected"]:
+            port = probe["source_port"] if probe["physical"] else 50000 + index
+            receipts[probe["nonce"]]["source_port"] = port
+            packets.append(dict(kind="packet", family=probe["family"], protocol=probe["protocol"],
+                                source_port=port, syn=probe["protocol"] == "tcp"))
+    packets.append(dict(kind="complete", capture=identity, packets=len(packets) - 1, drops=0))
+    return guest, peer, packets
+
+
+def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
+    transport = bytearray(20 if protocol == 6 else 8)
+    struct.pack_into("!HH", transport, 26000, port)
+    if protocol == 6:
+        transport[12:14] = bytes([0x50, 2 if syn else 16])
+    else:
+        struct.pack_into("!H", transport, 4, len(transport))
+    if family == 4:
+        ip = bytearray(20)
+        ip[0], ip[9] = 0x45, protocol
+        struct.pack_into("!H", ip, 2, len(ip) + len(transport))
+        if fragment:
+            struct.pack_into("!H", ip, 6, 0x2000)
+        ip[12:16], ip[16:20] = source.packed, destination.packed
+        ethertype = 0x0800
+    else:
+        ip = bytearray(40)
+        ip[0], ip[6] = 0x60, 44 if fragment else protocol
+        extension = bytes([protocol, 0, 0, 1, 0, 0, 0, 1]) if fragment else b""
+        struct.pack_into("!H", ip, 4, len(extension) + len(transport))
+        ip[8:24], ip[24:40] = source.packed, destination.packed
+        ip.extend(extension)
+        ethertype = 0x86DD
+    return bytes(12) + ethertype.to_bytes(2, "big") + ip + transport
 
 
 class OwnerPeerTests(unittest.TestCase):
@@ -82,6 +127,57 @@ class OwnerPeerTests(unittest.TestCase):
         guest.insert(2, copy.deepcopy(guest[1]))
         with self.assertRaises(ValueError):
             PEER.verify(guest, peer)
+
+
+    def test_packet_matrix_requires_independent_positive_controls(self):
+        guest, peer, packets = packet_fixture()
+        self.assertEqual(PEER.verify_packets(guest, peer, packets), 28)
+        for mutate in ("missing", "no_syn", "drops", "mixed", "unknown_tuple"):
+            bad = copy.deepcopy(packets)
+            if mutate == "missing":
+                del bad[1]
+            elif mutate == "no_syn":
+                bad[1]["syn"] = False
+            elif mutate == "drops":
+                bad[-1]["drops"] = 1
+            elif mutate == "mixed":
+                bad[0]["capture"] = "d" * 32
+            else:
+                bad[1]["source_port"] = 32000
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                PEER.verify_packets(guest, peer, bad)
+
+    def test_blocked_syn_and_udp_leak_fail_without_payload_receipt(self):
+        guest, peer, packets = packet_fixture()
+        for blocked in (row for row in guest if row.get("expected") is False):
+            with self.subTest(phase=blocked["phase"], family=blocked["family"],
+                              protocol=blocked["protocol"]):
+                bad = copy.deepcopy(packets)
+                bad.insert(-1, dict(kind="packet", family=blocked["family"],
+                                    protocol=blocked["protocol"], source_port=blocked["source_port"],
+                                    syn=blocked["protocol"] == "tcp"))
+                bad[-1]["packets"] += 1
+                with self.assertRaisesRegex(ValueError, "blocked physical probe"):
+                    PEER.verify_packets(guest, peer, bad)
+
+    def test_packet_tuple_dual_stack_and_fragment_refusal(self):
+        destinations = {4: ipaddress.ip_address("192.0.2.2"),
+                        6: ipaddress.ip_address("2001:db8::2")}
+        sources = {4: ipaddress.ip_address("192.0.2.1"),
+                   6: ipaddress.ip_address("2001:db8::1")}
+        packed = {key: value.packed for key, value in destinations.items()}
+        for family in (4, 6):
+            for protocol, name in ((6, "tcp"), (17, "udp")):
+                with self.subTest(family=family, protocol=protocol):
+                    frame = ethernet_ip(family, protocol, sources[family],
+                                        destinations[family], 49003, syn=protocol == 6)
+                    self.assertEqual(PEER.packet_tuple(frame, packed, 49003),
+                                     (family, name, 26000, protocol == 6))
+                    self.assertIsNone(PEER.packet_tuple(frame, packed, 49004))
+                    fragmented = ethernet_ip(family, protocol, sources[family],
+                                             destinations[family], 49003, fragment=True)
+                    with self.assertRaises(ValueError):
+                        PEER.packet_tuple(fragmented, packed, 49003)
 
 
 if __name__ == "__main__":

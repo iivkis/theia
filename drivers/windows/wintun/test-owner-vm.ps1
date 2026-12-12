@@ -15,7 +15,8 @@ param(
     [Parameter(Mandatory=$true)][System.Net.IPAddress]$TestPeerV6,
     [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$TestPort,
     [Parameter(Mandatory=$true)][ValidateRange(1,2147483647)][int]$PhysicalInterfaceIndex,
-    [Parameter(Mandatory=$true)][string]$EvidencePath
+    [Parameter(Mandatory=$true)][string]$EvidencePath,
+    [ValidateRange(1024,65480)][int]$SourcePortBase = 26000
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') {
@@ -35,6 +36,7 @@ $peers = @($TestPeer, $TestPeerV6)
 $physical = Get-NetAdapter -InterfaceIndex $PhysicalInterfaceIndex
 if ($physical.Status -ne 'Up' -or $physical.Name -like 'Theia-*') { throw 'Invalid fixture physical interface.' }
 $runId = [Guid]::NewGuid().ToString('N')
+$script:sourcePortOffset = 0
 function Evidence($entry) {
     $entry.run = $runId
     $json = ConvertTo-Json -InputObject $entry -Compress
@@ -68,9 +70,10 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     $kind = if ($Udp) { 'udp' } else { 'tcp' }
     $nonce = [Guid]::NewGuid().ToByteArray()
     $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
-    # Persist the attempted nonce before contacting the peer; a failed
-    # socket call alone is not proof of no physical delivery.
-    Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex }
+    # Allocate distinct source ports so the independent peer can identify
+    # even a leaked SYN or datagram without a matching application nonce.
+    $sourcePort = $SourcePortBase + $script:sourcePortOffset
+    $script:sourcePortOffset++
     $socket = if ($Udp) {
         [Net.Sockets.Socket]::new($Peer.AddressFamily, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
     } else {
@@ -80,6 +83,9 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     try {
         $socket.SendTimeout = 1500
         $socket.ReceiveTimeout = 1500
+        $wildcard = if ($family -eq 4) { [Net.IPAddress]::Any } else { [Net.IPAddress]::IPv6Any }
+        $socket.Bind([Net.IPEndPoint]::new($wildcard, $sourcePort))
+        if ($socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Fixture source port bind mismatch.' }
         if ($Physical) {
             # WinSock IP_UNICAST_IF uses network byte order; IPv6 uses host order.
             # Do not silently fall back if pinning fails.
@@ -90,6 +96,8 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                 throw 'Physical socket pin readback failed.'
             }
         }
+        # Persist the source tuple and nonce before the actual connect/send.
+        Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex; source_port = $sourcePort }
         try {
             $endpoint = [Net.IPEndPoint]::new($Peer, $TestPort)
             $pending = $socket.BeginConnect($endpoint, $null, $null)
@@ -191,4 +199,4 @@ if ((Pending) -or (Capture-Adapters).Count -ne 0) {
 }
 Test-Matrix 'recovered' $true $true
 Evidence @{ kind = 'complete' }
-Write-Host 'Guest lifecycle completed; compare evidence with the isolated peer log before concluding no payload leakage. This does not certify six-strategy behavior, DNS or boot-time handoff.'
+Write-Host 'Guest lifecycle completed; verify guest, peer and independent packet logs. Echo alone does not certify absence of SYN or other packet leakage, six-strategy behavior, DNS or boot-time handoff.'

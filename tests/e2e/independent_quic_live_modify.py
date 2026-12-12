@@ -327,10 +327,11 @@ class RelayPair(Pair):
 
 
 def warm_ticket(directory, version, family, tickets, received):
+    previous_tickets = len(received)
     warm = Pair(directory, version, tickets, received, family=family)
     try:
-        warm.exchange(lambda: warm.client_handshake is not None and warm.server_handshake is not None and bool(received))
-        assert not warm.client_handshake.session_resumed
+        warm.exchange(lambda: warm.client_handshake is not None and warm.server_handshake is not None and len(received) > previous_tickets)
+        assert not warm.client_handshake.session_resumed and not warm.server_handshake.session_resumed
         ticket = received[-1]
         assert ticket.max_early_data_size and ticket.ticket in tickets
         warm.start_request()

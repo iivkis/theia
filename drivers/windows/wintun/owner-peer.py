@@ -4,24 +4,180 @@
 Run on the isolated peer, never on the guest whose WFP policy is under test.
 Explicit locally assigned addresses only. No DNS, TLS or internet dependency.
 Verify guest and peer JSONL after the guest completes and the peer drains.
-This is payload evidence, not proof that no SYN, DNS or other packet escaped.
+Without an independent packet capture this proves payload only. Optional
+Linux AF_PACKET capture observes TCP/UDP traffic to the exact peer addresses
+and test port, including SYN without a successful application exchange. It
+does not observe DNS to other destinations, or arbitrary physical egress.
 """
 import argparse
 import collections
+import contextlib
 import ipaddress
 import json
 import re
+import secrets
 import selectors
 import socket
+import struct
 import time
 from pathlib import Path
+
+
+def packet_tuple(frame, destinations, port):
+    """Parse only the fixture's inbound Ethernet/IP/TCP/UDP envelope.
+
+    No packet payload is retained. The test uses tiny, unfragmented frames;
+    unexpected fragmentation directed to the peer is a test failure, not a
+    reason to silently miss possible egress.
+    """
+    if len(frame) < 14:
+        raise ValueError("truncated Ethernet capture")
+    ethertype = int.from_bytes(frame[12:14], "big")
+    offset = 14
+    for _ in range(2):
+        if ethertype not in (0x8100, 0x88A8):
+            break
+        if len(frame) < offset + 4:
+            raise ValueError("truncated VLAN capture")
+        ethertype = int.from_bytes(frame[offset + 2:offset + 4], "big")
+        offset += 4
+    if ethertype in (0x8100, 0x88A8):
+        raise ValueError("unsupported nested VLAN capture")
+    data = frame[offset:]
+    if ethertype == 0x0800:
+        family = 4
+        if len(data) < 20 or data[0] >> 4 != 4:
+            raise ValueError("truncated IPv4 capture")
+        if data[16:20] != destinations[4]:
+            return None
+        offset = (data[0] & 15) * 4
+        end = int.from_bytes(data[2:4], "big")
+        protocol = data[9]
+        if not 20 <= offset <= end <= len(data):
+            raise ValueError("invalid IPv4 capture length")
+        if protocol not in (6, 17):
+            return None
+        if int.from_bytes(data[6:8], "big") & 0x3FFF:
+            raise ValueError("unexpected fragmented IPv4 fixture packet")
+    elif ethertype == 0x86DD:
+        family = 6
+        if len(data) < 40 or data[0] >> 4 != 6:
+            raise ValueError("truncated IPv6 capture")
+        if data[24:40] != destinations[6]:
+            return None
+        end = 40 + int.from_bytes(data[4:6], "big")
+        offset, protocol = 40, data[6]
+        if not offset <= end <= len(data):
+            raise ValueError("invalid IPv6 capture length")
+        for _ in range(8):
+            if protocol == 44:
+                raise ValueError("unexpected fragmented IPv6 fixture packet")
+            if protocol not in (0, 43, 51, 60):
+                break
+            if offset + 2 > end:
+                raise ValueError("truncated IPv6 extension header")
+            next_header, length = data[offset:offset + 2]
+            length = (length + 2) * 4 if protocol == 51 else (length + 1) * 8
+            offset += length
+            protocol = next_header
+            if offset > end:
+                raise ValueError("invalid IPv6 extension length")
+        if protocol in (0, 43, 44, 51, 60):
+            raise ValueError("unsupported IPv6 extension chain")
+    else:
+        return None
+    if protocol not in (6, 17):
+        return None
+    if end - offset < 4:
+        raise ValueError("truncated transport ports")
+    source, destination = struct.unpack_from("!HH", data, offset)
+    if destination != port:
+        return None
+    if protocol == 6:
+        if end - offset < 20 or not 20 <= (data[offset + 12] >> 4) * 4 <= end - offset:
+            raise ValueError("invalid TCP capture header")
+        syn = bool(data[offset + 13] & 2) and not bool(data[offset + 13] & 16)
+        return family, "tcp", source, syn
+    if end - offset < 8:
+        raise ValueError("truncated UDP capture")
+    length = int.from_bytes(data[offset + 4:offset + 6], "big")
+    if not 8 <= length <= end - offset:
+        raise ValueError("invalid UDP capture length")
+    return family, "udp", source, False
+
+
+class PacketCapture:
+    """Linux peer-side packet capture; never opens a socket on the test guest."""
+
+    def __init__(self, stack, interface, log_path, addresses, port):
+        if not hasattr(socket, "AF_PACKET"):
+            raise ValueError("packet capture requires an isolated Linux peer")
+        self.socket = stack.enter_context(socket.socket(
+            socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
+        self.socket.bind((interface, 3))
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        self.socket.setblocking(False)
+        self.log = stack.enter_context(log_path.open("x", encoding="utf-8", buffering=1))
+        self.destinations = {address.version: address.packed for address in addresses}
+        self.port = port
+        self.id = secrets.token_hex(16)
+        self.records = 0
+        self.record(kind="ready", capture=self.id, port=port)
+
+    def record(self, **fields):
+        self.log.write(json.dumps(fields, separators=(",", ":")) + "\n")
+        self.log.flush()
+
+    def drain(self):
+        count = 0
+        for _ in range(512):
+            try:
+                frame, address = self.socket.recvfrom(65575)
+            except BlockingIOError:
+                break
+            count += 1
+            if address[2] == 4:  # Linux PACKET_OUTGOING
+                continue
+            observed = packet_tuple(frame, self.destinations, self.port)
+            if observed is None:
+                continue
+            self.records += 1
+            if self.records > 4096:
+                raise RuntimeError("packet evidence cap exceeded")
+            family, protocol, source_port, syn = observed
+            self.record(kind="packet", family=family, protocol=protocol,
+                        source_port=source_port, syn=syn)
+        return count
+
+    def finish(self):
+        deadline = time.monotonic() + 2
+        quiet_until = time.monotonic() + .25
+        while time.monotonic() < quiet_until:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("packet capture did not drain")
+            if self.drain():
+                quiet_until = time.monotonic() + .25
+            time.sleep(.02)
+        # SOL_PACKET / PACKET_STATISTICS, Linux tpacket_stats. Any kernel
+        # capture loss invalidates negative evidence.
+        packets, drops = struct.unpack("=II", self.socket.getsockopt(263, 6, 8))
+        if drops or packets < self.records:
+            raise RuntimeError("packet capture incomplete")
+        self.record(kind="complete", capture=self.id, packets=packets, drops=drops)
 
 
 def serve(args):
     addresses = (ipaddress.IPv4Address(args.ipv4), ipaddress.IPv6Address(args.ipv6))
     if any(a.is_loopback or a.is_unspecified or a.is_multicast for a in addresses):
         raise ValueError("isolated peer addresses must be explicit unicast")
-    with args.log.open("x", encoding="utf-8", buffering=1) as log, selectors.DefaultSelector() as selector:
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(args.log.open("x", encoding="utf-8", buffering=1))
+        selector = stack.enter_context(selectors.DefaultSelector())
+        capture = None
+        if args.capture_interface:
+            capture = PacketCapture(stack, args.capture_interface, args.packet_log,
+                                    addresses, args.port)
+            selector.register(capture.socket, selectors.EVENT_READ, ("capture", 0))
         def record(**fields):
             log.write(json.dumps(fields, separators=(",", ":")) + "\n")
             log.flush()
@@ -41,7 +197,10 @@ def serve(args):
                     if protocol == "tcp":
                         sock.listen(16)
                     selector.register(sock, selectors.EVENT_READ, (protocol, address.version))
-            record(kind="ready", port=args.port)
+            if capture:
+                record(kind="ready", port=args.port, capture=capture.id)
+            else:
+                record(kind="ready", port=args.port)
             print("OWNER_PEER_READY", flush=True)
             deadline = time.monotonic() + args.seconds
             while time.monotonic() < deadline:
@@ -50,25 +209,28 @@ def serve(args):
                 for key, _ in selector.select(0.1):
                     sock = key.fileobj
                     protocol, family = key.data
-                    if protocol == "tcp":
-                        child, _ = sock.accept()
+                    if protocol == "capture":
+                        capture.drain()
+                    elif protocol == "tcp":
+                        child, sender = sock.accept()
                         if len(clients) >= 32:
                             child.close()
                             raise RuntimeError("fixture client cap")
                         child.setblocking(False)
-                        clients[child] = bytearray()
+                        clients[child] = (bytearray(), sender[1])
                         selector.register(child, selectors.EVENT_READ, ("stream", family))
                     elif protocol == "udp":
                         data, sender = sock.recvfrom(1024)
                         if len(data) != 16:
                             record(kind="malformed", family=family, protocol="udp")
                             continue
-                        record(kind="receipt", family=family, protocol="udp", nonce=data.hex())
+                        record(kind="receipt", family=family, protocol="udp",
+                               nonce=data.hex(), source_port=sender[1])
                         if sock.sendto(data, sender) != len(data):
                             raise RuntimeError("short fixture UDP reply")
                     else:
                         data = sock.recv(1024)
-                        pending = clients[sock]
+                        pending, source_port = clients[sock]
                         if not data:
                             if pending:
                                 record(kind="malformed", family=family, protocol="tcp")
@@ -81,12 +243,15 @@ def serve(args):
                             record(kind="malformed", family=family, protocol="tcp")
                             raise RuntimeError("invalid TCP fixture frame")
                         if len(pending) == 16:
-                            record(kind="receipt", family=family, protocol="tcp", nonce=pending.hex())
+                            record(kind="receipt", family=family, protocol="tcp",
+                                   nonce=pending.hex(), source_port=source_port)
                             if sock.send(pending) != len(pending):
                                 raise RuntimeError("short fixture TCP reply")
                             pending.clear()
-            if any(clients.values()):
+            if any(pending for pending, _ in clients.values()):
                 raise RuntimeError("incomplete TCP fixture frames")
+            if capture:
+                capture.finish()
             record(kind="complete")
         finally:
             for sock in (*clients, *sockets):
@@ -155,6 +320,68 @@ def verify(guest, peer):
     return len(probes)
 
 
+def verify_packets(guest, peer, capture):
+    count = verify(guest, peer)
+    identity = peer[0].get("capture", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", identity):
+        raise ValueError("payload log has no bound packet capture")
+    if (len(capture) < 2 or capture[0] != {
+            "kind": "ready", "capture": identity, "port": peer[0]["port"]}
+            or capture[-1].get("kind") != "complete"
+            or capture[-1].get("capture") != identity
+            or type(capture[-1].get("drops")) is not int
+            or capture[-1]["drops"] != 0
+            or type(capture[-1].get("packets")) is not int
+            or capture[-1]["packets"] < len(capture) - 2):
+        raise ValueError("incomplete, lost or mixed packet evidence")
+
+    def tuple_for(row):
+        family, protocol, port = row.get("family"), row.get("protocol"), row.get("source_port")
+        if type(family) is not int or family not in (4, 6) or protocol not in ("tcp", "udp"):
+            raise ValueError("invalid packet tuple family or protocol")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("missing or invalid source port")
+        return family, protocol, port
+
+    probes = {row["nonce"]: row for row in guest if row["kind"] == "probe"}
+    receipts = {row["nonce"]: row for row in peer if row["kind"] == "receipt"}
+    guest_tuples, positive, blocked = set(), set(), set()
+    for nonce, probe in probes.items():
+        attempted = tuple_for(probe)
+        if attempted in guest_tuples:
+            raise ValueError("guest reused a probe source tuple")
+        guest_tuples.add(attempted)
+        if not probe["expected"]:
+            blocked.add(attempted)
+            continue
+        actual = tuple_for(receipts[nonce])
+        if probe["physical"] and actual != attempted:
+            raise ValueError("physical positive control source tuple mismatch")
+        if actual in positive:
+            raise ValueError("peer reused a positive source tuple")
+        positive.add(actual)
+    if positive & blocked:
+        raise ValueError("ambiguous blocked and positive source tuple")
+
+    observed, syns = set(), set()
+    for row in capture[1:-1]:
+        if row.get("kind") != "packet" or type(row.get("syn")) is not bool:
+            raise ValueError("invalid packet evidence row")
+        key = tuple_for(row)
+        if key in blocked:
+            raise ValueError("blocked physical probe reached peer at packet level")
+        if key not in positive:
+            raise ValueError("unattributed packet reached fixture target")
+        if key[1] == "udp" and row["syn"]:
+            raise ValueError("invalid UDP SYN evidence")
+        observed.add(key)
+        if row["syn"]:
+            syns.add(key)
+    if observed != positive or syns != {key for key in positive if key[1] == "tcp"}:
+        raise ValueError("packet capture lacks positive TCP SYN or UDP controls")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -166,19 +393,29 @@ def main():
     listen.add_argument("--log", type=Path, required=True)
     listen.add_argument("--seconds", type=int, default=600)
     listen.add_argument("--stop-file", type=Path)
+    listen.add_argument("--capture-interface")
+    listen.add_argument("--packet-log", type=Path)
     check = sub.add_parser("verify")
     check.add_argument("--guest", type=Path, required=True)
     check.add_argument("--peer", type=Path, required=True)
+    check.add_argument("--packets", type=Path, help="require independent TCP/UDP packet evidence")
     args = parser.parse_args()
     if args.command == "serve":
         if not 1 <= args.port <= 65535 or not 1 <= args.seconds <= 900:
             parser.error("invalid port or deadline")
         if args.stop_file and args.stop_file.exists():
             parser.error("stop file must not already exist")
+        if bool(args.capture_interface) != bool(args.packet_log):
+            parser.error("capture interface and packet log must be specified together")
         serve(args)
     else:
-        count = verify(load(args.guest), load(args.peer))
-        print(f"OWNER_PAYLOAD_MATRIX_OK: {count} probes")
+        guest, peer = load(args.guest), load(args.peer)
+        if args.packets:
+            count = verify_packets(guest, peer, load(args.packets))
+            print(f"OWNER_PACKET_MATRIX_OK: {count} probes")
+        else:
+            count = verify(guest, peer)
+            print(f"OWNER_PAYLOAD_MATRIX_OK: {count} probes")
 
 
 if __name__ == "__main__":

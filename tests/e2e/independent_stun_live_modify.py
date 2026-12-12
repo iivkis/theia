@@ -97,6 +97,6 @@ def main(version=4):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in ("4", "6"):
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ("4", "6")):
         raise SystemExit("expected IP family 4 or 6")
-    main(int(sys.argv[1]))
+    main(int(sys.argv[1]) if len(sys.argv) == 2 else 4)

@@ -43,7 +43,8 @@ def exact(sock, length):
 def first_flight(sock):
     wire = bytearray()
     hello = bytearray()
-    for count in range(1, 17):
+    lengths = []
+    for _ in range(16):
         header = exact(sock, 5)
         length = int.from_bytes(header[3:5], "big")
         if header[0] != 22 or header[1] != 3 or header[2] not in (1, 2, 3):
@@ -51,6 +52,7 @@ def first_flight(sock):
         if not 0 < length <= 16384:
             raise ValueError("record length")
         payload = exact(sock, length)
+        lengths.append(length)
         wire.extend(header)
         wire.extend(payload)
         hello.extend(payload)
@@ -61,8 +63,29 @@ def first_flight(sock):
             if hello[0] != 1 or total > 32768 or len(hello) > total:
                 raise ValueError("not exactly one ClientHello")
             if len(hello) == total:
-                return bytes(wire), count
+                return bytes(wire), lengths
     raise ValueError("record count exceeded")
+
+
+def verify_boundaries(label, lengths):
+    # Independent TLS-record oracle: two records alone cannot distinguish
+    # Header from Middle. The TLS Finished exchange also authenticates the
+    # reassembled original handshake transcript.
+    total = sum(lengths)
+    if label in ("header", "header-probe", "https-header"):
+        cuts = [4]
+    elif label in ("middle", "middle-probe", "https-middle"):
+        cuts = [total // 2]
+    elif label in ("balanced", "balanced-probe", "https-balanced"):
+        cuts = [total // 4, total // 2, total * 3 // 4]
+    elif label in ("baseline", "blocked", "https-baseline", "https-blocked"):
+        cuts = []
+    else:
+        raise ValueError("unknown fixture case")
+    boundaries = [0, *cuts, total]
+    expected = [right - left for left, right in zip(boundaries, boundaries[1:])]
+    if lengths != expected or any(n <= 0 for n in lengths):
+        raise ValueError(f"{label}: wrong TLS record boundaries")
 
 
 def exchange(sock, context, wire, application):
@@ -145,7 +168,9 @@ def main():
                 sock.settimeout(8)
                 if ipaddress.ip_address(address[0]) != ipaddress.ip_address(host):
                     raise ValueError("non-loopback client")
-                wire, records = first_flight(sock)
+                wire, lengths = first_flight(sock)
+                verify_boundaries(label, lengths)
+                records = len(lengths)
                 if records != expected_records:
                     raise ValueError(f"{label}: expected {expected_records}, observed {records}")
                 # Baseline explicitly bypasses the synthetic rule. The
