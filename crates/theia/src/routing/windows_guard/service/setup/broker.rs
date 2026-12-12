@@ -770,7 +770,10 @@ async fn management_binding() -> Option<Binding> {
 
 async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String {
     if let Some(binding) = owned {
-        if management_binding().await == Some(binding) {
+        // Initial attachment verifies the complete package. Polling only
+        // checks the exact same live binding through verified SCM/IPC,
+        // never reattaches to a new generation or rehashes the EXE each tick.
+        if live_binding().await.ok() == Some(binding) {
             return format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision);
         }
     }
@@ -866,7 +869,8 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
     };
     let (Some(mode), Some(expected), Some(image_hash), Some(nonce), Ok(pid)) = (
         Mode::parse(mode),
-        digest(expected),
+        // The zero sentinel is legal only for the management form.
+        if expected == &"0".repeat(64) { Some([0; 32]) } else { digest(expected) },
         digest(image_hash),
         digest(nonce),
         pid.parse::<u32>(),
