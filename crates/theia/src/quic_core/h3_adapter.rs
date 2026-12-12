@@ -181,6 +181,26 @@ impl State {
         self.streams.clear();
     }
 
+    fn publish_peer_terminal(&mut self, session: &LabSession, wakes: &mut Vec<Waker>) {
+        if self.error.is_some() {
+            return;
+        }
+        for (&id, stream) in &mut self.streams {
+            if stream.tx && !stream.reset_sent {
+                if let Some(code) = session.send_reset_code(id) {
+                    stream.peer_stopped(code);
+                    wake(&mut stream.send_waker, wakes);
+                }
+            }
+            if stream.rx && !stream.eof && stream.stop.is_none() {
+                if let Some(code) = session.recv_reset_code(id) {
+                    stream.peer_receive_reset(code);
+                    wake(&mut stream.recv_waker, wakes);
+                }
+            }
+        }
+    }
+
     fn discover(&mut self, session: &LabSession, wakes: &mut Vec<Waker>) {
         for id in session.peer_streams() {
             if self.streams.contains_key(&id) {
@@ -213,6 +233,7 @@ fn progress(
     ready: &Notify,
 ) -> Result<(), NativeError> {
     state.discover(session, wakes);
+    state.publish_peer_terminal(session, wakes);
     // Visit each queued open once: a blocked bidi must not starve uni.
     for _ in 0..state.open.len() {
         let Some(request) = state.open.pop_front() else {
@@ -260,10 +281,7 @@ fn progress(
     for id in ids {
         let s = state.streams.get_mut(&id).expect("known stream");
         if s.tx && !s.reset_sent {
-            if let Some(code) = session.send_reset_code(id) {
-                s.peer_stopped(code);
-                wake(&mut s.send_waker, wakes);
-            } else if let Some(code) = s.reset {
+            if let Some(code) = s.reset {
                 match session.reset_stream(id, code) {
                     Ok(()) => {
                         s.reset_sent = true;
@@ -313,9 +331,6 @@ fn progress(
                         Err(e) => return Err(e),
                     }
                 }
-            } else if let Some(code) = session.recv_reset_code(id) {
-                s.peer_receive_reset(code);
-                wake(&mut s.recv_waker, wakes);
             } else if s.incoming.is_none() {
                 let mut data = [0; send_flow::MAX_CHUNK];
                 match session.read_replenish(id, &mut data) {
@@ -406,6 +421,17 @@ impl PacketGate for DriverPacketGate<'_> {
 
     fn ready(&self) -> &Notify {
         self.ready
+    }
+
+    fn publish_peer_terminal(&self, session: &LabSession) {
+        if let Some(shared) = self.weak.upgrade() {
+            let mut wakes = Vec::new();
+            {
+                let mut state = shared.lock().expect("bridge mutex");
+                state.publish_peer_terminal(session, &mut wakes);
+            }
+            notify(wakes);
+        }
     }
 }
 
@@ -1530,6 +1556,71 @@ mod tests {
             assert!(send.put_buf(&mut payload, n).is_err());
             assert_eq!(payload, Bytes::from_static(b"uncommitted"));
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_peer_terminals_revoke_bridge_handoffs_before_next_progress() {
+        use super::super::{key_material::initial_pair, packet::Writer, wire::Version};
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = initial_pair(Version::V1, &[7; 8], false).unwrap();
+        let peer_keys = initial_pair(Version::V1, &[7; 8], true).unwrap();
+        let mut session = LabSession::connect(
+            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], keys,
+        ).await.unwrap();
+        let receive_id = session.open_bidi().unwrap();
+        let send_id = session.open_bidi().unwrap();
+        assert_eq!((receive_id, send_id), (0, 4));
+        let shared = Arc::new(Bridge {
+            state: Mutex::new(State::default()),
+            ready: Arc::new(Notify::new()),
+        });
+        {
+            let mut state = shared.lock().unwrap();
+            let mut receive = StreamState::new(true, true);
+            receive.incoming = Some(Bytes::from_static(b"response"));
+            state.streams.insert(receive_id, receive);
+            let mut send = StreamState::new(true, true);
+            send.outgoing = Some(Bytes::from_static(b"uncommitted"));
+            send.incoming = Some(Bytes::from_static(b"independent"));
+            state.streams.insert(send_id, send);
+        }
+        let weak = Arc::downgrade(&shared);
+        let gate = DriverPacketGate {
+            weak: &weak,
+            ready: &shared.ready,
+        };
+        let mut writer = Writer::new(peer_keys.local);
+        let mut header = vec![0x43];
+        header.extend_from_slice(&[1; 8]);
+        header.extend_from_slice(&[0; 4]);
+        let (_, packet) = writer.seal(&header, &[4, 0, 17, 8, 5, 4, 18]).unwrap();
+        peer.send_to(&packet, local).await.unwrap();
+        assert!(session.recv_with_wake(Duration::from_secs(1), None, Some(&gate)).await.unwrap());
+        // Do not call progress: publication belongs to the authenticated
+        // receive boundary, not the next driver iteration.
+        let mut recv = RecvSide::new(shared.clone(), receive_id);
+        let mut unaffected_send = SendSide::new(shared.clone(), receive_id);
+        let mut send = SendSide::new(shared.clone(), send_id);
+        let mut unaffected_recv = RecvSide::new(shared.clone(), send_id);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            quic::RecvStream::poll_data(&mut recv, &mut cx),
+            Poll::Ready(Err(SE::StreamTerminated { error_code: 17 }))
+        ));
+        unaffected_send.put(Bytes::from_static(b"independent upload")).unwrap();
+        let mut data = Bytes::from_static(b"must remain");
+        let len = data.len();
+        assert!(send.put_buf(&mut data, len).is_err());
+        assert_eq!(data, Bytes::from_static(b"must remain"));
+        assert!(matches!(
+            quic::RecvStream::poll_data(&mut unaffected_recv, &mut cx),
+            Poll::Ready(Ok(Some(bytes))) if bytes == Bytes::from_static(b"independent")
+        ));
+        let state = shared.lock().unwrap();
+        assert!(state.streams[&send_id].outgoing.is_none());
+        assert!(state.streams[&receive_id].incoming.is_none());
     }
 
     #[test]

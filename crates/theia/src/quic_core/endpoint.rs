@@ -81,6 +81,11 @@ pub(crate) trait PacketGate: Sync {
         attempt: &mut dyn FnMut() -> std::task::Poll<MarkedSend>,
     ) -> std::task::Poll<Option<MarkedSend>>;
     fn ready(&self) -> &tokio::sync::Notify;
+
+    /// Publish authenticated terminal stream state before any further I/O.
+    /// The bridge implements this synchronously; standalone sessions have
+    /// no frontend handoff slots to revoke.
+    fn publish_peer_terminal(&self, _session: &LabSession) {}
 }
 
 pub(super) async fn guarded_packet_send(
@@ -1386,6 +1391,8 @@ impl LabSession {
         // sent while handling it. Defer outbound PATH_RESPONSE so a later
         // ACK cannot see a newly committed PN or a newer send timestamp.
         let mut path_responses = Vec::new();
+        let mut retired_cids = Vec::new();
+        let mut terminal_changed = false;
         for frame in parsed {
             match frame {
                 Frame::Padding | Frame::Ping | Frame::PathResponse(_) => {}
@@ -1424,8 +1431,11 @@ impl LabSession {
                         if self.local_ids.len() <= 1 {
                             return Err(Error::Protocol);
                         }
-                        self.socket.retire_cid(cid).await.map_err(Error::Io)?;
+                        // The sole reader cannot receive another datagram
+                        // before the route command completes. Stage the
+                        // bounded removal locally; listener failure is terminal.
                         self.local_ids.remove(&sequence);
+                        retired_cids.push(cid);
                     }
                 }
                 Frame::Ack(ack) => {
@@ -1466,6 +1476,7 @@ impl LabSession {
                         .reset(id, final_size, code)
                         .map_err(Error::Receive)?;
                     self.register_implicit(id)?;
+                    terminal_changed = true;
                 }
                 Frame::Crypto { offset, data } if !self.server => {
                     // Independent TLS 1.3 peers may send NewSessionTicket
@@ -1495,6 +1506,7 @@ impl LabSession {
                         self.register_implicit(id)?;
                     }
                     self.reset_stream(id, code)?;
+                    terminal_changed = true;
                 }
                 Frame::MaxData(n) => self.send.max_data(n).map_err(Error::Send)?,
                 Frame::MaxStreamData { id, limit } => {
@@ -1514,6 +1526,16 @@ impl LabSession {
         }
         self.acknowledgments
             .record_marked(opened.number, eliciting, mark);
+        // An authenticated STOP/RESET must revoke frontend handoffs even
+        // when listener CID commands or response socket writes are pending.
+        if terminal_changed {
+            if let Some(gate) = gate {
+                gate.publish_peer_terminal(self);
+            }
+        }
+        for cid in retired_cids {
+            self.socket.retire_cid(cid).await.map_err(Error::Io)?;
+        }
         // Bounded by the authenticated frame decoder's limit. No send
         // occurs until all inbound ACK/STOP/RESET validation has completed.
         for value in path_responses {
@@ -1684,6 +1706,90 @@ mod tests {
                 assert_eq!(session.pending(), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_terminal_state_published_before_blocked_path_response() {
+        struct TerminalGate {
+            stream: u64,
+            published: AtomicBool,
+            entered: Notify,
+            released: AtomicBool,
+            ready: Notify,
+        }
+        impl PacketGate for TerminalGate {
+            fn poll_send(
+                &self,
+                stream_sensitive: bool,
+                _attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+            ) -> Poll<Option<MarkedSend>> {
+                assert!(!stream_sensitive);
+                assert!(self.published.load(Ordering::Acquire));
+                self.entered.notify_one();
+                if self.released.load(Ordering::Acquire) {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            }
+
+            fn ready(&self) -> &Notify {
+                &self.ready
+            }
+
+            fn publish_peer_terminal(&self, session: &LabSession) {
+                assert_eq!(session.recv_reset_code(self.stream), Some(17));
+                assert_eq!(session.send_reset_code(self.stream), Some(18));
+                self.published.store(true, Ordering::Release);
+            }
+        }
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1, &[7; 8], false,
+        ).unwrap();
+        let peer_keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1, &[7; 8], true,
+        ).unwrap();
+        let mut session = LabSession::connect(
+            socket, peer.local_addr().unwrap(), false, [1; 8], [2; 8], local_keys,
+        ).await.unwrap();
+        session.confirmed = true;
+        let stream = session.open_bidi().unwrap();
+        assert_eq!(stream, 0);
+        let mut writer = Writer::new(peer_keys.local);
+        let mut header = vec![0x43];
+        header.extend_from_slice(&[1; 8]);
+        header.extend_from_slice(&[0; 4]);
+        let mut payload = vec![0x1a];
+        payload.extend_from_slice(&[3; 8]);
+        payload.extend_from_slice(&[4, 0, 17, 0, 5, 0, 18]);
+        let (_, packet) = writer.seal(&header, &payload).unwrap();
+        peer.send_to(&packet, local).await.unwrap();
+        let gate = TerminalGate {
+            stream,
+            published: AtomicBool::new(false),
+            entered: Notify::new(),
+            released: AtomicBool::new(false),
+            ready: Notify::new(),
+        };
+        let (received, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                session.recv_with_wake(Duration::from_secs(1), None, Some(&gate)),
+                async {
+                    gate.entered.notified().await;
+                    assert!(gate.published.load(Ordering::Acquire));
+                    gate.released.store(true, Ordering::Release);
+                    gate.ready.notify_one();
+                }
+            )
+        }).await.unwrap();
+        assert!(received.unwrap());
+        let mut buffer = [0; MTU];
+        assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+            .await.is_err());
     }
 
     #[tokio::test]
