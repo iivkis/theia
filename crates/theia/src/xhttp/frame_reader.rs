@@ -165,23 +165,34 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn h3_reader_keeps_order_and_rejects_trailers_and_truncated_eof() {
-        let wire = protocol::encode(&Frame::Fin).unwrap();
+        async fn next(
+            reader: &mut FrameQueue,
+            chunks: &mut VecDeque<Bytes>,
+            trailers: bool,
+        ) -> Result<Option<Frame>, H3ReadError> {
+            reader.next_h3(
+                chunks,
+                |chunks, _| Poll::Ready(Ok(chunks.pop_front())),
+                |_, _| Poll::Ready(Ok(trailers.then(http::HeaderMap::new))),
+                Duration::from_secs(2),
+            ).await
+        }
+
+        let data = Frame::Data(vec![0x42; 8193]);
+        let mut wire = protocol::encode(&data).unwrap();
+        wire.extend(protocol::encode(&Frame::Fin).unwrap());
         for (complete, trailers) in [(true, false), (true, true), (false, false)] {
             let end = if complete { wire.len() } else { wire.len() - 1 };
-            let mut chunks = VecDeque::from([Bytes::copy_from_slice(&wire[..end])]);
+            let mut chunks = VecDeque::from([
+                Bytes::copy_from_slice(&wire[..3]),
+                Bytes::copy_from_slice(&wire[3..end]),
+            ]);
             let mut reader = FrameQueue::default();
-            let next = async |reader: &mut FrameQueue, chunks: &mut VecDeque<Bytes>| {
-                reader.next_h3(
-                    chunks,
-                    |chunks, _| Poll::Ready(Ok(chunks.pop_front())),
-                    |_, _| Poll::Ready(Ok(trailers.then(http::HeaderMap::new))),
-                    Duration::from_secs(2),
-                ).await
-            };
+            assert_eq!(next(&mut reader, &mut chunks, trailers).await.unwrap(), Some(data.clone()));
             if complete {
-                assert_eq!(next(&mut reader, &mut chunks).await.unwrap(), Some(Frame::Fin));
+                assert_eq!(next(&mut reader, &mut chunks, trailers).await.unwrap(), Some(Frame::Fin));
             }
-            let result = next(&mut reader, &mut chunks).await;
+            let result = next(&mut reader, &mut chunks, trailers).await;
             if complete && !trailers {
                 assert_eq!(result.unwrap(), None);
             } else {
