@@ -53,7 +53,8 @@ def packet_fixture():
             receipts[probe["nonce"]]["source_port"] = port
             packets.append(dict(kind="packet", family=probe["family"], protocol=probe["protocol"],
                                 source_port=port, syn=probe["protocol"] == "tcp"))
-    packets.append(dict(kind="complete", capture=identity, packets=len(packets) - 1, drops=0))
+    packets.append(dict(kind="complete", capture=identity, packets=len(packets) - 1,
+                        received=len(packets) - 1, drops=0))
     return guest, peer, packets
 
 
@@ -132,7 +133,7 @@ class OwnerPeerTests(unittest.TestCase):
     def test_packet_matrix_requires_independent_positive_controls(self):
         guest, peer, packets = packet_fixture()
         self.assertEqual(PEER.verify_packets(guest, peer, packets), 28)
-        for mutate in ("missing", "no_syn", "drops", "mixed", "unknown_tuple"):
+        for mutate in ("missing", "no_syn", "drops", "undrained", "mixed", "unknown_tuple"):
             bad = copy.deepcopy(packets)
             if mutate == "missing":
                 del bad[1]
@@ -140,6 +141,8 @@ class OwnerPeerTests(unittest.TestCase):
                 bad[1]["syn"] = False
             elif mutate == "drops":
                 bad[-1]["drops"] = 1
+            elif mutate == "undrained":
+                bad[-1]["packets"] += 1
             elif mutate == "mixed":
                 bad[0]["capture"] = "d" * 32
             else:
@@ -157,6 +160,7 @@ class OwnerPeerTests(unittest.TestCase):
                                     protocol=blocked["protocol"], source_port=blocked["source_port"],
                                     syn=blocked["protocol"] == "tcp"))
                 bad[-1]["packets"] += 1
+                bad[-1]["received"] += 1
                 with self.assertRaisesRegex(ValueError, "blocked physical probe"):
                     PEER.verify_packets(guest, peer, bad)
 

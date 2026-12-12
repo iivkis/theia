@@ -92,7 +92,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
             $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($PhysicalInterfaceIndex) } else { $PhysicalInterfaceIndex }
             $socket.SetSocketOption($level, [Net.Sockets.SocketOptionName]31, [int]$index)
-            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $PhysicalInterfaceIndex) {
+            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $index) {
                 throw 'Physical socket pin readback failed.'
             }
         }

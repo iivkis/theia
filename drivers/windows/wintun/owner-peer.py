@@ -122,6 +122,7 @@ class PacketCapture:
         self.port = port
         self.id = secrets.token_hex(16)
         self.records = 0
+        self.seen = 0
         self.record(kind="ready", capture=self.id, port=port)
 
     def record(self, **fields):
@@ -136,6 +137,7 @@ class PacketCapture:
             except BlockingIOError:
                 break
             count += 1
+            self.seen += 1
             if address[2] == 4:  # Linux PACKET_OUTGOING
                 continue
             observed = packet_tuple(frame, self.destinations, self.port)
@@ -161,9 +163,10 @@ class PacketCapture:
         # SOL_PACKET / PACKET_STATISTICS, Linux tpacket_stats. Any kernel
         # capture loss invalidates negative evidence.
         packets, drops = struct.unpack("=II", self.socket.getsockopt(263, 6, 8))
-        if drops or packets < self.records:
+        if drops or packets != self.seen or packets < self.records:
             raise RuntimeError("packet capture incomplete")
-        self.record(kind="complete", capture=self.id, packets=packets, drops=drops)
+        self.record(kind="complete", capture=self.id, packets=packets,
+                    received=self.seen, drops=drops)
 
 
 def serve(args):
@@ -332,6 +335,8 @@ def verify_packets(guest, peer, capture):
             or type(capture[-1].get("drops")) is not int
             or capture[-1]["drops"] != 0
             or type(capture[-1].get("packets")) is not int
+            or type(capture[-1].get("received")) is not int
+            or capture[-1]["packets"] != capture[-1]["received"]
             or capture[-1]["packets"] < len(capture) - 2):
         raise ValueError("incomplete, lost or mixed packet evidence")
 
