@@ -161,6 +161,9 @@ contains(spec, "if: " + dev_merge, "fetch-depth: 2", 'test "$MERGED_SHA" = "$GIT
          'git push --atomic origin "$FORMATTED_SHA:refs/heads/main" "$FORMATTED_SHA:refs/heads/dev"',
          'git push origin "$FORMATTED_SHA:refs/heads/main"', '[[ "$tip" == "$MERGED_SHA" ]]',
          '[[ "$dev" == "$DEV_SHA" ]]', "git merge-base --is-ancestor")
+contains(spec, "test_ci_cargo_lock.py", "python3 scripts/ci-cargo-lock.py")
+require(spec.index("python3 scripts/ci-cargo-lock.py") < spec.index("scripts/ci-format-repair.py prepare-merged"),
+        "locked resolution must precede native fan-out and source publication")
 require(spec.count("scripts/ci-format-repair.py verify-merged") == 2, "format must be verified twice")
 require("rust-cache" not in spec and "actions/cache" not in spec and "--force" not in spec,
         "privileged publication cannot restore executable caches or force-push")
