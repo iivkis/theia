@@ -73,6 +73,8 @@ jobs:
         run: python3 -m unittest discover -s tests/ci -p 'test_ci_timing.py' -v
       - name: Test same-run BoringSSL bundle provenance and digest contract
         run: python3 -m unittest discover -s tests/ci -p 'test_ci_boringssl.py'
+      - name: Test exact native dependency cache contract
+        run: python3 -m unittest discover -s tests/ci -p 'test_ci_boringssl_cache.py'
       - name: Test coverage evidence parser and threshold
         run: |
           python3 -m unittest discover -s tests/ci -p 'test_ci_coverage.py' -v
@@ -207,6 +209,16 @@ jobs:
           CI_RUST_RELEASE: ${{ needs.specification.outputs.rust_release }}
           CI_RUST_COMMIT: ${{ needs.specification.outputs.rust_commit }}
         run: python scripts/ci-rust-toolchain.py prepare
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
@@ -425,6 +437,16 @@ jobs:
         if: runner.os == 'Windows'
         id: coverage-profile
         run: python scripts/ci-coverage-tui.py --prepare-windows-coverage-profile
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan coverage
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
@@ -539,6 +561,16 @@ jobs:
           path: coverage.json
           if-no-files-found: error
           retention-days: 7
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Save public registry index from trusted coverage dependency producer
         if: success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -596,6 +628,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
@@ -620,6 +662,16 @@ jobs:
       - name: Linux all-feature Clippy
         if: matrix.shard == 1
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -666,6 +718,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
+      - name: Plan exact BoringSSL native dependency cache
+        id: boringssl-native-key
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact BoringSSL native dependency archives
+        if: steps.boringssl-native-key.outputs.enabled == 'true'
+        id: boringssl-native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native-default-deps-v4
@@ -688,6 +750,16 @@ jobs:
         if: matrix.shard == 1
         shell: pwsh
         run: ./scripts/windows-cross-sid-ci.ps1
+      - name: Detect source-built native dependency archives
+        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
