@@ -126,6 +126,39 @@ function Assert-ExactNames([string]$Path, [string[]]$Names) {
         if ($actual -cnotcontains $name) { throw 'Unexpected installation entry.' }
     }
 }
+# Validate the complete current stage before deleting any entry. An unexpected
+# file, ACL, reparse point, or retained repair backup preserves the whole stage.
+# Never recurse and never use this helper to sweep arbitrary old directories.
+function Remove-SetupStage([string]$Path, [string[]]$GeoNames) {
+    Assert-ProtectedEntry $Path $true
+    $allowed = @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml','setup-pending')
+    $files = @()
+    $dirs = @()
+    foreach ($item in @(Get-ChildItem -LiteralPath $Path -Force)) {
+        if ($allowed -ccontains $item.Name) {
+            Assert-ProtectedEntry $item.FullName $false
+            $files += $item.FullName
+        } elseif ($item.Name -ceq 'ledger') {
+            Assert-ProtectedEntry $item.FullName $true
+            Assert-ExactNames $item.FullName @()
+            $dirs += $item.FullName
+        } elseif ($item.Name -ceq 'geodata' -and $GeoNames.Count -gt 0) {
+            Assert-ProtectedEntry $item.FullName $true
+            foreach ($geo in @(Get-ChildItem -LiteralPath $item.FullName -Force)) {
+                if ($GeoNames -cnotcontains $geo.Name) { throw 'Unexpected staged GeoData.' }
+                Assert-ProtectedEntry $geo.FullName $false
+                $files += $geo.FullName
+            }
+            $dirs += $item.FullName
+        } else {
+            throw 'Unexpected setup stage entry; retained without cleanup.'
+        }
+    }
+    foreach ($file in $files) { [IO.File]::Delete($file) }
+    foreach ($dir in $dirs) { [IO.Directory]::Delete($dir,$false) }
+    [IO.Directory]::Delete($Path,$false)
+}
+
 # Do not let Windows PowerShell convert native stderr into a terminating
 # NativeCommandError before the actual process exit code is observed.
 function Invoke-SetupNative([string]$Image, [string]$Arguments, [int]$Phase) {
@@ -535,29 +568,11 @@ try {
     # After publication, SCM state may be uncertain: retain exact installation.
     if (!$published -and (Test-Path -LiteralPath $stage)) {
         try {
-            $stageItem = Get-Item -LiteralPath $stage -Force
-            if ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected stage reparse point.' }
-            foreach ($name in @('theia-client.exe','anti-dpi.toml','wintun.zip','wintun.dll','LICENSE-Wintun.txt','install.toml',$markerName)) {
-                $leaf = Join-Path $stage $name
-                if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
+            $geoNames = @()
+            if ($hasGeoBytes) {
+                $geoNames = @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))
             }
-            $geoRoot = Join-Path $stage 'geodata'
-            if ($hasGeoBytes -and (Test-Path -LiteralPath $geoRoot)) {
-                $geoItem = Get-Item -LiteralPath $geoRoot -Force
-                if ($geoItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected GeoData reparse point.' }
-                foreach ($name in @(($GeoSiteSha256.ToLowerInvariant()+'-geosite.dat'),($GeoIpSha256.ToLowerInvariant()+'-geoip-lite.dat'))) {
-                    $leaf = Join-Path $geoRoot $name
-                    if (Test-Path -LiteralPath $leaf) { [IO.File]::Delete((Resolve-Leaf $leaf)) }
-                }
-                [IO.Directory]::Delete($geoRoot,$false)
-            }
-            $ledger = Join-Path $stage 'ledger'
-            if (Test-Path -LiteralPath $ledger) {
-                $item = Get-Item -LiteralPath $ledger -Force
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected ledger reparse point.' }
-                [IO.Directory]::Delete($ledger,$false)
-            }
-            [IO.Directory]::Delete($stage,$false)
+            Remove-SetupStage $stage $geoNames
         } catch { }
     }
 }

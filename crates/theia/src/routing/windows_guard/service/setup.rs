@@ -1573,6 +1573,46 @@ try {
     } finally { $locked.Dispose() }
     if ([IO.File]::ReadAllText($old) -cne 'new') { throw 'Locked image changed.' }
     foreach ($leaf in @($old,$new,$backup)) { [IO.File]::Delete($leaf) }
+    # The cleanup function's inventory contract is tested on disposable
+    # paths. The actual ACL verifier is exercised independently above.
+    $cleanup = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-SetupStage'}, $true)
+    if ($null -eq $cleanup) { throw 'Missing setup stage cleanup.' }
+    . ([ScriptBlock]::Create($cleanup.Extent.Text))
+    function Assert-ProtectedEntry([string]$Path, [bool]$Directory) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if ([bool]$item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected fixture object.'
+        }
+    }
+    $stage = Join-Path $dir 'stage'
+    [void][IO.Directory]::CreateDirectory($stage)
+    $known = Join-Path $stage 'theia-client.exe'
+    [IO.File]::WriteAllText($known, 'fixture')
+    try {
+        foreach ($name in @('foreign','previous-theia-client.exe')) {
+            $unknown = Join-Path $stage $name
+            [IO.File]::WriteAllText($unknown, 'retain')
+            $refused = $false
+            try { Remove-SetupStage $stage @() } catch { $refused = $true }
+            if (!$refused -or !(Test-Path -LiteralPath $known) -or !(Test-Path -LiteralPath $unknown)) {
+                throw 'Cleanup mutated an unverified stage.'
+            }
+            [IO.File]::Delete($unknown)
+        }
+        $ledger = Join-Path $stage 'ledger'
+        [void][IO.Directory]::CreateDirectory($ledger)
+        Remove-SetupStage $stage @()
+        if (Test-Path -LiteralPath $stage) { throw 'Owned stage was not removed.' }
+    } finally {
+        if (Test-Path -LiteralPath $stage) {
+            foreach ($name in @('foreign','previous-theia-client.exe','theia-client.exe')) {
+                [IO.File]::Delete((Join-Path $stage $name))
+            }
+            $ledger = Join-Path $stage 'ledger'
+            if (Test-Path -LiteralPath $ledger) { [IO.Directory]::Delete($ledger,$false) }
+            [IO.Directory]::Delete($stage,$false)
+        }
+    }
     [IO.File]::WriteAllText((Join-Path $dir 'owned'), 'fixture')
     Assert-ExactNames $dir @('owned')
     foreach ($names in @(@{values=@()}, @{values=@('foreign')}, @{values=@('owned','missing')})) {

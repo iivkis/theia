@@ -2774,6 +2774,13 @@ impl Panel {
             || (self.broker.is_some()
                 && matches!(self.tun_state, TunState::Preparing | TunState::Stopping))
         {
+            if code == KeyCode::Esc && self.tun_state == TunState::Preparing {
+                if let Some(broker) = &self.broker {
+                    if broker.cancel_preparation() {
+                        self.notice = "Отмена подключения запрошена. Безопасное завершение подготовки…".into();
+                    }
+                }
+            }
             return Ok(false);
         }
         #[cfg(windows)]
@@ -3099,7 +3106,7 @@ impl Panel {
                                         self.tun_state = TunState::Preparing;
                                         self.tun_status_task = None;
                                         self.notice =
-                                            "Подготовка TUN · подтвердите запрос Windows.".into();
+                                            "Подготовка TUN · подтвердите запрос Windows. Esc отменяет до активации.".into();
                                     }
                                     Err(error) => self.notice = error,
                                 }

@@ -16,7 +16,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -28,7 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use windows_sys::Win32::{
-    Foundation::{LocalFree, WAIT_OBJECT_0},
+    Foundation::{LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
     },
@@ -46,6 +46,23 @@ const CONNECT_WAIT: Duration = Duration::from_secs(30);
 const OP_WAIT: Duration = Duration::from_secs(240);
 const POLL: Duration = Duration::from_millis(750);
 const IO_WAIT: Duration = Duration::from_secs(5);
+
+// The UI may cancel preparation, but it cannot claim to cancel a committed
+// activation or interrupt a privileged filesystem/SCM transaction.
+#[derive(Default)]
+struct ActivationGate(AtomicU8);
+
+impl ActivationGate {
+    fn cancel(&self) -> bool {
+        self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+    fn commit(&self) -> bool {
+        self.0.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -154,6 +171,7 @@ pub(crate) struct Broker {
     view: Arc<Mutex<BrokerView>>,
     requests: mpsc::SyncSender<Request>,
     pending: Arc<AtomicBool>,
+    activation: Arc<ActivationGate>,
     thread: thread::JoinHandle<()>,
 }
 impl Broker {
@@ -163,10 +181,12 @@ impl Broker {
         let (requests, receiver) = mpsc::sync_channel(1);
         let pending = Arc::new(AtomicBool::new(false));
         let in_flight = pending.clone();
+        let activation = Arc::new(ActivationGate::default());
+        let gate = activation.clone();
         let thread = thread::Builder::new()
             .name("theia-tun-ui-broker".into())
             .spawn(move || {
-                let result = parent(plan, &target, receiver, &in_flight);
+                let result = parent(plan, &target, receiver, &in_flight, &gate);
                 in_flight.store(false, Ordering::Release);
                 if let Err(error) = result {
                     set_view(&target, UiState::Unknown, None, None, Some(error));
@@ -177,6 +197,7 @@ impl Broker {
             view,
             requests,
             pending,
+            activation,
             thread,
         })
     }
@@ -197,6 +218,9 @@ impl Broker {
     }
     pub(crate) fn finished(&self) -> bool {
         self.thread.is_finished()
+    }
+    pub(crate) fn cancel_preparation(&self) -> bool {
+        self.activation.cancel()
     }
     fn request(&self, pin: [u8; 32], request: Request) -> Result<(), String> {
         let state = self.snapshot();
@@ -345,6 +369,7 @@ fn operation_error(code: u32) -> String {
         39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
         40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
         41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
+        42 => "Подключение отменено до активации. Установка могла завершиться; состояние будет проверено.".into(),
         code if super::install_status(code).is_some() => {
             super::install_status_message(code).unwrap_or_default()
         }
@@ -382,6 +407,7 @@ fn parent(
     view: &Mutex<BrokerView>,
     receiver: mpsc::Receiver<Request>,
     pending: &AtomicBool,
+    activation: &ActivationGate,
 ) -> Result<(), String> {
     let p = plan.plan;
     let (_source, bytes) = read_pinned(&p.path, MAX_CONFIG).map_err(|_| operation_error(10))?;
@@ -404,7 +430,13 @@ fn parent(
         std::process::id(),
         sid
     );
+    if activation.cancelled() {
+        return Err(operation_error(42));
+    }
     let helper = spawn_elevated(&p.image, &args)?;
+    if activation.cancelled() {
+        return Err(operation_error(42));
+    }
     let helper_pid = unsafe { GetProcessId(helper.0) };
     if helper_pid == 0 {
         return Err(operation_error(12));
@@ -436,10 +468,26 @@ fn parent(
         })
         .await
         .map_err(|_| denied())??;
-        write_line(&mut client, "begin").await?;
-        let initial = timeout(OP_WAIT, read_line(&mut client))
-            .await
-            .map_err(|_| denied())??;
+        if activation.cancelled() || !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Ok::<_, io::Error>(Some(operation_error(42)));
+        }
+        timeout(IO_WAIT, write_line(&mut client, "begin")).await.map_err(|_| denied())??;
+        let initial = timeout(OP_WAIT, async {
+            let first = read_line(&mut client).await?;
+            if first != "prepared" {
+                // Initial failures are legitimate, but a connected state
+                // without the activation exchange is never authoritative.
+                if first.starts_with("error ") {
+                    return Ok(first);
+                }
+                return Err(denied());
+            }
+            if !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) || !activation.commit() {
+                return Ok("error 42".to_owned());
+            }
+            write_line(&mut client, "activate").await?;
+            read_line(&mut client).await
+        }).await.map_err(|_| denied())??;
         if let Some(code) = initial
             .strip_prefix("error ")
             .and_then(|v| v.parse::<u32>().ok())
@@ -693,6 +741,18 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             };
             let normalized = protected_source(&doc, &installed, policy.parent().ok_or(EXIT_INSTALL)?).map_err(|_| 38u32)?;
             let state = service::ui_state(&policy).await;
+            // Setup may have taken a long time. Require the exact live UI
+            // session to authorize continuation before any policy write or
+            // activation. A closed pipe, dead parent, or timeout is not consent.
+            if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
+                return Err(42u32);
+            }
+            timeout(IO_WAIT, write_line(&mut server, "prepared")).await.map_err(|_| 42u32)?.map_err(|_| 42u32)?;
+            if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "activate")
+                || unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT
+            {
+                return Err(42u32);
+            }
             if state == UiState::Recovery {
                 return Ok((policy, None));
             }
@@ -705,6 +765,9 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                     || normalized.prepare().is_err()
                     || normalized.save(&policy, Some(&prior_bytes)).is_err()
                 { return Err(38); }
+            }
+            if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
+                return Err(42u32);
             }
             if state == UiState::Disconnected {
                 start_installed(&policy).await.map_err(|_| 39u32)?;
@@ -769,6 +832,21 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_and_activation_are_mutually_exclusive() {
+        let cancelled = ActivationGate::default();
+        assert!(cancelled.cancel());
+        assert!(cancelled.cancelled());
+        assert!(!cancelled.commit());
+        assert!(!cancelled.cancel());
+
+        let committed = ActivationGate::default();
+        assert!(committed.commit());
+        assert!(!committed.cancel());
+        assert!(!committed.cancelled());
+        assert!(!committed.commit());
+    }
+
     #[test]
     fn broker_status_is_strict_and_never_promotes_unknown() {
         assert_eq!(parse_state("state unknown").unwrap().0, UiState::Unknown);
