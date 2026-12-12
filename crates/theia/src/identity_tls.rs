@@ -311,10 +311,12 @@ impl Identity {
         // PrivateKeyInfo. Generate the ephemeral TLS key in that provider
         // and import its canonical PKCS#8 into rcgen for certificate issuance.
         // The long-lived pinned Ed25519 identity and signer stay unchanged.
-        let native = btls::pkey::PKey::generate(btls::pkey::Id::ED25519)
-            .map_err(|_| Error::Certificate)?;
+        let native =
+            btls::pkey::PKey::generate(btls::pkey::Id::ED25519).map_err(|_| Error::Certificate)?;
         let pkcs8 = Zeroizing::new(
-            native.private_key_to_der_pkcs8().map_err(|_| Error::Certificate)?,
+            native
+                .private_key_to_der_pkcs8()
+                .map_err(|_| Error::Certificate)?,
         );
         let leaf_key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
             &PrivatePkcs8KeyDer::from(pkcs8.as_slice()),

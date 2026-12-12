@@ -547,7 +547,10 @@ async fn compiled_dual_mode_tui_invitation_import_apply_and_rollback() {
                 break;
             }
             let status = running.0.try_wait().unwrap();
-            assert!(status.is_none(), "dual-mode server exited before readiness: {status:?}");
+            assert!(
+                status.is_none(),
+                "dual-mode server exited before readiness: {status:?}"
+            );
             sleep(Duration::from_millis(25)).await;
         }
     })

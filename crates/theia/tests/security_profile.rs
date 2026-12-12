@@ -52,7 +52,9 @@ impl Fixture {
         // multiple same-subject self-signed end entities.
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::default();
-        ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Theia fixture CA");
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Theia fixture CA");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
         let ca = ca_params.self_signed(&ca_key).unwrap();
