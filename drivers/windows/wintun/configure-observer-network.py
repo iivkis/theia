@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 
@@ -41,14 +42,24 @@ def load_handoff(path, expected_digest):
     if len(data) > 16384 or hashlib.sha256(data).hexdigest() != expected_digest:
         raise ValueError("host handoff digest mismatch")
     handoff = json.loads(data)
-    if (handoff.get("schema") != 1 or handoff.get("native_tested") is not False
+    if (not isinstance(handoff, dict) or handoff.get("schema") != 1 or handoff.get("native_tested") is not False
             or not re.fullmatch(r"[0-9a-f]{32}", handoff.get("run", ""))
-            or not re.fullmatch(r"[0-9a-fA-F-]{36}", handoff.get("observer_vm", ""))
             or any(not re.fullmatch(r"[0-9a-f]{64}", handoff.get(key, ""))
                    for key in ("network_plan_sha256", "infrastructure_sha256", "windows_network_sha256"))
             or not isinstance(handoff.get("addresses"), list)
             or not 2 <= len(handoff["addresses"]) <= 16):
         raise ValueError("invalid host handoff identity")
+    if str(uuid.UUID(handoff["observer_vm"])) != handoff["observer_vm"].lower():
+        raise ValueError("invalid observer VM identity")
+    macs = (handoff["data_mac"], handoff["mirror_mac"])
+    if macs[0] == macs[1] or any(not re.fullmatch(r"00155D[0-9A-F]{6}", mac) for mac in macs):
+        raise ValueError("invalid observer MAC identity")
+    addresses = [ipaddress.ip_interface(value) for value in handoff["addresses"]]
+    if ({a.version for a in addresses} != {4, 6}
+            or len({a.ip for a in addresses}) != len(addresses)
+            or any(a.ip.is_unspecified or a.ip.is_multicast or a.ip.is_loopback
+                   or a.ip.is_link_local or getattr(a.ip, "ipv4_mapped", None) for a in addresses)):
+        raise ValueError("invalid observer address inventory")
     return handoff
 
 
