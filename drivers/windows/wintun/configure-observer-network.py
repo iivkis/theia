@@ -5,6 +5,7 @@ The mirror NIC receives no assigned test address. No gateway, forwarding,
 firewall, network-manager, host configuration or persistent service changes.
 """
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -32,7 +33,26 @@ def require_no_uplink():
             raise ValueError("observer must not forward traffic")
 
 
-def configure(data_mac, mirror_mac, addresses, evidence):
+def load_handoff(path, expected_digest):
+    if (path.is_symlink() or not path.is_file() or path.stat().st_size > 16384
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
+        raise ValueError("bounded pinned host handoff required")
+    data = path.read_bytes()
+    if len(data) > 16384 or hashlib.sha256(data).hexdigest() != expected_digest:
+        raise ValueError("host handoff digest mismatch")
+    handoff = json.loads(data)
+    if (handoff.get("schema") != 1 or handoff.get("native_tested") is not False
+            or not re.fullmatch(r"[0-9a-f]{32}", handoff.get("run", ""))
+            or not re.fullmatch(r"[0-9a-fA-F-]{36}", handoff.get("observer_vm", ""))
+            or any(not re.fullmatch(r"[0-9a-f]{64}", handoff.get(key, ""))
+                   for key in ("network_plan_sha256", "infrastructure_sha256", "windows_network_sha256"))
+            or not isinstance(handoff.get("addresses"), list)
+            or not 2 <= len(handoff["addresses"]) <= 16):
+        raise ValueError("invalid host handoff identity")
+    return handoff
+
+
+def configure(data_mac, mirror_mac, addresses, evidence, handoff_digest=None, run=None):
     if (sys.platform != "linux" or os.geteuid() != 0
             or Path("/sys/class/dmi/id/sys_vendor").read_text().strip() != "Microsoft Corporation"):
         raise PermissionError("root in disposable Hyper-V Linux guest required")
@@ -82,19 +102,31 @@ def configure(data_mac, mirror_mac, addresses, evidence):
     with evidence.open("x", encoding="utf-8") as stream:
         json.dump({"schema": 1, "data": data, "mirror": mirror, "data_mac": data_mac,
                    "mirror_mac": mirror_mac, "addresses": sorted(wanted),
-                   "native_tested": False}, stream, indent=2)
+                   "native_tested": False, "handoff_sha256": handoff_digest,
+                   "run": run}, stream, indent=2)
         stream.write("\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isolated-fixture", required=True, action="store_true")
-    parser.add_argument("--data-mac", required=True)
-    parser.add_argument("--mirror-mac", required=True)
-    parser.add_argument("--address", action="append", required=True)
+    parser.add_argument("--data-mac")
+    parser.add_argument("--mirror-mac")
+    parser.add_argument("--address", action="append")
+    parser.add_argument("--handoff", type=Path)
+    parser.add_argument("--handoff-sha256")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    configure(args.data_mac, args.mirror_mac, args.address, args.evidence)
+    if args.handoff:
+        if not args.handoff_sha256 or args.data_mac or args.mirror_mac or args.address:
+            parser.error("handoff mode requires exact digest and no manual addresses")
+        handoff = load_handoff(args.handoff, args.handoff_sha256)
+        configure(handoff["data_mac"], handoff["mirror_mac"], handoff["addresses"],
+                  args.evidence, args.handoff_sha256, handoff["run"])
+    else:
+        if args.handoff_sha256 or not args.data_mac or not args.mirror_mac or not args.address:
+            parser.error("provide both MACs and addresses, or a pinned host handoff")
+        configure(args.data_mac, args.mirror_mac, args.address, args.evidence)
 
 
 if __name__ == "__main__":
