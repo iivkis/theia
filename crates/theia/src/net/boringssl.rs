@@ -141,6 +141,29 @@ pub(crate) fn connector(
     let trust = trust.clone();
     let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|_| ClientError::Tls)?;
     full_handshake(&mut builder).map_err(|_| ClientError::Tls)?;
+    // The pinned BoringSSL default verify list omits Ed25519 even though
+    // its signer and TLS 1.3 verifier implement it. Explicitly advertise
+    // the supported modern CertificateVerify algorithms on our carriers.
+    // Keep external reference/application fingerprints unchanged.
+    let carrier = matches!(profile, Profile::Carrier(_));
+    #[cfg(any(feature = "client-runtime", test))]
+    let carrier = carrier || matches!(profile, Profile::Reality(_));
+    if carrier {
+        use btls::ssl::SslSignatureAlgorithm as Sig;
+        builder
+            .set_verify_algorithm_prefs(&[
+                Sig::ECDSA_SECP256R1_SHA256,
+                Sig::RSA_PSS_RSAE_SHA256,
+                Sig::RSA_PKCS1_SHA256,
+                Sig::ECDSA_SECP384R1_SHA384,
+                Sig::RSA_PSS_RSAE_SHA384,
+                Sig::RSA_PKCS1_SHA384,
+                Sig::RSA_PSS_RSAE_SHA512,
+                Sig::RSA_PKCS1_SHA512,
+                Sig::ED25519,
+            ])
+            .map_err(|_| ClientError::Tls)?;
+    }
     if profile.application() {
         builder
             .set_min_proto_version(Some(SslVersion::TLS1_2))
