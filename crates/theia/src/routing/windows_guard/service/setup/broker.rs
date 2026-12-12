@@ -766,16 +766,25 @@ async fn management_binding() -> Option<Binding> {
     let candidate = Candidate::read(&policy).ok()?;
     let binding = live_binding().await.ok()?;
     let confirmation = service::release_preview().await.ok()?;
-    (binding.digest == candidate.digest() && pipe::confirm(binding) == confirmation).then_some(binding)
+    verified_attachment(candidate.digest(), binding, confirmation)
+}
+
+fn verified_attachment(installed: [u8; 32], observed: Binding, confirmation: [u8; 32]) -> Option<Binding> {
+    (observed.digest == installed && pipe::confirm(observed) == confirmation).then_some(observed)
+}
+
+fn attached_state(owned: Option<Binding>, live: Option<Binding>) -> Option<String> {
+    let binding = owned.filter(|binding| Some(*binding) == live)?;
+    Some(format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision))
 }
 
 async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String {
-    if let Some(binding) = owned {
+    if owned.is_some() {
         // Initial attachment verifies the complete package. Polling only
         // checks the exact same live binding through verified SCM/IPC,
         // never reattaches to a new generation or rehashes the EXE each tick.
-        if live_binding().await.ok() == Some(binding) {
-            return format!("state connected {} {}", hex(pipe::confirm(binding)), binding.revision);
+        if let Some(line) = attached_state(owned, live_binding().await.ok()) {
+            return line;
         }
     }
     // Recovery must work without the installed policy or a running service.
@@ -1031,6 +1040,26 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn external_attachment_requires_exact_policy_and_generation() {
+        let binding = Binding { instance: [1; 32], revision: 3, digest: [2; 32] };
+        let confirmation = pipe::confirm(binding);
+        assert_eq!(verified_attachment(binding.digest, binding, confirmation), Some(binding));
+        assert_eq!(verified_attachment([9; 32], binding, confirmation), None);
+        assert_eq!(verified_attachment(binding.digest, binding, [9; 32]), None);
+        let line = attached_state(Some(binding), Some(binding)).unwrap();
+        assert_eq!(parse_state(&line).unwrap(), (UiState::Connected, Some(confirmation), Some(3)));
+        for replacement in [
+            Binding { instance: [4; 32], ..binding },
+            Binding { revision: 4, ..binding },
+            Binding { digest: [4; 32], ..binding },
+        ] {
+            assert!(attached_state(Some(binding), Some(replacement)).is_none());
+        }
+        assert!(attached_state(None, Some(binding)).is_none());
+        assert!(attached_state(Some(binding), None).is_none());
+    }
+
     #[test]
     fn management_wire_form_cannot_carry_a_connect_policy() {
         assert!(matches!(Mode::parse("manage"), Some(Mode::Manage)));

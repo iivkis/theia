@@ -3107,14 +3107,18 @@ impl Panel {
                             }
                             #[cfg(all(windows, target_arch = "x86_64"))]
                             Review::TunBroker(plan) => {
+                                let managing = plan.manages();
                                 match tun_service::setup::Broker::start(plan) {
                                     Ok(broker) => {
                                         self.broker = Some(broker);
                                         self.broker_generation = 0;
                                         self.tun_state = TunState::Preparing;
                                         self.tun_status_task = None;
-                                        self.notice =
-                                            "Подготовка TUN · подтвердите запрос Windows. Esc отменяет до активации.".into();
+                                        self.notice = if managing {
+                                            "Проверка владельца TUN · подтвердите запрос Windows. Esc отменяет проверку.".into()
+                                        } else {
+                                            "Подготовка TUN · подтвердите запрос Windows. Esc отменяет до активации.".into()
+                                        };
                                     }
                                     Err(error) => self.notice = error,
                                 }

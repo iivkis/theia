@@ -379,15 +379,6 @@ try {
     $manifestHash = Hash (Join-Path $root 'install.toml')
     $dllHash = Hash (Join-Path $root 'wintun.dll')
 
-    Write-Host 'Native installer E2E: management-only IPC without selected policy'
-    Assert-ManagementSession $old
-    Assert-Complete $old
-    if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
-        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
-        (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
-        throw 'Management-only session changed installed state.'
-    }
-
     Write-Host 'Native installer E2E: invalid protected transaction marker rejected'
     Write-PendingMarker 'invalid-marker'
     $result = Invoke-InstalledCli 'anti-dpi tun-setup-scm-security'
@@ -469,6 +460,15 @@ try {
     $result = Invoke-InstalledCli 'anti-dpi tun-setup-scm-security'
     if ($result.Code -eq 0) { throw 'SCM finalizer accepted a completed installation.' }
     Assert-Complete $Image
+
+    Write-Host 'Native installer E2E: management-only IPC without selected policy'
+    Assert-ManagementSession $Image
+    Assert-Complete $Image
+    if ((Hash (Join-Path $root 'anti-dpi.toml')) -ne $policyHash -or
+        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or
+        (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
+        throw 'Management-only session changed installed state.'
+    }
 
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E: verify actual Wintun ABI'
