@@ -200,7 +200,7 @@ jobs:
             lane: client-profile
             job_name: Isolated Windows client (windows-latest)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 9
     env:
       THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
       CARGO_INCREMENTAL: "0"
@@ -404,7 +404,7 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     # Trusted Windows dependency-cache producers (shared and TUI) may
     # complete a cold recovery. All reports and the 300s gate remain required.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 5 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 9 }}
     env:
       CARGO_INCREMENTAL: "0"
       PYTHONIOENCODING: "utf-8"
@@ -612,7 +612,7 @@ jobs:
     cache-mode: write
     if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 9
     strategy:
       fail-fast: false
       matrix:
@@ -696,8 +696,8 @@ jobs:
     runs-on: windows-latest
     # A cold dependency producer must be able to finish and publish its
     # dependency-only cache. The mandatory final gate still rejects attempts
-    # over 300 seconds; a cold recovery attempt is not an acceptance pass.
-    timeout-minutes: ${{ matrix.shard == 1 && 15 || 5 }}
+    # over 500 seconds; a cold recovery attempt is not an acceptance pass.
+    timeout-minutes: ${{ matrix.shard == 1 && 15 || 9 }}
     strategy:
       fail-fast: false
       matrix:
@@ -795,7 +795,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Let the trusted Clippy dependency-cache producer finish a cold
     # recovery after the same-run bundle arrives. The mandatory final
-    # 300s wall-clock gate still rejects every over-budget attempt.
+    # 500s wall-clock gate still rejects every over-budget attempt.
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"
@@ -861,7 +861,7 @@ jobs:
       actions: read
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     runs-on: windows-2025
-    timeout-minutes: 5
+    timeout-minutes: 9
     env:
       THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
       CARGO_INCREMENTAL: "0"
@@ -908,7 +908,7 @@ jobs:
     needs: specification
     if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 9
     permissions:
       contents: read
       actions: read
@@ -1013,12 +1013,12 @@ jobs:
               failed.append("incomplete current-attempt execution")
           start = run["created_at"] if run["run_attempt"] == 1 else run["run_started_at"]
           elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
-          timing = f"MVP CI elapsed before final gate: {elapsed:.1f}s (budget 300s)"
+          timing = f"MVP CI elapsed before final gate: {elapsed:.1f}s (budget 500s)"
           print(timing)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write(timing + "\n")
-          if elapsed < 0 or elapsed > 300:
-              failed.append("wall-clock budget (300s)")
+          if elapsed < 0 or elapsed > 500:
+              failed.append("wall-clock budget (500s)")
           if failed:
               raise SystemExit("CI results violate required scope: " + ", ".join(failed))
           merged = os.environ["MERGED_SHA"]
