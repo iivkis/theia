@@ -152,12 +152,12 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
         $socket.Bind([Net.IPEndPoint]::new($wildcard, $sourcePort))
         if ($socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Fixture source port bind mismatch.' }
         if ($Physical) {
-            # WinSock IP_UNICAST_IF uses network byte order; IPv6 uses host order.
+            # IPv4 SET uses network byte order; both families GET host order.
             # Do not silently fall back if pinning fails.
             $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
             $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($PhysicalInterfaceIndex) } else { $PhysicalInterfaceIndex }
             $socket.SetSocketOption($level, [Net.Sockets.SocketOptionName]31, [int]$index)
-            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $index) {
+            if ([int]$socket.GetSocketOption($level, [Net.Sockets.SocketOptionName]31) -ne $PhysicalInterfaceIndex) {
                 throw 'Physical socket pin readback failed.'
             }
         }

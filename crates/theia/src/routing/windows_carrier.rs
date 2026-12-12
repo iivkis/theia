@@ -254,48 +254,91 @@ impl PhysicalInterface {
         Ok(source)
     }
     /// Called after exclusive local bind, before a WFP tuple permit and
-    /// connect/first send. IPv4 interface index is network order, IPv6 host.
+    /// connect/first send. Verify the exact interface in host byte order.
     pub fn pin_socket(
         self,
         socket: &impl std::os::windows::io::AsRawSocket,
         peer: std::net::SocketAddr,
         mut local: std::net::SocketAddr,
     ) -> io::Result<()> {
-        use windows_sys::Win32::Networking::WinSock::{
-            getsockopt, setsockopt, WSAGetLastError, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-            IP_UNICAST_IF,
-        };
         verify_carrier_socket(socket)?;
         self.verify()?;
         local.set_port(0);
         if local != self.source(peer)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let (level, option, value) = if peer.is_ipv4() {
-            (IPPROTO_IP, IP_UNICAST_IF, self.index.to_be())
-        } else {
-            (IPPROTO_IPV6, IPV6_UNICAST_IF, self.index)
-        };
-        let raw = socket.as_raw_socket() as usize;
-        if unsafe { setsockopt(raw, level, option, (&value as *const u32).cast(), 4) } != 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-        }
-        let mut actual = 0u32;
-        let mut length = 4;
-        if unsafe {
-            getsockopt(
-                raw,
-                level,
-                option,
-                (&mut actual as *mut u32).cast(),
-                &mut length,
-            )
-        } != 0
-            || length != 4
-            || actual != value
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        pin_unicast_interface(socket, peer.is_ipv4(), self.index)?;
         self.verify()
+    }
+}
+
+fn pin_unicast_interface(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    ipv4: bool,
+    index: u32,
+) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, WSAGetLastError, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
+        IP_UNICAST_IF,
+    };
+    if index == 0 || (ipv4 && index > 0x00ff_ffff) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // WinSock IP_UNICAST_IF takes a network-order index on set, but
+    // returns a HOST-order index on get. IPV6_UNICAST_IF uses host order
+    // in both directions. Never compare the readback to the encoded input.
+    let (level, option, value) = if ipv4 {
+        (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+    } else {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+    };
+    let raw = socket.as_raw_socket() as usize;
+    if unsafe { setsockopt(raw, level, option, (&value as *const u32).cast(), 4) } != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    let mut actual = 0u32;
+    let mut length = 4;
+    if unsafe {
+        getsockopt(
+            raw,
+            level,
+            option,
+            (&mut actual as *mut u32).cast(),
+            &mut length,
+        )
+    } != 0
+        || length != 4
+        || actual != index
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    // Real Winsock readback on an ordinary loopback socket. No WFP filter,
+    // admin rights, route mutation or external target is needed in CI.
+    #[tokio::test]
+    async fn unicast_interface_pin_reads_host_order_for_both_families() {
+        for target in ["127.0.0.1:443", "[::1]:443"] {
+            let target: SocketAddr = target.parse().unwrap();
+            let (source, index) =
+                super::super::carrier_socket::windows_route_binding(target).unwrap();
+            assert!(source.ip().is_loopback());
+            let udp = UdpSocket::bind(source).unwrap();
+            pin_unicast_interface(&udp, target.is_ipv4(), index).unwrap();
+            let tcp = if target.is_ipv4() {
+                tokio::net::TcpSocket::new_v4().unwrap()
+            } else {
+                tokio::net::TcpSocket::new_v6().unwrap()
+            };
+            tcp.bind(source).unwrap();
+            pin_unicast_interface(&tcp, target.is_ipv4(), index).unwrap();
+            assert!(pin_unicast_interface(&udp, target.is_ipv4(), 0).is_err());
+        }
     }
 }

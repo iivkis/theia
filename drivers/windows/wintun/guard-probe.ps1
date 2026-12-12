@@ -84,7 +84,7 @@ foreach ($family in @(4,6)) {
             $level = if ($family -eq 4) { [Net.Sockets.SocketOptionLevel]::IP } else { [Net.Sockets.SocketOptionLevel]::IPv6 }
             $index = if ($family -eq 4) { [Net.IPAddress]::HostToNetworkOrder($InterfaceIndex) } else { $InterfaceIndex }
             $socket.SetSocketOption($level,[Net.Sockets.SocketOptionName]31,[int]$index)
-            if ([int]$socket.GetSocketOption($level,[Net.Sockets.SocketOptionName]31) -ne $index) { throw 'Interface pin readback failed.' }
+            if ([int]$socket.GetSocketOption($level,[Net.Sockets.SocketOptionName]31) -ne $InterfaceIndex) { throw 'Interface pin readback failed.' }
             $socket.Bind([Net.IPEndPoint]::new($source,$sourcePort))
             if (!$socket.LocalEndPoint.Address.Equals($source) -or $socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Source bind mismatch.' }
             if ([DateTime]::UtcNow.Ticks -gt ($slot+2500000)) { throw 'Missed per-probe concurrency barrier.' }
