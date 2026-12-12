@@ -1,5 +1,10 @@
 # Mandatory M4.2e test: ephemeral second local Windows SID on hosted runner.
+param([Parameter(Mandatory = $true)][string]$Harness)
 $ErrorActionPreference = 'Stop'
+if (-not [IO.Path]::IsPathFullyQualified($Harness) -or
+    -not (Test-Path -LiteralPath $Harness -PathType Leaf)) {
+    throw 'Missing exact compiled native Cross-SID harness'
+}
 if ($env:CI -ne 'true') { throw 'Cross-SID security E2E is CI-only' }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -17,8 +22,10 @@ try {
     # Account is intentionally only in the default Users group.
     $env:THEIA_CROSS_SID_USERNAME = "$env:COMPUTERNAME\$account"
     $env:THEIA_CROSS_SID_PASSWORD = $password
-    cargo test -p theia --locked --test windows_pipe_cross_sid -- --ignored --exact different_windows_sid_is_denied_by_kernel_dacl --nocapture
-    if ($LASTEXITCODE -ne 0) { throw 'Cross-logon kernel ACL E2E failed' }
+    & $Harness --ignored --exact different_windows_sid_is_denied_by_kernel_dacl --nocapture | Tee-Object -Variable result
+    if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed') {
+        throw 'Cross-logon kernel ACL E2E failed or did not run exactly one owner test'
+    }
 }
 finally {
     Remove-Item Env:THEIA_CROSS_SID_USERNAME, Env:THEIA_CROSS_SID_PASSWORD -ErrorAction SilentlyContinue

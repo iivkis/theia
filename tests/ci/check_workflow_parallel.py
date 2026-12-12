@@ -22,6 +22,14 @@ def job(name, source=workflow):
     return matches[0]
 
 
+def required_step(payload, name):
+    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
+    require(match is not None, "missing isolated profile check: " + name)
+    step = match.group(1)
+    require("continue-on-error" not in step, "isolated profiles must be mandatory")
+    return step
+
+
 def needs(name, source=workflow):
     match = re.search(r"(?m)^    needs:\s*(.+)$", job(name, source))
     require(match is not None, f"{name} must declare prerequisites")
@@ -242,7 +250,12 @@ require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must no
 for name in ("rust-tests", "windows-smoke"):
     payload = job(name)
     contains(payload, "shard: [1, 2]", "fail-fast: false", "tool: cargo-nextest@0.9.140",
-             "if: matrix.shard == 1\n        run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast")
+             "run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast")
+    if name == "windows-smoke":
+        contains(required_step(payload, "Native Windows unit and binary tests"),
+                 "if: matrix.shard == 1", 'CARGO_TERM_VERBOSE: "true"')
+    else:
+        contains(required_step(payload, "Native Linux unit and binary tests"), "if: matrix.shard == 1")
     if name == "windows-smoke":
         contains(payload, "if: matrix.shard == 2\n        run: python scripts/ci-coverage-tui.py --native-windows-integration")
     else:
@@ -272,9 +285,30 @@ require("BORING_BSSL_ASSUME_PATCHED" not in workflow, "do not bypass patch prove
 require("check: linux-clippy" not in checks and "check: windows-cross-sid" not in checks,
         "do not allocate duplicate runners for short checks")
 contains(job("rust-tests"), "Linux all-feature Clippy", "if: matrix.shard == 1\n        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings")
-contains(job("windows-smoke"), "Cross-logon Windows pipe kernel-denial E2E (mandatory)\n        if: matrix.shard == 1",
-         "windows-cross-sid-ci.ps1")
 access_build, cross = job("access-key-build"), job("access-key-cross-host")
+contains(required_step(access_build, "Cross-logon Windows pipe kernel-denial E2E (mandatory)"),
+         "if: runner.os == 'Windows' && matrix.lane == 'native'",
+         'windows-cross-sid-ci.ps1 -Harness "$env:THEIA_CROSS_SID_IMAGE"')
+require(workflow.count("windows-cross-sid-ci.ps1") == 1
+        and "windows-cross-sid-ci.ps1" not in job("windows-smoke"),
+        "run the mandatory real Cross-SID test once in the existing F-14 native lane")
+contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON artifact paths"),
+         "--test access_key_cross_host --test windows_pipe_cross_sid --no-run",
+         "$_.target.name -eq 'windows_pipe_cross_sid'", "$sidTests.Count -ne 1",
+         "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)")
+sid_launcher = (ROOT / "scripts/windows-cross-sid-probe.ps1").read_text(encoding="utf-8")
+sid_test = (ROOT / "crates/theia/tests/windows_pipe_cross_sid.rs").read_text(encoding="utf-8")
+contains(sid_launcher, "Start-Process -FilePath $harness -Credential $credential",
+         "'--ignored', '--exact', 'cross_sid_native_child', '--nocapture'",
+         "Remove-Item Env:THEIA_CROSS_SID_PASSWORD", "WaitForExit(45000)",
+         "$child.Kill()", "CROSS_SID_KERNEL_DENY_OK")
+contains(sid_test, "current_user_sid()", "IsUserAnAdmin()", "share_mode(0)",
+         'open("THEIA_CROSS_SID_POSITIVE_PIPE").is_ok()',
+         'open("THEIA_CROSS_SID_TARGET_PIPE")', "denied.raw_os_error(), Some(5)",
+         "child.try_wait()", "child.kill()", "CROSS_SID_KERNEL_DENY_OK")
+require("Add-Type" not in sid_launcher and "cargo test" not in
+        (ROOT / "scripts/windows-cross-sid-ci.ps1").read_text(encoding="utf-8"),
+        "no nested runtime compilation in cross-logon security regression")
 contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "cargo tree --locked -p theia -e normal,build",
          "Build genuine Linux server for Windows cross-OS access-key E2E",
@@ -307,12 +341,6 @@ require(access_build.count("save-if: false") == 1 and "cache-mode: write" not in
 for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
     contains(access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
                   "        with:\n          name: " + artifact)
-def required_step(payload, name):
-    match = re.search(r"(?ms)^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", payload)
-    require(match is not None, "missing isolated profile check: " + name)
-    step = match.group(1)
-    require("continue-on-error" not in step, "isolated profiles must be mandatory")
-    return step
 
 
 linux_name = "Compile-check isolated Linux profiles"
