@@ -306,8 +306,21 @@ impl Identity {
             return Err(Error::Scope);
         }
         let (issuer, issuer_key) = self.issuer(branch)?;
-        let leaf_key =
-            rcgen::KeyPair::generate_for(&PKCS_ED25519).map_err(|_| Error::Certificate)?;
+        // Ring's generated Ed25519 PKCS#8 carries the RFC 5958 public-key
+        // field; the BoringSSL private-key decoder uses RFC 8410
+        // PrivateKeyInfo. Generate the ephemeral TLS key in that provider
+        // and import its canonical PKCS#8 into rcgen for certificate issuance.
+        // The long-lived pinned Ed25519 identity and signer stay unchanged.
+        let native = btls::pkey::PKey::generate(btls::pkey::Id::ED25519)
+            .map_err(|_| Error::Certificate)?;
+        let pkcs8 = Zeroizing::new(
+            native.private_key_to_der_pkcs8().map_err(|_| Error::Certificate)?,
+        );
+        let leaf_key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
+            &PKCS_ED25519,
+        )
+        .map_err(|_| Error::Certificate)?;
         let mut params =
             CertificateParams::new(vec![name.to_owned()]).map_err(|_| Error::Certificate)?;
         params.distinguished_name = dn("Theia TLS v1".to_owned());
@@ -523,6 +536,23 @@ mod tests {
         Scope {
             inbound: "edge".into(),
             endpoint: "edge.example.org:443".into(),
+        }
+    }
+
+    #[test]
+    fn native_leaf_pkcs8_roundtrips_with_unchanged_ed25519_identity() {
+        let identity = Identity::generate(scope()).unwrap();
+        let public = identity.public_key();
+        for branch in [Branch::H2, Branch::H3] {
+            let (cert, key) = identity
+                .leaf("edge.example.org", branch, OffsetDateTime::now_utc())
+                .unwrap();
+            let native = btls::pkey::PKey::private_key_from_der(key.secret_der()).unwrap();
+            assert_eq!(native.id(), btls::pkey::Id::ED25519);
+            let x509 = btls::x509::X509::from_der(cert.as_ref()).unwrap();
+            assert!(native.public_eq(&x509.public_key().unwrap()));
+            assert_eq!(identity.public_key(), public);
+            crate::h2_btls::Server::for_carrier(&[cert], &key, branch.carrier()).unwrap();
         }
     }
 
