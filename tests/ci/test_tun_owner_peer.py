@@ -730,6 +730,80 @@ class OwnerPeerTests(unittest.TestCase):
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):
                 PEER.verify_host_guard(h,guest,raw,peer,packets,"b"*64)
 
+    def test_host_sleep_requires_native_transition_evidence(self):
+        guest, peer, packets = guard_fixture("sleep")
+        macs = ["00155D123450", "00155D123451"]
+        sources = {}
+        for row, mac in zip(guest[0]["interfaces"], macs):
+            row["mac"] = mac
+            sources.update({row["source4"]: mac, row["source6"]: mac})
+        for row in (peer[0], packets[0]):
+            row.update(scope="guest-mac-tcp-udp", macs=macs, interface="mirror0")
+        for row in packets[1:-1]:
+            row.update(source_mac=sources[row["source_ip"]],
+                       destination=guest[0][f"peer{row['family']}"], destination_port=49003)
+        raw = "".join(json.dumps(row)+"\n" for row in guest).encode()
+        host = [dict(kind="start", scenario="sleep", sha256="b"*64, macs=macs,
+                     vm="11111111-1111-1111-1111-111111111111",
+                     observer="22222222-2222-2222-2222-222222222222",
+                     switch="33333333-3333-3333-3333-333333333333"),
+                dict(kind="script", name="test-guard-vm.ps1", sha256="c"*64),
+                dict(kind="script", name="guard-probe.ps1", sha256=guest[0]["worker_sha256"]),
+                dict(kind="script", name="guard-system-dns.ps1", sha256="e"*64),
+                dict(kind="guest-complete", guest_run=guest[0]["run"], guest_sha256=hashlib.sha256(raw).hexdigest()),
+                dict(kind="host-complete", guest_completed=True, added_nic_removed=False, packet_verification=False)]
+        for row in host:
+            row["run"] = "f"*32
+        self.assertEqual(PEER.verify_host_guard(host, guest, raw, peer, packets, "b"*64), 32)
+        event = next(row for row in guest if row["kind"] == "transition")
+        event["resume_record"] = event["sleep_record"]
+        raw = "".join(json.dumps(row)+"\n" for row in guest).encode()
+        host[-2]["guest_sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaises(ValueError):
+            PEER.verify_host_guard(host, guest, raw, peer, packets, "b"*64)
+
+    def test_host_system_dns_binds_exact_log_and_dns_worker(self):
+        guest, observations, doh = system_dns_fixture()
+        macs = ["00155D123450", "00155D123451"]
+        for row, mac in zip(guest[0]["interfaces"], macs):
+            row["mac"] = mac
+        raw = "".join(json.dumps(row)+"\n" for row in guest).encode()
+        host = [dict(kind="start", scenario="dns", sha256="b"*64, macs=macs,
+                     vm="11111111-1111-1111-1111-111111111111",
+                     observer="22222222-2222-2222-2222-222222222222",
+                     switch="33333333-3333-3333-3333-333333333333"),
+                dict(kind="script", name="test-guard-vm.ps1", sha256="c"*64),
+                dict(kind="script", name="guard-probe.ps1", sha256="e"*64),
+                dict(kind="script", name="guard-system-dns.ps1", sha256=guest[0]["worker_sha256"]),
+                dict(kind="guest-complete", guest_run=guest[0]["run"], guest_sha256=hashlib.sha256(raw).hexdigest()),
+                dict(kind="host-complete", guest_completed=True, added_nic_removed=False, packet_verification=False)]
+        for row in host:
+            row["run"] = "f"*32
+        self.assertEqual(PEER.verify_host_system_dns(host, guest, raw, observations, doh, "b"*64), 14)
+        for mutation in ("wrong-scenario", "wrong-mac", "wrong-worker", "wrong-run",
+                         "wrong-log", "no-complete", "claimed-packet-pass"):
+            h = copy.deepcopy(host)
+            if mutation == "wrong-scenario":
+                h[0]["scenario"] = "sleep"
+            elif mutation == "wrong-mac":
+                h[0]["macs"] = ["00155D123450", "00155D123452"]
+            elif mutation == "wrong-worker":
+                h[3]["sha256"] = "0"*64
+            elif mutation == "wrong-run":
+                h[-2]["guest_run"] = "0"*32
+            elif mutation == "wrong-log":
+                h[-2]["guest_sha256"] = "0"*64
+            elif mutation == "no-complete":
+                h.pop()
+            else:
+                h[-1]["packet_verification"] = True
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_host_system_dns(h, guest, raw, observations, doh, "b"*64)
+        g, obs, d = copy.deepcopy((guest, observations, doh))
+        obs[0][0][1]["name"] = "connected."+g[0]["domain"]
+        with self.assertRaises(ValueError):
+            PEER.verify_host_system_dns(host, g, raw, obs, d, "b"*64)
+
     def test_hotplug_requires_a_new_third_path_and_recovery_controls(self):
         guest, peer, packets = guard_fixture("hotplug")
         self.assertEqual(PEER.verify_guard(guest, peer, packets, "b"*64), 40)
