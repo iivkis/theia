@@ -368,24 +368,41 @@ pub(super) async fn probe_measured(
         live() && scope.is_none_or(|scope| crate::network_scope::observe(address) == Some(scope))
     };
     let operation = async {
-        let (local, mut relay) = tokio::io::duplex(64 * 1024);
-        let mut socket = GuardedIo::new(socket, &scoped);
+        let (local, relay) = tokio::io::duplex(64 * 1024);
+        let socket = GuardedIo::new(socket, &scoped);
+        let (mut from_app, mut to_app) = tokio::io::split(relay);
+        let (mut from_peer, mut to_peer) = tokio::io::split(socket);
+        let verified = AtomicBool::new(false);
+        let transfer_error = |error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                Denied
+            } else {
+                StrategyFailed
+            }
+        };
         let app = async {
             match boringssl::connect(ssl, GuardedIo::new(local, &scoped)).await {
-                Ok(_) if attempted.load(Ordering::Acquire) => Verified,
-                Ok(_) => Unavailable,
-                Err(error) => match super::diagnostic::handshake_failure(&error) {
+                Ok(stream) if attempted.load(Ordering::Acquire) => {
+                    // TLS 1.3 may return success while the client Finished
+                    // is still queued in the duplex. Close only the local
+                    // endpoint here; the guarded uplink must drain it.
+                    verified.store(true, Ordering::Release);
+                    drop(stream);
+                    Ok(())
+                }
+                Ok(_) => Err(Unavailable),
+                Err(error) => Err(match super::diagnostic::handshake_failure(&error) {
                     super::diagnostic::Failure::Denied => Denied,
                     super::diagnostic::Failure::Tls => IdentityRejected,
                     _ if attempted.load(Ordering::Acquire) => StrategyFailed,
                     _ => Unavailable,
-                },
+                }),
             }
         };
-        let forwarding = async {
+        let upload = async {
             let mut first = Vec::new();
             if !matches!(
-                super::tcp::read_hello(&mut relay, &mut first).await,
+                super::tcp::read_hello(&mut from_app, &mut first).await,
                 Ok(true)
             ) {
                 return Err(Unavailable);
@@ -396,21 +413,42 @@ pub(super) async fn probe_measured(
                 return Err(Denied);
             }
             attempted.store(true, Ordering::Release);
-            socket
+            to_peer
                 .write_all(prepared.wire())
                 .await
-                .map_err(|_| StrategyFailed)?;
-            tokio::io::copy_bidirectional(&mut relay, &mut socket)
+                .map_err(transfer_error)?;
+            tokio::io::copy(&mut from_app, &mut to_peer)
                 .await
-                .map_err(|_| StrategyFailed)?;
+                .map_err(transfer_error)?;
+            to_peer.flush().await.map_err(transfer_error)?;
+            to_peer.shutdown().await.map_err(transfer_error)?;
             Ok(())
         };
-        tokio::pin!(app, forwarding);
+        let download = async {
+            tokio::io::copy(&mut from_peer, &mut to_app)
+                .await
+                .map_err(transfer_error)?;
+            to_app.shutdown().await.map_err(transfer_error)?;
+            Ok(())
+        };
+        // Require authentication AND complete outbound handshake delivery.
+        // Do not wait for a peer to close its read side after our half-close.
+        // A late download error caused by the dropped local TLS endpoint
+        // cannot cancel an already authenticated, still-draining uplink.
+        let finish = async {
+            match tokio::try_join!(app, upload) {
+                Ok(((), ())) => Verified,
+                Err(error) => error,
+            }
+        };
+        tokio::pin!(finish, download);
         tokio::select! {
             biased;
-            result = &mut app => result,
-            result = &mut forwarding => match result {
-                Ok(()) => app.await,
+            result = &mut finish => result,
+            result = &mut download => match result {
+                Ok(()) => finish.await,
+                Err(Denied) => Denied,
+                Err(_) if verified.load(Ordering::Acquire) => finish.await,
                 Err(error) => error,
             },
         }
@@ -420,7 +458,7 @@ pub(super) async fn probe_measured(
         _ = revoked(&scoped) => return Denied,
         result = timeout_at(deadline, operation) => result,
     };
-    if !live() {
+    if !scoped() {
         return Denied;
     }
     match result {
