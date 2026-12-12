@@ -284,7 +284,8 @@ impl HandshakeTail {
     }
 
     /// A selected Handshake packet is committed only after socket success.
-    /// Connection close cancels the unsent packet; stream RESET does not.
+    /// Connection close cancels the unsent packet. A pending socket also
+    /// yields to stream cancellation, without retiring Handshake keys.
     pub(crate) async fn flush(
         &mut self,
         socket: &SessionIo,
@@ -1529,6 +1530,64 @@ async fn establish_inner(
 #[cfg(test)]
 mod coalescing_tests {
     use super::*;
+    #[tokio::test]
+    async fn cancelled_handshake_tail_preserves_crypto_and_burns_unsent_number() {
+        use super::super::endpoint::MarkedSend;
+        use std::task::Poll;
+
+        struct CancelGate(tokio::sync::Notify);
+        impl PacketGate for CancelGate {
+            fn poll_send(
+                &self,
+                stream_sensitive: bool,
+                _attempt: &mut dyn FnMut() -> Poll<MarkedSend>,
+            ) -> Poll<Option<MarkedSend>> {
+                assert!(!stream_sensitive);
+                Poll::Ready(None)
+            }
+
+            fn ready(&self) -> &tokio::sync::Notify {
+                &self.0
+            }
+        }
+
+        for version in [Version::V1, Version::V2] {
+            let client = [1; CID_LEN];
+            let server = [2; CID_LEN];
+            let keys = initial_keys(version, &server, false).unwrap();
+            let peer_keys = initial_keys(version, &server, true).unwrap();
+            let mut reader = Reader::new(peer_keys.remote);
+            let now = Instant::now();
+            let mut tail = HandshakeTail {
+                epoch: Epoch::new(keys),
+                version,
+                local: client,
+                remote: server.to_vec(),
+                consumed: 0,
+                expires: now + DEADLINE,
+            };
+            tail.epoch.schedule.enqueue(crypto_frame(0, b"finished").unwrap()).unwrap();
+            let socket = SessionIo::from(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            let gate = CancelGate(tokio::sync::Notify::new());
+            assert_eq!(tail.flush(&socket, addr, now, Some(&gate)).await.unwrap(), TailFlush::Cancelled);
+            assert_eq!(tail.epoch.schedule.pending(), 1);
+            assert!(tail.epoch.schedule.pto_deadline().is_none());
+            let mut buffer = [0; MTU];
+            assert!(tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer)).await.is_err());
+            assert!(matches!(tail.flush(&socket, addr, Instant::now(), None).await.unwrap(),
+                TailFlush::Sent { eliciting: true, .. }));
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer)).await.unwrap().unwrap();
+            let (_, offset) = parse_header(&buffer[..n], version, &server, &client, &[]).unwrap();
+            let opened = reader.open(&buffer[..n], offset).unwrap();
+            assert_eq!(opened.number, 1);
+            assert!(matches!(frames::decode(&opened.payload, Space::Handshake).unwrap().as_slice(),
+                [Frame::Crypto { offset: 0, data }] if *data == b"finished"));
+            assert!(tail.epoch.schedule.pto_deadline().is_some());
+        }
+    }
+
     #[tokio::test]
     async fn retained_handshake_space_retransmits_without_reusing_packet_numbers() {
         for version in [Version::V1, Version::V2] {

@@ -484,13 +484,13 @@ impl LabSession {
     /// Bound an unwritable UDP socket by the existing idle deadline.
     /// No new timer policy: idle expiry is terminal and silent.
     async fn send_before_idle(
-        &self,
+        deadline: Option<Instant>,
         send: impl std::future::Future<Output = MarkedSend>,
         gate: Option<&dyn PacketGate>,
         stream_sensitive: bool,
     ) -> Result<Option<MarkedSend>, Error> {
         let operation = guarded_packet_send(send, gate, stream_sensitive);
-        if let Some(deadline) = self.idle.deadline(self.scheduler.base_pto()) {
+        if let Some(deadline) = deadline {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(Error::Closed),
@@ -533,7 +533,8 @@ impl LabSession {
         }
         payload.resize(capacity, 0);
         let (number, packet) = self.seal(&payload)?;
-        let result = self.send_before_idle(
+        let result = Self::send_before_idle(
+            self.idle.deadline(self.scheduler.base_pto()),
             async {
                 self.socket.send_to(&packet, peer).await.map(|n| (n, super::ecn::Mark::NotEct))
             },
@@ -1008,7 +1009,8 @@ impl LabSession {
                 let mut payload = vec![1];
                 payload.resize(size - overhead, 0);
                 let (number, packet) = self.seal(&payload)?;
-                let result = self.send_before_idle(
+                let result = Self::send_before_idle(
+            self.idle.deadline(self.scheduler.base_pto()),
                     async {
                         self.socket.send_to(&packet, self.paths.active()).await.map(|n| (n, super::ecn::Mark::NotEct))
                     },
@@ -1056,7 +1058,8 @@ impl LabSession {
         // cancellation, but must yield if blocked. All normal packets are
         // fenced by connection close. A rejected poll is definitively
         // unsent: burn the PN without flight accounting.
-        let result = self.send_before_idle(
+        let result = Self::send_before_idle(
+            self.idle.deadline(self.scheduler.base_pto()),
             self.socket.send_marked(&packet, self.paths.active(), ect),
             gate,
             !ids.is_empty(),
@@ -1697,7 +1700,8 @@ mod tests {
         // Expire the original idle policy without extending the deadline
         // or waiting thirty seconds in the mandatory native suite.
         session.idle = Idle::new(start - Duration::from_secs(40), Duration::from_secs(30));
-        let result = session.send_before_idle(
+        let result = LabSession::send_before_idle(
+            session.idle.deadline(session.scheduler.base_pto()),
             std::future::pending::<MarkedSend>(), None, true,
         ).await;
         assert!(matches!(result, Err(Error::Closed)));
