@@ -64,7 +64,7 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
         .expect("test-only in-memory certificate");
     let cert = generated.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
-    let server = theia::server::TlsAcceptor::from_der(&[cert.clone()], &(key.into())).unwrap();
+    let server = theia::server::TlsAcceptor::from_der(std::slice::from_ref(&cert), &(key.into())).unwrap();
     (server, TlsConnector::new(&[cert]))
 }
 
@@ -429,7 +429,7 @@ async fn tls_wrong_hostname_and_untrusted_ca_fail_closed() {
 
         // A distinct, valid CA must not authenticate this listener.
         let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let untrusted = TlsConnector::new(&[unrelated.cert.der().clone()]);
+        let untrusted = TlsConnector::new(std::slice::from_ref(unrelated.cert.der()));
         let socket = TcpStream::connect(address).await.unwrap();
         assert!(untrusted.connect("localhost", socket,).await.is_err());
         server.abort();
