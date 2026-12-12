@@ -55,7 +55,7 @@ impl Fixture {
         let mut roots = RootCertStore::empty();
         roots.add(der.clone()).unwrap();
         let tls = theia::server::TlsAcceptor::from_der(
-            &[der.clone()],
+            std::slice::from_ref(&der),
             &(PrivatePkcs8KeyDer::from(key.clone()).into()),
         )
         .unwrap();
