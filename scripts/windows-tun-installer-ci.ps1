@@ -238,19 +238,39 @@ function Assert-MachineStateFile([string]$Path) {
     $read = [IO.File]::Open($item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $read.Dispose()
 }
-function Assert-MachineStateInventory {
-    $files = @(Get-ChildItem -LiteralPath $root -Force -File | Where-Object {
+function Get-MachineStateFiles {
+    Get-ChildItem -LiteralPath $root -Force -File | Where-Object {
         $_.Name -match '^\.anti-dpi-floor-[0-9a-f]{64}\.tun\.toml$' -or
         $_.Name -match '^\..+\.theia\.lock$'
-    })
-    $files += @(Get-ChildItem -LiteralPath (Join-Path $root 'ledger') -Force -File)
+    }
+    # Include all ledger entries, not just files: unexpected directories
+    # or aliases must also fail the independent protected-state check.
+    Get-ChildItem -LiteralPath (Join-Path $root 'ledger') -Force
+}
+function Assert-MachineStateInventory {
+    $files = @(Get-MachineStateFiles)
     if ($files.Count -lt 6) { throw 'Missing policy or ledger state inventory.' }
     foreach ($item in $files) {
         if ($item.Name -match '\.tmp$') { throw 'Unexpected leftover state temporary file.' }
         Assert-MachineStateFile $item.FullName
     }
 }
-function Assert-Complete([string]$Expected) {
+function Get-MachineStateSnapshot {
+    Assert-MachineStateInventory
+    foreach ($item in @(Get-MachineStateFiles | Sort-Object -Property FullName)) {
+        "$($item.FullName.Substring($root.Length + 1))=$(Hash $item.FullName)"
+    }
+}
+function Assert-MachineStateSnapshot([string[]]$Expected, [string]$Operation) {
+    $actual = @(Get-MachineStateSnapshot)
+    if ($Expected.Count -ne $actual.Count -or
+        ($Expected -join "`n") -cne ($actual -join "`n")) {
+        throw "$Operation changed the protected machine-state inventory or bytes."
+    }
+}
+# Common readback applies to both an initial installation and a restored
+# enrolled package; only initial installation requires an empty ledger.
+function Assert-InstalledPackage([string]$Expected) {
     if ((Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath (Join-Path $root 'stage-owner')) -or !(Test-Path -LiteralPath (Join-Path $root 'theia-client.exe'))) {
         throw 'Installer did not finalize the protected transaction.'
     }
@@ -273,9 +293,16 @@ function Assert-Complete([string]$Expected) {
     if ($manifest -cnotmatch ('\Aversion = 1\r?\ndll_sha256 = "'+(Hash $dll)+'"\r?\nlineage = "[0-9a-f]{64}"\r?\n\z')) {
         throw 'Manifest does not bind the installed Wintun image.'
     }
-    if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0 -or (Test-Path -LiteralPath $journal)) {
-        throw 'Setup unexpectedly activated capture or created recovery intent.'
+}
+function Assert-Complete([string]$Expected) {
+    Assert-InstalledPackage $Expected
+    if (@(Get-ChildItem (Join-Path $root 'ledger') -Force).Count -ne 0) {
+        throw 'Initial installation unexpectedly created ledger state.'
     }
+    if (Test-Path -LiteralPath $journal) {
+        throw 'Initial installation unexpectedly created a recovery namespace.'
+    }
+    Assert-NoCapture
 }
 # The installed image is used for actual CLI -> SCM -> LocalSystem
 # publication and rejection paths, not a mock service or extracted functions.
@@ -619,6 +646,9 @@ try {
     Assert-NoCapture
     Assert-MachineStateInventory
 
+    # Capture the complete enrolled state before any maintenance. Unlike
+    # first-install Repair, update and reinstall must retain every entry.
+    $maintenanceState = @(Get-MachineStateSnapshot)
     Write-Host 'Native maintenance E2E: update an enrolled owner without resetting its state'
     $updatePin = Get-MaintenancePin $old 'update'
     $stale = Invoke-Maintenance $old 'update' ('1'*64)
@@ -678,7 +708,7 @@ try {
         throw 'Update changed durable machine state.'
     }
     Assert-NoCapture
-    Assert-MachineStateInventory
+    Assert-MachineStateSnapshot $maintenanceState 'Update'
 
     Write-Host 'Native maintenance E2E: uninstall and reinstall the exact enrolled package'
     $uninstallPin = Get-MaintenancePin $Image 'uninstall'
@@ -691,6 +721,7 @@ try {
     }
     Invoke-MaintenanceSession $Image 'uninstall' $uninstallPin -Commit
     Assert-NoCapture -Unregistered
+    Assert-MachineStateSnapshot $maintenanceState 'Uninstall'
     foreach ($name in @('theia-client.exe','wintun.dll')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Active runtime file survived uninstall: $name" }
     }
@@ -703,7 +734,7 @@ try {
     [IO.File]::Move($retiredExe, (Join-Path $root 'theia-client.exe'))
     if ((Invoke-Maintenance $Image 'reinstall' $restorePin).Code -ne 10) { throw 'Reinstall accepted an obsolete layout confirmation.' }
     Invoke-MaintenanceSession $Image 'reinstall' (Get-MaintenancePin $Image 'reinstall') -Commit
-    Assert-Complete $Image
+    Assert-InstalledPackage $Image
     Assert-NoCapture
     foreach ($name in @('uninstall-state','retained-client.exe','retained-wintun.dll')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Reinstall left retirement state: $name" }
@@ -713,7 +744,7 @@ try {
         (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash) {
         throw 'Uninstall/reinstall changed durable machine state.'
     }
-    Assert-MachineStateInventory
+    Assert-MachineStateSnapshot $maintenanceState 'Reinstall'
 
     if ((Invoke-Maintenance $Image 'unregister').Code -ne 10) { throw 'Obsolete partial removal entry was accepted.' }
     Assert-NoCapture
