@@ -147,7 +147,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     $alias = $null
     try {
         $socket.SendTimeout = 1500
-        $socket.ReceiveTimeout = 1500
+        $socket.ReceiveTimeout = if ($Dns -and !$Physical) { 8000 } else { 1500 }
         $wildcard = if ($family -eq 4) { [Net.IPAddress]::Any } else { [Net.IPAddress]::IPv6Any }
         $socket.Bind([Net.IPEndPoint]::new($wildcard, $sourcePort))
         if ($socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Fixture source port bind mismatch.' }
@@ -213,7 +213,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
         }
     } finally { $socket.Dispose() }
     Evidence @{ kind = 'result'; nonce = $hex; received = $received; alias = $alias } $Dns
-    if ($received -ne $Expected) { throw "Unexpected echo result: $Phase IPv$family $kind physical=$Physical" }
+    if ($received -ne $Expected) { throw "Unexpected fixture result: $Phase IPv$family $kind physical=$Physical DNS=$Dns" }
 }
 function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
     foreach ($peer in $peers) {
@@ -223,10 +223,25 @@ function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
         }
     }
 }
+# Compare only the persistent settings of the supplied physical adapter;
+# DHCP lifetimes and dynamic neighbour state are deliberately excluded.
+function Physical-Settings {
+    $adapter = Get-NetAdapter -InterfaceIndex $PhysicalInterfaceIndex
+    $dns = @(Get-DnsClientServerAddress -InterfaceIndex $PhysicalInterfaceIndex |
+        Sort-Object AddressFamily | ForEach-Object { "$($_.AddressFamily):$($_.ServerAddresses -join ',')" })
+    $routes = @(Get-NetRoute -InterfaceIndex $PhysicalInterfaceIndex -PolicyStore ActiveStore |
+        Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
+        ForEach-Object { "$($_.DestinationPrefix)|$($_.NextHop)|$($_.RouteMetric)" } | Sort-Object)
+    [ordered]@{ guid = $adapter.InterfaceGuid.ToString(); dns = $dns; defaults = $routes } | ConvertTo-Json -Compress
+}
+function Assert-PhysicalSettings {
+    if ((Physical-Settings) -cne $script:physicalBefore) { throw 'Physical adapter default routes or DNS settings changed.' }
+}
 function Capture-Adapters {
     @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' })
 }
 if ((Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaAntiDpiOwner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
+$script:physicalBefore = Physical-Settings
 Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
 $preview = Run-Theia @('anti-dpi','enroll','--config',$policy)
@@ -259,6 +274,7 @@ Run-Theia @('anti-dpi','tun-disconnect','--confirm',$releasePin) | Write-Host
 if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Explicit disconnect did not restore the guest.'
 }
+Assert-PhysicalSettings
 Test-Matrix 'disconnected' $true $true
 # Hard-kill the exact SCM owner. No service Stop/Disconnect confirmation.
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Host
@@ -281,6 +297,7 @@ Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $recovery 'tun-
 if ((Pending) -or (Capture-Adapters).Count -ne 0) {
     throw 'Offline recovery did not restore the guest.'
 }
+Assert-PhysicalSettings
 Test-Matrix 'recovered' $true $true
 Evidence @{ kind = 'complete' }
 Evidence @{ kind = 'complete' } $true

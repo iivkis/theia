@@ -2,12 +2,13 @@
 """Independent dual-stack byte-echo oracle for test-owner-vm.ps1.
 
 Run on the isolated peer, never on the guest whose WFP policy is under test.
-Explicit locally assigned addresses only. No DNS, TLS or internet dependency.
+Explicit locally assigned addresses only. Port 53 runs a synthetic DNS peer,
+not a recursive resolver; all other ports run the byte-echo peer.
 Verify guest and peer JSONL after the guest completes and the peer drains.
 Without an independent packet capture this proves payload only. Optional
 Linux AF_PACKET capture observes TCP/UDP traffic to the exact peer addresses
-and test port, including SYN without a successful application exchange. It
-does not observe DNS to other destinations, or arbitrary physical egress.
+and selected test port (including 53), including SYN without a successful
+application exchange. It does not observe other destinations or arbitrary egress.
 """
 import argparse
 import collections
@@ -348,7 +349,7 @@ def verify(guest, peer):
         if results[nonce] is not wanted or receipts[nonce] != int(wanted and not virtual):
             raise ValueError(f"oracle mismatch: {probe['phase']} IPv{probe['family']} {probe['protocol']}")
         if virtual:
-            address = ipaddress.ip_address(result_rows[nonce]["alias"])
+            address = ipaddress.ip_address(result_rows[nonce].get("alias", ""))
             pool = ipaddress.ip_network("198.18.0.0/17" if probe["family"] == 4 else "fd54:6865:6961::/64")
             slot = int(address) - int(pool.network_address) if address in pool else 0
             if not 1 <= slot <= 4096:
@@ -422,6 +423,26 @@ def verify_packets(guest, peer, capture):
     return count
 
 
+def verify_lifecycle(echo_guest, echo_peer, echo_packets,
+                     dns_guest, dns_peer, dns_packets, sha256):
+    """Require both independent packet matrices for the same guest run/image."""
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise ValueError("invalid expected image digest")
+    echo_count = verify_packets(echo_guest, echo_peer, echo_packets)
+    dns_count = verify_packets(dns_guest, dns_peer, dns_packets)
+    if (echo_peer[0]["port"] == 53 or dns_peer[0]["port"] != 53
+            or echo_peer[0]["capture"] == dns_peer[0]["capture"]
+            or echo_guest[0]["run"] != dns_guest[0]["run"]
+            or echo_guest[0]["sha256"] != sha256 or dns_guest[0]["sha256"] != sha256):
+        raise ValueError("mixed lifecycle evidence")
+    def probes(rows, field):
+        return {row[field] for row in rows if row["kind"] == "probe"}
+    if (probes(echo_guest, "nonce") & probes(dns_guest, "nonce")
+            or probes(echo_guest, "source_port") & probes(dns_guest, "source_port")):
+        raise ValueError("reused lifecycle probe identity")
+    return echo_count + dns_count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -439,8 +460,18 @@ def main():
     check.add_argument("--guest", type=Path, required=True)
     check.add_argument("--peer", type=Path, required=True)
     check.add_argument("--packets", type=Path, help="require independent TCP/UDP packet evidence")
+    both = sub.add_parser("verify-lifecycle", help="require both echo and DNS packet matrices")
+    for kind in ("echo", "dns"):
+        for source in ("guest", "peer", "packets"):
+            both.add_argument(f"--{kind}-{source}", type=Path, required=True)
+    both.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    if args.command == "serve":
+    if args.command == "verify-lifecycle":
+        count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
+                                 load(args.dns_guest), load(args.dns_peer), load(args.dns_packets),
+                                 args.sha256)
+        print(f"OWNER_ECHO_DNS_PACKET_MATRIX_OK: {count} probes")
+    elif args.command == "serve":
         if not 1 <= args.port <= 65535 or not 1 <= args.seconds <= 900:
             parser.error("invalid port or deadline")
         if args.stop_file and args.stop_file.exists():

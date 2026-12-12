@@ -58,6 +58,39 @@ def packet_fixture():
     return guest, peer, packets
 
 
+def dns_fixture():
+    guest, peer, packets = packet_fixture()
+    peer[0]["port"] = packets[0]["port"] = 53
+    identity = "d" * 32
+    peer[0]["capture"] = packets[0]["capture"] = packets[-1]["capture"] = identity
+    local = set()
+    for row in guest:
+        if row["kind"] == "probe":
+            row["source_port"] += 100
+            if not row["physical"]:
+                local.add(row["nonce"])
+    for row in guest:
+        if row["kind"] == "result" and row["nonce"] in local:
+            probe = next(x for x in guest if x["kind"] == "probe" and x["nonce"] == row["nonce"])
+            row["alias"] = "198.18.0.1" if probe["family"] == 4 else "fd54:6865:6961::1"
+    keep = set()
+    for row in peer:
+        if row["kind"] == "receipt" and row["nonce"] not in local:
+            keep.add((row["family"], row["protocol"], row["source_port"]))
+            row["source_port"] += 100
+    peer = [row for row in peer if row["kind"] != "receipt" or row["nonce"] not in local]
+    packets = [row for row in packets if row["kind"] != "packet"
+               or (row["family"], row["protocol"], row["source_port"]) in keep]
+    for row in packets:
+        if row["kind"] == "packet":
+            row["source_port"] += 100
+    packets[-1]["packets"] = packets[-1]["received"] = len(packets) - 2
+    for row in guest + peer:
+        if "nonce" in row:
+            row["nonce"] = "f" + row["nonce"][1:]
+    return guest, peer, packets
+
+
 def ethernet_ip(family, protocol, source, destination, port, syn=False, fragment=False):
     transport = bytearray(20 if protocol == 6 else 8)
     struct.pack_into("!HH", transport, 26000, port)
@@ -182,6 +215,51 @@ class OwnerPeerTests(unittest.TestCase):
                                              destinations[family], 49003, fragment=True)
                     with self.assertRaises(ValueError):
                         PEER.packet_tuple(fragmented, packed, 49003)
+
+
+    def test_dns_peer_exact_question_and_response(self):
+        nonce = "1" * 32
+        for family, kind in ((4, 1), (6, 28)):
+            query = (bytes.fromhex("123401000001000000000000") + b"\x20" + nonce.encode()
+                     + b"\x07fixture\x07invalid\x00" + struct.pack("!HH", kind, 1))
+            self.assertEqual(PEER.dns_reply(query, family),
+                             (nonce, bytes.fromhex("123481830001000000000000") + query[12:]))
+            for invalid in (query[:-1], query + b"\0", query[:2] + b"\x80" + query[3:]):
+                with self.assertRaises(ValueError):
+                    PEER.dns_reply(invalid, family)
+            with self.assertRaises(ValueError):
+                PEER.dns_reply(query, 6 if family == 4 else 4)
+
+    def test_dns_requires_stable_alias_and_no_physical_packets(self):
+        guest, peer, packets = dns_fixture()
+        self.assertEqual(PEER.verify_packets(guest, peer, packets), 28)
+        local = next(row for row in guest if row["kind"] == "probe" and not row["physical"])
+        for alias in ("192.0.2.1", "198.18.0.2", "198.18.127.2", None):
+            bad = copy.deepcopy(guest)
+            next(row for row in bad if row["kind"] == "result" and row["nonce"] == local["nonce"])["alias"] = alias
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                PEER.verify_packets(bad, peer, packets)
+        for probe in (row for row in guest if row["kind"] == "probe"
+                      and (not row["physical"] or not row["expected"])):
+            bad = copy.deepcopy(packets)
+            bad.insert(-1, dict(kind="packet", family=probe["family"], protocol=probe["protocol"],
+                                source_port=probe["source_port"], syn=probe["protocol"] == "tcp"))
+            bad[-1]["packets"] += 1
+            bad[-1]["received"] += 1
+            with self.subTest(phase=probe["phase"]), self.assertRaises(ValueError):
+                PEER.verify_packets(guest, peer, bad)
+
+    def test_combined_matrix_requires_same_image_and_run(self):
+        echo = packet_fixture()
+        dns = dns_fixture()
+        self.assertEqual(PEER.verify_lifecycle(*echo, *dns, "b" * 64), 56)
+        with self.assertRaises(ValueError):
+            PEER.verify_lifecycle(*echo, *dns, "c" * 64)
+        mixed = copy.deepcopy(dns)
+        for row in mixed[0]:
+            row["run"] = "e" * 32
+        with self.assertRaises(ValueError):
+            PEER.verify_lifecycle(*echo, *mixed, "b" * 64)
 
 
 if __name__ == "__main__":
