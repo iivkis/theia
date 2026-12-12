@@ -7,13 +7,13 @@ use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 use windows_sys::Win32::System::Services::SERVICE_STOPPED;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Operation { Update, Unregister, Uninstall, Reinstall }
+pub(crate) enum Operation { Update, Uninstall, Reinstall }
 impl Operation {
     pub(super) fn parse(value: &str) -> Option<Self> {
-        match value { "update" => Some(Self::Update), "unregister" => Some(Self::Unregister), "uninstall" => Some(Self::Uninstall), "reinstall" => Some(Self::Reinstall), _ => None }
+        match value { "update" => Some(Self::Update), "uninstall" => Some(Self::Uninstall), "reinstall" => Some(Self::Reinstall), _ => None }
     }
     pub(crate) fn name(self) -> &'static str {
-        match self { Self::Update => "update", Self::Unregister => "unregister", Self::Uninstall => "uninstall", Self::Reinstall => "reinstall" }
+        match self { Self::Update => "update", Self::Uninstall => "uninstall", Self::Reinstall => "reinstall" }
     }
 }
 
@@ -62,9 +62,21 @@ fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if read(path, bytes.len() as u64)? != bytes { return Err(denied()); }
     Ok(())
 }
+// Under the exact update marker and exclusive lease, a short write is
+// recoverable only when every byte already present is an exact prefix of
+// the approved content. Never replace a different or oversized object.
+fn incomplete_prefix(existing: &[u8], expected: &[u8]) -> bool {
+    existing.len() < expected.len() && expected.starts_with(existing)
+}
 fn ensure_file(path: &Path, bytes: &[u8], expected: [u8; 32]) -> io::Result<()> {
     if hash(bytes) != expected { return Err(denied()); }
-    if !exists(path)? { create(path, bytes)?; }
+    if exists(path)? {
+        let prior = read(path, MAX_IMAGE)?;
+        if prior == bytes { return Ok(()); }
+        if !incomplete_prefix(&prior, bytes) { return Err(denied()); }
+        fs::remove_file(path)?;
+    }
+    create(path, bytes)?;
     if protected_image_hash(path)? != expected { return Err(denied()); }
     Ok(())
 }
@@ -314,11 +326,7 @@ pub(super) fn commit(op: Operation, pin: [u8; 32], source: [u8; 32], image: &[u8
     let result = if matches!(op, Operation::Uninstall | Operation::Reinstall) {
         retirement_review(&root, op).and_then(|value| retire_or_restore(&root, op, value))
     } else {
-        reviewed(&root, op, source).and_then(|(review, pending)| match op {
-            Operation::Update => update(&root, review, pending, image),
-            Operation::Unregister => ServiceHandle::delete_stopped(),
-            _ => Err(denied()),
-        })
+        reviewed(&root, op, source).and_then(|(review, pending)| update(&root, review, pending, image))
     };
     match result {
         Ok(()) => 0,
@@ -331,51 +339,39 @@ pub(super) fn commit(op: Operation, pin: [u8; 32], source: [u8; 32], image: &[u8
 
 pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: [u8; 32], image: &[u8]) -> u32 {
     let Some(operation) = Operation::parse(operation) else { return EXIT_CHANGED; };
-    if matches!(operation, Operation::Uninstall | Operation::Reinstall) {
-        return match confirmation {
-            Some(pin) => commit(operation, pin, source, image),
-            None => match preview(operation, source) {
-                Ok(pin) => { println!("Confirm maintenance SHA256={}", hex(pin)); 0 }
-                Err(code) => code,
-            }
+    if let Some(pin) = confirmation { return commit(operation, pin, source, image); }
+    if operation != Operation::Update {
+        return match preview(operation, source) {
+            Ok(pin) => { println!("Confirm maintenance SHA256={}", hex(pin)); 0 }
+            Err(code) => code,
         };
     }
+    // Same exact read-only review as the broker; the CLI additionally
+    // exposes the state digest for deterministic transaction fixtures.
     let Ok(_lease) = crate::windows_mode::ModeLease::machine() else { return EXIT_CONFLICT; };
     let Ok(root) = installation::root() else { return EXIT_INSTALL; };
     let Ok(_root) = installation::protected(&root, true) else { return EXIT_INSTALL; };
     let Ok((review, pending)) = reviewed(&root, operation, source) else { return EXIT_CONFLICT; };
-    let expected = review.confirmation(operation);
-    let Some(confirmation) = confirmation else {
-        println!("Operation: {}", operation.name());
-        println!("Installed image SHA256={}", hex(review.old));
-        println!("Reviewed image SHA256={}", hex(review.new));
-        println!("Machine state SHA256={}", hex(review.state));
-        println!("Interrupted update: {pending}");
-        println!("Confirm maintenance SHA256={}", hex(expected));
-        return 0;
-    };
-    if confirmation != expected { return EXIT_CHANGED; }
-    let result = match operation {
-        Operation::Update => update(&root, review, pending, image),
-        Operation::Unregister => (|| {
-            stopped()?;
-            if state_digest(&root)? != review.state || protected_image_hash(&root.join(super::INSTALLED_CLIENT_EXE))? != review.old { return Err(denied()); }
-            ServiceHandle::delete_stopped()
-        })(),
-        _ => Err(denied()),
-    };
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            crate::diag!(Warn, "tun_setup", "maintenance_failed", "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
-            EXIT_INSTALL
-        }
-    }
+    println!("Operation: {}", operation.name());
+    println!("Installed image SHA256={}", hex(review.old));
+    println!("Reviewed image SHA256={}", hex(review.new));
+    println!("Machine state SHA256={}", hex(review.state));
+    println!("Interrupted update: {pending}");
+    println!("Confirm maintenance SHA256={}", hex(review.confirmation(operation)));
+    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_write_recovery_requires_exact_prefix() {
+        assert!(incomplete_prefix(b"", b"reviewed"));
+        assert!(incomplete_prefix(b"rev", b"reviewed"));
+        assert!(!incomplete_prefix(b"reX", b"reviewed"));
+        assert!(!incomplete_prefix(b"reviewed", b"reviewed"));
+        assert!(!incomplete_prefix(b"reviewed!", b"reviewed"));
+    }
     #[test]
     fn retirement_marker_requires_canonical_hashes() {
         let marker = Retirement { image: [1;32], state: [2;32] };
@@ -391,7 +387,8 @@ mod tests {
         assert!(Pending::parse(&(review.encode() + "\n")).is_none());
         assert!(Pending::parse(&Pending { new: review.old, ..review }.encode()).is_none());
         let pin = review.confirmation(Operation::Update);
-        assert_ne!(pin, review.confirmation(Operation::Unregister));
+        assert_ne!(pin, review.confirmation(Operation::Uninstall));
+        assert!(Operation::parse("unregister").is_none());
         for other in [Pending { old: [4;32], ..review }, Pending { new: [4;32], ..review }, Pending { state: [4;32], ..review }] {
             assert_ne!(pin, other.confirmation(Operation::Update));
         }

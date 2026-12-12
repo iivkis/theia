@@ -607,10 +607,22 @@ try {
     }
     $resumePin = $Matches[1]
     Write-ProtectedFixtureFile (Join-Path $root 'update-pending') "theia-update-v1 $(Hash $old) $(Hash $Image) $stateHash"
-    if ((Invoke-Maintenance $old 'update').Code -eq 0 -or (Invoke-Maintenance $Image 'unregister').Code -eq 0) {
+    if ((Invoke-Maintenance $old 'update').Code -eq 0 -or (Invoke-Maintenance $Image 'uninstall').Code -eq 0) {
         throw 'Pending update accepted wrong image or unregistration.'
     }
     if ((Get-MaintenancePin $Image 'update') -cne $resumePin) { throw 'Update review drifted after interruption.' }
+    # The marker owns these exact staging filenames; a crash during a
+    # write leaves a prefix that can be reconstructed without guessing.
+    $partial = Join-Path $root 'update-new.exe'
+    $sourceStream = [IO.File]::OpenRead($Image)
+    try {
+        $prefix = [byte[]]::new(64)
+        if ($sourceStream.Read($prefix,0,$prefix.Length) -ne $prefix.Length) { throw 'Fixture image too short.' }
+    } finally { $sourceStream.Dispose() }
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    $partialStream = [IO.FileStream]::new($partial,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,$acl)
+    try { $partialStream.Write($prefix,0,$prefix.Length); $partialStream.Flush($true) } finally { $partialStream.Dispose() }
     $result = Invoke-Maintenance $Image 'update' $resumePin
     if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
         throw "Second exact update failed: $($result.Code)"
@@ -654,24 +666,8 @@ try {
     }
     Assert-MachineStateInventory
 
-    Write-Host 'Native maintenance E2E: unregister exact stopped service, retain machine data'
-    $unregisterPin = Get-MaintenancePin $Image 'unregister'
-    $stale = Invoke-Maintenance $Image 'unregister' ('1'*64)
-    if ($stale.Code -ne 10 -or !(Get-Service -Name $service -ErrorAction SilentlyContinue)) {
-        throw 'Stale unregistration approval changed SCM.'
-    }
-    $result = Invoke-Maintenance $Image 'unregister' $unregisterPin
-    if ($result.Code -ne 0 -or (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
-        throw "Exact service unregistration failed: $($result.Code)"
-    }
-    if ((Hash $installedPolicy) -ne $policyHash -or (Hash $floors[0].FullName) -ne $floorHash -or
-        (Hash $ledgerFloor) -ne $ledgerHash -or (Hash $ledgerSlot) -ne $slotHash -or
-        (Hash (Join-Path $root 'install.toml')) -ne $manifestHash -or (Hash (Join-Path $root 'wintun.dll')) -ne $dllHash -or
-        (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
-        throw 'Unregistration changed retained package or machine data.'
-    }
-    Assert-NoCapture -Unregistered
-    Assert-MachineStateInventory
+    if ((Invoke-Maintenance $Image 'unregister').Code -ne 10) { throw 'Obsolete partial removal entry was accepted.' }
+    Assert-NoCapture
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E passed.'
 } catch {

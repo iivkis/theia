@@ -99,7 +99,7 @@ fn layout(root: &Path, pending: bool, update: bool) -> Result<(), super::SetupIs
     }
     for name in [RETIRED, RETIRED_IMAGE, RETIRED_DLL] {
         match std::fs::symlink_metadata(root.join(name)) {
-            Ok(_) => return Err(SetupIssue::MaintenancePending),
+            Ok(_) => return Err(SetupIssue::RetirementPending),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(SetupIssue::from_layout_error(error)),
         }

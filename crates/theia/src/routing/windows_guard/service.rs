@@ -596,6 +596,7 @@ pub(crate) enum SetupIssue {
     MissingInstallation,
     IncompleteInstallation,
     MaintenancePending,
+    RetirementPending,
     WrongPolicy,
     Administrator,
     MissingService,
@@ -609,6 +610,7 @@ impl std::fmt::Display for SetupIssue {
                 "Protected TUN installation is incomplete; repair it before connecting"
             }
             Self::MaintenancePending => "An executable update is incomplete; resume the exact reviewed update before connecting",
+            Self::RetirementPending => "TUN components are retired or their restoration is incomplete; use reviewed reinstall",
             Self::WrongPolicy => {
                 "Open the installed Program Files\\TheiaAntiDpi\\anti-dpi.toml policy"
             }
@@ -857,6 +859,7 @@ mod tests {
             SetupIssue::MissingInstallation,
             SetupIssue::IncompleteInstallation,
             SetupIssue::MaintenancePending,
+            SetupIssue::RetirementPending,
             SetupIssue::WrongPolicy,
             SetupIssue::Administrator,
             SetupIssue::MissingService,

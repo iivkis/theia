@@ -107,7 +107,7 @@ impl BrokerPlan {
         let mode = match issue {
             Some(SetupIssue::MissingInstallation) => Mode::Install,
             Some(SetupIssue::IncompleteInstallation) => Mode::Repair,
-            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService | SetupIssue::MaintenancePending) => {
+            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService | SetupIssue::MaintenancePending | SetupIssue::RetirementPending) => {
                 return Err(denied())
             }
             _ => {
@@ -148,7 +148,6 @@ impl BrokerPlan {
         Ok(Self { plan: None, image, image_hash: hash(&bytes), mode: Mode::Manage, document: None })
     }
     pub(crate) fn prepare_maintenance(op: MaintenanceOperation) -> io::Result<Self> {
-        if op == MaintenanceOperation::Unregister { return Err(denied()); }
         let mut plan = Self::prepare_management()?;
         let root = installation::root()?;
         // Never try to replace or retire the executable hosting this UI.
@@ -675,7 +674,12 @@ fn parent(
                         timeout(IO_WAIT, write_line(&mut client, &format!("commit {}", hex(pin)))).await.map_err(|_| denied())??;
                         let response = timeout(OP_WAIT, read_line(&mut client)).await.map_err(|_| denied())??;
                         if response == "maintenance done" {
-                            set_view(view, UiState::Unknown, None, None, Some(format!("{}: операция завершена. Проверяется состояние TUN.", op.name())));
+                            let notice = match op {
+                                MaintenanceOperation::Update => "Компоненты TUN обновлены.",
+                                MaintenanceOperation::Uninstall => "Рабочие компоненты TUN удалены; защищённые данные сохранены.",
+                                MaintenanceOperation::Reinstall => "Компоненты TUN восстановлены; служба остановлена.",
+                            };
+                            set_view(view, UiState::Unknown, None, None, Some(notice.into()));
                             return Ok(None);
                         }
                         let code = response.strip_prefix("error ").and_then(|v| v.parse::<u32>().ok()).ok_or_else(denied)?;
@@ -979,7 +983,8 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
         if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
         if let Mode::Maintenance(op) = mode {
-            if installation::root().is_err() || installation::root().is_ok_and(|root| image.starts_with(root)) { return EXIT_CHANGED; }
+            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
+            if image.starts_with(root) { return EXIT_CHANGED; }
             if wait_for_activation(&mut server, || unsafe { WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT }).await.is_err() { return 42; }
             let pin = match maintenance::preview(op, image_hash) {
                 Ok(pin) => pin,
