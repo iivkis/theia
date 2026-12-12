@@ -97,7 +97,13 @@ async def serve(args):
                 session.initiate_connection()
                 writer.write(session.data_to_send())
                 await writer.drain()
-                while data := await asyncio.wait_for(reader.read(65536), 10):
+                while not args.stop_file.exists():
+                    try:
+                        data = await asyncio.wait_for(reader.read(65536), .5)
+                    except TimeoutError:
+                        continue
+                    if not data:
+                        break
                     for event in session.receive_data(data):
                         if isinstance(event, h2.events.RequestReceived):
                             if event.stream_ended is None:
@@ -134,7 +140,7 @@ async def serve(args):
         listener = await asyncio.start_server(handler, str(bind), 443, ssl=context,
                                               ssl_handshake_timeout=5)
         try:
-            record(kind="ready", resolver=args.resolver, domain=args.domain,
+            record(kind="ready", resolver=args.resolver, domain=args.domain, bind=str(bind),
                    answer4=str(addresses[1]) if addresses[1] is not None else None,
                    answer6=str(addresses[28]) if addresses[28] is not None else None)
             print("OWNER_DOH_READY", flush=True)

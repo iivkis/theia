@@ -371,6 +371,25 @@ def quic_application(args, stack):
     raise TimeoutError("H3 exchange timed out")
 
 
+def product_hostname(value):
+    # The live product rejects reserved/non-public suffixes even when the
+    # lab overrides DNS. Keep the synthetic oracle data separate from
+    # configuration that is supposed to work through the actual owner.
+    return (isinstance(value, str) and "." in value and len(value)<=253
+            and not value.endswith((".local",".localhost",".internal",".onion",
+                                    ".test",".invalid",".example"))
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label)
+                    for label in value.split(".")))
+
+
+def public_class_address(value):
+    address = ipaddress.ip_address(value)
+    if (not address.is_global or address.is_multicast or address.is_loopback
+            or address.is_unspecified or getattr(address,"ipv4_mapped",None) is not None):
+        raise ValueError("use a locally assigned public-class address in the isolated lab")
+    return address
+
+
 def policy_scope(document, name, ingress, phase, strategy, http_port, socks_port):
     settings = document["anti_dpi"]
     wanted_mode = "tun" if ingress=="tun" else "system_proxy"
@@ -386,12 +405,14 @@ def policy_scope(document, name, ingress, phase, strategy, http_port, socks_port
             or consent.get("direct_egress") is not True
             or consent.get("direct_dpi") is not (phase=="modify")
             or consent.get("direct_dpi_stun") is not (phase=="modify" and strategy=="stun_fingerprint")
-            or not resolver.get("hostname") or len(resolver.get("bootstrap",[]))!=1):
+            or not product_hostname(name) or not product_hostname(resolver.get("hostname"))
+            or resolver["hostname"]==name or len(resolver.get("bootstrap",[]))!=1):
         raise ValueError("fixture requires one exact reviewed target/action and explicit consent")
     if (settings["proxy"].get("http_listen")!=f"127.0.0.1:{http_port}"
             or settings["proxy"].get("socks5_listen")!=f"127.0.0.1:{socks_port}"):
         raise ValueError("fixture listener differs from reviewed configuration")
-    return revision, resolver["hostname"]
+    bootstrap = public_class_address(resolver["bootstrap"][0])
+    return revision, resolver["hostname"], str(bootstrap)
 
 
 def owner_binding(status, ingress, revision, policy):
@@ -426,8 +447,10 @@ def app(args):
     if args.config.stat().st_size>1024*1024 or not re.fullmatch(r"[0-9a-f]{64}",args.policy_sha256):
         raise ValueError("invalid reviewed config")
     policy_bytes = args.config.read_bytes()
-    revision,resolver = policy_scope(tomllib.loads(policy_bytes.decode("utf-8")),args.name,args.ingress,
-                                     args.phase,args.strategy,args.http_port,args.socks_port)
+    revision,resolver,bootstrap = policy_scope(tomllib.loads(policy_bytes.decode("utf-8")),args.name,args.ingress,
+                                               args.phase,args.strategy,args.http_port,args.socks_port)
+    if ipaddress.ip_address(bootstrap)==public_class_address(args.origin):
+        raise ValueError("resolver and application origin must be distinct addresses")
     instance = read_owner(args,revision)
     if args.strategy.startswith("tcp_"):
         operation = tcp_application
@@ -447,7 +470,7 @@ def app(args):
                        strategy=args.strategy, family=args.family, name=args.name, sha256=args.sha256,
                        transcript=first, success=success, config_sha256=digest(policy_bytes),
                        policy_sha256=args.policy_sha256, revision=revision, instance=instance,
-                       resolver=resolver), out)
+                       resolver=resolver, resolver_bootstrap=bootstrap), out)
         out.write("\n")
 
 
@@ -763,6 +786,8 @@ def verify(application, origin, packets, doh, sha256):
     family = application["family"]
     if (len(doh)<4 or doh[0].get("kind")!="ready" or doh[-1].get("kind")!="complete"
             or doh[0].get("domain")!=application["name"] or doh[0].get("resolver")!=application.get("resolver")
+            or ipaddress.ip_address(doh[0].get("bind",""))!=ipaddress.ip_address(application.get("resolver_bootstrap",""))
+            or ipaddress.ip_address(doh[0]["bind"])==ipaddress.ip_address(start["origin"])
             or ipaddress.ip_address(doh[0].get(f"answer{family}") or "")!=ipaddress.ip_address(start["origin"])
             or doh[0].get("answer6" if family==4 else "answer4") is not None):
         raise ValueError("missing exact-family protected DoH")
@@ -808,6 +833,7 @@ def verify_matrix(directory, sha256):
     for ingress in ("proxy","tun"):
         for strategy in STRATEGIES:
             for family in (4,6):
+                comparison = None
                 for phase in ("direct","modify"):
                     app, peer = verify_case(directory/f"{ingress}-{strategy}-v{family}-{phase}",sha256)
                     if (app["ingress"],app["strategy"],app["family"],app["phase"])!=(ingress,strategy,family,phase):
@@ -817,6 +843,12 @@ def verify_matrix(directory, sha256):
                     seen_runs.add(app["run"])
                     seen_names.add(app["name"])
                     seen_captures.add(peer["capture"])
+                    path = (ipaddress.ip_address(peer["origin"]),
+                            ipaddress.ip_address(peer["guest_source"]), app["resolver"],
+                            ipaddress.ip_address(app["resolver_bootstrap"]))
+                    if comparison is not None and comparison != path:
+                        raise ValueError("Direct/Modify did not use the same physical path and resolver")
+                    comparison = path
                     count+=1
     return count
 
@@ -866,11 +898,12 @@ def main():
             print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {verify_matrix(args.directory,args.sha256)} cases")
         return
     if (not re.fullmatch(r"[0-9a-f]{32}",args.run) or args.run not in args.name.split(".")
-            or len(args.name)>253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label) for label in args.name.split("."))
+            or not product_hostname(args.name)
             or any(ipaddress.ip_address(raw).version != args.family or ipaddress.ip_address(raw).is_loopback
                    or ipaddress.ip_address(raw).is_multicast or ipaddress.ip_address(raw).is_unspecified
                    for raw in (args.origin,args.guest_source))):
         raise ValueError("invalid isolated case identity")
+    public_class_address(args.origin)
     if args.command == "app":
         app(args)
     else:

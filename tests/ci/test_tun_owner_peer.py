@@ -250,7 +250,8 @@ def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", 
     app = dict(kind="application", run=run, phase=phase, ingress=ingress,
                strategy=strategy, family=family, name=name, sha256="b"*64,
                transcript=transcript, success=phase=="modify", config_sha256="e"*64,
-               policy_sha256="f"*64, revision=1, instance="a"*64, resolver="resolver.fixture.example")
+               policy_sha256="f"*64, revision=1, instance="a"*64, resolver="resolver.fixture.example",
+               resolver_bootstrap="192.0.2.53")
     source = "192.0.2.10" if family==4 else "2001:db8::10"
     address = "192.0.2.2" if family==4 else "2001:db8::2"
     peer = [dict(kind="ready", run=run, phase=phase, ingress=ingress, strategy=strategy,
@@ -268,7 +269,7 @@ def native_case(ingress="tun", strategy="tcp_header", family=4, phase="modify", 
                dict(kind="packet", family=family, protocol=protocol, source_port=29000,
                     source_ip=source, syn=protocol=="tcp", payload_bytes=100),
                dict(kind="complete", capture=capture, drops=0, received=1, packets=1)]
-    doh = [dict(kind="ready", domain=name, resolver="resolver.fixture.example",
+    doh = [dict(kind="ready", domain=name, resolver="resolver.fixture.example", bind=app["resolver_bootstrap"],
                 answer4=address if family==4 else None, answer6=address if family==6 else None),
            dict(kind="query", qtype=1), dict(kind="query", qtype=28),
            dict(kind="complete", a=1, aaaa=1)]
@@ -756,7 +757,7 @@ class OwnerPeerTests(unittest.TestCase):
                     rows = native_case(strategy=strategy, family=family, phase=phase)
                     NATIVE.verify(*rows, "b"*64)
                     for mutation in ("wrong-image","wrong-shape","wrong-family","loss","no-doh",
-                                     "wrong-answer","replayed-flight","wrong-source"):
+                                     "wrong-answer","wrong-bootstrap","replayed-flight","wrong-source"):
                         a,p,c,d = copy.deepcopy(rows)
                         if mutation=="wrong-image":
                             a["sha256"]="a"*64
@@ -770,6 +771,8 @@ class OwnerPeerTests(unittest.TestCase):
                             del d[1]
                         elif mutation=="wrong-answer":
                             d[0]["answer4" if family==4 else "answer6"]="127.0.0.1" if family==4 else "::1"
+                        elif mutation=="wrong-bootstrap":
+                            d[0]["bind"]="192.0.2.54"
                         elif mutation=="replayed-flight":
                             p.insert(2,dict(p[1]))
                         else:
@@ -797,6 +800,21 @@ class OwnerPeerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     NATIVE.verify_matrix(Path(directory),"b"*64)
                 cases[key]=original
+                for field, value in (("origin","192.0.2.99"),("guest_source","192.0.2.11")):
+                    good=cases[other]
+                    a,p=copy.deepcopy(good)
+                    p[field]=value
+                    cases[other]=(a,p)
+                    with self.assertRaises(ValueError):
+                        NATIVE.verify_matrix(Path(directory),"b"*64)
+                    cases[other]=good
+                good=cases[other]
+                a,p=copy.deepcopy(good)
+                a["resolver_bootstrap"]="192.0.2.54"
+                cases[other]=(a,p)
+                with self.assertRaises(ValueError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                cases[other]=good
                 del cases[other]
                 with self.assertRaises(KeyError):
                     NATIVE.verify_matrix(Path(directory),"b"*64)
@@ -804,16 +822,25 @@ class OwnerPeerTests(unittest.TestCase):
 
 
     def test_native_case_policy_and_owner_binding(self):
-        name = "fixture.example"
+        name = "fixture.example.org"
         policy = "b"*64
         instance = "c"*64
         document = {"schema_version":1,"anti_dpi":{"ingress_mode":"system_proxy","revision":2,
                     "rules":[{"domains":["full:"+name],"action":"direct_via_client_anti_dpi"}],
                     "consent":{"direct_egress":True,"direct_dpi":True,"direct_dpi_stun":False},
-                    "resolver":{"hostname":"resolver.fixture.example","bootstrap":["192.0.2.2"]},
+                    "resolver":{"hostname":"resolver.fixture.example.org","bootstrap":["93.184.216.34"]},
                     "proxy":{"http_listen":"127.0.0.1:8080","socks5_listen":"127.0.0.1:1080"}}}
         self.assertEqual(NATIVE.policy_scope(document,name,"proxy","modify","tcp_header",8080,1080),
-                         (2,"resolver.fixture.example"))
+                         (2,"resolver.fixture.example.org","93.184.216.34"))
+        for host in ("fixture.example","fixture.invalid","localhost"):
+            bad=copy.deepcopy(document)
+            bad["anti_dpi"]["resolver"]["hostname"]=host
+            with self.assertRaises(ValueError):
+                NATIVE.policy_scope(bad,name,"proxy","modify","tcp_header",8080,1080)
+        bad=copy.deepcopy(document)
+        bad["anti_dpi"]["resolver"]["bootstrap"]=["192.0.2.2"]
+        with self.assertRaises(ValueError):
+            NATIVE.policy_scope(bad,name,"proxy","modify","tcp_header",8080,1080)
         for phase in ("direct", "modify"):
             bad=copy.deepcopy(document)
             bad["anti_dpi"]["consent"]["direct_egress"]=False
