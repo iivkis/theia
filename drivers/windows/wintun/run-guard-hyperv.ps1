@@ -8,14 +8,20 @@ param(
     [Parameter(Mandatory=$true)][PSCredential]$GuestAdmin,
     [Parameter(Mandatory=$true)][PSCredential]$StandardUser,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$TheiaSha256,
-    [Parameter(Mandatory=$true)][ValidateSet('reboot','hotplug','bfe','network','retained')][string]$Scenario,
+    [Parameter(Mandatory=$true)][ValidateSet('reboot','hotplug','bfe','sleep','network','retained','dns')][string]$Scenario,
     [Parameter(Mandatory=$true)][int[]]$InterfaceIndex,
     [Parameter(Mandatory=$true)][string[]]$Source4,
     [Parameter(Mandatory=$true)][string[]]$Source6,
     [Parameter(Mandatory=$true)][string]$Peer4,
     [Parameter(Mandatory=$true)][string]$Peer6,
-    [Parameter(Mandatory=$true)][ValidateRange(1024,65535)][int]$Port,
+    [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$Port,
     [Parameter(Mandatory=$true)][string]$EvidenceDirectory,
+    [Net.IPAddress]$SecondDnsPeer4,
+    [Net.IPAddress]$SecondDnsPeer6,
+    [Net.IPAddress]$DnsAnswer4,
+    [Net.IPAddress]$DnsAnswer6,
+    [string]$DnsFixtureDomain,
+    [string]$DnsResolverHost,
     [string]$HotplugMac,
     [string]$HotplugSource4,
     [string]$HotplugSource6,
@@ -27,6 +33,15 @@ $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true' -or $VmId -eq $ObserverVmId -or
     $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2) {
     throw 'Only an explicitly provisioned isolated two-guest lab is supported.'
+}
+$dnsFields = @('SecondDnsPeer4','SecondDnsPeer6','DnsAnswer4','DnsAnswer6','DnsFixtureDomain','DnsResolverHost')
+$dnsSupplied = @($dnsFields | Where-Object { $PSBoundParameters.ContainsKey($_) })
+if ($Scenario -eq 'dns') {
+    if ($Port -ne 53 -or $dnsSupplied.Count -ne $dnsFields.Count -or
+        !$SecondDnsPeer4 -or !$SecondDnsPeer6 -or !$DnsAnswer4 -or !$DnsAnswer6 -or
+        !$DnsFixtureDomain -or !$DnsResolverHost) { throw 'DNS requires port 53 and all six fixture inputs.' }
+} elseif ($Port -lt 1024 -or $dnsSupplied.Count) {
+    throw 'Echo requires an unprivileged port and no system DNS inputs.'
 }
 if ((Get-Service vmms).Status -ne 'Running') { throw 'Hyper-V unavailable.' }
 $vm = Get-VM -Id $VmId
@@ -98,6 +113,14 @@ function Start-Stage([string]$Stage) {
     }
     if ($Stage -eq 'transition') {
         $options.Transition=$Scenario
+        if ($Scenario -eq 'dns') {
+            $options.SecondDnsPeer4=$SecondDnsPeer4.ToString()
+            $options.SecondDnsPeer6=$SecondDnsPeer6.ToString()
+            $options.DnsAnswer4=$DnsAnswer4.ToString()
+            $options.DnsAnswer6=$DnsAnswer6.ToString()
+            $options.DnsFixtureDomain=$DnsFixtureDomain
+            $options.DnsResolverHost=$DnsResolverHost
+        }
         if ($Scenario -eq 'hotplug') {
             $options.HotplugReadyPath=Join-Path $guestDir 'hotplug.ready'
             $options.HotplugMac=$HotplugMac
@@ -188,6 +211,9 @@ try {
         Finish-Stage $job 180
         $job=$null
     } else {
+        if ($Scenario -eq 'sleep') {
+            Write-Host 'Native guest sleep requires platform support and an out-of-band wake within the stage deadline. VM pause is not a substitute.'
+        }
         $job=Start-Stage 'transition'
         if ($Scenario -eq 'hotplug') {
             $deadline=[DateTime]::UtcNow.AddSeconds(100)
