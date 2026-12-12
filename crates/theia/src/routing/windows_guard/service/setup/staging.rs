@@ -1,7 +1,7 @@
 //! Cleanup only stages created by the native installer transaction, after
 //! both recorded processes have exited. Unknown objects and repair backups
 //! are retained. The caller holds the exclusive machine mode lease.
-use super::{denied, installation, Process, ServiceHandle};
+use super::{denied, installation, Process};
 use std::{fs, io::{self, Read}, os::windows::io::AsRawHandle, path::{Path, PathBuf}};
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
@@ -85,13 +85,22 @@ pub(super) fn clear_published_marker(root: &Path) -> io::Result<()> {
         Ok(_) => {}
     }
     let _directory = installation::protected(root, true)?;
-    // Publication removes this marker before SCM creation. Any service
-    // present here is inconsistent with the interrupted boundary.
-    match ServiceHandle::open_for_status() {
-        Err(error) if error.raw_os_error() == Some(super::ERROR_SERVICE_DOES_NOT_EXIST as i32) => {}
-        _ => return Err(denied()),
-    }
+    // The pending root was admitted under the machine lease. Retire only
+    // its prior transaction marker; the installer must independently
+    // validate any partial SCM service and every original component.
     verify_owner(&marker_text(&path)?, None)?;
+    fs::remove_file(path)
+}
+
+pub(super) fn finalize_owner_marker(root: &Path, child: u32) -> io::Result<()> {
+    let path = root.join(MARKER);
+    let _directory = installation::protected(root, true)?;
+    let text = marker_text(&path)?;
+    let owner = owner(&text).ok_or_else(denied)?;
+    if owner.helper != std::process::id() || owner.child != child {
+        return Err(denied());
+    }
+    // The caller has already confirmed that its private job is empty.
     fs::remove_file(path)
 }
 

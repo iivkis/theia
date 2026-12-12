@@ -474,6 +474,13 @@ try {
         }
         $phase = 37
         try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }
+        # Bind every native repair mutation to the current transaction,
+        # after checking the original pending inventory and stopped owner.
+        $stagedOwner = Join-Path $stage 'stage-owner'
+        if (Test-Path -LiteralPath $stagedOwner) {
+            Assert-ProtectedEntry $stagedOwner $false
+            Write-Protected (Join-Path $root 'stage-owner') (Read-Bounded $stagedOwner 128)
+        }
         $repairStep = 1
         try { [Console]::WriteLine("THEIA_SETUP_REPAIR_STEP $repairStep") } catch { }
         $oldImageHash = (Get-FileHash -LiteralPath $existingImage -Algorithm SHA256).Hash
@@ -535,14 +542,8 @@ try {
     } else {
         [IO.Directory]::Move($stage, $root)
         $published = $true
-        # A crash here leaves both pending and owner markers in the root.
-        # Reviewed native Repair clears the owner marker only after proving
-        # the previous processes are gone and no service was created.
-        $ownerMarker = Join-Path $root 'stage-owner'
-        if (Test-Path -LiteralPath $ownerMarker) {
-            Assert-ProtectedEntry $ownerMarker $false
-            [IO.File]::Delete($ownerMarker)
-        }
+        # The native finalizer removes stage-owner only after the whole job
+        # has exited and exact installed readback succeeds.
     }
     $phase = 25
     try { [Console]::WriteLine("THEIA_SETUP_PHASE $phase") } catch { }

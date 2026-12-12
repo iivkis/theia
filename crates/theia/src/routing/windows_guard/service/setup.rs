@@ -982,7 +982,7 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     let (input_sender, input_receiver) = std::sync::mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
         read_installer_output(stdout, input_receiver, |stage, old, new| {
-            if !repair {
+            if !repair || std::time::Instant::now() >= deadline {
                 return Err(denied());
             }
             native_swap(stage, old, new, image_hash)
@@ -1042,6 +1042,9 @@ fn install(image: &Path, image_hash: [u8; 32], mut doc: Document, repair: bool, 
     {
         return Err(denied());
     }
+    // Both child pipes have drained and SCM readback succeeded. Remove
+    // our exact transaction identity before publishing setup completion.
+    staging::finalize_owner_marker(&root, child.id())?;
     // Remove only the pinned setup marker, never the machine recovery
     // journal. The caller still holds the exclusive machine mode lease.
     let marker = root.join("setup-pending");
@@ -1071,9 +1074,11 @@ fn verify_installed(image_hash: Option<[u8; 32]>) -> io::Result<(PathBuf, PathBu
         }
     })?;
     let _directory = stage("root_acl", || installation::protected(&root, true))?;
-    match std::fs::symlink_metadata(root.join(staging::MARKER)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err(denied()),
+    if image_hash.is_none() {
+        match std::fs::symlink_metadata(root.join(staging::MARKER)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(denied()),
+        }
     }
     let image = root.join(INSTALLED_CLIENT_EXE);
     let mut file = stage("image_acl", || installation::protected(&image, false))?;
@@ -1273,10 +1278,6 @@ fn dispatch_inner(args: &[String], progress: Option<Arc<AtomicU32>>) -> u32 {
             // backup-containing stages remain untouched.
             staging::cleanup_orphans(&root);
             let doc = if repair {
-                let root = match installation::root() {
-                    Ok(root) => root,
-                    Err(_) => return EXIT_INSTALL,
-                };
                 let original = (|| -> io::Result<Document> {
                     let mut file = installation::protected(&root.join("anti-dpi.toml"), false)?;
                     let mut bytes = Vec::new();

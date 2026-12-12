@@ -65,10 +65,12 @@ impl InstallerJob {
 
     pub(super) fn wait(&self, child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
         let failure = loop {
+            if Instant::now() >= deadline {
+                break io::ErrorKind::TimedOut.into();
+            }
             match (self.active(), child.try_wait()) {
                 (Ok(0), Ok(Some(status))) => return Ok(status),
                 (Err(error), _) | (_, Err(error)) => break error,
-                _ if Instant::now() >= deadline => break io::ErrorKind::TimedOut.into(),
                 _ => thread::sleep(Duration::from_millis(25)),
             }
         };
@@ -89,6 +91,32 @@ mod tests {
     use super::*;
     use std::{io::Write, os::windows::process::CommandExt, process::{Command, Stdio}};
     use windows_sys::Win32::{System::Threading::CREATE_NO_WINDOW, UI::Shell::FOLDERID_System};
+
+    #[test]
+    fn deadline_drains_spawned_descendants() {
+        let system = crate::windows_mode::known_folder(&FOLDERID_System).unwrap();
+        let powershell = system.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let job = InstallerJob::new().unwrap();
+        let mut child = Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; $null=[Console]::In.ReadLine(); $p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoLogo -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30' -PassThru; $p.WaitForExit()"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        job.attach(&child).unwrap();
+        child.stdin.take().unwrap().write_all(b"begin\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while job.active().unwrap() < 2 {
+            assert!(Instant::now() < deadline, "descendant was not contained");
+            assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let result = job.wait(&mut child, Instant::now() + Duration::from_millis(200));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(job.active().unwrap(), 0);
+    }
 
     #[test]
     fn contained_installer_deadline_and_normal_exit() {
