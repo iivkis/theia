@@ -128,6 +128,8 @@ try {
             if ($ready.$field -cne $case.$field) { throw 'Independent readiness belongs to another case.' }
         }
         if ($ready.kind -cne 'ready' -or $ready.capture -cnotmatch '^[0-9a-f]{32}$' -or
+            $ready.sha256 -cne $sha -or $ready.resolver -cne $case.resolver -or
+            [Net.IPAddress]::Parse($ready.resolver_bootstrap) -ne [Net.IPAddress]::Parse($case.resolver_bind) -or
             (Test-Path -LiteralPath (Join-Path $dir 'app.json')) -or
             (Test-Path -LiteralPath (Join-Path $dir 'suite-complete.json'))) { throw 'Stale independent evidence.' }
         $guestReady=Join-Path $guestRoot "$($case.run).ready.json"

@@ -220,11 +220,17 @@ def run(args):
     if args.candidate and (args.ingress!="tun" or not args.publish
             or not re.fullmatch(r"[0-9a-f]{64}",args.previous_config_sha256)):
         raise ValueError("only reviewed TUN publication permits staging")
-    config_bytes=(args.candidate or args.config).read_bytes()
+    config_source=args.candidate or args.config
+    if config_source.stat().st_size>1024*1024:
+        raise ValueError("oversized config")
+    config_bytes=config_source.read_bytes()
     if len(config_bytes)>1024*1024:
         raise ValueError("oversized config")
-    revision,_,_=NATIVE.policy_scope(tomllib.loads(config_bytes.decode("utf-8")),args.name,
+    revision,resolver,bootstrap=NATIVE.policy_scope(tomllib.loads(config_bytes.decode("utf-8")),args.name,
                                      args.ingress,args.phase,args.strategy,args.http_port,args.socks_port)
+    if (ready.get("sha256")!=args.sha256 or ready.get("resolver")!=resolver
+            or ready.get("resolver_bootstrap")!=bootstrap):
+        raise ValueError("reviewed guest resolver or image differs from independent readiness")
     if pending():
         raise RuntimeError("recovery pending; refusing to mutate or recover it")
     before_proxy=proxy_snapshot()

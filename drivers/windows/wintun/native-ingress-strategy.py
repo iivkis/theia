@@ -972,7 +972,23 @@ def peer_suite(args):
             # Publish the exact initialized peer identity only after all
             # observers have announced readiness. A fresh directory and
             # atomic rename are the inter-process handoff.
-            ready_row = read_rows(directory/"peer.jsonl")[0]
+            with (directory/"peer.jsonl").open(encoding="utf-8") as handle:
+                ready_row=json.loads(handle.readline())
+            with (directory/"doh.jsonl").open(encoding="utf-8") as handle:
+                doh_ready=json.loads(handle.readline())
+            with (directory/"packets.jsonl").open(encoding="utf-8") as handle:
+                packet_ready=json.loads(handle.readline())
+            if (any(ready_row.get(k)!=getattr(args,k) for k in
+                    ("run","phase","ingress","strategy","family","name","origin","guest_source"))
+                    or not re.fullmatch(r"[0-9a-f]{32}",ready_row.get("capture",""))
+                    or packet_ready!=dict(kind="ready",capture=ready_row["capture"],
+                                         port=3478 if args.strategy=="stun_fingerprint" else 443)
+                    or doh_ready.get("resolver")!=args.resolver or doh_ready.get("domain")!=args.name
+                    or ipaddress.ip_address(doh_ready.get("bind",""))!=resolver
+                    or ipaddress.ip_address(doh_ready.get(f"answer{args.family}") or "")!=origin
+                    or doh_ready.get("answer6" if args.family==4 else "answer4") is not None):
+                raise ValueError("observer readiness differs from exact planned path")
+            ready_row.update(sha256=args.sha256,resolver=args.resolver,resolver_bootstrap=str(resolver))
             ready_tmp = directory/"suite-ready.pending"
             ready_tmp.write_text(json.dumps(ready_row)+"\n",encoding="utf-8")
             ready_tmp.rename(directory/"suite-ready.json")
