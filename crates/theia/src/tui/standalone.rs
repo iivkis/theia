@@ -1227,6 +1227,8 @@ enum ConnectionView {
     Recovery,
     Install,
     Repair,
+    Maintenance,
+    Retired,
     Authority,
     Unknown,
     Conflict,
@@ -1248,6 +1250,8 @@ impl ConnectionView {
             Self::Recovery => "Требуется восстановление · сеть может быть заблокирована",
             Self::Install => "TUN не установлен",
             Self::Repair => "Установка TUN не завершена",
+            Self::Maintenance => "Обновление TUN не завершено",
+            Self::Retired => "Компоненты TUN удалены / ожидают восстановления",
             Self::Authority => "Требуются права Windows для проверки TUN",
             Self::Unknown => "Состояние сети не подтверждено",
             Self::Conflict => "Установка или настройки сети требуют проверки",
@@ -1266,6 +1270,8 @@ impl ConnectionView {
             Self::Recovery => ('v', "Восстановить сеть"),
             Self::Install => ('i', "Подключить с установкой"),
             Self::Repair => ('r', "Восстановить установку"),
+            Self::Maintenance => ('u', "Завершить обновление TUN"),
+            Self::Retired => ('k', "Восстановить компоненты TUN"),
             Self::Authority => ('i', "Подключить TUN"),
             Self::Failed => ('p', "Отключить"),
             _ => return None,
@@ -2441,9 +2447,19 @@ impl Panel {
                     if self.session.is_none() && self.broker.is_none()
                         && !matches!(self.tun_state, TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery)
                     {
-                        actions.push(item('u', "Обновить компоненты TUN"));
-                        actions.push(item('x', "Удалить компоненты TUN"));
-                        actions.push(item('k', "Переустановить компоненты TUN"));
+                        // Known states expose only applicable operations. An
+                        // ordinary-user unknown observation allows a reviewed
+                        // privileged check, never direct mutation.
+                        let options: &[(char, &'static str)] = match self.tun_state {
+                            TunState::Unavailable(SetupIssue::MissingInstallation | SetupIssue::IncompleteInstallation) => &[],
+                            TunState::Unavailable(SetupIssue::RetirementPending) => &[('x', "Завершить удаление TUN"), ('k', "Восстановить компоненты TUN")],
+                            TunState::Unavailable(SetupIssue::MaintenancePending) => &[('u', "Завершить обновление TUN")],
+                            TunState::Disconnected => &[('u', "Обновить компоненты TUN"), ('x', "Удалить компоненты TUN")],
+                            _ => &[('u', "Обновить компоненты TUN"), ('x', "Удалить компоненты TUN"), ('k', "Переустановить компоненты TUN")],
+                        };
+                        for &(key, label) in options {
+                            if !actions.iter().any(|action| action.key == key) { actions.push(item(key, label)); }
+                        }
                     }
                     if self.selected_tun()
                         && state == ConnectionView::Unknown
@@ -3833,6 +3849,8 @@ impl Panel {
                 TunState::Preparing => return ConnectionView::Preparing,
                 TunState::Stopping => return ConnectionView::Stopping,
                 TunState::Recovery => return ConnectionView::Recovery,
+                TunState::Unavailable(SetupIssue::MaintenancePending) => return ConnectionView::Maintenance,
+                TunState::Unavailable(SetupIssue::RetirementPending) => return ConnectionView::Retired,
                 _ => {}
             }
         }
@@ -5480,6 +5498,8 @@ mod tests {
         assert!(ConnectionView::Unknown.primary().is_none());
         assert!(ConnectionView::Preparing.primary().is_none());
         assert_eq!(ConnectionView::Recovery.primary().unwrap().key, 'v');
+        assert_eq!(ConnectionView::Maintenance.primary().unwrap().key, 'u');
+        assert_eq!(ConnectionView::Retired.primary().unwrap().key, 'k');
     }
 
     #[test]
