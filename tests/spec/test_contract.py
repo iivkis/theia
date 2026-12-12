@@ -846,6 +846,16 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("send_from", read("crates/theia/src/quic_core/listener.rs"))
         self.assertNotIn("quinn::", read("crates/theia/src/h3_server.rs"))
         self.assertNotIn("quinn::", read("crates/theia/src/reality_live.rs"))
+        # Include platform-only and cfg(test) fixtures, not just production
+        # Cargo edges: a removed engine namespace must never compile again.
+        selector = read("crates/theia/src/local_proxy/selector_tests.rs")
+        tui = read("crates/theia/src/tui_system_proxy.rs")
+        for source in (selector, tui):
+            self.assertNotRegex(source, r"\b(?:quinn_reference|quinn|h3_quinn|rustls|tokio_rustls)\s*::")
+        for required in ("udp_quic_fixture", "idle_profile_rechecks_quic_without_opening_an_application_tunnel",
+                         "handshake_udp::accept", "connect_diagnostic_socket", "dial::confirm",
+                         "nested quic", "session.finished(id)", "session.peer_streams().is_empty()"):
+            self.assertIn(required, selector)
 
     def test_offline_signed_descriptor_has_fail_closed_acceptance_contract(self):
         source = read("crates/theia/src/descriptor.rs")
