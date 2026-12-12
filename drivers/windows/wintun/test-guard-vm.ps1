@@ -1,0 +1,188 @@
+# Two-stage destructive fixture for an already installed, enrolled, clean
+# disposable guest. The standard account must be a pre-existing LOCAL user;
+# credentials are supplied interactively at each stage, never persisted.
+# Keep the independent peer capture running across a real guest reboot.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][switch]$IsolatedVm,
+    [Parameter(Mandatory=$true)][ValidateSet('prepare','resume')][string]$Stage,
+    [Parameter(Mandatory=$true)][string]$TheiaSha256,
+    [Parameter(Mandatory=$true)][string]$EvidencePath,
+    [Parameter(Mandatory=$true)][string]$CheckpointPath,
+    [Parameter(Mandatory=$true)][PSCredential]$StandardUser,
+    [Parameter(Mandatory=$true)][int[]]$InterfaceIndex,
+    [Parameter(Mandatory=$true)][Net.IPAddress[]]$Source4,
+    [Parameter(Mandatory=$true)][Net.IPAddress[]]$Source6,
+    [Parameter(Mandatory=$true)][Net.IPAddress]$Peer4,
+    [Parameter(Mandatory=$true)][Net.IPAddress]$Peer6,
+    [Parameter(Mandatory=$true)][ValidateRange(1024,65535)][int]$Port,
+    [ValidateRange(1024,65480)][int]$SourcePortBase = 28000
+)
+$ErrorActionPreference = 'Stop'
+if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable isolated guest only.' }
+if ($TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+    $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2 -or
+    $InterfaceIndex[0] -eq $InterfaceIndex[1] -or $Source4[0].Equals($Source4[1]) -or $Source6[0].Equals($Source6[1]) -or
+    [Net.IPAddress]::IsLoopback($Peer4) -or [Net.IPAddress]::IsLoopback($Peer6) -or
+    $Peer6.IsIPv6LinkLocal -or $Peer6.IsIPv4MappedToIPv6) { throw 'Expected two distinct physical dual-stack paths.' }
+$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TheiaAntiDpi'
+$image = Join-Path $root 'theia-client.exe'
+$config = Join-Path $root 'anti-dpi.toml'
+$record = 'HKLM:\SOFTWARE\TheiaAntiDpiMachineGuardV1'
+$worker = Join-Path $PSScriptRoot 'guard-probe.ps1'
+$EvidencePath = [IO.Path]::GetFullPath($EvidencePath)
+$CheckpointPath = [IO.Path]::GetFullPath($CheckpointPath)
+if ($EvidencePath -eq $CheckpointPath -or
+    (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant() -cne $TheiaSha256) { throw 'Invalid evidence path or image digest.' }
+# Only a local standard user; disallow domain accounts and the controller SID.
+$user = $StandardUser.UserName
+if ($user -notmatch '^(?:\.\\|[^\\]+\\)[^\\]+$') { throw 'Use an explicit local account.' }
+$parts = $user.Split('\')
+if ($parts[0] -ne '.' -and $parts[0] -ne $env:COMPUTERNAME) { throw 'Local account required.' }
+$local = Get-LocalUser -Name $parts[1]
+$sid = $local.SID.Value
+$controller = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (!$local.Enabled -or $controller.User.Value -eq $sid -or
+    !([Security.Principal.WindowsPrincipal]::new($controller)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Distinct standard account and elevated controller required.' }
+function BootId {
+    (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString()
+}
+function Pending {
+    (Test-Path -LiteralPath $record) -and $null -ne (Get-ItemProperty -LiteralPath $record -Name RecoveryV1 -ErrorAction SilentlyContinue)
+}
+function Owner {
+    Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
+}
+function Run-Theia([string[]]$Arguments) {
+    $out = & $image @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Theia refused: $($out -join ' ')" }
+    $out -join [Environment]::NewLine
+}
+function Policy-Digest([string]$Preview) {
+    $match = [regex]::Match($Preview,'(?m)^Confirm policy SHA256=([0-9a-f]{64})\r?$')
+    if (!$match.Success) { throw 'Missing policy review.' }
+    $match.Groups[1].Value
+}
+function Release-Digest([string]$Preview,[string]$Command) {
+    $match = [regex]::Match($Preview,[regex]::Escape($Command)+' --confirm ([0-9a-f]{64})')
+    if (!$match.Success) { throw 'Missing exact recovery review.' }
+    $match.Groups[1].Value
+}
+function Settings {
+    $rows = @()
+    for ($i=0; $i -lt 2; $i++) {
+        $adapter = Get-NetAdapter -InterfaceIndex $InterfaceIndex[$i]
+        if ($adapter.Status -ne 'Up' -or $adapter.Name -like 'Theia-*') { throw 'Invalid physical adapter.' }
+        $addresses = @(Get-NetIPAddress -InterfaceIndex $InterfaceIndex[$i] | ForEach-Object { [Net.IPAddress]::Parse($_.IPAddress) })
+        if ($addresses -notcontains $Source4[$i] -or $addresses -notcontains $Source6[$i]) { throw 'Physical source address not assigned.' }
+        $dns = @(Get-DnsClientServerAddress -InterfaceIndex $InterfaceIndex[$i] | Sort-Object AddressFamily |
+            ForEach-Object { "$($_.AddressFamily):$($_.ServerAddresses -join ',')" })
+        $routes = @(Get-NetRoute -InterfaceIndex $InterfaceIndex[$i] -PolicyStore ActiveStore |
+            Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
+            ForEach-Object { "$($_.DestinationPrefix)|$($_.NextHop)|$($_.RouteMetric)" } | Sort-Object)
+        $rows += [ordered]@{index=$InterfaceIndex[$i];guid=$adapter.InterfaceGuid.ToString();source4=$Source4[$i].ToString();source6=$Source6[$i].ToString();dns=$dns;defaults=$routes}
+    }
+    ConvertTo-Json -InputObject $rows -Depth 5 -Compress
+}
+function Evidence($entry) {
+    $entry.run = $script:runId
+    $entry.boot = BootId
+    [IO.File]::AppendAllText($EvidencePath,(ConvertTo-Json -InputObject $entry -Depth 6 -Compress)+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
+}
+function Assert-StoppedPending {
+    $owner = Owner
+    if ($owner.StartMode -ne 'Manual' -or $owner.State -ne 'Stopped' -or $owner.ProcessId -ne 0 -or !(Pending)) { throw 'Expected stopped manual owner with retained protection.' }
+}
+function Quote-Arg([string]$Value) {
+    if ($Value.Contains('"') -or $Value.EndsWith('\')) { throw 'Unsupported fixture argument.' }
+    '"'+$Value+'"'
+}
+function Test-Phase([string]$Phase,[string]$Expect,[int]$Number) {
+    $start = [DateTime]::UtcNow.AddSeconds(12).Ticks
+    $processes = @()
+    $scratch = Join-Path ([IO.Path]::GetDirectoryName($EvidencePath)) ([Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($scratch) | Out-Null
+    try {
+        for ($i=0; $i -lt 2; $i++) {
+            $stdout = Join-Path $scratch "$i.jsonl"
+            $stderr = Join-Path $scratch "$i.err"
+            $argv = @('-NoProfile','-NonInteractive','-File',(Quote-Arg $worker),'-Run',$script:runId,'-Phase',$Phase,'-Sid',$sid,
+                '-InterfaceIndex',$InterfaceIndex[$i],'-Source4',$Source4[$i].ToString(),'-Source6',$Source6[$i].ToString(),
+                '-Peer4',$Peer4.ToString(),'-Peer6',$Peer6.ToString(),'-Port',$Port,
+                '-SourcePortBase',($SourcePortBase+8*$Number+4*$i),'-StartTicks',$start,'-Expect',$Expect)
+            $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argv -Credential $StandardUser -WorkingDirectory $env:SystemRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            $processes += @{process=$proc;stdout=$stdout;stderr=$stderr;index=$InterfaceIndex[$i]}
+        }
+        foreach ($item in $processes) {
+            if (!$item.process.WaitForExit(35000) -or $item.process.ExitCode -ne 0) { throw "Standard user worker failed: $Phase interface=$($item.index)" }
+            if ((Get-Item -LiteralPath $item.stdout).Length -gt 65536 -or (Get-Item -LiteralPath $item.stderr).Length -ne 0) { throw 'Invalid worker output.' }
+            $rows = @(Get-Content -LiteralPath $item.stdout | ForEach-Object { ConvertFrom-Json $_ })
+            if ($rows.Count -ne 10 -or $rows[0].kind -ne 'worker-start' -or $rows[-1].kind -ne 'worker-complete') { throw 'Incomplete worker evidence.' }
+            foreach ($row in $rows) {
+                if ($row.run -cne $script:runId -or $row.sid -cne $sid -or $row.pid -ne $item.process.Id -or $row.interface -ne $item.index -or $row.phase -cne $Phase) { throw 'Worker identity mismatch.' }
+                $entry = @{}
+                foreach ($property in $row.PSObject.Properties) { $entry[$property.Name] = $property.Value }
+                Evidence $entry
+            }
+        }
+    } finally {
+        foreach ($item in $processes) {
+            if (!$item.process.HasExited) { $item.process.Kill(); $item.process.WaitForExit() }
+            $item.process.Dispose()
+        }
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
+}
+$settings = Settings
+$workerHash = (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($Stage -eq 'prepare') {
+    if ((Test-Path -LiteralPath $EvidencePath) -or (Test-Path -LiteralPath $CheckpointPath) -or (Pending) -or (Owner).StartMode -ne 'Manual' -or (Owner).State -ne 'Stopped') { throw 'Expected clean installed and enrolled guest.' }
+    $script:runId = [Guid]::NewGuid().ToString('N')
+    $boot = BootId
+    Evidence @{kind='start';sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
+    Test-Phase 'baseline' 'allow' 0
+    $preview = Run-Theia @('anti-dpi','connect','--config',$config)
+    Run-Theia @('anti-dpi','connect','--config',$config,'--confirm',(Policy-Digest $preview)) | Write-Host
+    $status = Run-Theia @('anti-dpi','status','--config',$config)
+    if ($status -notmatch ' connected 1$' -or !(Pending)) { throw 'Owner not admitting.' }
+    Test-Phase 'connected' 'block' 1
+    $stale = Release-Digest (Run-Theia @('anti-dpi','tun-disconnect')) 'tun-disconnect'
+    $owner = Owner
+    if ($owner.State -ne 'Running' -or $owner.ProcessId -eq 0) { throw 'Missing live owner.' }
+    Stop-Process -Id $owner.ProcessId -Force
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((Owner).State -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Assert-StoppedPending
+    Test-Phase 'killed' 'block' 2
+    Evidence @{kind='reboot-pending';owner='stopped';pending=$true}
+    $checkpoint = [ordered]@{run=$script:runId;boot=$boot;sha256=$TheiaSha256;sid=$sid;settings=$settings;worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString();source_port_base=$SourcePortBase;stale=$stale;evidence_sha256=(Get-FileHash -LiteralPath $EvidencePath -Algorithm SHA256).Hash.ToLowerInvariant()}
+    $stream = [IO.File]::Open($CheckpointPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try {
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $checkpoint -Compress))
+        $stream.Write($bytes,0,$bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    Write-Host 'Checkpoint saved. Reboot this disposable guest normally, keep peer capturing, then run resume with identical arguments.'
+} else {
+    $checkpoint = Get-Content -LiteralPath $CheckpointPath -Raw | ConvertFrom-Json
+    $script:runId = $checkpoint.run
+    if ($script:runId -cnotmatch '^[0-9a-f]{32}$' -or $checkpoint.boot -eq (BootId) -or
+        $checkpoint.sha256 -cne $TheiaSha256 -or $checkpoint.sid -cne $sid -or $checkpoint.settings -cne $settings -or
+        $checkpoint.worker_sha256 -cne $workerHash -or $checkpoint.port -ne $Port -or $checkpoint.peer4 -ne $Peer4.ToString() -or
+        $checkpoint.peer6 -ne $Peer6.ToString() -or $checkpoint.source_port_base -ne $SourcePortBase -or
+        $checkpoint.evidence_sha256 -cne (Get-FileHash -LiteralPath $EvidencePath -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Mixed or incomplete reboot checkpoint.' }
+    Assert-StoppedPending
+    Evidence @{kind='post-boot';owner='stopped';pending=$true}
+    Test-Phase 'post-boot' 'block' 3
+    $null = & $image anti-dpi tun-disconnect --confirm $checkpoint.stale 2>&1
+    if ($LASTEXITCODE -eq 0) { throw 'Stale live-owner release accepted after reboot.' }
+    Assert-StoppedPending
+    $preview = Run-Theia @('anti-dpi','tun-recover')
+    Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $preview 'tun-recover')) | Write-Host
+    if ((Pending) -or (Owner).State -ne 'Stopped' -or
+        @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' }).Count -ne 0 -or
+        (Settings) -cne $checkpoint.settings) { throw 'Recovery did not restore exact physical settings.' }
+    Test-Phase 'recovered' 'allow' 4
+    Evidence @{kind='complete';owner='stopped';pending=$false}
+    Write-Host 'Guest completed. Independently verify packet and peer evidence. This does not observe pre-BFE boot traffic.'
+}
