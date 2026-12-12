@@ -6,7 +6,7 @@
 param(
     [Parameter(Mandatory=$true)][switch]$IsolatedVm,
     [Parameter(Mandatory=$true)][ValidateSet('prepare','resume','transition')][string]$Stage,
-    [ValidateSet('bfe','sleep','network','retained')][string]$Transition,
+    [ValidateSet('bfe','sleep','network','retained','dns')][string]$Transition,
     [Parameter(Mandatory=$true)][string]$TheiaSha256,
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][string]$CheckpointPath,
@@ -16,12 +16,19 @@ param(
     [Parameter(Mandatory=$true)][Net.IPAddress[]]$Source6,
     [Parameter(Mandatory=$true)][Net.IPAddress]$Peer4,
     [Parameter(Mandatory=$true)][Net.IPAddress]$Peer6,
-    [Parameter(Mandatory=$true)][ValidateRange(1024,65535)][int]$Port,
+    [Parameter(Mandatory=$true)][ValidateRange(1,65535)][int]$Port,
+    [Net.IPAddress]$SecondDnsPeer4,
+    [Net.IPAddress]$SecondDnsPeer6,
+    [Net.IPAddress]$DnsAnswer4,
+    [Net.IPAddress]$DnsAnswer6,
+    [string]$DnsFixtureDomain,
+    [string]$DnsResolverHost,
     [ValidateRange(1024,65480)][int]$SourcePortBase = 28000
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsolatedVm -or $env:GITHUB_ACTIONS -eq 'true') { throw 'Disposable isolated guest only.' }
 if (($Stage -eq 'transition') -ne [bool]$Transition) { throw 'Select exactly one transition for the transition stage.' }
+if (($Transition -eq 'dns' -and $Port -ne 53) -or ($Transition -ne 'dns' -and $Port -lt 1024)) { throw 'System DNS uses port 53; echo uses an unprivileged port.' }
 if ($TheiaSha256 -cnotmatch '^[0-9a-f]{64}$' -or
     $InterfaceIndex.Count -ne 2 -or $Source4.Count -ne 2 -or $Source6.Count -ne 2 -or
     $InterfaceIndex[0] -eq $InterfaceIndex[1] -or $Source4[0].Equals($Source4[1]) -or $Source6[0].Equals($Source6[1]) -or
@@ -100,6 +107,82 @@ function Wait-StoppedPending {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ((Owner).State -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
     Assert-StoppedPending
+}
+function Assert-DnsConfig {
+    if (!$SecondDnsPeer4 -or !$SecondDnsPeer6 -or !$DnsAnswer4 -or !$DnsAnswer6 -or
+        $Peer4.Equals($SecondDnsPeer4) -or $Peer6.Equals($SecondDnsPeer6) -or
+        $DnsFixtureDomain.Length -gt 225 -or $DnsFixtureDomain -cnotmatch '^[a-z0-9][a-z0-9.-]+\.[a-z0-9]+$' -or
+        $DnsResolverHost -cnotmatch '^[a-z0-9][a-z0-9.-]+\.[a-z0-9]+$') { throw 'Expected distinct controlled DNS peers, answers and canonical domains.' }
+    $pairs4 = @($Peer4,$SecondDnsPeer4)
+    $pairs6 = @($Peer6,$SecondDnsPeer6)
+    for ($i=0; $i -lt 2; $i++) {
+        $v4 = @((Get-DnsClientServerAddress -InterfaceIndex $InterfaceIndex[$i] -AddressFamily IPv4).ServerAddresses)
+        $v6 = @((Get-DnsClientServerAddress -InterfaceIndex $InterfaceIndex[$i] -AddressFamily IPv6).ServerAddresses)
+        if ($v4.Count -ne 1 -or $v6.Count -ne 1 -or
+            !([Net.IPAddress]::Parse($v4[0])).Equals($pairs4[$i]) -or
+            !([Net.IPAddress]::Parse($v6[0])).Equals($pairs6[$i])) { throw 'Each physical adapter must already have its own exact dual-stack DNS servers.' }
+    }
+}
+function Test-SystemDns([string]$Phase) {
+    $scriptPath = Join-Path $PSScriptRoot 'guard-system-dns.ps1'
+    $scratch = Join-Path ([IO.Path]::GetDirectoryName($EvidencePath)) ([Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($scratch) | Out-Null
+    $stdout = Join-Path $scratch 'dns.jsonl'
+    $stderr = Join-Path $scratch 'dns.err'
+    $proc = $null
+    try {
+        $argv = @('-NoProfile','-NonInteractive','-File',(Quote-Arg $scriptPath),'-Run',$script:runId,
+            '-Sid',$sid,'-Phase',$Phase,'-Domain',$DnsFixtureDomain,
+            '-Server0V4',$Peer4.ToString(),'-Server0V6',$Peer6.ToString(),
+            '-Server1V4',$SecondDnsPeer4.ToString(),'-Server1V6',$SecondDnsPeer6.ToString(),
+            '-Real4',$DnsAnswer4.ToString(),'-Real6',$DnsAnswer6.ToString())
+        $proc = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argv -Credential $StandardUser -WorkingDirectory $env:SystemRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        if (!$proc.WaitForExit(90000) -or $proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $stderr).Length -ne 0 -or (Get-Item -LiteralPath $stdout).Length -gt 65536) { throw 'Standard-user system DNS worker failed.' }
+        $rows = @(Get-Content -LiteralPath $stdout | ForEach-Object { ConvertFrom-Json $_ })
+        $count = if ($Phase -eq 'connected') { 4 } else { 8 }
+        if ($rows.Count -ne $count -or $rows[0].kind -ne 'worker-start' -or $rows[-1].kind -ne 'worker-complete') { throw 'Incomplete native DNS evidence.' }
+        foreach ($row in $rows) {
+            if ($row.run -cne $script:runId -or $row.sid -cne $sid -or $row.pid -ne $proc.Id -or $row.phase -cne $Phase) { throw 'DNS worker identity mismatch.' }
+            $entry = @{}
+            foreach ($property in $row.PSObject.Properties) { $entry[$property.Name] = $property.Value }
+            Evidence $entry
+        }
+    } finally {
+        if ($proc) {
+            if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+            $proc.Dispose()
+        }
+        Remove-Item -LiteralPath $stdout,$stderr -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $scratch -Force
+    }
+}
+function Invoke-SystemDns {
+    Assert-DnsConfig
+    $worker = Join-Path $PSScriptRoot 'guard-system-dns.ps1'
+    Evidence @{kind='start';scenario='dns';sha256=$TheiaSha256;sid=$sid;
+        worker_sha256=(Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash.ToLowerInvariant();
+        interfaces=($settings | ConvertFrom-Json);domain=$DnsFixtureDomain;resolver=$DnsResolverHost;
+        real4=$DnsAnswer4.ToString();real6=$DnsAnswer6.ToString();
+        peers=@(@{ipv4=$Peer4.ToString();ipv6=$Peer6.ToString()},@{ipv4=$SecondDnsPeer4.ToString();ipv6=$SecondDnsPeer6.ToString()})}
+    Test-SystemDns 'baseline'
+    $preview = Run-Theia @('anti-dpi','connect','--config',$config)
+    Run-Theia @('anti-dpi','connect','--config',$config,'--confirm',(Policy-Digest $preview)) | Write-Host
+    if ((Run-Theia @('anti-dpi','status','--config',$config)) -notmatch ' connected 1$' -or !(Pending)) { throw 'Owner not admitting for system DNS.' }
+    $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' })
+    if ($adapters.Count -ne 1) { throw 'Missing unique Wintun adapter.' }
+    $servers = @(Get-DnsClientServerAddress -InterfaceIndex $adapters[0].ifIndex | ForEach-Object { $_.ServerAddresses })
+    if ($servers -notcontains '198.18.127.2' -or $servers -notcontains 'fd54:6865:6961:0:ffff::2') { throw 'Virtual DNS configuration not observed.' }
+    Assert-DnsConfig
+    Evidence @{kind='dns-connected';owner='connected';pending=$true}
+    Test-SystemDns 'connected'
+    $release = Run-Theia @('anti-dpi','tun-disconnect')
+    Run-Theia @('anti-dpi','tun-disconnect','--confirm',(Release-Digest $release 'tun-disconnect')) | Write-Host
+    if ((Pending) -or (Owner).State -ne 'Stopped' -or
+        @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match '^Theia-[0-9a-f-]{36}$' }).Count -ne 0 -or
+        (Settings) -cne $settings) { throw 'System DNS test did not restore the guest.' }
+    Assert-DnsConfig
+    Test-SystemDns 'recovered'
+    Evidence @{kind='complete';owner='stopped';pending=$false}
 }
 function Invoke-Transition([string]$Event) {
     $phase = 2
@@ -249,6 +332,10 @@ if ($Stage -in @('prepare','transition')) {
     if ((Test-Path -LiteralPath $EvidencePath) -or (Test-Path -LiteralPath $CheckpointPath) -or (Pending) -or (Owner).StartMode -ne 'Manual' -or (Owner).State -ne 'Stopped') { throw 'Expected clean installed and enrolled guest.' }
     $script:runId = [Guid]::NewGuid().ToString('N')
     $boot = $script:bootId
+    if ($Stage -eq 'transition' -and $Transition -eq 'dns') {
+        Invoke-SystemDns
+        return
+    }
     $scenario = if ($Stage -eq 'transition') { $Transition } else { 'reboot' }
     Evidence @{kind='start';scenario=$scenario;sha256=$TheiaSha256;sid=$sid;interfaces=($settings | ConvertFrom-Json);worker_sha256=$workerHash;port=$Port;peer4=$Peer4.ToString();peer6=$Peer6.ToString()}
     Test-Phase 'baseline' 'allow' 0
