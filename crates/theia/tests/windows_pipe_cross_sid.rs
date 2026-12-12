@@ -3,7 +3,8 @@
 #![cfg(target_os = "windows")]
 
 use std::{
-    env, ffi::c_void, mem::size_of, path::PathBuf, process::Command, ptr::null_mut, time::Duration,
+    env, ffi::c_void, fs::OpenOptions, io::Read, mem::size_of, os::windows::fs::OpenOptionsExt,
+    path::PathBuf, process::{Command, Stdio}, ptr::null_mut, time::Duration,
 };
 use theia::{
     management::{StatusCommand, StatusReply},
@@ -61,6 +62,33 @@ fn test_only_everyone_pipe(name: &str) -> NamedPipeServer {
     result.expect("must bind local positive-control pipe")
 }
 
+// The same compiled native test executable is launched with the disposable
+// local user's real token. Do not start a second PowerShell or compile C#
+// under that token; both can block on first-logon/profile initialization.
+#[test]
+#[ignore = "CI-only: executed exclusively by the credentialed cross-SID launcher"]
+fn cross_sid_native_child() {
+    assert!(env::var_os("THEIA_CROSS_SID_PASSWORD").is_none());
+    let owner = env::var("THEIA_CROSS_SID_OWNER").expect("owner SID");
+    assert_ne!(current_user_sid().expect("real TokenUser SID"), owner);
+    // SAFETY: this Windows API checks membership of the current token.
+    assert_eq!(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() }, 0);
+    let open = |variable: &str| {
+        let name = env::var(variable).expect("owner-provided pipe name");
+        assert!(name.starts_with(r"\\.\pipe\"));
+        // OpenOptions uses CreateFileW with GENERIC_READ | GENERIC_WRITE
+        // and OPEN_EXISTING. The raw Win32 error, not a higher-level
+        // PermissionDenied classification, is the required kernel proof.
+        OpenOptions::new().read(true).write(true).share_mode(0).open(name)
+    };
+    assert!(open("THEIA_CROSS_SID_POSITIVE_PIPE").is_ok(),
+            "a different SID must open the Everyone positive control");
+    let denied = open("THEIA_CROSS_SID_TARGET_PIPE")
+        .expect_err("production DACL admitted a different SID");
+    assert_eq!(denied.raw_os_error(), Some(5), "expected ERROR_ACCESS_DENIED");
+    println!("CROSS_SID_KERNEL_DENY_OK");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "CI-only: requires a disposable local account with a different Windows SID"]
 async fn different_windows_sid_is_denied_by_kernel_dacl() {
@@ -98,29 +126,49 @@ async fn different_windows_sid_is_denied_by_kernel_dacl() {
 
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/windows-cross-sid-probe.ps1");
-    let run = tokio::task::spawn_blocking(move || {
-        Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-File"])
-            .arg(script)
-            .env("THEIA_CROSS_SID_OWNER", owner_sid)
-            .env("THEIA_CROSS_SID_TARGET_PIPE", protected_name)
-            .env("THEIA_CROSS_SID_POSITIVE_PIPE", positive_name)
-            .output()
-    });
-    let result = timeout(Duration::from_secs(70), run)
-        .await
-        .expect("cross-user probe timed out")
-        .expect("cross-user probe thread panicked")
+    let mut child = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script)
+        .env("THEIA_CROSS_SID_HARNESS", env::current_exe().expect("compiled harness"))
+        .env("THEIA_CROSS_SID_OWNER", owner_sid)
+        .env("THEIA_CROSS_SID_TARGET_PIPE", protected_name)
+        .env("THEIA_CROSS_SID_POSITIVE_PIPE", positive_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
         .expect("could not run native Windows cross-user probe");
+    // Poll a real process handle. Dropping a spawn_blocking JoinHandle
+    // does not cancel Command::output, and delayed runtime shutdown can
+    // otherwise extend a failed probe beyond its deadline.
+    let status = match timeout(Duration::from_secs(70), async {
+        loop {
+            if let Some(status) = child.try_wait().expect("probe process status") {
+                break status;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            task.abort();
+            panic!("cross-user probe timed out before launcher completion");
+        }
+    };
+    let mut stdout = String::new();
+    child.stdout.take().expect("probe stdout").read_to_string(&mut stdout)
+        .expect("probe output");
     task.abort();
     assert!(
-        result.status.success(),
-        "kernel SID isolation failed; stdout: {}; stderr: {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        status.success(),
+        "kernel SID isolation failed; stdout: {stdout}"
     );
     assert!(
-        String::from_utf8_lossy(&result.stdout).contains("CROSS_SID_KERNEL_DENY_OK"),
+        stdout.contains("CROSS_SID_KERNEL_DENY_OK"),
         "probe must emit positive proof, not merely exit zero"
     );
 }
