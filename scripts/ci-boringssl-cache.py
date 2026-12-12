@@ -65,7 +65,8 @@ def plan(profile):
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid native source pin")
     require(command("git", "ls-tree", "HEAD", "--", VENDOR + "/deps/boringssl")
             == f"160000 commit {revision}\t{VENDOR}/deps/boringssl", "native source pin mismatch")
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", VENDOR], cwd=ROOT, check=True)
+    require(not command("git", "status", "--porcelain", "--untracked-files=all", "--", VENDOR),
+            "vendored BoringSSL checkout is not clean")
     identity = key({
         "schema": 1, "profile": profile, "image": image,
         "tree": command("git", "rev-parse", "HEAD:" + VENDOR),
@@ -121,7 +122,9 @@ def verify(entry, identity, names):
             "unexpected native archive inventory")
     require("include/openssl/ssl.h" in observed and "include/openssl/x509v3.h" in observed,
             "missing patched headers")
-    require(all(p == "manifest.json" or p.startswith(("lib/", "include/")) for p in observed),
+    require(all(p == "manifest.json" or p.startswith("lib/")
+                or (p.startswith("include/") and Path(p).suffix in {".h", ".inc"})
+                for p in observed),
             "unexpected native cache payload")
     for name in names:
         with (entry / "lib" / name).open("rb") as stream:
@@ -176,10 +179,34 @@ def stage(entry, identity, names, build, include, subdir):
     print("Staged source-built BoringSSL dependency archives and headers")
 
 
+def ready():
+    directory = Path(os.environ["THEIA_CI_NATIVE_CACHE_DIR"])
+    require(directory == Path(os.environ["RUNNER_TEMP"]) / "theia-boringssl-native-cache",
+            "unexpected native cache root")
+    count = 0
+    if directory.exists():
+        require(directory.is_dir() and not linked(directory), "invalid native cache root")
+        for entry in directory.iterdir():
+            require(HEX.fullmatch(entry.name) and not linked(entry), "unexpected cache variant")
+            manifest = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+            target = manifest["target"]
+            names = {"x86_64-pc-windows-msvc": ("crypto.lib", "ssl.lib"),
+                     "x86_64-unknown-linux-gnu": ("libcrypto.a", "libssl.a")}[target]
+            verify(entry, {"key": os.environ["THEIA_CI_NATIVE_CACHE_KEY"],
+                           "variant": entry.name, "target": target}, names)
+            count += 1
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+        stream.write(f"ready={'true' if count else 'false'}\n")
+    print(f"Validated {count} native dependency cache variant(s)")
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "plan":
         plan(args[1])
+        return 0
+    if args == ["ready"]:
+        ready()
         return 0
     entry, identity, names = location()
     if len(args) == 2 and args[0] == "restore":
