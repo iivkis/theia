@@ -339,3 +339,42 @@ where
     }
     Ok(stream)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn raw_transport_eof_is_not_a_certificate_rejection() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = crate::pki::TrustRoots::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let connector = connector(
+            "localhost",
+            &crate::own_tls::Trust::Roots(roots),
+            Profile::ApplicationHttp11,
+        )
+        .unwrap();
+        let ssl = client_ssl(&connector, "localhost").unwrap();
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(connect(ssl, client), async move {
+                // Consume an actual ClientHello record, then close without
+                // any TLS response or alert. No identity evidence exists.
+                let mut header = [0; 5];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], 22);
+                let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                assert!((1..=16_384).contains(&length));
+                let mut body = vec![0; length];
+                peer.read_exact(&mut body).await.unwrap();
+                assert_eq!(body[0], 1);
+            })
+        })
+        .await
+        .unwrap();
+        let error = result.err().expect("EOF must never authenticate a peer");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}
