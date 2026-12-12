@@ -767,3 +767,27 @@ mod setup_tests {
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
     }
 }
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn opened_handle_refuses_a_second_hardlink() {
+        let root = std::env::temp_dir().join(format!("theia-protected-link-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let original = root.join("original");
+        let alias = root.join("alias");
+        std::fs::write(&original, b"unchanged").unwrap();
+        let file = File::open(&original).unwrap();
+        assert!(verify_single_link(&file).is_ok());
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert_eq!(verify_single_link(&file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(alias).unwrap();
+        assert!(verify_single_link(&file).is_ok());
+        drop(file);
+        assert_eq!(std::fs::read(&original).unwrap(), b"unchanged");
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}

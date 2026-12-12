@@ -1193,15 +1193,29 @@ fn setup_text(issue: SetupIssue) -> &'static str {
     }
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn tun_error_text(error: &io::Error) -> String {
+    if let Some(issue) = SetupIssue::from_error(error) {
+        return format!("{} Журналы: F8.", setup_text(issue));
+    }
+    // Never surface arbitrary provider error text, paths or untrusted
+    // external process output. Keep only a fixed category and OS code.
+    let (category, detail) = match error.kind() {
+        io::ErrorKind::PermissionDenied => ("ACCESS", "Windows отказала в доступе."),
+        io::ErrorKind::NotFound => ("MISSING", "Компонент управления недоступен."),
+        io::ErrorKind::TimedOut => ("TIMEOUT", "Время ожидания операции истекло."),
+        io::ErrorKind::Interrupted => ("INTERRUPTED", "Операция прервана."),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => ("INVALID", "Проверка данных не пройдена."),
+        _ => ("UNKNOWN", "Результат операции не подтверждён."),
+    };
+    let os = error.raw_os_error().map_or_else(String::new, |code| format!(" Windows: {code}."));
+    format!("TUN-{category}: {detail}{os} Проверьте состояние восстановления. Журналы: F8.")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_call<T>(future: impl std::future::Future<Output = io::Result<T>>) -> Result<T, String> {
     tun_runtime()
         .and_then(|runtime| runtime.block_on(future))
-        .map_err(|error| {
-            SetupIssue::from_error(&error).map_or_else(
-                || format!("TUN: {error}. Проверьте состояние восстановления."),
-                |issue| setup_text(issue).to_owned(),
-            )
-        })
+        .map_err(|error| tun_error_text(&error))
 }
 
 #[derive(Default)]
@@ -4932,7 +4946,11 @@ impl Panel {
             tui_widgets::confirmation_bar(
                 frame,
                 parts[2],
-                "↑↓ / PgUp PgDn просмотр · ←→ выбор · Enter · Esc отменить",
+                if area.width < 70 {
+                    "↑↓ просмотр · ←→ выбор · Enter · Esc"
+                } else {
+                    "↑↓ / PgUp PgDn просмотр · ←→ выбор · Enter · Esc отменить"
+                },
                 false,
                 label,
                 self.confirm_selected,
@@ -5561,6 +5579,36 @@ mod tests {
         assert_eq!(ConnectionView::Retired.primary().unwrap().key, 'k');
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn tun_error_text_does_not_expose_provider_error_contents() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "SECRET_PROVIDER_DETAIL");
+        let text = tun_error_text(&error);
+        assert!(text.contains("TUN-ACCESS"));
+        assert!(text.contains("F8"));
+        assert!(!text.contains("SECRET_PROVIDER_DETAIL"));
+        assert!(tun_error_text(&io::Error::from_raw_os_error(5)).contains("Windows: 5"));
+    }
+
+    #[test]
+    fn compact_confirmation_keeps_cancel_and_confirm_visible() {
+        let path = std::env::temp_dir().join(format!("theia-compact-confirm-{}", std::process::id())).join("anti-dpi.toml");
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.key(KeyCode::Esc).unwrap();
+        panel.review = Some(Review::TraceExport);
+        panel.confirm_selected = false;
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer.content().iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(rendered.contains("Отменить"));
+        assert!(rendered.contains("Экспортировать"));
+        assert!(rendered.contains("Enter · Esc"));
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(panel.review.is_none());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn four_sections_render_at_common_terminal_sizes_without_network() {
         let path = std::env::temp_dir()
@@ -5573,7 +5621,7 @@ mod tests {
         panel.key(KeyCode::Esc).unwrap();
         for page in 0..SECTIONS.len() {
             panel.open_page(page);
-            for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            for (width, height) in [(40, 14), (60, 18), (80, 24), (120, 40), (160, 50)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| panel.draw(frame)).unwrap();
                 assert!(terminal
