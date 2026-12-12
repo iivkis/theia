@@ -70,6 +70,18 @@ impl Capture {
 }
 
 type Worker<T> = JoinHandle<Result<T, ClientError>>;
+
+fn spawn_scoped<T: Send + 'static>(
+    registrar: &Arc<dyn carrier_socket::Registrar>,
+    cancellation: &FlowCancellation,
+    operation: impl std::future::Future<Output = Result<T, ClientError>> + Send + 'static,
+) -> Worker<T> {
+    let registrar = registrar.clone();
+    let cancellation = cancellation.clone();
+    tokio::spawn(async move {
+        cancellation.guard(carrier_socket::scope(Some(registrar), operation)).await
+    })
+}
 fn stack_error(_: StackError) -> ClientError {
     ClientError::Protocol
 }
@@ -275,6 +287,7 @@ impl DnsJob {
         store: &mut Store,
         id: FlowId,
         key: FlowKey,
+        cancellation: &FlowCancellation,
     ) -> Result<(), ClientError> {
         if let Some(prepared) = completed(&mut self.task).await? {
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
@@ -326,17 +339,19 @@ impl DnsJob {
             Err(error) => return Err(stack_error(error)),
         };
         if let Some(query) = query {
-            self.task = Some(tokio::spawn(carrier_socket::scope(
-                Some(registrar.clone()),
+            self.task = Some(spawn_scoped(
+                registrar,
+                cancellation,
                 prepare_virtual_dns(
                     runtime.clone(),
                     key,
                     id.incarnation(),
                     self.resolver,
                     query,
+                    cancellation.clone(),
                     self.diagnostic.clone(),
                 ),
-            )));
+            ));
         }
         Ok(())
     }
@@ -350,13 +365,21 @@ enum Kind {
 struct Job {
     key: FlowKey,
     active: Arc<Active>,
+    cancellation: FlowCancellation,
     last: Instant,
     kind: Kind,
     diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancellation.retire();
+    }
+}
+
 impl Job {
     fn live(&self, runtime: &Runtime) -> bool {
-        runtime.live()
+        self.cancellation.live()
+            && runtime.live()
             && self.active.live()
             && self.diagnostic.as_ref().is_none_or(|lease| lease.live())
             && runtime
@@ -414,6 +437,7 @@ impl Job {
         }
     }
     async fn stop(&mut self) -> Result<(), ClientError> {
+        self.cancellation.retire();
         match &mut self.kind {
             Kind::Tcp(job) => {
                 if let Some(permit) = &job.permit {
@@ -470,6 +494,7 @@ impl<R: PacketRing> Actor<'_, R> {
         if !active.live() || !active.document().anti_dpi.consent.direct_egress {
             return Err(denied());
         }
+        let cancellation = FlowCancellation::default();
         let diagnostic;
         let kind = if key.destination.port() == 53 {
             diagnostic = self
@@ -491,7 +516,7 @@ impl<R: PacketRing> Actor<'_, R> {
             if [self.capture.dns4, self.capture.dns6].contains(&key.destination.ip()) {
                 return Err(denied());
             }
-            let mut target = NativeTarget::resolve(self.store, key, id.incarnation())?;
+            let mut target = NativeTarget::resolve(self.store, key, id.incarnation(), cancellation.clone())?;
             let name = match &target.address {
                 Address::Dns(name) => Some(name.as_str()),
                 _ => None,
@@ -504,10 +529,11 @@ impl<R: PacketRing> Actor<'_, R> {
                 Transport::Tcp => {
                     let (pipe, relay) = tokio::io::duplex(PIPE);
                     let (ready_tx, ready) = oneshot::channel();
-                    let task = tokio::spawn(carrier_socket::scope(
-                        Some(self.registrar.clone()),
+                    let task = spawn_scoped(
+                        &self.registrar,
+                        &cancellation,
                         relay_tun_tcp(self.runtime.clone(), target, relay, ready_tx),
-                    ));
+                    );
                     Kind::Tcp(Box::new(TcpJob {
                         task: Some(task),
                         ready,
@@ -524,10 +550,11 @@ impl<R: PacketRing> Actor<'_, R> {
                     let (upload, queued) = mpsc::channel(8);
                     let (output, download) = mpsc::channel(1);
                     self.stack.admit(id).map_err(stack_error)?;
-                    let task = tokio::spawn(carrier_socket::scope(
-                        Some(self.registrar.clone()),
+                    let task = spawn_scoped(
+                        &self.registrar,
+                        &cancellation,
                         relay_tun_udp(self.runtime.clone(), target, queued, output),
-                    ));
+                    );
                     Kind::Udp(UdpJob {
                         task: Some(task),
                         upload,
@@ -543,6 +570,7 @@ impl<R: PacketRing> Actor<'_, R> {
             Job {
                 key,
                 active,
+                cancellation,
                 last: Instant::now(),
                 kind,
                 diagnostic,
@@ -552,7 +580,11 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn retire(&mut self, id: FlowId) -> Result<(), ClientError> {
-        // Revoke queued ring tickets BEFORE cancellation or tuple reuse.
+        // Close per-incarnation authority even before a receipt exists,
+        // then revoke queued ring tickets before joining or tuple reuse.
+        if let Some(job) = self.jobs.get(&id) {
+            job.cancellation.retire();
+        }
         self.stack.revoke(id).map_err(stack_error)?;
         if let Some(mut job) = self.jobs.remove(&id) {
             job.stop().await?;
@@ -669,6 +701,7 @@ impl<R: PacketRing> Actor<'_, R> {
                             self.store,
                             id,
                             job.key,
+                            &job.cancellation,
                         )
                         .await
                     }
@@ -771,6 +804,7 @@ impl<R: PacketRing> Actor<'_, R> {
         // Stop every worker first, then join; a single unresponsive
         // worker must not leave the others sending on an old scope.
         for job in self.jobs.values() {
+            job.cancellation.retire();
             match &job.kind {
                 Kind::Tcp(tcp) => {
                     if let Some(permit) = &tcp.permit {

@@ -344,7 +344,7 @@ async fn exact_target(
     let mut target = tokio::select! {
         biased;
         _ = revoked(&live) => return Err(denied()),
-        result = runtime.target_for(&active, &native.address, column.port(), true, Some(native.key.destination.is_ipv4()), true) => result?,
+        result = runtime.target_for(&active, &native.address, column.port(), true, Some(native.key.destination.is_ipv4()), true, Some(&native.cancellation)) => result?,
     };
     if target.decision != expected_decision(column) {
         reservation.mismatch();

@@ -265,8 +265,7 @@ impl FlowTable {
             identity,
             policy,
             modify_witness,
-            retired: AtomicBool::new(false),
-            retirement: tokio::sync::Notify::new(),
+            cancellation: FlowCancellation::default(),
         })
     }
 }
@@ -275,6 +274,59 @@ pub(crate) use super::client_flow_summary as summary;
 
 fn denied() -> ClientError {
     ClientError::Open(ErrorCode::PolicyDenied)
+}
+
+/// Irreversible revocation shared by an ingress owner and its handoffs.
+#[derive(Clone, Default)]
+pub(crate) struct FlowCancellation(Arc<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+    retired: AtomicBool,
+    retirement: tokio::sync::Notify,
+}
+
+impl FlowCancellation {
+    pub(crate) fn live(&self) -> bool {
+        !self.0.retired.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) fn retire(&self) {
+        if !self.0.retired.swap(true, Ordering::AcqRel) {
+            self.0.retirement.notify_waiters();
+        }
+    }
+
+    async fn wait_retired(&self) {
+        loop {
+            let notified = self.0.retirement.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.live() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub(crate) async fn guard<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        tokio::select! {
+            biased;
+            _ = self.wait_retired() => Err(denied()),
+            result = operation => {
+                let value = result?;
+                if !self.live() {
+                    return Err(denied());
+                }
+                Ok(value)
+            }
+        }
+    }
 }
 
 /// Kept by the actual relay until completion, error or cancellation.
@@ -289,8 +341,7 @@ pub(crate) struct FlowLease {
     // The ingress owner may revoke this incarnation while downstream
     // receipts still hold references. Quota/tuple ownership remains
     // reserved until the last reference drops.
-    retired: AtomicBool,
-    retirement: tokio::sync::Notify,
+    cancellation: FlowCancellation,
 }
 
 impl FlowLease {
@@ -301,31 +352,16 @@ impl FlowLease {
     /// Every ingress, including explicit proxy requests, pins the same
     /// policy generation. A reaccepted digest cannot revive revoked flows.
     pub(crate) fn check_pending(&self) -> Result<(), ClientError> {
-        if self.retired.load(Ordering::Acquire) {
+        if !self.cancellation.live() {
             return Err(denied());
         }
         self.policy.check()
     }
 
     /// Retire only this flow, not its policy generation or siblings.
-    /// Keeping a receipt alive cannot restore authorization.
     #[cfg(any(all(windows, target_arch = "x86_64"), test))]
     pub(crate) fn retire(&self) {
-        if !self.retired.swap(true, Ordering::AcqRel) {
-            self.retirement.notify_waiters();
-        }
-    }
-
-    async fn wait_retired(&self) {
-        loop {
-            let notified = self.retirement.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.retired.load(Ordering::Acquire) {
-                return;
-            }
-            notified.await;
-        }
+        self.cancellation.retire();
     }
 
     pub(crate) fn check_live(&self, action: PacketAction) -> Result<(), ClientError> {
@@ -375,7 +411,7 @@ impl FlowLease {
     pub(crate) async fn wait_revoked(&self) -> ClientError {
         tokio::select! {
             biased;
-            _ = self.wait_retired() => denied(),
+            _ = self.cancellation.wait_retired() => denied(),
             error = self.policy.wait_revoked(|| self.check_guard()) => error,
         }
     }
@@ -1305,6 +1341,35 @@ mod tests {
         assert_eq!(result, Err(denied()));
         assert!(up_closed.await.is_err());
         assert!(down_closed.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn preflight_retirement_cancels_pending_work_and_rejects_late_success() {
+        let life = FlowCancellation::default();
+        let other = FlowCancellation::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                life.guard(async {
+                    let _held = held;
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<(), ClientError>>().await
+                }),
+                async {
+                    ready.await.unwrap();
+                    life.retire();
+                }
+            )
+        }).await.unwrap();
+        assert_eq!(result, Err(denied()));
+        assert!(released.await.is_err());
+        let never = std::future::poll_fn(|_| -> std::task::Poll<Result<(), ClientError>> {
+            panic!("retired work polled")
+        });
+        assert_eq!(life.guard(never).await, Err(denied()));
+        assert!(other.live());
+        assert_eq!(other.guard(async { other.retire(); Ok(()) }).await, Err(denied()));
     }
 
     #[tokio::test]
