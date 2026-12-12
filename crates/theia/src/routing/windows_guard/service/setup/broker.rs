@@ -103,7 +103,7 @@ impl BrokerPlan {
         let mode = match issue {
             Some(SetupIssue::MissingInstallation) => Mode::Install,
             Some(SetupIssue::IncompleteInstallation) => Mode::Repair,
-            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService) => {
+            Some(SetupIssue::InvalidInstallation | SetupIssue::MissingService | SetupIssue::MaintenancePending) => {
                 return Err(denied())
             }
             _ => {

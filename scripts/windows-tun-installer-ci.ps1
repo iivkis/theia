@@ -256,9 +256,11 @@ function Invoke-InstalledCli([string]$Arguments) {
         return [pscustomobject]@{ Code = $proc.ExitCode; Output = $stdoutText }
     } finally { $proc.Dispose() }
 }
-function Assert-NoCapture {
+function Assert-NoCapture([switch]$Unregistered) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
-    if ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
+    if ($Unregistered) {
+        if ($null -ne $svc) { throw 'Expected no native owner registration.' }
+    } elseif ($null -eq $svc -or $svc.State -ne 'Stopped' -or $svc.ProcessId -ne 0) {
         throw 'Expected a stopped native owner.'
     }
     if ((Test-Path -LiteralPath $journal) -and
@@ -593,7 +595,23 @@ try {
     if ($result.Code -ne 0 -or $result.Output -notmatch 'TUN disconnected; no recorded machine protection') {
         throw 'Update did not preserve the stopped owner.'
     }
-    $result = Invoke-Maintenance $Image 'update' (Get-MaintenancePin $Image 'update')
+    # Simulate interruption after the durable marker but before the file
+    # copies. Only the exact reviewed new image can resume this operation.
+    $preview = Invoke-Maintenance $Image 'update'
+    if ($preview.Code -ne 0 -or $preview.Output -cnotmatch '(?m)^Machine state SHA256=([0-9a-f]{64})\s*$') {
+        throw 'Update preview did not bind machine state.'
+    }
+    $stateHash = $Matches[1]
+    if ($preview.Output -cnotmatch '(?m)^Confirm maintenance SHA256=([0-9a-f]{64})\s*$') {
+        throw 'Update preview did not provide confirmation.'
+    }
+    $resumePin = $Matches[1]
+    Write-ProtectedFixtureFile (Join-Path $root 'update-pending') "theia-update-v1 $(Hash $old) $(Hash $Image) $stateHash"
+    if ((Invoke-Maintenance $old 'update').Code -eq 0 -or (Invoke-Maintenance $Image 'unregister').Code -eq 0) {
+        throw 'Pending update accepted wrong image or unregistration.'
+    }
+    if ((Get-MaintenancePin $Image 'update') -cne $resumePin) { throw 'Update review drifted after interruption.' }
+    $result = Invoke-Maintenance $Image 'update' $resumePin
     if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
         throw "Second exact update failed: $($result.Code)"
     }
@@ -621,7 +639,7 @@ try {
         (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image)) {
         throw 'Unregistration changed retained package or machine data.'
     }
-    Assert-NoCapture
+    Assert-NoCapture -Unregistered
     Assert-MachineStateInventory
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
     Write-Host 'Native installer E2E passed.'

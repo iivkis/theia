@@ -95,11 +95,11 @@ fn layout(root: &Path, pending: bool, update: bool) -> Result<(), super::SetupIs
         }
     }
     if update {
-        entry(&root.join(UPDATE_PENDING), false, SetupIssue::IncompleteInstallation)?;
+        entry(&root.join(UPDATE_PENDING), false, SetupIssue::MaintenancePending)?;
     } else {
         for name in [UPDATE_PENDING, UPDATE_NEW, UPDATE_BACKUP] {
             match std::fs::symlink_metadata(root.join(name)) {
-                Ok(_) => return Err(SetupIssue::IncompleteInstallation),
+                Ok(_) => return Err(SetupIssue::MaintenancePending),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(SetupIssue::from_layout_error(error)),
             }

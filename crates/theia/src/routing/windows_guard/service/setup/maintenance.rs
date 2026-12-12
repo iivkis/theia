@@ -193,6 +193,11 @@ pub(super) fn dispatch(operation: &str, confirmation: Option<[u8; 32]>, source: 
     let Ok((review, pending)) = reviewed(&root, operation, source) else { return EXIT_CONFLICT; };
     let expected = review.confirmation(operation);
     let Some(confirmation) = confirmation else {
+        println!("Operation: {}", operation.name());
+        println!("Installed image SHA256={}", hex(review.old));
+        println!("Reviewed image SHA256={}", hex(review.new));
+        println!("Machine state SHA256={}", hex(review.state));
+        println!("Interrupted update: {pending}");
         println!("Confirm maintenance SHA256={}", hex(expected));
         return 0;
     };

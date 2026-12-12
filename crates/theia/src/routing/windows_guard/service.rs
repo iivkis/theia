@@ -595,6 +595,7 @@ pub(crate) fn machine_policy_lease(
 pub(crate) enum SetupIssue {
     MissingInstallation,
     IncompleteInstallation,
+    MaintenancePending,
     WrongPolicy,
     Administrator,
     MissingService,
@@ -607,6 +608,7 @@ impl std::fmt::Display for SetupIssue {
             Self::IncompleteInstallation => {
                 "Protected TUN installation is incomplete; repair it before connecting"
             }
+            Self::MaintenancePending => "An executable update is incomplete; resume the exact reviewed update before connecting",
             Self::WrongPolicy => {
                 "Open the installed Program Files\\TheiaAntiDpi\\anti-dpi.toml policy"
             }
@@ -854,6 +856,7 @@ mod tests {
         for issue in [
             SetupIssue::MissingInstallation,
             SetupIssue::IncompleteInstallation,
+            SetupIssue::MaintenancePending,
             SetupIssue::WrongPolicy,
             SetupIssue::Administrator,
             SetupIssue::MissingService,

@@ -1178,6 +1178,7 @@ fn setup_text(issue: SetupIssue) -> &'static str {
         SetupIssue::IncompleteInstallation => {
             "Установка TUN неполная. Требуется восстановить компоненты, не удаляя журнал."
         }
+        SetupIssue::MaintenancePending => "Обновление TUN не завершено. Требуется тот же подтверждённый новый EXE; подключение недоступно.",
         SetupIssue::WrongPolicy => "Требуется проверка установленного профиля.",
         SetupIssue::Administrator => "Для управления TUN нужны права Windows.",
         SetupIssue::MissingService => {
