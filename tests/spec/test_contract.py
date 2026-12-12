@@ -509,6 +509,10 @@ class SpecContractTests(unittest.TestCase):
         standalone = read("crates/theia/src/local_proxy/standalone.rs")
         self.assertIn("!stop_requested() && monitor.verify_live().is_ok()", standalone)
         self.assertIn("explicit_release && !stop_requested()", standalone)
+        owned = standalone[standalone.index("async fn run_owned_tun("):]
+        self.assertRegex(owned, r"tokio::join!\(\s*&mut serving,\s*timeout\(Duration::from_secs\(1\), ack\),")
+        self.assertIn("preflight_retirement_cancels_pending_work_and_rejects_late_success",
+                      read("crates/theia/src/routing/flow.rs"))
         release = owner[owner.index("fn release(mut self"):]
         self.assertIn("!cancelled()", release)
         self.assertIn("Some(&authorized)", release)

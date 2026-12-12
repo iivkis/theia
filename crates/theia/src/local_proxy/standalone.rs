@@ -2091,7 +2091,7 @@ pub(crate) async fn run_owned_tun(
             tokio::select! {
                 biased;
                 result = &mut serving => break result,
-                command = commands.recv(), if !explicit_release => {
+                command = commands.recv() => {
                     match command {
                         Some(Command::Disconnect { prior, reply, ack }) => {
                             if !control.matches(prior) {
@@ -2103,7 +2103,15 @@ pub(crate) async fn run_owned_tun(
                             explicit_release = true;
                             control.disconnect();
                             let _ = reply.send(Ok(()));
-                            let _ = timeout(Duration::from_secs(1), ack).await;
+                            // Stop the actor and revoke carrier authority
+                            // while the protected IPC reply drains. A slow
+                            // or disconnected controller cannot postpone
+                            // revocation until its acknowledgement timeout.
+                            let (stopped, _) = tokio::join!(
+                                &mut serving,
+                                timeout(Duration::from_secs(1), ack),
+                            );
+                            break stopped;
                         }
                         Some(Command::Apply { reply, .. }) => {
                             let _ = reply.send(Err("Disconnect and review the new TUN policy before Apply".into()));

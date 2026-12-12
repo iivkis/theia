@@ -1007,7 +1007,8 @@ mod cleanup_tests {
 
     #[tokio::test]
     async fn panicked_worker_is_not_successful_cleanup() {
-        let mut task = Some(tokio::spawn(async { panic!("worker failure") }));
+        let mut task: Option<JoinHandle<()>> =
+            Some(tokio::spawn(async { panic!("worker failure") }));
         // Observe the actual panic, not a race with abort before first poll.
         while !task.as_ref().unwrap().is_finished() {
             tokio::task::yield_now().await;
