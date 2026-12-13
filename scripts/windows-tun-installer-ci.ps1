@@ -622,6 +622,14 @@ try {
             $err -notmatch 'native Wintun IPv6 UDP roundtrip PASS') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
+        foreach ($family in @('IPv4','IPv6')) {
+            foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS TCP retransmission half-close','TCP refused reset')) {
+                $marker = [regex]::Escape("native peer $family $scenario PASS ms=") + '\d+'
+                if ([regex]::Matches($err,$marker).Count -ne 1) {
+                    throw 'Native peer scenario evidence missing or duplicated.'
+                }
+            }
+        }
     } finally { $proc.Dispose() }
     # Device removal can settle asynchronously. Never remove an unknown
     # interface or alter host routing to make this check pass.
