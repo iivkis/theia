@@ -20,6 +20,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A stable epoch is a readiness condition, not an exemption from live
+// revocation. A single observed transition restarts the entire window.
+struct StableTopology {
+    epoch: u64,
+    since: Instant,
+    deadline: Instant,
+}
+
+impl StableTopology {
+    fn new(epoch: u64, now: Instant) -> Self {
+        Self {
+            epoch,
+            since: now,
+            deadline: now + Duration::from_secs(8),
+        }
+    }
+
+    fn sample(&mut self, epoch: Option<u64>, now: Instant) -> io::Result<Option<u64>> {
+        let epoch = epoch.ok_or_else(denied)?;
+        if now >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.since = now;
+        }
+        Ok((now.duration_since(self.since) >= Duration::from_secs(3)).then_some(epoch))
+    }
+}
+
 /// Reserve both cross-mode exclusion and the machine journal before
 /// publishing a reviewed policy. Transfer this exact reservation into
 /// the capture owner rather than releasing and reopening either lock.
@@ -149,28 +179,25 @@ impl MachineOwner {
         // Settle only BEFORE publishing capture permits, while the baseline
         // Guard is armed. Never rebase an epoch of an admitted owner.
         let epoch = io_stage("tun_owner", "capture_topology_settle", || {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let mut observed = crate::network_scope::generation().ok_or_else(denied)?;
-            let mut stable = Instant::now();
+            let mut window = StableTopology::new(
+                crate::network_scope::generation().ok_or_else(denied)?,
+                Instant::now(),
+            );
             loop {
                 preparing()?;
                 registrar.verify_live()?;
                 capture.verify_ring(&ring)?;
-                let current = crate::network_scope::generation().ok_or_else(denied)?;
-                if current != observed {
-                    observed = current;
-                    stable = Instant::now();
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                if stable.elapsed() >= Duration::from_secs(3) {
-                    return Ok(observed);
+                if let Some(epoch) = window.sample(
+                    crate::network_scope::generation(),
+                    Instant::now(),
+                )? {
+                    return Ok(epoch);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         })?;
         preparing()?;
+        crate::network_scope::report_notification_counts("capture_topology_settled");
         io_stage("tun_owner", "authorize_capture", || {
             registrar.authorize_capture(&record, &capture, &ring, epoch)
         })?;
@@ -267,5 +294,32 @@ impl Drop for MachineOwner {
         let _ = self.registrar.revoke();
         // Owned Wintun handle closes on Drop. Persistent Guard and journal
         // remain; unexpected termination never becomes direct fallback.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_readiness_requires_a_fresh_quiet_window() {
+        let now = Instant::now();
+        let mut window = StableTopology::new(1, now);
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(window.sample(Some(1), at(2999)).unwrap(), None);
+        assert_eq!(window.sample(Some(2), at(3000)).unwrap(), None);
+        assert_eq!(window.sample(Some(2), at(5999)).unwrap(), None);
+        assert_eq!(window.sample(Some(2), at(6000)).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn topology_readiness_does_not_extend_deadline_or_ignore_uncertainty() {
+        let now = Instant::now();
+        let mut window = StableTopology::new(1, now);
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(window.sample(Some(2), at(2999)).unwrap(), None);
+        assert_eq!(window.sample(Some(3), at(5998)).unwrap(), None);
+        assert_eq!(window.sample(None, at(6000)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(window.sample(Some(3), at(8000)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }
