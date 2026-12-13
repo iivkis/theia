@@ -170,7 +170,7 @@ const BFE_LOSS_MASK: u32 = SERVICE_NOTIFY_STOPPED
     | SERVICE_NOTIFY_CONTINUE_PENDING
     | SERVICE_NOTIFY_DELETE_PENDING;
 
-unsafe extern "system" fn bfe_changed(parameter: *mut c_void) {
+unsafe extern "system" fn bfe_changed(parameter: *const c_void) {
     // The APC receives the SERVICE_NOTIFY buffer allocated for this request.
     // It is retained for process lifetime and never reused.
     let code = unsafe { parameter.cast::<SERVICE_NOTIFY_2W>().as_ref() }.map_or(0, |notice| {
