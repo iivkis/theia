@@ -312,6 +312,26 @@ impl Broker {
     pub(crate) fn finished(&self) -> bool {
         self.thread.is_finished()
     }
+
+    /// Check completion before sampling: if the worker completes between
+    /// these operations, retain it for the next poll rather than dropping
+    /// the last error or final disconnected observation.
+    pub(crate) fn poll_snapshot(&self) -> (BrokerView, bool) {
+        let finished = self.finished();
+        let mut view = self.snapshot();
+        if finished && matches!(view.state, UiState::Preparing | UiState::Connected | UiState::Stopping) {
+            // A completed worker can no longer attest a live session.
+            view.state = UiState::Unknown;
+            view.notice = "Управление TUN завершилось без подтверждённого результата. Проверьте состояние сети. Журналы: F8.".into();
+            view.generation = view.generation.saturating_add(1);
+        }
+        if finished {
+            view.release = None;
+            view.revision = None;
+            view.metrics = None;
+        }
+        (view, finished)
+    }
     pub(crate) fn cancel_preparation(&self) -> bool {
         self.activation.cancel()
     }
@@ -1569,6 +1589,43 @@ mod tests {
         let message = broker_failure(&io::Error::other("SECRET_PROVIDER_DETAIL"));
         assert!(!message.contains("SECRET_PROVIDER_DETAIL"));
         assert!(message.contains("F8"));
+    }
+
+    #[test]
+    fn completed_broker_preserves_terminal_failure_and_cannot_attest_live_state() {
+        for terminal in [UiState::Unknown, UiState::Disconnected, UiState::Connected, UiState::Preparing] {
+            let view = Arc::new(Mutex::new(BrokerView::default()));
+            let target = view.clone();
+            let (requests, _receiver) = mpsc::sync_channel(1);
+            let thread = thread::spawn(move || {
+                set_view(&target, terminal, Some([7; 32]), Some(9), Some("terminal observation".into()));
+            });
+            let broker = Broker {
+                view,
+                requests,
+                pending: Arc::new(AtomicBool::new(false)),
+                activation: Arc::new(ActivationGate::default()),
+                management: false,
+                maintenance: None,
+                thread,
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !broker.finished() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let (view, finished) = broker.poll_snapshot();
+            assert!(finished);
+            assert!(view.release.is_none());
+            assert!(view.revision.is_none());
+            if matches!(terminal, UiState::Connected | UiState::Preparing) {
+                assert_eq!(view.state, UiState::Unknown);
+                assert!(view.notice.contains("F8"));
+            } else {
+                assert_eq!(view.state, terminal);
+                assert_eq!(view.notice, "terminal observation");
+            }
+        }
     }
 
     #[test]

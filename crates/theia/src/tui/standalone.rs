@@ -1334,6 +1334,7 @@ struct Panel {
     review: Option<Review>,
     review_scroll: u16,
     trace_result: Option<String>,
+    trace_viewport: super::Viewport,
     worker: Option<Worker>,
     routing: Option<(RoutingPanel, Document, Vec<u8>)>,
     #[cfg(windows)]
@@ -1435,6 +1436,7 @@ impl Panel {
             review: None,
             review_scroll: 0,
             trace_result: None,
+            trace_viewport: super::Viewport::default(),
             worker: None,
             routing: None,
             #[cfg(windows)]
@@ -1573,9 +1575,8 @@ impl Panel {
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn poll_tun(&mut self) {
         if let Some(broker) = &self.broker {
-            let view: tun_service::setup::BrokerView = broker.snapshot();
-            let finished = broker.finished();
-            let revision = if broker.management_only() {
+            let (view, finished): (tun_service::setup::BrokerView, bool) = broker.poll_snapshot();
+            let revision = if finished || broker.management_only() || view.state != TunState::Connected {
                 None
             } else {
                 view.revision
@@ -1591,18 +1592,21 @@ impl Panel {
                 }
             }
             self.tun_state = view.state;
-            if broker.management_only() {
-                // A verified external owner is not evidence that the local
-                // editable profile is the one currently in use.
-                self.applied_revision = None;
-            } else if view.state == TunState::Connected {
-                self.applied_revision = revision;
+            // A stopped, failed or external owner cannot attest the local
+            // profile's active revision. Never retain a previous live value.
+            self.applied_revision = revision;
+            if revision.is_some() {
                 self.newly_saved = false;
             }
             if changed {
                 self.mark_stale();
             }
             if finished {
+                if matches!(self.review, Some(Review::TunMaintenance(_, _))) {
+                    self.review = None;
+                    self.review_scroll = 0;
+                    self.confirm_selected = false;
+                }
                 self.broker = None;
                 self.tun_checked = Some(Instant::now());
             } else {
@@ -2884,6 +2888,7 @@ impl Panel {
     }
 
     fn show_log_directory(&mut self, result: io::Result<()>) {
+        self.trace_viewport.reset();
         let message = match result {
             Ok(()) => "Запрошено открытие папки журналов. Если Проводник не открылся, используйте путь ниже.".into(),
             Err(error) => format!("Не удалось открыть папку журналов: {:?}.", error.kind()),
@@ -2907,8 +2912,18 @@ impl Panel {
             return Ok(false);
         }
         if self.trace_result.is_some() {
-            if matches!(code, KeyCode::Esc | KeyCode::Enter) {
-                self.trace_result = None;
+            match code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.trace_result = None;
+                    self.trace_viewport.reset();
+                }
+                KeyCode::Up => self.trace_viewport.move_by(-1),
+                KeyCode::Down => self.trace_viewport.move_by(1),
+                KeyCode::PageUp => self.trace_viewport.move_by(-(self.trace_viewport.page.get() as isize)),
+                KeyCode::PageDown => self.trace_viewport.move_by(self.trace_viewport.page.get() as isize),
+                KeyCode::Home => self.trace_viewport.move_by(isize::MIN),
+                KeyCode::End => self.trace_viewport.move_by(isize::MAX),
+                _ => {}
             }
             return Ok(false);
         }
@@ -3107,6 +3122,7 @@ impl Panel {
                                 self.notice = "Черновик маршрутизации отменён.".into();
                             }
                             Review::TraceExport => {
+                                self.trace_viewport.reset();
                                 self.trace_result = Some(crate::diagnostics::export_message());
                             }
                             Review::Export(summary, path) => {
@@ -4053,15 +4069,34 @@ impl Panel {
         format!("\nПодготовленные relay за сессию (не доставка):\nTCP Header {a} · Middle {b} · Balanced {c}\nUDP QUIC v1 {d} · v2 {e} · STUN {f}")
     }
 
+    fn confirmed_active_revision(&self) -> Option<u64> {
+        #[cfg(windows)]
+        if let Some(session) = &self.session {
+            let status = session.control.status();
+            return status.admitting.then_some(status.revision);
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(broker) = &self.broker {
+            let (view, finished) = broker.poll_snapshot();
+            if !finished && !broker.management_only() && view.state == TunState::Connected {
+                return view.revision;
+            }
+        }
+        None
+    }
+
     fn connection_details_text(&self) -> String {
         let mut text = self.connection_text(Document::read(&self.path).ok().as_ref());
         use std::fmt::Write as _;
+        if !self.notice.is_empty() {
+            let _ = write!(text, "\n\nПоследнее сообщение:\n{}", self.notice);
+        }
         if let Ok(doc) = Document::read(&self.path) {
             let _ = write!(
                 text,
                 "\n\nСохранённая ревизия: {}\nПодтверждённая активная ревизия: {}",
                 doc.anti_dpi.revision,
-                self.applied_revision
+                self.confirmed_active_revision()
                     .map_or_else(|| "неизвестна".into(), |rev| rev.to_string())
             );
         }
@@ -4939,8 +4974,8 @@ impl Panel {
 
         let footer: String;
         if let Some(result) = &self.trace_result {
-            super::panel(frame, body, "Журналы Theia", result, true);
-            footer = "Enter / Esc закрыть".into();
+            super::panel_at(frame, body, "Журналы Theia", result, true, Some(&self.trace_viewport));
+            footer = "↑↓ просмотр · PgUp/PgDn · Enter / Esc закрыть".into();
         } else if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
                 "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nСохранённые настройки применяются при подключении.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — открыть папку журналов Theia.", true);
@@ -5722,6 +5757,33 @@ mod tests {
             assert!(panel.review.is_none());
             assert_eq!(panel.notice, "TUN-39");
         }
+    }
+
+    #[test]
+    fn long_log_result_scrolls_and_details_never_claim_saved_revision_is_active() {
+        let path = std::env::temp_dir()
+            .join(format!("theia-log-scroll-{}", std::process::id()))
+            .join("anti-dpi.toml");
+        let mut panel = Panel::new(path).unwrap();
+        panel.open_page(CONNECTION);
+        panel.notice = "TUN-57: полный текст ошибки подключения".into();
+        panel.applied_revision = Some(77);
+        assert!(panel.confirmed_active_revision().is_none());
+        assert!(panel.connection_details_text().contains(&panel.notice));
+        panel.trace_result = Some((0..30).map(|row| format!("Журнал {row}")).collect::<Vec<_>>().join("\n"));
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert!(panel.trace_viewport.max.get() > 0);
+        panel.key(KeyCode::End).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert_eq!(panel.trace_viewport.offset.get(), panel.trace_viewport.max.get());
+        panel.key(KeyCode::Home).unwrap();
+        assert_eq!(panel.trace_viewport.offset.get(), 0);
+        panel.key(KeyCode::Char('i')).unwrap();
+        assert!(panel.review.is_none());
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(panel.trace_result.is_none());
+        assert!(panel.notice.contains("TUN-57"));
     }
 
     #[test]
