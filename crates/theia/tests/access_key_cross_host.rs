@@ -355,7 +355,10 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
             break;
         }
         assert_eq!(observed.DadState, IpDadStateTentative);
-        assert!(Instant::now() < deadline, "host-prefix address DAD timed out");
+        assert!(
+            Instant::now() < deadline,
+            "host-prefix address DAD timed out"
+        );
         thread::sleep(Duration::from_millis(50));
     }
     let mut table = ptr::null_mut::<MIB_IPFORWARD_TABLE2>();
@@ -373,7 +376,10 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         }
         assert_eq!(row.InterfaceIndex, index);
         let prefix = row.DestinationPrefix.PrefixLength;
-        assert!((1..=32).contains(&prefix), "unexpected fixture default route");
+        assert!(
+            (1..=32).contains(&prefix),
+            "unexpected fixture default route"
+        );
         let ip = ip4(&row.DestinationPrefix.Prefix);
         let class = if ip == LOCAL {
             "fixture"
@@ -392,8 +398,7 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
             std::slice::from_raw_parts((&row.NextHop as *const SOCKADDR_INET).cast::<u8>(), 28)
         };
         let zero = next.iter().all(|byte| *byte == 0);
-        let typed_zero = unsafe { row.NextHop.si_family } == AF_INET
-            && next[2..8] == [0; 6];
+        let typed_zero = unsafe { row.NextHop.si_family } == AF_INET && next[2..8] == [0; 6];
         eprintln!(
             "native host-prefix route: class={class} prefix={prefix} protocol={} origin={} next_family={} on_link={} publish={} loopback={}",
             row.Protocol, row.Origin, unsafe { row.NextHop.si_family },

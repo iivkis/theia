@@ -403,18 +403,14 @@ fn local_next_hop(row: &MIB_IPFORWARD_ROW2) -> bool {
     };
     raw.iter().all(|byte| *byte == 0)
         || local_ip(&row.NextHop, row.InterfaceIndex).is_some_and(|ip| {
-            ip.is_unspecified()
-                && family(ip) == unsafe { row.DestinationPrefix.Prefix.si_family }
+            ip.is_unspecified() && family(ip) == unsafe { row.DestinationPrefix.Prefix.si_family }
         })
 }
 
 fn automatic_route(row: &MIB_IPFORWARD_ROW2) -> bool {
     // Windows adds local host, multicast, broadcast and link-local
     // routes itself. Never treat a managed route as one of those.
-    if row.Protocol != MIB_IPPROTO_LOCAL
-        || row.Publish
-        || !local_next_hop(row)
-    {
+    if row.Protocol != MIB_IPPROTO_LOCAL || row.Publish || !local_next_hop(row) {
         return false;
     }
     let prefix = row.DestinationPrefix.PrefixLength;
@@ -507,29 +503,27 @@ fn check_inventory(
                     crate::diagnostics::Value::Count(u64::from(row.DestinationPrefix.PrefixLength)),
                 "route_protocol" = crate::diagnostics::Value::Count(row.Protocol as u64),
                 "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64),
-                "next_hop_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
-                    row.NextHop.si_family
-                })),
+                "next_hop_family" =
+                    crate::diagnostics::Value::Count(u64::from(unsafe { row.NextHop.si_family })),
                 "on_link" = crate::diagnostics::Value::Count(u64::from(local_next_hop(row))),
                 "published" = crate::diagnostics::Value::Count(u64::from(row.Publish)),
                 "loopback" = crate::diagnostics::Value::Count(u64::from(row.Loopback)),
-                "index_match" = crate::diagnostics::Value::Count(u64::from(
-                    row.InterfaceIndex == owner.index
-                )),
-                "destination_class" = crate::diagnostics::Value::Count(match local_ip(
-                    &row.DestinationPrefix.Prefix, row.InterfaceIndex
-                ) {
-                    Some(IpAddr::V4(ip)) if ip == SOURCE4 => 1,
-                    Some(IpAddr::V4(ip)) if ip == Ipv4Addr::BROADCAST => 2,
-                    Some(IpAddr::V4(ip)) if ip.is_link_local() => 3,
-                    Some(IpAddr::V4(ip)) if ip.is_multicast() => 4,
-                    Some(IpAddr::V4(ip)) if ip.is_unspecified() => 5,
-                    Some(IpAddr::V6(ip)) if ip == SOURCE6 => 6,
-                    Some(IpAddr::V6(ip)) if ip.is_unicast_link_local() => 7,
-                    Some(IpAddr::V6(ip)) if ip.is_multicast() => 8,
-                    Some(_) => 9,
-                    None => 0,
-                })
+                "index_match" =
+                    crate::diagnostics::Value::Count(u64::from(row.InterfaceIndex == owner.index)),
+                "destination_class" = crate::diagnostics::Value::Count(
+                    match local_ip(&row.DestinationPrefix.Prefix, row.InterfaceIndex) {
+                        Some(IpAddr::V4(ip)) if ip == SOURCE4 => 1,
+                        Some(IpAddr::V4(ip)) if ip == Ipv4Addr::BROADCAST => 2,
+                        Some(IpAddr::V4(ip)) if ip.is_link_local() => 3,
+                        Some(IpAddr::V4(ip)) if ip.is_multicast() => 4,
+                        Some(IpAddr::V4(ip)) if ip.is_unspecified() => 5,
+                        Some(IpAddr::V6(ip)) if ip == SOURCE6 => 6,
+                        Some(IpAddr::V6(ip)) if ip.is_unicast_link_local() => 7,
+                        Some(IpAddr::V6(ip)) if ip.is_multicast() => 8,
+                        Some(_) => 9,
+                        None => 0,
+                    }
+                )
             );
             return Err(denied());
         }
