@@ -625,12 +625,14 @@ fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
                             Warn,
                             "tun_owner",
                             "capture_dns_address_invalid",
-                            "address_family" = crate::diagnostics::Value::Count(u64::from(
-                                u16::from_ne_bytes([raw[0], raw[1]])
-                            )),
-                            "dns_port" = crate::diagnostics::Value::Count(u64::from(
-                                u16::from_be_bytes([raw[2], raw[3]])
-                            )),
+                            "address_family" =
+                                crate::diagnostics::Value::Count(u64::from(u16::from_ne_bytes([
+                                    raw[0], raw[1]
+                                ]))),
+                            "dns_port" =
+                                crate::diagnostics::Value::Count(u64::from(u16::from_be_bytes([
+                                    raw[2], raw[3]
+                                ]))),
                             "scope_id" = crate::diagnostics::Value::Count(u64::from(
                                 u32::from_ne_bytes(raw[24..28].try_into().unwrap())
                             ))
@@ -783,7 +785,11 @@ impl OwnedCapture {
 
     pub fn install_dns(&self, guard: impl Fn() -> bool) -> io::Result<()> {
         io_stage("tun_owner", "capture_dns_guard_before", || {
-            if guard() { Ok(()) } else { Err(denied()) }
+            if guard() {
+                Ok(())
+            } else {
+                Err(denied())
+            }
         })?;
         let initial = io_stage("tun_owner", "capture_dns_initial_readback", || {
             effective_dns(self.owner)
@@ -801,7 +807,11 @@ impl OwnedCapture {
             self.dns.set(self.owner, false, &DNS4.to_string())
         })?;
         io_stage("tun_owner", "capture_dns_guard_between", || {
-            if guard() { Ok(()) } else { Err(denied()) }
+            if guard() {
+                Ok(())
+            } else {
+                Err(denied())
+            }
         })?;
         io_stage("tun_owner", "capture_dns_set_ipv6", || {
             self.dns.set(self.owner, true, &DNS6.to_string())
@@ -1082,7 +1092,10 @@ mod tests {
             raw[2..4].copy_from_slice(&53u16.to_be_bytes());
             assert_eq!(decode_dns_address(&addr, length), Some(ip));
             assert_eq!(decode(&addr), None);
-            assert_eq!(decode_dns_address(&addr, if length == 16 { 28 } else { 16 }), None);
+            assert_eq!(
+                decode_dns_address(&addr, if length == 16 { 28 } else { 16 }),
+                None
+            );
             let raw = unsafe {
                 std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
             };

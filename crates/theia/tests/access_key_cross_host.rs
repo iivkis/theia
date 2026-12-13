@@ -316,9 +316,11 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     reply[9] = 17;
     reply[12..16].copy_from_slice(&PEER);
     reply[16..20].copy_from_slice(&LOCAL);
-    let sum = reply[..20].as_chunks::<2>().0.iter().fold(0u32, |acc, word| {
-        acc + u32::from(u16::from_be_bytes(*word))
-    });
+    let sum = reply[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0u32, |acc, word| acc + u32::from(u16::from_be_bytes(*word)));
     let sum = (sum & 0xffff) + (sum >> 16);
     let checksum = !(((sum & 0xffff) + (sum >> 16)) as u16);
     reply[10..12].copy_from_slice(&checksum.to_be_bytes());
