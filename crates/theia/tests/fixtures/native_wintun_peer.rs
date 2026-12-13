@@ -149,12 +149,12 @@ fn receive(
 ) -> Vec<u8> {
     let mut packet = [0; MTU];
     loop {
-        if let Some(n) = ring.receive(&mut packet).unwrap() {
-            if let Some(bytes) = segment(&packet[..n], local, peer, protocol) {
-                if bytes.len() >= 4 && u16::from_be_bytes([bytes[2], bytes[3]]) == port {
-                    return bytes.to_vec();
-                }
-            }
+        if let Some(n) = ring.receive(&mut packet).unwrap()
+            && let Some(bytes) = segment(&packet[..n], local, peer, protocol)
+            && bytes.len() >= 4
+            && u16::from_be_bytes([bytes[2], bytes[3]]) == port
+        {
+            return bytes.to_vec();
         }
         assert!(Instant::now() < deadline, "native peer receive deadline");
         thread::sleep(Duration::from_millis(2));
@@ -454,4 +454,28 @@ fn independent_peer_checksum_known_vector() {
     // RFC-style Internet checksum with an odd-length tail.
     assert_eq!(checksum(&[0, 1, 0xf2, 3, 0xf4, 0xf5, 0xf6, 0xf7]), 0x220d);
     assert_eq!(checksum(&[1, 2, 3]), 0xfbfd);
+}
+
+#[test]
+fn independent_peer_dns_fixture_has_exact_question_and_answer() {
+    let (query, answer) = dns_pair(0x1234);
+    assert_eq!(
+        query,
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07fixture\x07invalid\x00\x00\x01\x00\x01"
+    );
+    assert_eq!(
+        answer,
+        b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07fixture\x07invalid\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\x00\x02\x63"
+    );
+    for (peer, local) in [
+        ("192.0.2.2".parse::<IpAddr>().unwrap(), "192.0.2.1".parse::<IpAddr>().unwrap()),
+        ("2001:db8:7468:6569::2".parse().unwrap(), "2001:db8:7468:6569::1".parse().unwrap()),
+    ] {
+        let reply = udp_reply(peer, local, 49126, &answer);
+        let udp = segment(&reply, peer, local, 17).unwrap();
+        assert_eq!(&udp[..4], &[0, 53, 0xbf, 0xe6]);
+        assert_eq!(&udp[8..], answer.as_slice());
+        assert_eq!(transport_checksum(peer, local, 17, udp), 0);
+        assert!(segment(&reply, local, peer, 17).is_none());
+    }
 }
