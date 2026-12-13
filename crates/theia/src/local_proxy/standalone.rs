@@ -728,6 +728,21 @@ async fn copy_native_tcp(
     }
 }
 
+// Once per fixed stage per process, so hostile traffic cannot amplify
+// failure traces. Return the original typed error; never authorize retry.
+#[cfg(target_arch = "x86_64")]
+fn tun_tcp_failure(bit: u32, stage: &'static str, error: ClientError) -> ClientError {
+    use std::sync::atomic::AtomicU32;
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let flag = 1u32 << bit;
+    if SEEN.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+        crate::diag!(Error, "tun_runtime", "stage_failed",
+            "stage" = crate::diagnostics::Value::Label(stage),
+            "category" = crate::diagnostics::Value::Label(crate::client::error_kind(&error)));
+    }
+    error
+}
+
 // The TUN driver owns the bounded application stream/packet buffers. It
 // supplies the accepted native tuple, not a guessed SNI or a proxy hop.
 // The native owner must supply the actual isolated ring and scoped registrar.
@@ -765,7 +780,8 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 Some(key.destination.is_ipv4()),
                 Some(&cancellation),
             )
-            .await?,
+            .await
+            .map_err(|error| tun_tcp_failure(0, "tcp_target", error))?,
     );
     let live = || target.live(&runtime);
     match target.decision {
@@ -795,7 +811,8 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             result
         }
         Decision::Pass => {
-            let pin = pass_pin(&runtime, &target)?;
+            let pin = pass_pin(&runtime, &target)
+                .map_err(|error| tun_tcp_failure(1, "tcp_policy_pin", error))?;
             let flow = runtime.begin_flow(
                 pin,
                 Protocol::Tcp,
@@ -803,8 +820,9 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 port,
                 PacketAction::Pass,
                 Some(key),
-            )?;
-            let (origin, _admission) = tcp(&runtime, &target).await?;
+            ).map_err(|error| tun_tcp_failure(2, "tcp_flow_reservation", error))?;
+            let (origin, _admission) = tcp(&runtime, &target).await
+                .map_err(|error| tun_tcp_failure(3, "tcp_carrier_connect", error))?;
             let flow = Arc::new(flow);
             let mut life = publish_tcp_permit(
                 ready,
@@ -815,7 +833,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 incarnation,
                 PacketAction::Pass,
                 None,
-            )?;
+            ).map_err(|error| tun_tcp_failure(4, "tcp_permit_publish", error))?;
             let result = flow
                 .guard(async {
                     tokio::select! {
@@ -828,7 +846,7 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 })
                 .await;
             life.drained = result.is_ok();
-            result
+            result.map_err(|error| tun_tcp_failure(5, "tcp_relay", error))
         }
         _ => Err(denied()),
     }
