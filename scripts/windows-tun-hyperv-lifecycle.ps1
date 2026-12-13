@@ -95,6 +95,44 @@ function Open-TheiaGuestSession($Vm, $Credential) {
     throw 'PowerShell Direct guest session unavailable.'
 }
 
+# PowerShell Direct may refuse Copy-Item -FromSession on a failed job or
+# transport. Read only the fixed fixture evidence files, with a byte bound
+# and an independently checked SHA-256, through the existing guest session.
+function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
+    $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
+        param($Name)
+        if ($Name -notin @('startup.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
+            throw 'Unexpected evidence filename.'
+        }
+        $path = Join-Path 'C:\theia-fixture' $Name
+        $item = Get-Item -LiteralPath $path -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) {
+            throw 'Unexpected fixture evidence object.'
+        }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        if ($bytes.Length -gt 1MB) { throw 'Fixture evidence exceeds bound.' }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            [pscustomobject]@{
+                length = $bytes.Length
+                sha256 = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+                data = [Convert]::ToBase64String($bytes)
+            }
+        } finally { $sha.Dispose() }
+    }
+    if ($record.length -lt 0 -or $record.length -gt 1MB -or $record.data.Length -gt 1398104 -or $record.sha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Invalid evidence transfer envelope.'
+    }
+    $bytes = [Convert]::FromBase64String([string]$record.data)
+    if ($bytes.Length -ne $record.length) { throw 'Evidence transfer length mismatch.' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+        if ($digest -cne $record.sha256) { throw 'Evidence transfer digest mismatch.' }
+    } finally { $sha.Dispose() }
+    [IO.File]::WriteAllBytes((Join-Path $Destination $File), $bytes)
+}
+
 function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchName,
                                [string]$Bundle, [string]$Evidence, [string]$ImageSha,
                                [string]$Repository) {
@@ -201,9 +239,60 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
             $ErrorActionPreference = 'Stop'
             Set-Location C:\theia-fixture
             if ((Get-FileHash -LiteralPath theia-client.exe -Algorithm SHA256).Hash -ine $ExpectedSha) { throw 'Client transfer digest mismatch.' }
+            # Run the unmodified binary before installing the test CA, Wintun
+            # or any runtime redistributable. Capture loader and process errors
+            # separately from version-output mismatches; no retry or fallback.
+            $startup = [ordered]@{
+                schema = 1; sha256 = $ExpectedSha; stage = 'create_process'
+                exit_code = $null; exit_hex = $null; win32_error = $null
+                timed_out = $false; version_verified = $false
+                stdout = ''; stderr = ''; result = 'failed'
+                runtime_files = @{}
+            }
+            $exe = 'C:\theia-fixture\theia-client.exe'
+            $stdout = 'C:\theia-fixture\startup.stdout'
+            $stderr = 'C:\theia-fixture\startup.stderr'
+            $process = $null
+            try {
+                foreach ($dll in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll','ucrtbase.dll')) {
+                    $startup.runtime_files[$dll] = Test-Path -LiteralPath (Join-Path "$env:SystemRoot\System32" $dll)
+                }
+                $process = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory 'C:\theia-fixture' -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+                $null = $process.Handle
+                $startup.stage = 'wait_process'
+                if (!$process.WaitForExit(15000)) {
+                    $startup.timed_out = $true
+                    $process.Kill()
+                    $null = $process.WaitForExit(5000)
+                    throw 'Clean client version deadline expired.'
+                }
+                $startup.exit_code = $process.ExitCode
+                $startup.exit_hex = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$process.ExitCode),0))
+                $startup.stage = 'verify_version'
+                if ($startup.exit_code -ne 0) { throw "Clean client exit $($startup.exit_hex)." }
+                if ((Get-Item -LiteralPath $stdout).Length -gt 4096) { throw 'Unexpected version output size.' }
+                $version = [IO.File]::ReadAllText($stdout).Trim()
+                if ($version -cnotmatch '^theia-client [0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$') {
+                    throw 'Clean client version output mismatch.'
+                }
+                $startup.version_verified = $true
+                $startup.result = 'passed'
+            } catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -is [ComponentModel.Win32Exception]) { $startup.win32_error = $cause.NativeErrorCode }
+                throw
+            } finally {
+                foreach ($entry in @(@{key='stdout';path=$stdout},@{key='stderr';path=$stderr})) {
+                    if (Test-Path -LiteralPath $entry.path) {
+                        $item = Get-Item -LiteralPath $entry.path
+                        $startup[$entry.key] = if ($item.Length -le 4096) { [IO.File]::ReadAllText($entry.path) } else { '[output exceeds bound]' }
+                    }
+                }
+                if ($null -ne $process) { $process.Dispose() }
+                [IO.File]::WriteAllText('C:\theia-fixture\startup.json', (ConvertTo-Json -InputObject $startup -Depth 4), [Text.UTF8Encoding]::new($false))
+                Write-Host "Clean startup: stage=$($startup.stage) exit=$($startup.exit_hex) win32=$($startup.win32_error) timeout=$($startup.timed_out) verified=$($startup.version_verified)"
+            }
             $null = Import-Certificate -FilePath root.cer -CertStoreLocation Cert:\LocalMachine\Root
-            $version = & .\theia-client.exe --version
-            if ($LASTEXITCODE -ne 0 -or $version -notmatch '^theia-client ') { throw 'Clean client failed to start.' }
             & .\test-owner-vm.ps1 -IsolatedVm -TheiaExe 'C:\theia-fixture\theia-client.exe' -TheiaSha256 $ExpectedSha -WintunArchive 'C:\theia-fixture\wintun.zip' -Config 'C:\theia-fixture\config.toml' -TestPeer '11.77.1.2' -TestPeerV6 '2001:4860:77:2::2' -TestPort 49003 -PhysicalInterfaceIndex $Index -EvidencePath 'C:\theia-fixture\echo-guest.jsonl' -DnsEvidencePath 'C:\theia-fixture\dns-guest.jsonl' -DnsFixtureDomain 'origin.theia-fixture.com'
         }
         if (!(Wait-Job -Job $job -Timeout 660)) { throw 'Native TUN lifecycle deadline expired.' }
@@ -217,11 +306,15 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) { throw 'Independent peer did not complete successfully.' }
             }
         }
-        foreach ($file in @('echo-guest.jsonl','dns-guest.jsonl')) {
-            Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $client -Destination $Evidence
+        foreach ($file in @('startup.json','echo-guest.jsonl','dns-guest.jsonl')) {
+            Receive-TheiaFixtureEvidence $client $file $Evidence
+        }
+        $startup = Get-Content -LiteralPath (Join-Path $Evidence 'startup.json') -Raw | ConvertFrom-Json
+        if ($startup.result -cne 'passed' -or !$startup.version_verified -or $startup.sha256 -cne $ImageSha -or $startup.exit_code -ne 0) {
+            throw 'Clean startup evidence rejected.'
         }
         foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl')) {
-            Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $peer -Destination $Evidence
+            Receive-TheiaFixtureEvidence $peer $file $Evidence
         }
         & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --sha256 $ImageSha
         if ($LASTEXITCODE -ne 0) { throw 'Independent lifecycle payload evidence rejected.' }
@@ -232,14 +325,25 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; names=@('echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
             if ($null -ne $entry.session) {
-                foreach ($file in $entry.names) {
-                    try {
-                        Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $entry.session -Destination $Evidence -ErrorAction Stop
-                    } catch { Write-Host "Partial evidence unavailable: $file" }
+                Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
+                $collection = $null
+                try {
+                    # A failed remote job may poison its session. Use a fresh
+                    # bounded connection for the final evidence collection.
+                    $collection = New-PSSession -VMId $entry.vm.Id -Credential $Credential -ErrorAction Stop
+                    foreach ($file in $entry.names) {
+                        if (Test-Path -LiteralPath (Join-Path $Evidence $file)) { continue }
+                        try {
+                            Receive-TheiaFixtureEvidence $collection $file $Evidence
+                        } catch { Write-Host "Partial evidence unavailable: $file ($($_.FullyQualifiedErrorId))" }
+                    }
+                } catch {
+                    Write-Host "Evidence collection session unavailable ($($_.FullyQualifiedErrorId))"
+                } finally {
+                    if ($null -ne $collection) { Remove-PSSession -Session $collection -ErrorAction SilentlyContinue }
                 }
-                Remove-PSSession -Session $entry.session
             }
         }
         # Exact VM disposal is owned by the outer controller, even on failure.

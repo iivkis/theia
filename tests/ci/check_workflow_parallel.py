@@ -190,7 +190,9 @@ require("tun-hyperv-guest" not in workflow and "-SwitchType External" not in gue
         "no host network mutation or extra mandatory CI job")
 lifecycle_script = (ROOT / "scripts/windows-tun-hyperv-lifecycle.ps1").read_text(encoding="utf-8")
 contains(lifecycle_script, "Get-VMNetworkAdapter -ManagementOS", "SwitchType -ne 'Private'",
-         "New-PSSession -VMId", "Copy-Item", "-ToSession", "-FromSession",
+         "New-PSSession -VMId", "Copy-Item", "-ToSession",
+         "Receive-TheiaFixtureEvidence", "startup.json", "WaitForExit(15000)",
+         "Evidence transfer digest mismatch.", "Clean startup evidence rejected.",
          "test-owner-vm.ps1", "verify-payload-lifecycle",
          "Official Wintun archive could not be verified.", "Client transfer digest mismatch.",
          "Independent lifecycle payload evidence rejected.")
