@@ -28,6 +28,7 @@ pub const DNS4: Ipv4Addr = Ipv4Addr::new(198, 18, 127, 2);
 pub const SOURCE6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0xffff, 0, 0, 1);
 pub const DNS6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0xffff, 0, 0, 2);
 const POOL4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
+const POOL4_BROADCAST: Ipv4Addr = Ipv4Addr::new(198, 18, 127, 255);
 const POOL6: Ipv6Addr = Ipv6Addr::new(0xfd54, 0x6865, 0x6961, 0, 0, 0, 0, 0);
 const MAX_ROWS: usize = 65536;
 const MTU: u32 = super::MTU as u32;
@@ -418,7 +419,14 @@ fn automatic_route(row: &MIB_IPFORWARD_ROW2) -> bool {
         Some(IpAddr::V4(ip)) => match prefix {
             4 => ip == Ipv4Addr::new(224, 0, 0, 0),
             16 => ip == Ipv4Addr::new(169, 254, 0, 0),
-            32 => ip == SOURCE4 || ip == Ipv4Addr::BROADCAST || ip.is_link_local(),
+            32 => {
+                ip == SOURCE4
+                    || ip == Ipv4Addr::BROADCAST
+                    || ip.is_link_local()
+                    // Only the directed broadcast of the owned /17,
+                    // generated as an on-link local loopback route.
+                    || (ip == POOL4_BROADCAST && row.Loopback && row.Origin == NlroManual)
+            }
             _ => false,
         },
         Some(IpAddr::V6(ip)) => match prefix {
@@ -520,6 +528,9 @@ fn check_inventory(
                         Some(IpAddr::V6(ip)) if ip == SOURCE6 => 6,
                         Some(IpAddr::V6(ip)) if ip.is_unicast_link_local() => 7,
                         Some(IpAddr::V6(ip)) if ip.is_multicast() => 8,
+                        Some(IpAddr::V4(ip)) if ip == POOL4_BROADCAST => 10,
+                        Some(IpAddr::V4(ip)) if ip == POOL4 => 11,
+                        Some(IpAddr::V4(ip)) if ip == DNS4 => 12,
                         Some(_) => 9,
                         None => 0,
                     }
@@ -1249,6 +1260,19 @@ mod tests {
         host.DestinationPrefix.Prefix = sockaddr(SOURCE4.into());
         host.Protocol = MIB_IPPROTO_NETMGMT;
         assert!(!automatic_route(&host));
+
+        let mut broadcast = route_row(owner, POOL4_BROADCAST.into(), 32);
+        broadcast.Protocol = MIB_IPPROTO_LOCAL;
+        broadcast.Loopback = true;
+        assert!(automatic_route(&broadcast));
+        broadcast.Loopback = false;
+        assert!(!automatic_route(&broadcast));
+        broadcast.Loopback = true;
+        broadcast.DestinationPrefix.Prefix = sockaddr(Ipv4Addr::new(198, 18, 127, 254).into());
+        assert!(!automatic_route(&broadcast));
+        broadcast.DestinationPrefix.Prefix = sockaddr(POOL4_BROADCAST.into());
+        broadcast.Publish = true;
+        assert!(!automatic_route(&broadcast));
         let mut addr = address_row(owner, "fe80::1234".parse().unwrap());
         addr.OnLinkPrefixLength = 64;
         assert!(!automatic_address(&addr));
