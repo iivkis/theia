@@ -447,6 +447,18 @@ fn check_inventory(
                 .any(|known| same_address(known, row))
                 && !automatic_address(row))
         {
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "capture_inventory_address_rejected",
+                "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                    row.Address.si_family
+                })),
+                "prefix_length" = crate::diagnostics::Value::Count(u64::from(row.OnLinkPrefixLength)),
+                "prefix_origin" = crate::diagnostics::Value::Count(row.PrefixOrigin as u64),
+                "suffix_origin" = crate::diagnostics::Value::Count(row.SuffixOrigin as u64),
+                "dad_state" = crate::diagnostics::Value::Count(row.DadState as u64)
+            );
             return Err(denied());
         }
     }
@@ -469,6 +481,19 @@ fn check_inventory(
             || (!expected_routes.iter().any(|known| same_route(known, row))
                 && !automatic_route(row))
         {
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "capture_inventory_route_rejected",
+                "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                    row.DestinationPrefix.Prefix.si_family
+                })),
+                "prefix_length" = crate::diagnostics::Value::Count(u64::from(
+                    row.DestinationPrefix.PrefixLength
+                )),
+                "route_protocol" = crate::diagnostics::Value::Count(row.Protocol as u64),
+                "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64)
+            );
             return Err(denied());
         }
     }
