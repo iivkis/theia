@@ -206,6 +206,8 @@ require("New-VM " not in base_script and "$password" not in base_script
         and "unattend.xml" not in base_script and "theia-client.exe" not in base_script,
         "cached image must remain pristine and credential-free")
 restore = required_step(guest, "Restore pristine Windows base")
+prepare = required_step(guest, "Prepare or verify pristine Windows base")
+contains(prepare, "if: steps.guest-base-cache.outputs.cache-hit != 'true'")
 save = required_step(guest, "Save credential-free Windows base")
 contains(restore, "actions/cache/restore@v4", "runner.temp }}/theia-clean-base-v1",
          "hashFiles('scripts/windows-tun-hyperv-base.ps1')")

@@ -6,16 +6,23 @@ use std::{
     ffi::c_void,
     io, ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, OnceLock,
     },
+    thread,
+    time::Duration,
 };
 
-use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-    SubscribeServiceChangeNotifications, PSC_NOTIFICATION_REGISTRATION, SC_EVENT_STATUS_CHANGE,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_STATUS_PROCESS,
+use windows_sys::Win32::System::{
+    Services::{
+        CloseServiceHandle, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW,
+        QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
+        SERVICE_NOTIFY_2W, SERVICE_NOTIFY_CONTINUE_PENDING, SERVICE_NOTIFY_DELETE_PENDING,
+        SERVICE_NOTIFY_PAUSED, SERVICE_NOTIFY_PAUSE_PENDING, SERVICE_NOTIFY_START_PENDING,
+        SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_NOTIFY_STOP_PENDING,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    },
+    Threading::SleepEx,
 };
 
 // powerbase.h / powrprof.h: Windows 8+, DEVICE_NOTIFY_CALLBACK.
@@ -37,32 +44,65 @@ unsafe extern "system" {
     ) -> u32;
 }
 
+// A single first-cause record, atomically published with revocation. Never
+// perform logging or SCM RPC in the native notification callbacks.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Cause {
+    PowerEvent = 1,
+    BfeNotification = 2,
+    BfeReadback = 3,
+    ObserverFailure = 4,
+}
+
 #[derive(Default)]
 struct Fence {
-    invalid: AtomicBool,
+    invalid: AtomicU64,
 }
 impl Fence {
-    fn invalidate(&self) {
-        self.invalid.store(true, Ordering::Release);
+    fn invalidate(&self, cause: Cause, code: u32) {
+        let reason = ((cause as u64) << 32) | u64::from(code);
+        let _ = self.invalid.compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn live(&self) -> bool {
-        !self.invalid.load(Ordering::Acquire)
+        self.invalid.load(Ordering::Acquire) == 0
+    }
+
+    fn reason(&self) -> u64 {
+        self.invalid.load(Ordering::Acquire)
     }
 }
 
 static FENCE: Fence = Fence {
-    invalid: AtomicBool::new(false),
+    invalid: AtomicU64::new(0),
 };
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+fn report_revocation() {
+    let reason = FENCE.reason();
+    if reason == 0 || REPORTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let stage = match reason >> 32 {
+        1 => "power_event",
+        2 => "bfe_notification",
+        3 => "bfe_readback",
+        _ => "observer_failure",
+    };
+    crate::diag!(Warn, "tun_owner", "continuity_revoked",
+        "stage" = crate::diagnostics::Value::Label(stage),
+        "os_code" = crate::diagnostics::Value::Count(reason & 0xffff_ffff));
+}
 static SUBSCRIBED: OnceLock<bool> = OnceLock::new();
 // The SCM handle is retained for process lifetime. Store its opaque value
 // rather than a borrowed pointer; QueryServiceStatusEx is thread-safe.
 static BFE: OnceLock<(usize, u32)> = OnceLock::new();
 
-unsafe extern "system" fn transition(_: *mut c_void, _: u32, _: *mut c_void) -> u32 {
+unsafe extern "system" fn transition(_: *mut c_void, event: u32, _: *mut c_void) -> u32 {
     // All events from this registration invalidate the scope. Do not
     // block the OS callback on a WFP transaction or owner mutex.
-    FENCE.invalidate();
+    FENCE.invalidate(Cause::PowerEvent, event);
     0
 }
 
@@ -81,7 +121,11 @@ fn subscribe_power() -> bool {
             &mut registration,
         )
     };
-    status == 0 && !registration.is_null()
+    let ready = status == 0 && !registration.is_null();
+    if !ready {
+        FENCE.invalidate(Cause::ObserverFailure, status);
+    }
+    ready
 }
 
 struct Service(SC_HANDLE);
@@ -107,46 +151,94 @@ fn running_pid(handle: SC_HANDLE) -> Option<u32> {
         .then_some(status.dwProcessId)
 }
 
-unsafe extern "system" fn bfe_changed(_: u32, _: *const c_void) {
-    // Any change (including an unknown notification mask) is uncertainty.
-    // Never attempt SCM or WFP RPC from an OS notification callback.
-    FENCE.invalidate();
+// NotifyServiceStatusChangeW queues an immediate notification if the current
+// state already matches the requested mask. Subscribe only to loss of the
+// known RUNNING state, never to a baseline RUNNING notification. A genuine
+// restart necessarily enters a non-running state; any delivered notification
+// (including a failed/ambiguous delivery) revokes this one-shot owner.
+const BFE_LOSS_MASK: u32 = SERVICE_NOTIFY_STOPPED
+    | SERVICE_NOTIFY_START_PENDING
+    | SERVICE_NOTIFY_STOP_PENDING
+    | SERVICE_NOTIFY_PAUSED
+    | SERVICE_NOTIFY_PAUSE_PENDING
+    | SERVICE_NOTIFY_CONTINUE_PENDING
+    | SERVICE_NOTIFY_DELETE_PENDING;
+
+unsafe extern "system" fn bfe_changed(parameter: *mut c_void) {
+    // The APC receives the SERVICE_NOTIFY buffer allocated for this request.
+    // It is retained for process lifetime and never reused.
+    let code = unsafe { parameter.cast::<SERVICE_NOTIFY_2W>().as_ref() }
+        .map_or(0, |notice| {
+            if notice.dwNotificationStatus == 0 {
+                notice.dwNotificationTriggered
+            } else {
+                notice.dwNotificationStatus
+            }
+        });
+    FENCE.invalidate(Cause::BfeNotification, code);
 }
 
-fn subscribe_bfe() -> bool {
+fn bfe_observer(ready: mpsc::SyncSender<bool>) {
     let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
     if manager.is_null() {
-        return false;
+        FENCE.invalidate(Cause::ObserverFailure, io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+        return;
     }
     let manager = Service(manager);
     let name = [b'B' as u16, b'F' as u16, b'E' as u16, 0];
     let handle = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
     if handle.is_null() {
-        return false;
+        FENCE.invalidate(Cause::ObserverFailure, io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+        return;
     }
     let service = Service(handle);
     let Some(before) = running_pid(service.0) else {
-        return false;
+        FENCE.invalidate(Cause::BfeReadback, 0);
+        return;
     };
-    let mut subscription: PSC_NOTIFICATION_REGISTRATION = 0;
-    let status = unsafe {
-        SubscribeServiceChangeNotifications(
-            service.0,
-            SC_EVENT_STATUS_CHANGE,
-            Some(bfe_changed),
-            ptr::null(),
-            &mut subscription,
-        )
-    };
-    if status != 0 || subscription == 0 {
+    let notice = Box::leak(Box::new(SERVICE_NOTIFY_2W {
+        dwVersion: SERVICE_NOTIFY_STATUS_CHANGE,
+        pfnNotifyCallback: Some(bfe_changed),
+        ..Default::default()
+    }));
+    let status = unsafe { NotifyServiceStatusChangeW(service.0, BFE_LOSS_MASK, notice) };
+    if status != 0 {
+        FENCE.invalidate(Cause::ObserverFailure, status);
+        return;
+    }
+    // Deliver any notification already queued during registration before
+    // publishing the observer. The registering thread must remain alertable.
+    unsafe { SleepEx(0, 1) };
+    if running_pid(service.0) != Some(before) {
+        FENCE.invalidate(Cause::BfeReadback, 0);
+    }
+    unsafe { SleepEx(0, 1) };
+    if !FENCE.live() || BFE.set((service.0 as usize, before)).is_err() {
+        FENCE.invalidate(Cause::ObserverFailure, 0);
+        return;
+    }
+    // The readback handle must never close concurrently with live(). Keep
+    // the one-shot observer and its APC storage valid until process exit.
+    std::mem::forget(service);
+    if ready.send(true).is_err() {
+        FENCE.invalidate(Cause::ObserverFailure, 0);
+        return;
+    }
+    while FENCE.live() {
+        unsafe { SleepEx(1000, 1) };
+    }
+}
+
+fn subscribe_bfe() -> bool {
+    let (ready, result) = mpsc::sync_channel(1);
+    let started = thread::Builder::new()
+        .name("theia-bfe-observer".into())
+        .spawn(move || bfe_observer(ready));
+    if started.is_err() || result.recv_timeout(Duration::from_secs(5)) != Ok(true) {
+        FENCE.invalidate(Cause::ObserverFailure, 0);
         return false;
     }
-    let stable = running_pid(service.0) == Some(before) && FENCE.live();
-    let published = stable && BFE.set((service.0 as usize, before)).is_ok();
-    // The one-shot service keeps this subscription and handle until exit.
-    // Even an event during arming makes the owner ineligible for admission.
-    std::mem::forget(service);
-    published
+    FENCE.live()
 }
 
 fn subscribe() -> bool {
@@ -157,12 +249,14 @@ pub(super) fn arm() -> io::Result<()> {
     if *SUBSCRIBED.get_or_init(subscribe) && FENCE.live() {
         Ok(())
     } else {
+        report_revocation();
         Err(denied())
     }
 }
 
 pub(super) fn live() -> bool {
     if SUBSCRIBED.get() != Some(&true) || !FENCE.live() {
+        report_revocation();
         return false;
     }
     // Close the notification-delivery window: an unavailable SCM read or
@@ -171,9 +265,13 @@ pub(super) fn live() -> bool {
         .get()
         .is_some_and(|&(handle, pid)| running_pid(handle as SC_HANDLE) == Some(pid))
     {
-        FENCE.invalidate();
+        FENCE.invalidate(Cause::BfeReadback, 0);
     }
-    FENCE.live()
+    let live = FENCE.live();
+    if !live {
+        report_revocation();
+    }
+    live
 }
 
 #[cfg(test)]
@@ -183,23 +281,45 @@ mod tests {
     fn suspend_resume_is_a_permanent_revocation_not_a_toggle() {
         let fence = Fence::default();
         assert!(fence.live());
-        fence.invalidate(); // suspend
+        fence.invalidate(Cause::PowerEvent, 4); // suspend
         assert!(!fence.live());
-        fence.invalidate(); // automatic resume
-        fence.invalidate(); // interactive resume
-        fence.invalidate(); // BFE stop/restart or unknown notification
+        fence.invalidate(Cause::PowerEvent, 18); // automatic resume
+        fence.invalidate(Cause::PowerEvent, 7); // interactive resume
+        fence.invalidate(Cause::BfeNotification, SERVICE_NOTIFY_STOPPED); // BFE stop/restart
         assert!(!fence.live());
     }
     #[test]
     fn native_observers_can_register_without_changing_machine_state() {
         arm().unwrap();
-        assert!(live());
+        // Catch deferred initial notifications, not just synchronous arm().
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(25));
+            assert!(live());
+        }
+    }
+
+    #[test]
+    fn loss_subscription_never_requests_baseline_running() {
+        use windows_sys::Win32::System::Services::SERVICE_NOTIFY_RUNNING;
+        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_RUNNING, 0);
+        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_STOPPED, SERVICE_NOTIFY_STOPPED);
+        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_STOP_PENDING, SERVICE_NOTIFY_STOP_PENDING);
+        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_START_PENDING, SERVICE_NOTIFY_START_PENDING);
+    }
+
+    #[test]
+    fn first_revocation_cause_is_retained() {
+        let fence = Fence::default();
+        fence.invalidate(Cause::BfeNotification, SERVICE_NOTIFY_STOPPED);
+        fence.invalidate(Cause::PowerEvent, 18);
+        assert_eq!(fence.reason(), ((Cause::BfeNotification as u64) << 32) | u64::from(SERVICE_NOTIFY_STOPPED));
+        assert!(!fence.live());
     }
     #[test]
     fn concurrent_observation_cannot_restore_revoked_scope() {
         let fence = Fence::default();
         std::thread::scope(|scope| {
-            scope.spawn(|| fence.invalidate()).join().unwrap();
+            scope.spawn(|| fence.invalidate(Cause::BfeReadback, 0)).join().unwrap();
             scope.spawn(|| assert!(!fence.live())).join().unwrap();
         });
         assert!(!fence.live());

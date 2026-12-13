@@ -162,6 +162,9 @@ jobs:
           key: theia-win2025-pristine-v1-${{ hashFiles('scripts/windows-tun-hyperv-base.ps1') }}
       - name: Prepare or verify pristine Windows base
         id: guest-base
+        # A cache hit is fully checked once, immediately before child creation.
+        # Do not read the entire VHDX here and then again in the controller.
+        if: steps.guest-base-cache.outputs.cache-hit != 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
