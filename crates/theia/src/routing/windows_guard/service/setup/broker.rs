@@ -1253,7 +1253,7 @@ async fn apply_saved(
     policy: &Path,
     pin: [u8; 32],
     expected: [u8; 32],
-) -> io::Result<()> {
+) -> io::Result<Binding> {
     if std::fs::canonicalize(source)? == std::fs::canonicalize(policy)? {
         return Err(denied());
     }
@@ -1294,7 +1294,15 @@ async fn apply_saved(
     // again. No configuration is replaced while a machine session is live.
     next.save(policy, Some(&prior_bytes))
         .map_err(|_| denied())?;
-    start_installed(policy).await
+    let candidate = Candidate::read(policy).map_err(|_| denied())?;
+    if candidate.document() != &next {
+        return Err(denied());
+    }
+    let reviewed = candidate.digest();
+    start_installed(candidate).await?;
+    let current = Candidate::read(policy).map_err(|_| denied())?;
+    let binding = live_binding().await?;
+    reviewed_start_binding(reviewed, current.digest(), binding).ok_or_else(denied)
 }
 pub(super) fn dispatch(args: &[String]) -> u32 {
     let [mode, source, expected, image_hash, nonce, pid, sid] = args else {
@@ -1509,15 +1517,14 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 ["apply", pin, expected] => match (digest(pin), digest(expected)) {
                     (Some(pin), Some(expected)) if mode != Mode::Manage && owned.is_some_and(|binding| pipe::confirm(binding) == pin) => {
                         let Some(source) = source.as_ref() else { return EXIT_CHANGED; };
-                        if apply_saved(source, &policy, pin, expected).await.is_ok() {
-                            // Only a new verified binding for the exact published
-                            // policy may replace the broker's previous authority.
-                            owned = match (Candidate::read(&policy), live_binding().await) {
-                                (Ok(candidate), Ok(binding)) if candidate.digest() == binding.digest => Some(binding),
-                                _ => None,
-                            };
-                            observed_state(mode, &policy, owned).await
-                        } else { "error 41".into() }
+                        match apply_saved(source, &policy, pin, expected).await {
+                            Ok(binding) => {
+                                // Authority follows only the exact reviewed policy.
+                                owned = Some(binding);
+                                observed_state(mode, &policy, owned).await
+                            }
+                            Err(_) => "error 41".into(),
+                        }
                     }
                     _ => "error 41".into(),
                 },
