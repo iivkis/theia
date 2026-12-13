@@ -368,6 +368,25 @@ impl Drop for Com {
         unsafe { CoUninitialize() };
     }
 }
+// SW_HIDE hides the helper console, not the Windows runas consent UI.
+fn elevation_request(
+    verb: &[u16],
+    file: &[u16],
+    parameters: &[u16],
+    directory: &[u16],
+) -> SHELLEXECUTEINFOW {
+    const SW_HIDE: i32 = 0;
+    SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    }
+}
 fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
     let system = windows_mode::known_folder(&FOLDERID_System)
         .map_err(|_| "Не удалось определить системный каталог.".to_owned())?;
@@ -379,16 +398,7 @@ fn spawn_elevated(image: &Path, args: &str) -> Result<Process, String> {
         return Err("Не удалось подготовить запрос UAC.".into());
     }
     let _com = Com;
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: verb.as_ptr(),
-        lpFile: file.as_ptr(),
-        lpParameters: parameters.as_ptr(),
-        lpDirectory: directory.as_ptr(),
-        nShow: 1,
-        ..Default::default()
-    };
+    let mut info = elevation_request(&verb, &file, &parameters, &directory);
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let code = io::Error::last_os_error().raw_os_error();
         crate::diag!(
@@ -1443,6 +1453,20 @@ fn dispatch_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elevated_helper_request_hides_console_and_keeps_runas_process_handle() {
+        let verb = wide(OsStr::new("runas"));
+        let image = wide(OsStr::new("theia-client.exe"));
+        let args = wide(OsStr::new("anti-dpi tun-ui-session"));
+        let directory = wide(OsStr::new(r"C:\Windows\System32"));
+        let request = elevation_request(&verb, &image, &args, &directory);
+        assert_eq!(request.nShow, 0);
+        assert_eq!(request.fMask, SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC);
+        assert_eq!(request.lpVerb, verb.as_ptr());
+        assert_eq!(request.lpFile, image.as_ptr());
+        assert_eq!(request.lpParameters, args.as_ptr());
+        assert_eq!(request.lpDirectory, directory.as_ptr());
+    }
     #[test]
     fn path_tokens_round_trip_without_shell_metacharacters() {
         let p = PathBuf::from(r"C:\Users\Имя & test\anti-dpi.toml");

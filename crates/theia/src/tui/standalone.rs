@@ -1194,6 +1194,9 @@ fn setup_text(issue: SetupIssue) -> &'static str {
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_error_text(error: &io::Error) -> String {
+    if let Some(issue) = tun_service::ConnectIssue::from_error(error) {
+        return issue.message();
+    }
     if let Some(issue) = SetupIssue::from_error(error) {
         return format!("{} Журналы: F8.", setup_text(issue));
     }
@@ -2866,7 +2869,32 @@ impl Panel {
         }
     }
 
+    fn show_log_directory(&mut self, result: io::Result<()>) {
+        let message = match result {
+            Ok(()) => "Запрошено открытие папки журналов. Если Проводник не открылся, используйте путь ниже.".into(),
+            Err(error) => format!("Не удалось открыть папку журналов: {:?}.", error.kind()),
+        };
+        self.trace_result = Some(format!("{message}\n\n{}", crate::diagnostics::trace_status()));
+    }
+
+    fn log_shortcut(&mut self, code: KeyCode, open: impl FnOnce() -> io::Result<()>) -> bool {
+        if code != KeyCode::F(8) {
+            return false;
+        }
+        self.show_log_directory(open());
+        true
+    }
+
     fn key(&mut self, code: KeyCode) -> Result<bool, TuiError> {
+        if self.log_shortcut(code, crate::diagnostics::open_log_directory) {
+            return Ok(false);
+        }
+        if self.trace_result.is_some() {
+            if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+                self.trace_result = None;
+            }
+            return Ok(false);
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if self.tun_task.is_some()
             || (self.broker.is_some()
@@ -2887,20 +2915,9 @@ impl Panel {
         if self.apply_reply.is_some() {
             return Ok(false);
         }
-        if self.trace_result.is_some() {
-            if matches!(code, KeyCode::Esc | KeyCode::Enter) {
-                self.trace_result = None;
-            }
-            return Ok(false);
-        }
         if self.help {
             if matches!(code, KeyCode::Esc | KeyCode::F(1)) {
                 self.help = false;
-            } else if code == KeyCode::F(8) {
-                self.help = false;
-                self.review = Some(Review::TraceExport);
-                self.review_scroll = 0;
-                self.confirm_selected = false;
             }
             return Ok(false);
         }
@@ -3513,10 +3530,7 @@ impl Panel {
                 self.details = true;
             }
             KeyCode::Char('o') if matches!(self.page, CONNECTION | SETTINGS) => {
-                self.notice = crate::diagnostics::open_log_directory().map_or_else(
-                    |error| format!("Не удалось открыть папку журналов: {:?}", error.kind()),
-                    |_| "Папка журналов открыта.".into(),
-                );
+                self.show_log_directory(crate::diagnostics::open_log_directory());
             }
             KeyCode::Char('l') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.review = Some(Review::TraceExport);
@@ -4908,11 +4922,11 @@ impl Panel {
 
         let footer: String;
         if let Some(result) = &self.trace_result {
-            super::panel(frame, body, "Экспорт журналов", result, true);
+            super::panel(frame, body, "Журналы Theia", result, true);
             footer = "Enter / Esc закрыть".into();
         } else if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
-                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nСохранённые настройки применяются при подключении.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — журналы Theia.", true);
+                "F2 — разделы; ↑↓ выбор; Enter открыть; Esc назад.\nСохранённые настройки применяются при подключении.\nДиагностика: Пробел отметить, s все, c очистить, / поиск, i свой домен, x исключить/вернуть, R восстановить встроенные.\n[ ] протоколы, ←→ ячейка, F7 подробности, b повтор, z экспорт, g режим проверки.\nСеть только после явного согласия. Отказ Anti-DPI не превращается в прямой маршрут.\nF8 — открыть папку журналов Theia.", true);
             footer = "Esc закрыть · F1 справка".into();
         } else if let Some(review) = &self.review {
             let (title, text, label) = match review {
@@ -5163,7 +5177,8 @@ pub(super) fn run_in(
                     } else {
                         key.code
                     };
-                    if panel.routing.is_some() && panel.review.is_none() && !panel.help {
+                    if panel.routing.is_some() && panel.review.is_none() && !panel.help
+                        && panel.trace_result.is_none() && code != KeyCode::F(8) {
                         panel.routing_key(if code == KeyCode::Esc {
                             KeyEvent::new(code, KeyModifiers::NONE)
                         } else {
@@ -5647,6 +5662,41 @@ mod tests {
         assert!(text.contains("F8"));
         assert!(!text.contains("SECRET_PROVIDER_DETAIL"));
         assert!(tun_error_text(&io::Error::from_raw_os_error(5)).contains("Windows: 5"));
+    }
+
+    #[test]
+    fn f8_opens_logs_without_changing_review_or_connection_error() {
+        let path = std::env::temp_dir()
+            .join(format!("theia-log-shortcut-{}", std::process::id()))
+            .join("anti-dpi.toml");
+        let mut panel = Panel::new(path).unwrap();
+        panel.open_page(CONNECTION);
+        panel.notice = "TUN-39".into();
+        assert!(!panel.log_shortcut(KeyCode::F(7), || panic!("not a log action")));
+        assert!(panel.log_shortcut(KeyCode::F(8), || Err(io::ErrorKind::NotFound.into())));
+        assert!(panel.trace_result.as_ref().unwrap().contains("Каталог:"));
+        assert!(panel.trace_result.as_ref().unwrap().contains("NotFound"));
+        assert_eq!(panel.notice, "TUN-39");
+        assert!(panel.review.is_none());
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(panel.trace_result.is_none());
+        panel.help = true;
+        assert!(panel.log_shortcut(KeyCode::F(8), || Ok(())));
+        assert!(panel.help);
+        assert!(panel.trace_result.as_ref().unwrap().contains("Запрошено открытие"));
+        assert!(panel.review.is_none());
+        panel.key(KeyCode::Enter).unwrap();
+        assert!(panel.trace_result.is_none());
+        #[cfg(not(windows))]
+        {
+            // The real global dispatch cannot launch Explorer on Linux.
+            // Still require a visible result and the exact local log path.
+            panel.help = false;
+            panel.key(KeyCode::F(8)).unwrap();
+            assert!(panel.trace_result.as_ref().unwrap().contains("Каталог:"));
+            assert!(panel.review.is_none());
+            assert_eq!(panel.notice, "TUN-39");
+        }
     }
 
     #[test]
