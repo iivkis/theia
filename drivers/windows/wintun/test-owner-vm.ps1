@@ -293,6 +293,9 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     }
     $received = $false
     $alias = $null
+    $probeStage = 'bind'
+    $socketError = 0
+    $probeClock = [Diagnostics.Stopwatch]::StartNew()
     try {
         $socket.SendTimeout = 1500
         $socket.ReceiveTimeout = if ($Dns -and !$Physical) { 8000 } else { 1500 }
@@ -313,17 +316,23 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
         Evidence @{ kind = 'probe'; phase = $Phase; family = $family; protocol = $kind; physical = $Physical; expected = $Expected; nonce = $hex; source_port = $sourcePort } $Dns
         try {
             $endpoint = [Net.IPEndPoint]::new($destination, $port)
+            $probeStage = 'connect_begin'
             $pending = $socket.BeginConnect($endpoint, $null, $null)
             try {
+                $probeStage = 'connect_wait'
                 if ($pending.AsyncWaitHandle.WaitOne(1500)) {
+                    $probeStage = 'connect_end'
                     $socket.EndConnect($pending)
+                    $probeStage = 'source_verify'
                     if ($Phase -in @('connected','reconnected') -and !$Physical) {
                         $wanted = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.1') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::1') }
                         if (!$socket.LocalEndPoint.Address.Equals($wanted)) { throw 'Application did not select TUN source.' }
                     }
+                    $probeStage = 'send'
                     if ($Dns) {
                         $wire = if ($Udp) { $query } else { [byte[]](@([byte]($query.Length -shr 8),[byte]($query.Length -band 255)) + $query) }
                         if ($socket.Send([byte[]]$wire) -ne $wire.Length) { throw 'Partial DNS send.' }
+                        $probeStage = 'receive'
                         if ($Udp) {
                             $buf = [byte[]]::new(4097)
                             $n = $socket.Receive($buf)
@@ -340,6 +349,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                     } else {
                         $sent = $socket.Send($nonce)
                         if ($sent -ne $nonce.Length) { throw 'Partial fixture send.' }
+                        $probeStage = 'receive'
                         $reply = [byte[]]::new(17)
                         $count = 0
                         do {
@@ -357,11 +367,16 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                 }
             } finally { $pending.AsyncWaitHandle.Close() }
         } catch {
-            if ($_.Exception.GetBaseException() -isnot [Net.Sockets.SocketException]) { throw }
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -isnot [Net.Sockets.SocketException]) { throw }
+            $socketError = [int]$cause.NativeErrorCode
         }
     } finally { $socket.Dispose() }
     Evidence @{ kind = 'result'; nonce = $hex; received = $received; alias = $alias } $Dns
-    if ($received -ne $Expected) { throw "Unexpected fixture result: $Phase IPv$family $kind physical=$Physical DNS=$Dns" }
+    if ($received -ne $Expected) {
+        Write-Host "Fixture transport failure stage=$probeStage socket_code=$socketError elapsed_ms=$($probeClock.ElapsedMilliseconds)"
+        throw "Unexpected fixture result: $Phase IPv$family $kind physical=$Physical DNS=$Dns"
+    }
 }
 function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
     foreach ($peer in $peers) {

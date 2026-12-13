@@ -463,6 +463,31 @@ impl Job {
     }
 }
 
+// Bounded aggregate evidence, separate from application delivery counters.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PathEvidence {
+    invalid: u64,
+    unsupported: u64,
+    pressure: u64,
+    closed: u64,
+    worker_failed: u64,
+    output_denied: u64,
+    ring_full: u64,
+}
+
+impl PathEvidence {
+    fn ingest_rejected(&mut self, error: StackError) {
+        let count = match error {
+            StackError::Invalid => &mut self.invalid,
+            StackError::Unsupported => &mut self.unsupported,
+            StackError::Capacity | StackError::Backpressure => &mut self.pressure,
+            StackError::Closed => &mut self.closed,
+            StackError::Stack | StackError::Stale => return,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 struct Actor<'a, R> {
     runtime: Arc<Runtime>,
     registrar: Arc<dyn carrier_socket::Registrar>,
@@ -475,6 +500,11 @@ struct Actor<'a, R> {
     jobs: HashMap<FlowId, Job>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     counters: crate::anti_dpi::session::TunCounters,
+    path: PathEvidence,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    last_evidence: Option<(crate::anti_dpi::session::TunCounters, PathEvidence)>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    evidence_at: Instant,
     started: Instant,
     retired: bool,
     diagnostic_rx: mpsc::Receiver<crate::anti_dpi::session::Job>,
@@ -720,7 +750,7 @@ impl<R: PacketRing> Actor<'_, R> {
                     );
                     return Err(ClientError::Protocol);
                 }
-                Err(_) => {} // bounded overload, unsupported protocol or invalid frame
+                Err(error) => self.path.ingest_rejected(error),
             }
         }
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
@@ -776,6 +806,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
             };
             if result.is_err() {
+                self.path.worker_failed = self.path.worker_failed.saturating_add(1);
                 self.retire(id).await?;
             }
         }
@@ -823,10 +854,12 @@ impl<R: PacketRing> Actor<'_, R> {
                 return Err(ClientError::Io);
             }
             if result.is_err() {
+                self.path.output_denied = self.path.output_denied.saturating_add(1);
                 self.retire(flow).await?;
                 continue;
             }
             if !sent {
+                self.path.ring_full = self.path.ring_full.saturating_add(1);
                 break;
             } // exact ticket and UDP receipt retained
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -859,6 +892,29 @@ impl<R: PacketRing> Actor<'_, R> {
         {
             self.counters.active = self.jobs.len() as u64;
             self.runtime.control.publish_tun_counters(self.counters);
+            // At most one changed snapshot per second, never per packet.
+            // No addresses, ports, identifiers or payload are recorded.
+            let snapshot = (self.counters, self.path);
+            if self.evidence_at.elapsed() >= Duration::from_secs(1)
+                && self.last_evidence != Some(snapshot)
+            {
+                self.evidence_at = Instant::now();
+                self.last_evidence = Some(snapshot);
+                crate::diag!(
+                    Info, "tun_runtime", "path_counters",
+                    "received_packets" = crate::diagnostics::Value::Count(self.counters.received_packets),
+                    "injected_packets" = crate::diagnostics::Value::Count(self.counters.injected_packets),
+                    "created_flows" = crate::diagnostics::Value::Count(self.counters.created),
+                    "rejected_flows" = crate::diagnostics::Value::Count(self.counters.rejected),
+                    "invalid_frames" = crate::diagnostics::Value::Count(self.path.invalid),
+                    "unsupported_frames" = crate::diagnostics::Value::Count(self.path.unsupported),
+                    "pressure_frames" = crate::diagnostics::Value::Count(self.path.pressure),
+                    "closed_frames" = crate::diagnostics::Value::Count(self.path.closed),
+                    "worker_failed" = crate::diagnostics::Value::Count(self.path.worker_failed),
+                    "output_denied" = crate::diagnostics::Value::Count(self.path.output_denied),
+                    "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full)
+                );
+            }
         }
         Ok(())
     }
@@ -1055,6 +1111,11 @@ pub(super) async fn serve_owned<R: PacketRing>(
         jobs: HashMap::new(),
         #[cfg(all(windows, target_arch = "x86_64"))]
         counters: Default::default(),
+        path: Default::default(),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        last_evidence: None,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        evidence_at: Instant::now(),
         started: Instant::now(),
         retired: false,
         diagnostic_rx,
@@ -1074,6 +1135,22 @@ pub(super) async fn serve_owned<R: PacketRing>(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn path_evidence_is_bounded_and_classifies_ingress_rejections() {
+        let mut path = PathEvidence { invalid: u64::MAX, ..Default::default() };
+        for error in [
+            StackError::Invalid, StackError::Unsupported, StackError::Capacity,
+            StackError::Backpressure, StackError::Closed, StackError::Stack, StackError::Stale,
+        ] {
+            path.ingest_rejected(error);
+        }
+        assert_eq!(path.invalid, u64::MAX);
+        assert_eq!(path.unsupported, 1);
+        assert_eq!(path.pressure, 2);
+        assert_eq!(path.closed, 1);
+        assert_eq!(path.worker_failed, 0);
+    }
 
     #[tokio::test]
     async fn cancelled_cleanup_retains_worker_handle_until_join() {
