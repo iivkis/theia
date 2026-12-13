@@ -122,7 +122,8 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         NetworkManagement::IpHelper::*,
         Networking::WinSock::{
             getsockopt, setsockopt, IpDadStatePreferred, IpDadStateTentative, IpPrefixOriginManual,
-            IpSuffixOriginManual, AF_INET, IPPROTO_IP, IP_UNICAST_IF, SOCKADDR_INET,
+            IpSuffixOriginManual, NlroManual, AF_INET, IPPROTO_IP, IP_UNICAST_IF,
+            MIB_IPPROTO_NETMGMT, SOCKADDR_INET,
         },
     };
 
@@ -337,8 +338,9 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     owned.1 = false;
     eprintln!("native Wintun UDP roundtrip PASS");
 
-    // Reproduce the host-prefix address shape of the product on this
-    // isolated adapter, without adding any default or explicit route.
+    // Reproduce the host-prefix address and separate on-link subnet
+    // route shape of the product, using only the isolated test subnet.
+    // No default route or global capture is installed.
     // Read the Windows-generated route inventory independently of the
     // production classifier; never print an address on another adapter.
     addr.OnLinkPrefixLength = 32;
@@ -361,6 +363,41 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         );
         thread::sleep(Duration::from_millis(50));
     }
+    let mut subnet = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut subnet) };
+    subnet.InterfaceLuid = *ring.luid();
+    subnet.InterfaceIndex = index;
+    subnet.DestinationPrefix.Prefix = sockaddr([192, 0, 2, 0]);
+    subnet.DestinationPrefix.PrefixLength = 30;
+    subnet.SitePrefixLength = 30;
+    subnet.NextHop = sockaddr([0; 4]);
+    subnet.ValidLifetime = u32::MAX;
+    subnet.PreferredLifetime = u32::MAX;
+    subnet.Metric = 0;
+    subnet.Protocol = MIB_IPPROTO_NETMGMT;
+    subnet.Publish = false;
+    subnet.AutoconfigureAddress = false;
+    subnet.Loopback = false;
+    subnet.Origin = NlroManual;
+    subnet.Immortal = true;
+    assert_eq!(unsafe { CreateIpForwardEntry2(&subnet) }, 0);
+    struct OwnedRoute(MIB_IPFORWARD_ROW2, bool);
+    impl Drop for OwnedRoute {
+        fn drop(&mut self) {
+            if self.1 {
+                unsafe { DeleteIpForwardEntry2(&self.0) };
+            }
+        }
+    }
+    let mut owned_route = OwnedRoute(subnet, true);
+    let mut observed = subnet;
+    assert_eq!(unsafe { GetIpForwardEntry2(&mut observed) }, 0);
+    assert_eq!(observed.InterfaceIndex, index);
+    assert_eq!(ip4(&observed.DestinationPrefix.Prefix), [192, 0, 2, 0]);
+    assert_eq!(observed.DestinationPrefix.PrefixLength, 30);
+    assert_eq!(observed.Protocol, MIB_IPPROTO_NETMGMT);
+    assert_eq!(ip4(&observed.NextHop), [0; 4]);
+
     let mut table = ptr::null_mut::<MIB_IPFORWARD_TABLE2>();
     assert_eq!(unsafe { GetIpForwardTable2(AF_INET, &mut table) }, 0);
     assert!(!table.is_null());
@@ -383,6 +420,10 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         let ip = ip4(&row.DestinationPrefix.Prefix);
         let class = if ip == LOCAL {
             "fixture"
+        } else if ip == [192, 0, 2, 3] {
+            "directed_broadcast"
+        } else if ip == [192, 0, 2, 0] {
+            "fixture_subnet"
         } else if ip == [255; 4] {
             "broadcast"
         } else if Ipv4Addr::from(ip).is_multicast() {
@@ -412,6 +453,8 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     }
     assert!(host_route_seen, "native host-prefix route missing");
     drop(table);
+    assert_eq!(unsafe { DeleteIpForwardEntry2(&owned_route.0) }, 0);
+    owned_route.1 = false;
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&host.0) }, 0);
     host.1 = false;
     eprintln!("native Wintun host-prefix inventory PASS");
