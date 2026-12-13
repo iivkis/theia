@@ -463,7 +463,15 @@ async fn initial_response(
         return Ok("error 42".to_owned());
     }
     write_line(&mut writer, "activate").await?;
-    read_line(&mut reader).await
+    loop {
+        let line = read_line(&mut reader).await?;
+        match line.as_str() {
+            "progress 60" => progress(60),
+            "progress 61" => progress(61),
+            _ if line.starts_with("progress ") => return Err(denied()),
+            _ => return Ok(line),
+        }
+    }
 }
 
 async fn wait_for_activation(
@@ -542,6 +550,8 @@ fn phase_notice(phase: u32) -> &'static str {
         29 => "Проверка результата установки…",
         31..=36 => "Проверка незавершённой установки…",
         37 => "Восстановление исполняемого файла…",
+        60 => "Запуск системной службы и подготовка сети…",
+        61 => "Проверка готовности службы TUN…",
         _ => "Подготовка TUN…",
     }
 }
@@ -591,6 +601,11 @@ async fn install_with_progress(
 }
 
 fn operation_error(code: u32) -> String {
+    crate::diag!(Warn, "tun_setup", "broker_operation_failed",
+        "code" = crate::diagnostics::Value::Count(u64::from(code)));
+    if let Some(issue) = service::ConnectIssue::from_code(code) {
+        return issue.message();
+    }
     if let Some(message) = super::install_status_message(code) {
         return message;
     }
@@ -1074,7 +1089,7 @@ fn reviewed_source(mode: Mode, token: &str, expected: [u8; 32]) -> io::Result<Op
 }
 
 async fn start_installed(path: &Path) -> io::Result<()> {
-    let candidate = Candidate::read(path).map_err(|_| denied())?;
+    let candidate = Candidate::read(path).map_err(|_| service::ConnectIssue::Policy.error())?;
     let digest = candidate.digest();
     let enroll = super::first_publication(path);
     service::connect_reviewed(candidate, digest, enroll)
@@ -1262,14 +1277,27 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 return Err(42u32);
             }
             if state == UiState::Disconnected {
-                start_installed(&policy).await.map_err(|_| 39u32)?;
+                timeout(IO_WAIT, write_line(&mut server, "progress 60")).await
+                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?
+                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
+                start_installed(&policy).await.map_err(|error| {
+                    service::ConnectIssue::from_error(&error)
+                        .unwrap_or(service::ConnectIssue::Scm).code()
+                })?;
             } else if state != UiState::Connected {
                 return Err(EXIT_CONFLICT);
             }
             // Attaching is allowed only to the same reviewed installed policy.
+            timeout(IO_WAIT, write_line(&mut server, "progress 61")).await
+                .map_err(|_| service::ConnectIssue::ControlPipe.code())?
+                .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
             let live = Candidate::read(&policy).map_err(|_| EXIT_INSTALL)?;
-            let handle = installation::ServiceHandle::open_for_status().map_err(|_| EXIT_INSTALL)?;
-            let binding = pipe::query(&handle, "status").await.ok().and_then(|line| pipe::connected_binding(&line)).ok_or(39u32)?;
+            let handle = installation::ServiceHandle::open_for_status()
+                .map_err(|_| service::ConnectIssue::Scm.code())?;
+            let line = service::ConnectIssue::ControlPipe.at(pipe::query(&handle, "status").await)
+                .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
+            let binding = pipe::connected_binding(&line)
+                .ok_or(service::ConnectIssue::ReadyBinding.code())?;
             if binding.digest != live.digest() { return Err(38); }
             Ok::<_, u32>((policy, Some(binding)))
         }.await;
@@ -1497,6 +1525,28 @@ mod tests {
                 assert_eq!(authorized, !cancel && !disconnected);
                 drop(sender);
             }
+        });
+    }
+
+    #[test]
+    fn post_activation_progress_is_not_a_ready_state() {
+        runtime().unwrap().block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            let (_sender, receiver) = mpsc::sync_channel(1);
+            let gate = ActivationGate::default();
+            let mut phases = Vec::new();
+            let (response, ()) = tokio::join!(
+                initial_response(&mut client, &receiver, &gate, |phase| phases.push(phase)),
+                async {
+                    wait_for_activation(&mut server, || true).await.unwrap();
+                    write_line(&mut server, "progress 60").await.unwrap();
+                    write_line(&mut server, "progress 61").await.unwrap();
+                    write_line(&mut server, "error 52").await.unwrap();
+                }
+            );
+            assert_eq!(phases, vec![60, 61]);
+            assert_eq!(response.unwrap(), "error 52");
+            assert!(operation_error(52).contains("Wintun"));
         });
     }
 

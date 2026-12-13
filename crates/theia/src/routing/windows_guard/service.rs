@@ -95,7 +95,7 @@ fn operation(args: &[String]) -> io::Result<Option<(Operation, [u8; 32])>> {
     }
 }
 
-fn report(handle: SERVICE_STATUS_HANDLE, state: u32, failed: bool) -> io::Result<()> {
+fn report(handle: SERVICE_STATUS_HANDLE, state: u32, failure: u32) -> io::Result<()> {
     let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
@@ -105,12 +105,12 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: u32, failed: bool) -> io::Result
         } else {
             0
         },
-        dwWin32ExitCode: if failed {
+        dwWin32ExitCode: if failure != 0 {
             ERROR_SERVICE_SPECIFIC_ERROR
         } else {
             0
         },
-        dwServiceSpecificExitCode: u32::from(failed),
+        dwServiceSpecificExitCode: failure,
         dwCheckPoint: u32::from(pending),
         dwWaitHint: if pending { 60000 } else { 0 },
     };
@@ -170,10 +170,10 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
         return;
     }
     let result = std::panic::catch_unwind(|| -> io::Result<()> {
-        report(handle, SERVICE_START_PENDING, false)?;
+        report(handle, SERVICE_START_PENDING, 0)?;
         let args = read_args(argc, argv)?;
         crate::diag!(Info, "tun_owner", "verify_installation_started");
-        let installed = Installed::verify_current()?;
+        let installed = ConnectIssue::Installation.at(Installed::verify_current())?;
         crate::diag!(Info, "tun_owner", "verify_installation_completed");
         let Some((action, expected)) = operation(&args)? else {
             return Ok(());
@@ -199,13 +199,18 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
             Error,
             "tun_owner",
             "operation_failed",
-            "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+            "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)),
+            "service_code" = Value::Count(u64::from(ConnectIssue::from_error(error).unwrap_or(ConnectIssue::Stopped).code()))
         ),
         Err(_) => crate::diag!(Error, "tun_owner", "operation_panicked"),
     };
-    let failed = !matches!(result, Ok(Ok(())));
-    SERVICE_FAILED.store(failed, Ordering::Release);
-    let _ = report(handle, SERVICE_STOPPED, failed);
+    let failure = match &result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => ConnectIssue::from_error(error).unwrap_or(ConnectIssue::Stopped).code(),
+        Err(_) => ConnectIssue::Runtime.code(),
+    };
+    SERVICE_FAILED.store(failure != 0, Ordering::Release);
+    let _ = report(handle, SERVICE_STOPPED, failure);
 }
 
 // Before installation there is no protected executable directory; keep
@@ -380,17 +385,17 @@ fn run_operation(
     expected: [u8; 32],
     handle: SERVICE_STATUS_HANDLE,
 ) -> io::Result<()> {
-    let candidate = io_stage("tun_service", "read_installed_candidate", || {
+    let candidate = connect_stage(ConnectIssue::Policy, "read_installed_candidate", || {
         installed.candidate()
     })?;
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
-        return Err(denied());
+        return Err(ConnectIssue::Policy.error());
     }
     // No publication or preparation may outlive this exact reservation.
     // Even plain Connect acquires before activating the saved policy.
-    let reservation = MachineReservation::acquire()?;
+    let reservation = ConnectIssue::Owner.at(MachineReservation::acquire())?;
     match action {
         Operation::Enroll => {
             // Explicit initial enrollment; no missing-ledger reset on Connect.
@@ -415,40 +420,40 @@ fn run_operation(
                 || settings.resolver.is_none()
                 || STOP.load(Ordering::Acquire)
             {
-                return Err(denied());
+                return Err(ConnectIssue::Policy.error());
             }
             if action == Operation::ConnectNew {
                 if !crate::anti_dpi::authority::tun_floor_absent(candidate.path())
-                    .map_err(|_| denied())?
-                    || std::fs::read_dir(&installed.ledger)?.next().is_some()
+                    .map_err(|_| ConnectIssue::Policy.error())?
+                    || ConnectIssue::Policy.at(std::fs::read_dir(&installed.ledger))?.next().is_some()
                 {
-                    return Err(denied());
+                    return Err(ConnectIssue::Policy.error());
                 }
-                let _store = io_stage("tun_service", "enroll_ledger", || {
+                let _store = connect_stage(ConnectIssue::Policy, "enroll_ledger", || {
                     Store::enroll(&installed.ledger, installed.lineage).map_err(|_| denied())
                 })?;
-                io_stage("tun_service", "enroll_policy", || {
+                connect_stage(ConnectIssue::Policy, "enroll_policy", || {
                     candidate.enroll(expected).map_err(|_| denied())
                 })?;
             } else {
-                let _store = io_stage("tun_service", "verify_ledger", || {
+                let _store = connect_stage(ConnectIssue::Policy, "verify_ledger", || {
                     Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
                 })?;
-                io_stage("tun_service", "apply_policy", || {
+                connect_stage(ConnectIssue::Policy, "apply_policy", || {
                     candidate.apply(expected).map_err(|_| denied())
                 })?;
             }
         }
         Operation::Connect => {}
     }
-    let active = Arc::new(io_stage("tun_service", "activate_policy", || {
+    let active = Arc::new(connect_stage(ConnectIssue::Policy, "activate_policy", || {
         candidate.activate().map_err(|_| denied())
     })?);
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
-        return Err(denied());
+        return Err(ConnectIssue::Policy.error());
     }
-    let resolver = settings.resolver.as_ref().ok_or_else(denied)?;
+    let resolver = settings.resolver.as_ref().ok_or_else(|| ConnectIssue::Policy.error())?;
     let controls: Vec<_> = resolver
         .bootstrap
         .iter()
@@ -456,34 +461,34 @@ fn run_operation(
         .collect();
     let mut index = None;
     for peer in &controls {
-        let (_, actual) = windows_route_binding(*peer).ok_or_else(denied)?;
+        let (_, actual) = windows_route_binding(*peer).ok_or_else(|| ConnectIssue::PhysicalScope.error())?;
         if index.is_some_and(|prior| prior != actual) {
-            return Err(denied());
+            return Err(ConnectIssue::PhysicalScope.error());
         }
         index = Some(actual);
     }
-    let physical = io_stage("tun_service", "pin_physical_interface", || {
+    let physical = connect_stage(ConnectIssue::PhysicalScope, "pin_physical_interface", || {
         PhysicalInterface::pin(index.ok_or_else(denied)?)
     })?;
     // Refuse existing foreign VPN/forwarding scopes before native mutation.
-    io_stage("tun_service", "verify_physical_scope", || physical.verify())?;
-    let store = io_stage("tun_service", "open_ledger", || {
+    connect_stage(ConnectIssue::PhysicalScope, "verify_physical_scope", || physical.verify())?;
+    let store = connect_stage(ConnectIssue::Policy, "open_ledger", || {
         Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
     })?;
-    let driver = io_stage("tun_service", "load_wintun", || unsafe {
+    let driver = connect_stage(ConnectIssue::Driver, "load_wintun", || unsafe {
         Driver::load_verified(&installed.dll, installed.dll_sha256)
     })?;
-    let (control, commands) = Control::channel().map_err(|_| denied())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let (control, commands) = Control::channel().map_err(|_| ConnectIssue::Runtime.error())?;
+    let runtime = ConnectIssue::Runtime.at(tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build())?;
     runtime.block_on(async {
-        let server = io_stage("tun_service", "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
-        let diagnostics = io_stage("tun_service", "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
-        let owner = io_stage("tun_service", "prepare_machine_owner", || unsafe { MachineOwner::prepare(reservation, driver, &installed.image, physical, expected, &controls, || STOP.load(Ordering::Acquire)) })?;
+        let server = connect_stage(ConnectIssue::ControlPipe, "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
+        let diagnostics = connect_stage(ConnectIssue::ControlPipe, "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
+        let owner = connect_stage(ConnectIssue::Owner, "prepare_machine_owner", || unsafe { MachineOwner::prepare(reservation, driver, &installed.image, physical, expected, &controls, || STOP.load(Ordering::Acquire)) })?;
         if STOP.load(Ordering::Acquire) {
             // Drop retains durable Guard/intent; no admission after STOP.
-            return Err(denied());
+            return Err(ConnectIssue::Owner.error());
         }
         let work = crate::local_proxy::run_owned_tun(active, expected, owner, store, control.clone(), commands, || STOP.load(Ordering::Acquire));
         tokio::pin!(work);
@@ -500,24 +505,24 @@ fn run_operation(
                 result = &mut work => {
                     if result.is_err() { crate::diag!(Error, "tun_service", "runtime_failed"); }
                     else { crate::diag!(Info, "tun_service", "runtime_finished"); }
-                    return result.map_err(|_| denied());
+                    return result.map_err(|_| ConnectIssue::Runtime.error());
                 },
                 result = &mut diagnostic_serving => {
                     control.disconnect();
                     crate::diag!(Error, "tun_service", "diagnostic_pipe_stopped", "failed" = Value::Flag(result.is_err()));
-                    return Err(denied());
+                    return Err(ConnectIssue::ControlPipe.error());
                 }
                 result = &mut serving => {
                     control.disconnect();
                     crate::diag!(Error, "tun_service", "control_pipe_stopped", "failed" = Value::Flag(result.is_err()));
-                    return Err(denied());
+                    return Err(ConnectIssue::ControlPipe.error());
                 }
                 _ = interval.tick() => {
                     if STOP.load(Ordering::Acquire) {
-                        if !stopping { report(handle, SERVICE_STOP_PENDING, false)?; stopping = true; }
+                        if !stopping { report(handle, SERVICE_STOP_PENDING, 0)?; stopping = true; }
                         control.disconnect(); // SCM stop is not scope release
                     } else if control.status().admitting && !running {
-                        report(handle, SERVICE_RUNNING, false)?;
+                        report(handle, SERVICE_RUNNING, 0)?;
                         running = true;
                         crate::diag!(Info, "tun_service", "admission_ready");
                     }
@@ -675,6 +680,102 @@ impl SetupIssue {
     }
 }
 
+// Fixed service-specific codes cross SCM and the authenticated UI broker.
+// No provider text, paths or untrusted service output crosses the UI boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum ConnectIssue {
+    Policy = 44,
+    Scm = 45,
+    Timeout = 46,
+    Stopped = 47,
+    ControlPipe = 48,
+    ReadyBinding = 49,
+    Installation = 50,
+    PhysicalScope = 51,
+    Driver = 52,
+    Owner = 53,
+    Runtime = 54,
+}
+
+impl ConnectIssue {
+    pub(crate) fn code(self) -> u32 {
+        self as u32
+    }
+    pub(super) fn from_code(code: u32) -> Option<Self> {
+        Some(match code {
+            44 => Self::Policy,
+            45 => Self::Scm,
+            46 => Self::Timeout,
+            47 => Self::Stopped,
+            48 => Self::ControlPipe,
+            49 => Self::ReadyBinding,
+            50 => Self::Installation,
+            51 => Self::PhysicalScope,
+            52 => Self::Driver,
+            53 => Self::Owner,
+            54 => Self::Runtime,
+            _ => return None,
+        })
+    }
+    pub(crate) fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+    pub(crate) fn message(self) -> String {
+        let detail = match self {
+            Self::Policy => "Не удалось подтвердить или применить защищённую политику TUN.",
+            Self::Scm => "Windows не подтвердила запуск или состояние службы TUN.",
+            Self::Timeout => "Служба не достигла готовности за отведённое время.",
+            Self::Stopped => "Служба завершилась до подтверждения подключения.",
+            Self::ControlPipe => "Не удалось подтвердить защищённый канал управления службы.",
+            Self::ReadyBinding => "Служба не подтвердила готовность нужной ревизии TUN.",
+            Self::Installation => "Не удалось проверить защищённые компоненты установки TUN.",
+            Self::PhysicalScope => "Не удалось подтвердить физический сетевой интерфейс или маршруты DNS.",
+            Self::Driver => "Не удалось загрузить проверенный Wintun.",
+            Self::Owner => "Не удалось подготовить системный адаптер, защиту или сетевые настройки TUN.",
+            Self::Runtime => "Сетевой процесс TUN завершился или не запустился.",
+        };
+        format!("TUN-{}: {detail} Проверьте восстановление сети. Журналы: F8.", self.code())
+    }
+    pub(super) fn error(self) -> io::Error {
+        io::Error::other(self)
+    }
+    pub(super) fn at<T>(self, result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|error| {
+            crate::diag!(
+                Warn,
+                "tun_service",
+                "connect_failure",
+                "phase" = Value::Count(u64::from(self.code())),
+                "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+            );
+            self.error()
+        })
+    }
+    fn stopped(status: &SERVICE_STATUS_PROCESS) -> Self {
+        if status.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR {
+            Self::from_code(status.dwServiceSpecificExitCode).unwrap_or(Self::Stopped)
+        } else {
+            Self::Stopped
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectIssue {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.message())
+    }
+}
+impl std::error::Error for ConnectIssue {}
+
+fn connect_stage<T>(
+    issue: ConnectIssue,
+    stage: &'static str,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    issue.at(io_stage("tun_service", stage, work))
+}
+
 fn installed_candidate(candidate: &Candidate) -> io::Result<()> {
     installation::setup_policy(candidate.path())
 }
@@ -712,36 +813,39 @@ async fn connect_operation(
     if candidate.digest() != expected
         || candidate.document().anti_dpi.ingress_mode != IngressMode::Tun
     {
-        return Err(denied());
+        return Err(ConnectIssue::Policy.error());
     }
     // Caller-side exact saved/applied policy is checked before invoking SCM.
     // The service independently reads the fixed protected installation.
-    installed_candidate(&candidate)?;
+    ConnectIssue::Installation.at(installed_candidate(&candidate))?;
     // Only LocalSystem verifies the protected applied floor.
-    let service = startable_service()?;
-    let state = service.status()?;
+    let service = ConnectIssue::Scm.at(startable_service())?;
+    let state = ConnectIssue::Scm.at(service.status())?;
     if state.dwCurrentState == SERVICE_STOPPED {
-        service.start(operation, expected)?;
+        ConnectIssue::Scm.at(service.start(operation, expected))?;
     } else if state.dwCurrentState != SERVICE_RUNNING
         && state.dwCurrentState != SERVICE_START_PENDING
     {
-        return Err(denied());
+        return Err(ConnectIssue::Scm.error());
     }
     for _ in 0..600 {
-        let state = service.status()?;
+        let state = ConnectIssue::Scm.at(service.status())?;
         if state.dwCurrentState == SERVICE_RUNNING {
-            let status = pipe::query(&service, "status").await?;
+            let status = ConnectIssue::ControlPipe.at(pipe::query(&service, "status").await)?;
             if pipe::connected_binding(&status).is_some_and(|binding| binding.digest == expected) {
                 return Ok("Windows TUN connected; machine WFP and capture ready.".into());
             }
-            return Err(denied());
+            return Err(ConnectIssue::ReadyBinding.error());
         }
         if state.dwCurrentState == SERVICE_STOPPED {
-            return Err(denied());
+            crate::diag!(Warn, "tun_service", "startup_stopped",
+                "os_code" = Value::Count(u64::from(state.dwWin32ExitCode)),
+                "service_code" = Value::Count(u64::from(state.dwServiceSpecificExitCode)));
+            return Err(ConnectIssue::stopped(&state).error());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err(io::ErrorKind::TimedOut.into())
+    Err(ConnectIssue::Timeout.error())
 }
 
 /// Administrative publication of the fixed protected machine policy.
@@ -879,6 +983,31 @@ pub async fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connect_issues_round_trip_only_known_service_specific_codes() {
+        for code in 44..=54 {
+            let issue = ConnectIssue::from_code(code).unwrap();
+            assert_eq!(issue.code(), code);
+            assert_eq!(ConnectIssue::from_error(&issue.error()), Some(issue));
+            let status = SERVICE_STATUS_PROCESS {
+                dwWin32ExitCode: ERROR_SERVICE_SPECIFIC_ERROR,
+                dwServiceSpecificExitCode: code,
+                ..Default::default()
+            };
+            assert_eq!(ConnectIssue::stopped(&status), issue);
+            assert!(issue.message().contains("F8"));
+        }
+        for code in [0, 1, 39, 43, 55, u32::MAX] {
+            assert_eq!(ConnectIssue::from_code(code), None);
+        }
+        let status = SERVICE_STATUS_PROCESS {
+            dwWin32ExitCode: 5,
+            dwServiceSpecificExitCode: 52,
+            ..Default::default()
+        };
+        assert_eq!(ConnectIssue::stopped(&status), ConnectIssue::Stopped);
+    }
+
     #[test]
     fn setup_issues_are_distinct_from_recovery_and_os_errors() {
         for issue in [
