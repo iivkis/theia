@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded WSL2 provisioning for the disposable native Windows CI runner."""
 import os
+import re
 import subprocess
 import sys
 import time
@@ -55,6 +56,18 @@ def provision(registration=registered_version, execute=subprocess.run, clock=tim
             raise ValueError(f"WSL {phase} timed out") from None
         print(f"WSL {phase}: exit {result.returncode} in {clock() - start:.1f}s", flush=True)
         if result.returncode not in allowed:
+            # Print only numeric HRESULTs, never localized output, paths,
+            # account names or URLs. A failed install remains terminal.
+            codes = set()
+            for data in (result.stdout, result.stderr):
+                if not data:
+                    continue
+                for encoding in ("utf-8", "utf-16-le"):
+                    decoded = data[:65536].decode(encoding, errors="replace")
+                    codes.update(code.upper() for code in re.findall(
+                        r"(?i)\b0x[0-9a-f]{8}\b", decoded))
+            if codes:
+                print(f"WSL {phase}: HRESULTs {','.join(sorted(codes)[:8])}", flush=True)
             raise ValueError(f"WSL {phase} failed (exit {result.returncode})")
         return result
 
