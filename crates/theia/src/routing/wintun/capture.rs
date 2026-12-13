@@ -250,9 +250,15 @@ impl Identity {
         row.DisableDefaultRoutes = false;
         normalize_interface_set_row(&mut row);
         let (set_stage, read_stage) = if family == AF_INET {
-            ("capture_set_ipv4_interface", "capture_verify_ipv4_interface")
+            (
+                "capture_set_ipv4_interface",
+                "capture_verify_ipv4_interface",
+            )
         } else {
-            ("capture_set_ipv6_interface", "capture_verify_ipv6_interface")
+            (
+                "capture_set_ipv6_interface",
+                "capture_verify_ipv6_interface",
+            )
         };
         io_stage("tun_owner", set_stage, || {
             status(unsafe { SetIpInterfaceEntry(&mut row) })
