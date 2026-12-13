@@ -651,7 +651,8 @@ fn broker_failure(error: &io::Error) -> String {
         Warn,
         "tun_setup",
         "broker_ipc_failed",
-        "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+        "os_code" =
+            crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
     );
     "Связь с управляющим процессом TUN потеряна. Состояние не подтверждено; проверьте журнал и восстановление сети. Журналы: F8.".into()
 }

@@ -2495,7 +2495,10 @@ impl Panel {
                 ('k', "Переустановить компоненты TUN"),
             ],
         };
-        options.iter().map(|&(key, label)| ActionItem { key, label }).collect()
+        options
+            .iter()
+            .map(|&(key, label)| ActionItem { key, label })
+            .collect()
     }
 
     fn actions(&self) -> Vec<ActionItem> {
@@ -3583,9 +3586,7 @@ impl Panel {
                 self.review_tun_management();
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
-            KeyCode::Char(ch @ ('u' | 'x' | 'k'))
-                if matches!(self.page, CONNECTION | SETTINGS) =>
-            {
+            KeyCode::Char(ch @ ('u' | 'x' | 'k')) if matches!(self.page, CONNECTION | SETTINGS) => {
                 use tun_service::setup::MaintenanceOperation as Op;
                 if self.session.is_some()
                     || self.broker.is_some()
@@ -6125,11 +6126,14 @@ mod tests {
             assert!(!path.exists());
         }
         panel.tun_state = TunState::Recovery;
-        assert!(!panel.actions().iter().any(|a| matches!(a.key, 'u' | 'x' | 'k')));
+        assert!(!panel
+            .actions()
+            .iter()
+            .any(|a| matches!(a.key, 'u' | 'x' | 'k')));
         panel.tun_state = TunState::Unavailable(SetupIssue::MaintenancePending);
         assert!(panel.actions().iter().any(|a| a.key == 'u'));
-        let text = include_str!("../../../../examples/anti-dpi.toml")
-            .replace("system_proxy", "tun");
+        let text =
+            include_str!("../../../../examples/anti-dpi.toml").replace("system_proxy", "tun");
         std::fs::write(&path, text).unwrap();
         panel.open_page(CONNECTION);
         assert!(panel.actions().iter().any(|a| a.key == 'u'));
