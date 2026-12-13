@@ -9,6 +9,9 @@ on:
       - scripts/windows-tun-hyperv-probe.ps1
       - scripts/windows-tun-hyperv-guest.ps1
       - scripts/windows-tun-hyperv-base.ps1
+      - scripts/ci-tun-client-artifact.py
+      - scripts/ci-wait-coverage.py
+      - tests/ci/test_tun_client_artifact.py
       - scripts/windows-tun-hyperv-lifecycle.ps1
       - scripts/check-windows-release-imports.py
       - tests/ci/test_windows_release_imports.py
@@ -72,13 +75,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  tun-hyperv-guest:
-    name: TUN isolated Windows guest / native lifecycle
-    if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle
+  tun-hyperv-client:
+    name: TUN exact Windows client build
+    if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
     runs-on: windows-2025
-    timeout-minutes: 60
-    # Sole extended writer: immutable, credential-free OS base only.
-    cache-mode: write
+    timeout-minutes: 30
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
@@ -86,21 +87,61 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Require immutable main source for native client
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or
+              (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {
+            throw 'Wrong immutable main source.'
+          }
       - uses: dtolnay/rust-toolchain@stable
-        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         with:
           targets: x86_64-pc-windows-msvc
       - uses: actions/setup-python@v5
-        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         with:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         with:
           key: release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc
           cache-workspace-crates: false
           cache-bin: false
           save-if: false
+      - name: Compile exact native client for isolated lifecycle
+        shell: pwsh
+        run: |
+          cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Native client build failed.' }
+          python scripts/check-windows-release-imports.py target/x86_64-pc-windows-msvc/release/theia-client.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows portable import contract failed.' }
+          python scripts/ci-tun-client-artifact.py prepare --binary target/x86_64-pc-windows-msvc/release/theia-client.exe --output tun-client-handoff
+          if ($LASTEXITCODE -ne 0) { throw 'Native client handoff failed.' }
+      - name: Publish exact native client handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: tun-native-client-a${{ github.run_attempt }}
+          path: tun-client-handoff/
+          if-no-files-found: error
+          retention-days: 7
+
+  tun-hyperv-guest:
+    name: TUN isolated Windows guest / native lifecycle
+    if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle
+    runs-on: windows-2025
+    timeout-minutes: 60
+    # Sole extended writer: immutable, credential-free OS base only.
+    cache-mode: write
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        with:
+          python-version: '3.12'
       - name: Validate isolated lifecycle scripts and evidence verifier
         if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         shell: powershell
@@ -121,6 +162,9 @@ jobs:
           key: theia-win2025-pristine-v1-${{ hashFiles('scripts/windows-tun-hyperv-base.ps1') }}
       - name: Prepare or verify pristine Windows base
         id: guest-base
+        # A cache hit is fully checked once, immediately before child creation.
+        # Do not read the entire VHDX here and then again in the controller.
+        if: steps.guest-base-cache.outputs.cache-hit != 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -131,13 +175,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/theia-clean-base-v1
           key: ${{ steps.guest-base-cache.outputs.cache-primary-key }}
-      - name: Compile exact native client for isolated lifecycle
+      - name: Receive exact current-attempt native client
         if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'Native client build failed.' }
-          python scripts/check-windows-release-imports.py target/x86_64-pc-windows-msvc/release/theia-client.exe
+          python scripts/ci-tun-client-artifact.py receive --output tun-client-handoff
+          if ($LASTEXITCODE -ne 0) { throw 'Native client handoff rejected.' }
+          python scripts/check-windows-release-imports.py tun-client-handoff/theia-client.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows portable import contract failed.' }
       - name: Boot verified Windows 11 on exact main source
         env:
@@ -155,7 +201,7 @@ jobs:
             TestedSha = $env:GITHUB_SHA
           }
           if ($env:RUN_TUN_LIFECYCLE -eq 'true') {
-            $parameters.LifecycleClient = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/theia-client.exe'
+            $parameters.LifecycleClient = Join-Path $env:GITHUB_WORKSPACE 'tun-client-handoff/theia-client.exe'
             $parameters.LifecycleEvidence = Join-Path $env:GITHUB_WORKSPACE 'tun-lifecycle-evidence'
           }
           & .\scripts\windows-tun-hyperv-guest.ps1 @parameters

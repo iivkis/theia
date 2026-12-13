@@ -57,7 +57,7 @@ deferred = {"native-performance",
             "classifier-performance", "btls-h2-production-feature",
             "browser-e2e", "native-backend-build", "network-kernel", "release-profile"}
 require(jobs(workflow) == mandatory | {"ci-gate"}, "ordinary MVP inventory changed")
-require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest"},
+require(jobs(extended) == deferred | {"specification", "extended-gate", "tun-hyperv-probe", "tun-hyperv-guest", "tun-hyperv-client"},
         "extended inventory changed")
 require(needs("ci-gate") == expected_set(job("ci-gate")) == mandatory, "MVP gate must require all jobs")
 require(needs("extended-gate", extended) == expected_set(job("extended-gate", extended))
@@ -98,6 +98,9 @@ require(trigger_contract(extended) == (
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
     "      - scripts/windows-tun-hyperv-guest.ps1\n"
     "      - scripts/windows-tun-hyperv-base.ps1\n"
+    "      - scripts/ci-tun-client-artifact.py\n"
+    "      - scripts/ci-wait-coverage.py\n"
+    "      - tests/ci/test_tun_client_artifact.py\n"
     "      - scripts/windows-tun-hyperv-lifecycle.ps1\n"
     "      - scripts/check-windows-release-imports.py\n"
     "      - tests/ci/test_windows_release_imports.py\n"
@@ -161,13 +164,27 @@ portable_flag = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-featu
 contains(release_workflow, portable_flag, "v3-static-crt",
          "python scripts/check-windows-release-imports.py",
          "Windows portable import contract failed.")
-contains(guest, portable_flag, "release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc")
-contains(job("specification"), "test_windows_release_imports.py")
-compile_client = required_step(guest, "Compile exact native client for isolated lifecycle")
-contains(compile_client, "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
+client_build = job("tun-hyperv-client", extended)
+contains(client_build, "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
+         portable_flag, "release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc",
+         "save-if: false", "persist-credentials: false", "Wrong immutable main source.")
+contains(job("specification"), "test_windows_release_imports.py", "test_tun_client_artifact.py")
+compile_client = required_step(client_build, "Compile exact native client for isolated lifecycle")
+contains(compile_client,
          "cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc",
          "if ($LASTEXITCODE -ne 0)", "python scripts/check-windows-release-imports.py",
          "Windows portable import contract failed.")
+contains(required_step(client_build, "Publish exact native client handoff"),
+         "actions/upload-artifact@v4", "tun-native-client-a" + "${{ github.run_attempt }}",
+         "tun-client-handoff/", "if-no-files-found: error")
+contains(compile_client, "ci-tun-client-artifact.py prepare")
+receive = required_step(guest, "Receive exact current-attempt native client")
+contains(receive, "ci-tun-client-artifact.py receive", "GH_TOKEN:", "Windows portable import contract failed.")
+require("needs:" not in client_build and "cargo build" not in guest
+        and guest.index("Prepare or verify pristine Windows base")
+        < guest.index("Receive exact current-attempt native client")
+        < guest.index("Boot verified Windows 11 on exact main source"),
+        "native build and OS provisioning must overlap without weakening handoff")
 contains(required_step(guest, "Validate isolated lifecycle scripts and evidence verifier"),
          "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
          "Parser]::ParseFile", "test_tun_owner_peer.py")
@@ -189,6 +206,8 @@ require("New-VM " not in base_script and "$password" not in base_script
         and "unattend.xml" not in base_script and "theia-client.exe" not in base_script,
         "cached image must remain pristine and credential-free")
 restore = required_step(guest, "Restore pristine Windows base")
+prepare = required_step(guest, "Prepare or verify pristine Windows base")
+contains(prepare, "if: steps.guest-base-cache.outputs.cache-hit != 'true'")
 save = required_step(guest, "Save credential-free Windows base")
 contains(restore, "actions/cache/restore@v4", "runner.temp }}/theia-clean-base-v1",
          "hashFiles('scripts/windows-tun-hyperv-base.ps1')")
