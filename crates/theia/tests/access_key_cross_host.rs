@@ -94,7 +94,8 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
         .create_adapter(guid)
         .expect("native Wintun adapter creation");
     let index = adapter.interface_index().expect("native adapter index");
-    let mut ring = adapter.start().expect("native Wintun session");
+    native_wintun_peer::exhaust_unsubmitted(&adapter);
+    let mut ring = adapter.start().expect("native Wintun session after saturated session cancellation");
     assert_eq!(ring.interface_index().unwrap(), index);
     // Independent OS readback while the actual adapter and ring are live.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
