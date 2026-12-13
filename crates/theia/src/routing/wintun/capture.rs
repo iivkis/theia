@@ -703,6 +703,15 @@ impl OwnedCapture {
                     break;
                 }
                 if observed.DadState != IpDadStateTentative || Instant::now() >= deadline {
+                    crate::diag!(
+                        Warn,
+                        "tun_owner",
+                        "capture_address_not_ready",
+                        "phase" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                            row.Address.si_family
+                        })),
+                        "os_code" = crate::diagnostics::Value::Count(observed.DadState as u64)
+                    );
                     return Err(denied());
                 }
                 std::thread::sleep(Duration::from_millis(100));
