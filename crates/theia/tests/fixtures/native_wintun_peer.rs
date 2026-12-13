@@ -677,15 +677,38 @@ fn tcp_reset(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
             Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(syn.flags & (SYN | ACK | RST), SYN);
-        TcpPeer {
+        let reset = TcpPeer {
             local,
             remote: peer,
             port: PORT,
             client_port: syn.port,
             seq: 0,
             ack: syn.seq.wrapping_add(1),
+        };
+        reset.send(ring, RST | ACK, &[]);
+        // A dropped refusal is indistinguishable from loss at this
+        // boundary. Answer each actual retransmitted SYN, not a timer-
+        // generated packet, and still require ConnectionRefused.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frame = [0; MTU];
+        let mut retries = 0u32;
+        while !worker.is_finished() {
+            if let Some(raw) = ring.receive(&mut frame).unwrap()
+                .and_then(|n| segment(&frame[..n], local, peer, 6))
+                .filter(|raw| raw.len() >= 20 && u16::from_be_bytes([raw[2], raw[3]]) == PORT)
+            {
+                assert_eq!(u16::from_be_bytes([raw[0], raw[1]]), syn.port);
+                assert_eq!(u32::from_be_bytes(raw[4..8].try_into().unwrap()), syn.seq);
+                assert_eq!(raw[13] & (SYN | ACK | RST), SYN);
+                reset.send(ring, RST | ACK, &[]);
+                retries += 1;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
-        .send(ring, RST | ACK, &[]);
+        eprintln!("native TCP refusal SYN retries={retries}");
         worker.join().unwrap();
     });
 }
