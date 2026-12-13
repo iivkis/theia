@@ -42,6 +42,17 @@ pub(crate) fn generation() -> Option<u64> {
     platform::epoch()
 }
 
+// Diagnostic totals only: never expose callback rows or identifiers.
+#[cfg(windows)]
+pub(crate) fn report_notification_counts(stage: &'static str) {
+    let (route, interface, address) = platform::counts();
+    crate::diag!(Info, "tun_runtime", "network_notifications",
+        "stage" = crate::diagnostics::Value::Label(stage),
+        "route_notifications" = crate::diagnostics::Value::Count(route),
+        "interface_notifications" = crate::diagnostics::Value::Count(interface),
+        "address_notifications" = crate::diagnostics::Value::Count(address));
+}
+
 pub(crate) fn observe(remote: SocketAddr) -> Option<Scope> {
     let before = platform::epoch()?;
     let source = crate::routing::carrier_socket::route_source(remote)?;
@@ -189,6 +200,13 @@ mod platform {
     };
 
     static EPOCH: AtomicU64 = AtomicU64::new(1);
+    static ROUTE: AtomicU64 = AtomicU64::new(0);
+    static INTERFACE: AtomicU64 = AtomicU64::new(0);
+    static ADDRESS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn counts() -> (u64, u64, u64) {
+        (ROUTE.load(Ordering::Acquire), INTERFACE.load(Ordering::Acquire), ADDRESS.load(Ordering::Acquire))
+    }
 
     fn changed() {
         // Saturation disables caching instead of reusing an old generation.
@@ -208,6 +226,7 @@ mod platform {
         _: *const MIB_IPFORWARD_ROW2,
         _: MIB_NOTIFICATION_TYPE,
     ) {
+        ROUTE.fetch_add(1, Ordering::Relaxed);
         changed();
     }
 
@@ -216,6 +235,7 @@ mod platform {
         _: *const MIB_IPINTERFACE_ROW,
         _: MIB_NOTIFICATION_TYPE,
     ) {
+        INTERFACE.fetch_add(1, Ordering::Relaxed);
         changed();
     }
 
@@ -224,6 +244,7 @@ mod platform {
         _: *const MIB_UNICASTIPADDRESS_ROW,
         _: MIB_NOTIFICATION_TYPE,
     ) {
+        ADDRESS.fetch_add(1, Ordering::Relaxed);
         changed();
     }
 
