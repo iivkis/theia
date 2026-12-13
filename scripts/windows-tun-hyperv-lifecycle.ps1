@@ -199,7 +199,7 @@ function Save-TheiaServiceEvidence($Session) {
                     foreach ($line in $lines) {
                         if ($line -notmatch '\bcomponent=(tun_service|tun_owner|tun_runtime|diagnostics)\s+event=([a-z0-9_]{1,64})(?:\s|$)') { continue }
                         $row = [ordered]@{ component=$Matches[1]; event=$Matches[2] }
-                        foreach ($key in @('unix_ms','pid','seq','phase','os_code','service_code','operation','duration_ms','address_family','dad_state','dns_port','scope_id','dns_count','prefix_length','prefix_origin','suffix_origin','route_protocol','route_origin')) {
+                        foreach ($key in @('unix_ms','pid','seq','phase','os_code','service_code','operation','duration_ms','address_family','dad_state','dns_port','scope_id','dns_count','prefix_length','prefix_origin','suffix_origin','route_protocol','route_origin','next_hop_family','on_link','published','loopback','index_match','destination_class')) {
                             if ($line -match ('(?:^|\s)'+$key+'=([0-9]{1,20})(?:\s|$)')) { $row[$key] = $Matches[1] }
                         }
                         foreach ($key in @('stage','category')) {
