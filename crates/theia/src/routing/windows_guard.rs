@@ -852,6 +852,7 @@ mod tests {
             add(&engine, &plan).unwrap();
             assert_eq!(inspect(&engine, &plan).unwrap(), Observation::Exact);
             assert_native_filter_matrix(&engine, &plan);
+            permit::assert_native_capture_readback(&engine, &plan);
             // An unrelated sublayer must survive removal of this exact
             // plan. All mutations stay inside the abort-only transaction.
             let foreign = GuardPlan::fresh().unwrap();
