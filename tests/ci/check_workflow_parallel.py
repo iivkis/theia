@@ -578,8 +578,8 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 5, 2, 4]",
          "fail-fast: false", "llvm-tools-preview", "cargo-llvm-cov@0.9.1", "tool: cargo-nextest@0.9.140",
          "cargo llvm-cov clean --profraw-only", 'workspaces: ". -> target/llvm-cov-target"',
          "if: runner.os == 'Linux' && matrix.shard == 2",
-         "if: runner.os == 'Linux' && matrix.shard != 3",
-         "CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && matrix.shard == 3 }}",
+         "if: runner.os == 'Linux' && matrix.shard != 2 && matrix.shard != 3",
+         "CI_PREPARE_LINUX_TUI: ${{ runner.os == 'Linux' && (matrix.shard == 2 || matrix.shard == 3) }}",
          "CI_PREPARE_PROTOCOL_FIXTURES: ${{ matrix.shard == 5 }}",
          "if: runner.os == 'Windows'\n        id: coverage-index",
          "cache-targets: true",
@@ -747,7 +747,8 @@ require(profile["default-filter"] == "all()" and profile["retries"] == 0
 require({entry["filter"]: entry["priority"] for entry in profile["overrides"]} == {
     "test(=production_h2_h3_asymmetric_traffic_half_close_and_idle)": 100,
     "test(=compiled_tui_real_terminal_needs_y_and_obeys_content_bound_cas)": 90,
-}, "start both long integration cases early without changing their deadlines")
+    "test(=auto_falls_back_only_after_udp_silence_and_uses_negative_cache)": 95,
+}, "start long integration and Auto preflight cases early without changing their deadlines")
 for term in ("run_browser_profile_observations.py browser-profile-observations", "run_native_quic_comparison.py",
              "native_binary_performance_comparison",
              "drivers/windows/windivert/test-package.ps1", "scripts/network-kernel-tests.py",

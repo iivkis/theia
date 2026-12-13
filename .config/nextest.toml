@@ -14,3 +14,9 @@ priority = 100
 [[profile.default.overrides]]
 filter = 'test(=compiled_tui_real_terminal_needs_y_and_obeys_content_bound_cas)'
 priority = 90
+
+# Start the real Auto blackhole preflight before batches of short tests.
+# Retain the same two silent handshakes and exact IPC deadline.
+[[profile.default.overrides]]
+filter = 'test(=auto_falls_back_only_after_udp_silence_and_uses_negative_cache)'
+priority = 95
