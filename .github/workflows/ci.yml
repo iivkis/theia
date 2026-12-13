@@ -60,6 +60,7 @@ jobs:
           python3 -m unittest discover -s tests/ci -p 'test_ci_wsl.py'
           python3 -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
           python3 -m unittest discover -s tests/ci -p 'test_windows_release_imports.py'
+          python3 -m unittest discover -s tests/ci -p 'test_tun_client_artifact.py'
       - name: Test documentation and TOML contracts
         run: bash scripts/check-spec.sh
       - name: Test required CI DAG and native E2E contract
