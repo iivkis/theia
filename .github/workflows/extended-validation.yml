@@ -211,6 +211,21 @@ jobs:
             $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)
             if ($errors.Count -ne 0) { throw "PowerShell parser rejected $($_.Name): $errors" }
           }
+          # Run only pure identity projection tests before provisioning a VM.
+          # Never execute the lifecycle script on the controller.
+          $tokens = $null; $errors = $null
+          $fixture = (Resolve-Path 'drivers/windows/wintun/test-owner-vm.ps1').Path
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($fixture,[ref]$tokens,[ref]$errors)
+          if ($errors.Count -ne 0) { throw 'Lifecycle fixture parser rejected source.' }
+          foreach ($name in @('Read-CaptureIdentity','Select-CaptureAdapter','Test-CaptureIdentityOracle')) {
+            $definitions = @($ast.FindAll({
+              param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
+            },$false))
+            if ($definitions.Count -ne 1) { throw 'Missing or duplicate identity oracle function.' }
+            . ([scriptblock]::Create($definitions[0].Extent.Text))
+          }
+          Test-CaptureIdentityOracle
           python -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
           if ($LASTEXITCODE -ne 0) { throw 'TUN evidence verifier tests failed.' }
       - name: Restore pristine Windows base
