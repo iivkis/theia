@@ -145,8 +145,34 @@ impl MachineOwner {
         preparing()?;
         io_stage("tun_owner", "verify_ring", || capture.verify_ring(&ring))?;
         preparing()?;
+        // Windows delivers topology notifications asynchronously after setup.
+        // Settle only BEFORE publishing capture permits, while the baseline
+        // Guard is armed. Never rebase an epoch of an admitted owner.
+        let epoch = io_stage("tun_owner", "capture_topology_settle", || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut observed = crate::network_scope::generation().ok_or_else(denied)?;
+            let mut stable = Instant::now();
+            loop {
+                preparing()?;
+                registrar.verify_live()?;
+                capture.verify_ring(&ring)?;
+                let current = crate::network_scope::generation().ok_or_else(denied)?;
+                if current != observed {
+                    observed = current;
+                    stable = Instant::now();
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if stable.elapsed() >= Duration::from_secs(3) {
+                    return Ok(observed);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })?;
+        preparing()?;
         io_stage("tun_owner", "authorize_capture", || {
-            registrar.authorize_capture(&record, &capture, &ring)
+            registrar.authorize_capture(&record, &capture, &ring, epoch)
         })?;
         if cancelled()
             || journal.read()?.as_ref() != Some(&record)
