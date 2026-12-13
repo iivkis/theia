@@ -294,6 +294,18 @@ fn equal_condition(a: &FWPM_FILTER_CONDITION0, b: &FWPM_FILTER_CONDITION0) -> bo
     }
 }
 
+// BFE may index inbound ALE filters during serialization (observed on
+// native Windows for both address families and TCP/UDP). This bit changes
+// lookup indexing, not the action or the scope. Admit only this documented
+// representation on the exact inbound soft permit layers; never mask
+// disabled, clear-action-right, provider-context, persistent or other bits.
+fn exact_permit_flags(layer: GUID, flags: u32) -> bool {
+    flags == 0
+        || (flags == FWPM_FILTER_FLAG_INDEXED
+            && (same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
+                || same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6)))
+}
+
 pub(super) fn verify(engine: &Engine, plan: &GuardPlan, expected: &FWPM_FILTER0) -> io::Result<()> {
     let mut actual = Allocated::<FWPM_FILTER0>::empty();
     check(unsafe { FwpmFilterGetByKey0(engine.0, &expected.filterKey, &mut actual.0) })?;
@@ -301,7 +313,8 @@ pub(super) fn verify(engine: &Engine, plan: &GuardPlan, expected: &FWPM_FILTER0)
     if !same(actual.filterKey, expected.filterKey)
         || !same(actual.layerKey, expected.layerKey)
         || !same(actual.subLayerKey, expected.subLayerKey)
-        || actual.flags != 0
+        || expected.flags != 0
+        || !exact_permit_flags(expected.layerKey, actual.flags)
         || !actual.providerKey.is_null()
         || !exact_marker(actual.providerData, plan)
         || !exact_name(actual.displayData)
@@ -418,6 +431,34 @@ pub(super) fn assert_native_capture_readback(engine: &Engine, plan: &GuardPlan) 
 mod tests {
     use super::*;
     use ring::rand::SystemRandom;
+    #[test]
+    fn only_inbound_ale_indexing_is_an_equivalent_soft_permit_representation() {
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        ] {
+            let inbound = same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
+                || same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+            assert!(exact_permit_flags(layer, 0));
+            assert_eq!(exact_permit_flags(layer, FWPM_FILTER_FLAG_INDEXED), inbound);
+            // Reject every other individual bit, including unknown bits,
+            // even when combined with the otherwise allowed indexing bit.
+            for bit in 0..32 {
+                let flag = 1u32 << bit;
+                if flag != FWPM_FILTER_FLAG_INDEXED {
+                    assert!(!exact_permit_flags(layer, flag));
+                    assert!(!exact_permit_flags(layer, flag | FWPM_FILTER_FLAG_INDEXED));
+                }
+            }
+        }
+        assert!(!exact_permit_flags(
+            FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+            FWPM_FILTER_FLAG_INDEXED
+        ));
+    }
+
     #[test]
     fn tuple_must_be_exact_and_family_compatible() {
         let tuple = Tuple {
