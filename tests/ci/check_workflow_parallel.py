@@ -248,7 +248,9 @@ contains(base_script, "'github-hosted'", "'refs/heads/main'",
          "Get-FileHash -LiteralPath $iso -Algorithm SHA256", "ISO SHA-256 mismatch",
          "Mount-VHD -Path $vhd -Passthru", "$disk.IsBoot -or $disk.IsSystem",
          "Initialize-Disk -InputObject $disk", "/s $efiRoot /f UEFI",
-         "Base cache identity mismatch", "Get-FileHash -LiteralPath $base -Algorithm SHA256",
+         "Base cache identity mismatch", "(Get-BaseDigest) -cne $manifest.base_sha256",
+         "[IO.FileOptions]::SequentialScan", "$sha.ComputeHash($stream)",
+         "$stream.Position -ne $length", "Base full SHA-256:", "Base VHDX metadata:",
          "builder_sha256", "unbooted = $true")
 require("New-VM " not in base_script and "$password" not in base_script
         and "unattend.xml" not in base_script and "theia-client.exe" not in base_script,
