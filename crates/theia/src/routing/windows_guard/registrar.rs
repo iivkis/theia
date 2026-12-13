@@ -413,9 +413,7 @@ impl WindowsRegistrar {
             ring.interface_index()
         })?;
         io_stage("tun_owner", "capture_admission_binding", || {
-            if luid == self.inner.physical.luid()
-                || !record.recorded_capture_matches(luid, index)
-            {
+            if luid == self.inner.physical.luid() || !record.recorded_capture_matches(luid, index) {
                 return Err(denied());
             }
             Ok(())
@@ -473,7 +471,9 @@ impl WindowsRegistrar {
                     })
                 })?;
             }
-            io_stage("tun_owner", "capture_admission_write_commit", || tx.commit())?;
+            io_stage("tun_owner", "capture_admission_write_commit", || {
+                tx.commit()
+            })?;
             let tx = io_stage("tun_owner", "capture_admission_read_begin", || {
                 engine.transaction(true)
             })?;
