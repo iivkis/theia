@@ -534,6 +534,24 @@ fn in_buffer<T>(buffer: &[usize], value: *const T) -> bool {
             .checked_add(std::mem::size_of::<T>())
             .is_some_and(|last| last <= end)
 }
+// DNS server SOCKET_ADDRESS records may carry the standard DNS port.
+// Route and unicast-address decoding still requires port zero. Reject a
+// mismatched sockaddr length, a non-DNS port, and unsupported IPv6 scopes.
+fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<IpAddr> {
+    let mut address = *address;
+    let raw = unsafe {
+        std::slice::from_raw_parts_mut((&mut address as *mut SOCKADDR_INET).cast::<u8>(), 28)
+    };
+    let family = u16::from_ne_bytes(raw[..2].try_into().ok()?);
+    if !matches!((family, length), (AF_INET, 16) | (AF_INET6, 28))
+        || !matches!(u16::from_be_bytes(raw[2..4].try_into().ok()?), 0 | 53)
+    {
+        return None;
+    }
+    raw[2..4].fill(0);
+    decode(&address)
+}
+
 fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
     owner.verify()?;
     let mut size = 16384u32;
@@ -596,7 +614,29 @@ fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
                             length,
                         );
                     }
-                    values.push(decode(&addr).ok_or_else(denied)?);
+                    values.push(decode_dns_address(&addr, length).ok_or_else(|| {
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(
+                                (&addr as *const SOCKADDR_INET).cast::<u8>(),
+                                28,
+                            )
+                        };
+                        crate::diag!(
+                            Warn,
+                            "tun_owner",
+                            "capture_dns_address_invalid",
+                            "address_family" = crate::diagnostics::Value::Count(u64::from(
+                                u16::from_ne_bytes([raw[0], raw[1]])
+                            )),
+                            "dns_port" = crate::diagnostics::Value::Count(u64::from(
+                                u16::from_be_bytes([raw[2], raw[3]])
+                            )),
+                            "scope_id" = crate::diagnostics::Value::Count(u64::from(
+                                u32::from_ne_bytes(raw[24..28].try_into().unwrap())
+                            ))
+                        );
+                        denied()
+                    })?);
                     dns = node.Next;
                 }
                 values.sort_unstable();
@@ -742,14 +782,30 @@ impl OwnedCapture {
     }
 
     pub fn install_dns(&self, guard: impl Fn() -> bool) -> io::Result<()> {
-        if !guard() || !effective_dns(self.owner)?.is_empty() {
+        io_stage("tun_owner", "capture_dns_guard_before", || {
+            if guard() { Ok(()) } else { Err(denied()) }
+        })?;
+        let initial = io_stage("tun_owner", "capture_dns_initial_readback", || {
+            effective_dns(self.owner)
+        })?;
+        if !initial.is_empty() {
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "capture_dns_initial_not_empty",
+                "dns_count" = crate::diagnostics::Value::Count(initial.len() as u64)
+            );
             return Err(denied());
         }
-        self.dns.set(self.owner, false, &DNS4.to_string())?;
-        if !guard() {
-            return Err(denied());
-        }
-        self.dns.set(self.owner, true, &DNS6.to_string())?;
+        io_stage("tun_owner", "capture_dns_set_ipv4", || {
+            self.dns.set(self.owner, false, &DNS4.to_string())
+        })?;
+        io_stage("tun_owner", "capture_dns_guard_between", || {
+            if guard() { Ok(()) } else { Err(denied()) }
+        })?;
+        io_stage("tun_owner", "capture_dns_set_ipv6", || {
+            self.dns.set(self.owner, true, &DNS6.to_string())
+        })?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if !guard() {
@@ -1013,6 +1069,26 @@ mod tests {
         assert!(automatic_address(&addr));
         addr.Address = sockaddr("2001:db8::1".parse().unwrap());
         assert!(!automatic_address(&addr));
+    }
+
+    #[test]
+    fn dns_socket_address_accepts_only_standard_port_and_exact_family_length() {
+        for (ip, length) in [(IpAddr::V4(DNS4), 16), (IpAddr::V6(DNS6), 28)] {
+            let mut addr = sockaddr(ip);
+            assert_eq!(decode_dns_address(&addr, length), Some(ip));
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+            };
+            raw[2..4].copy_from_slice(&53u16.to_be_bytes());
+            assert_eq!(decode_dns_address(&addr, length), Some(ip));
+            assert_eq!(decode(&addr), None);
+            assert_eq!(decode_dns_address(&addr, if length == 16 { 28 } else { 16 }), None);
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+            };
+            raw[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            assert_eq!(decode_dns_address(&addr, length), None);
+        }
     }
 
     #[test]
