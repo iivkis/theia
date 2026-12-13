@@ -263,7 +263,7 @@ impl Control {
     }
 
     fn note_prepared(&self, index: usize) {
-        let _ = self.strategy_prepared[index].fetch_update(
+        let _ = self.strategy_prepared[index].try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| Some(value.saturating_add(1)),
