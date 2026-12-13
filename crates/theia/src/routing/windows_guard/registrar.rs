@@ -49,6 +49,22 @@ use windows_sys::Win32::{
 
 const MAX_PERMITS: usize = 256;
 
+// Fixed failure stages, once per stage per process. Preserve the exact
+// io::Error (including OS code) without logging sockets or identities.
+fn carrier_stage<T>(bit: u32, stage: &'static str, result: io::Result<T>) -> io::Result<T> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if let Err(error) = &result {
+        let mask = 1u32 << bit;
+        if SEEN.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+            crate::diag!(Error, "tun_runtime", "stage_failed",
+                "stage" = crate::diagnostics::Value::Label(stage),
+                "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+        }
+    }
+    result
+}
+
 impl Identity {
     fn current(verified_image: &Path) -> io::Result<Self> {
         if crate::windows_control::current_user_sid().map_err(|_| denied())? != "S-1-5-18"
@@ -524,18 +540,18 @@ impl WindowsRegistrar {
             protocol,
             luid: self.inner.physical.luid(),
         };
-        tuple.validate()?;
-        self.inner.physical.pin_socket(socket, peer, local)?;
-        let retained = retain_socket(socket)?;
-        let mut state = self.inner.lock()?;
-        state.check_continuity()?;
+        carrier_stage(0, "carrier_tuple", tuple.validate())?;
+        carrier_stage(1, "carrier_physical_pin", self.inner.physical.pin_socket(socket, peer, local))?;
+        let retained = carrier_stage(2, "carrier_retain_socket", retain_socket(socket))?;
+        let mut state = carrier_stage(3, "carrier_lock", self.inner.lock())?;
+        carrier_stage(4, "carrier_continuity", state.check_continuity())?;
         if state.live.len() >= MAX_PERMITS
             || state
                 .live
                 .values()
                 .any(|entry| entry.tuple.local == local && entry.tuple.protocol == protocol)
         {
-            return Err(denied());
+            return carrier_stage(5, "carrier_capacity_or_duplicate", Err(denied()));
         }
         let id = state.next.checked_add(1).ok_or_else(denied)?;
         state.next = id;
@@ -594,11 +610,11 @@ impl WindowsRegistrar {
             tx.commit()?;
             self.inner.physical.verify()
         })();
-        if let Err(error) = result {
+        if let Err(error) = carrier_stage(6, "carrier_wfp_transaction", result) {
             state.retire()?;
             return Err(error);
         }
-        state.check_continuity()?;
+        carrier_stage(7, "carrier_final_continuity", state.check_continuity())?;
         Ok(Lease::retain(Permit {
             inner: self.inner.clone(),
             id,
@@ -666,6 +682,41 @@ impl Registrar for WindowsRegistrar {
 #[cfg(test)]
 mod continuity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_exclusive_tcp_socket_retention_survives_original_drop() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let address: SocketAddr = address.parse().unwrap();
+            let socket = if address.is_ipv4() {
+                TcpSocket::new_v4().unwrap()
+            } else {
+                TcpSocket::new_v6().unwrap()
+            };
+            crate::routing::windows_carrier::prepare_carrier_tcp(&socket).unwrap();
+            socket.bind(address).unwrap();
+            let local = socket.local_addr().unwrap();
+            assert_ne!(local.port(), 0);
+            let retained = retain_socket(&socket).unwrap();
+            verify_carrier_socket(&retained).unwrap();
+            drop(socket);
+            // The retained reference must still own the bound endpoint.
+            let conflict = if address.is_ipv4() {
+                TcpSocket::new_v4().unwrap()
+            } else {
+                TcpSocket::new_v6().unwrap()
+            };
+            crate::routing::windows_carrier::prepare_carrier_tcp(&conflict).unwrap();
+            assert!(conflict.bind(local).is_err());
+            drop(retained);
+            let replacement = if address.is_ipv4() {
+                TcpSocket::new_v4().unwrap()
+            } else {
+                TcpSocket::new_v6().unwrap()
+            };
+            crate::routing::windows_carrier::prepare_carrier_tcp(&replacement).unwrap();
+            replacement.bind(local).unwrap();
+        }
+    }
     #[test]
     fn topology_change_or_observer_loss_retires_all_admission_permanently() {
         for changed in [Some(20), None] {
