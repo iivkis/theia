@@ -447,6 +447,18 @@ fn check_inventory(
                 .any(|known| same_address(known, row))
                 && !automatic_address(row))
         {
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "capture_inventory_address_rejected",
+                "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                    row.Address.si_family
+                })),
+                "prefix_length" = crate::diagnostics::Value::Count(u64::from(row.OnLinkPrefixLength)),
+                "prefix_origin" = crate::diagnostics::Value::Count(row.PrefixOrigin as u64),
+                "suffix_origin" = crate::diagnostics::Value::Count(row.SuffixOrigin as u64),
+                "dad_state" = crate::diagnostics::Value::Count(row.DadState as u64)
+            );
             return Err(denied());
         }
     }
@@ -469,6 +481,19 @@ fn check_inventory(
             || (!expected_routes.iter().any(|known| same_route(known, row))
                 && !automatic_route(row))
         {
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "capture_inventory_route_rejected",
+                "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                    row.DestinationPrefix.Prefix.si_family
+                })),
+                "prefix_length" = crate::diagnostics::Value::Count(u64::from(
+                    row.DestinationPrefix.PrefixLength
+                )),
+                "route_protocol" = crate::diagnostics::Value::Count(row.Protocol as u64),
+                "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64)
+            );
             return Err(denied());
         }
     }
@@ -697,6 +722,22 @@ fn effective_dns(owner: Identity) -> io::Result<Vec<ObservedDns>> {
     Err(denied())
 }
 
+// Verification also runs after setup. Emit only failure evidence, with
+// bounded labels and numeric OS errors, rather than tracing every live check.
+fn verify_stage<T>(stage: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    action().inspect_err(|error| {
+        crate::diag!(
+            Warn,
+            "tun_owner",
+            "capture_verify_failed",
+            "stage" = crate::diagnostics::Value::Label(stage),
+            "os_code" = crate::diagnostics::Value::Count(u64::from(
+                error.raw_os_error().unwrap_or(0) as u32
+            ))
+        );
+    })
+}
+
 /// Deterministic capture plan; record the adapter GUID and plan version in
 /// the protected machine journal before any address, route or DNS mutation.
 /// The owner retains this object even on a partial installation failure.
@@ -879,37 +920,67 @@ impl OwnedCapture {
 
     /// Verify that the ring belongs to this exact captured interface.
     pub fn verify_ring(&self, ring: &Ring) -> io::Result<()> {
-        if !same_guid(&self.owner.guid, ring.guid())
-            || unsafe { self.owner.luid.Value != ring.luid().Value }
-            || ring.interface_index()? != self.owner.index
-        {
-            return Err(denied());
-        }
+        verify_stage("ring_identity", || {
+            if !same_guid(&self.owner.guid, ring.guid())
+                || unsafe { self.owner.luid.Value != ring.luid().Value }
+                || ring.interface_index()? != self.owner.index
+            {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
         self.verify()
     }
 
     pub fn verify(&self) -> io::Result<()> {
-        self.owner.verify_interface(AF_INET)?;
-        self.owner.verify_interface(AF_INET6)?;
-        check_pool_conflicts(Some(unsafe { self.owner.luid.Value }))?;
-        check_inventory(self.owner, &self.addresses, &self.routes)?;
+        verify_stage("verify_ipv4_interface", || self.owner.verify_interface(AF_INET))?;
+        verify_stage("verify_ipv6_interface", || self.owner.verify_interface(AF_INET6))?;
+        verify_stage("verify_pool_conflicts", || {
+            check_pool_conflicts(Some(unsafe { self.owner.luid.Value }))
+        })?;
+        verify_stage("verify_inventory", || {
+            check_inventory(self.owner, &self.addresses, &self.routes)
+        })?;
         for row in &self.addresses {
-            let mut observed = *row;
-            status(unsafe { GetUnicastIpAddressEntry(&mut observed) })?;
-            if !same_address(row, &observed) || observed.DadState != IpDadStatePreferred {
-                return Err(denied());
-            }
+            let stage = if unsafe { row.Address.si_family } == AF_INET {
+                "verify_ipv4_address"
+            } else {
+                "verify_ipv6_address"
+            };
+            verify_stage(stage, || {
+                let mut observed = *row;
+                status(unsafe { GetUnicastIpAddressEntry(&mut observed) })?;
+                if !same_address(row, &observed) || observed.DadState != IpDadStatePreferred {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
         }
         for row in &self.routes {
-            let mut observed = *row;
-            status(unsafe { GetIpForwardEntry2(&mut observed) })?;
-            if !same_route(row, &observed) {
+            let stage = match (
+                unsafe { row.DestinationPrefix.Prefix.si_family },
+                row.DestinationPrefix.PrefixLength,
+            ) {
+                (AF_INET, 0) => "verify_ipv4_default",
+                (AF_INET6, 0) => "verify_ipv6_default",
+                (AF_INET, _) => "verify_ipv4_pool_route",
+                _ => "verify_ipv6_pool_route",
+            };
+            verify_stage(stage, || {
+                let mut observed = *row;
+                status(unsafe { GetIpForwardEntry2(&mut observed) })?;
+                if !same_route(row, &observed) {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
+        }
+        verify_stage("verify_dns", || {
+            if effective_dns(self.owner)? != [OWN_DNS4, OWN_DNS6] {
                 return Err(denied());
             }
-        }
-        if effective_dns(self.owner)? != [OWN_DNS4, OWN_DNS6] {
-            return Err(denied());
-        }
+            Ok(())
+        })?;
         // Read-only route selection. More-specific foreign routes may
         // still be blocked by Guard, never declare that a metric is isolation.
         for ip in [
@@ -918,29 +989,40 @@ impl OwnedCapture {
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
         ] {
-            let mut row = MIB_IPFORWARD_ROW2::default();
-            let mut source = SOCKADDR_INET::default();
-            status(unsafe {
-                GetBestRoute2(
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    &sockaddr(ip),
-                    0,
-                    &mut row,
-                    &mut source,
-                )
-            })?;
-            if unsafe { row.InterfaceLuid.Value != self.owner.luid.Value }
-                || decode(&source)
+            let stage = match ip {
+                IpAddr::V4(ip) if ip == DNS4 => "verify_route_dns4",
+                IpAddr::V6(ip) if ip == DNS6 => "verify_route_dns6",
+                IpAddr::V4(_) => "verify_route_default4",
+                IpAddr::V6(_) => "verify_route_default6",
+            };
+            verify_stage(stage, || {
+                let mut row = MIB_IPFORWARD_ROW2::default();
+                let mut source = SOCKADDR_INET::default();
+                status(unsafe {
+                    GetBestRoute2(
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        &sockaddr(ip),
+                        0,
+                        &mut row,
+                        &mut source,
+                    )
+                })?;
+                if unsafe { row.InterfaceLuid.Value != self.owner.luid.Value } {
+                    return verify_stage("verify_route_interface", || Err(denied()));
+                }
+                if decode(&source)
                     != Some(if ip.is_ipv4() {
                         SOURCE4.into()
                     } else {
                         SOURCE6.into()
                     })
-            {
-                return Err(denied());
-            }
+                {
+                    return verify_stage("verify_route_source", || Err(denied()));
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
