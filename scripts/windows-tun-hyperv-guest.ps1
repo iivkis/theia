@@ -1,8 +1,10 @@
-# Infrastructure only: never starts Theia or modifies host routing or WFP.
+# Disposable guest controller. Lifecycle runs only in the isolated guests.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$EvidencePath,
-    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$TestedSha
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$TestedSha,
+    [string]$LifecycleClient,
+    [string]$LifecycleEvidence
 )
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
@@ -15,6 +17,16 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Guest probe requires administrator rights.'
 }
+if ([bool]$LifecycleClient -ne [bool]$LifecycleEvidence) {
+    throw 'Lifecycle requires both the exact client and evidence directory.'
+}
+$lifecycle = [bool]$LifecycleClient
+if ($lifecycle) {
+    $LifecycleClient = (Resolve-Path -LiteralPath $LifecycleClient).Path
+    $LifecycleEvidence = [IO.Path]::GetFullPath($LifecycleEvidence)
+    if (Test-Path -LiteralPath $LifecycleEvidence) { throw 'Lifecycle evidence already exists.' }
+    . (Join-Path $PSScriptRoot 'windows-tun-hyperv-lifecycle.ps1')
+}
 $EvidencePath = [IO.Path]::GetFullPath($EvidencePath)
 if (Test-Path -LiteralPath $EvidencePath) { throw 'Evidence must be a new file.' }
 # Microsoft Evaluation Center en-US x64, Windows 11 Enterprise 26H2.
@@ -22,19 +34,24 @@ if (Test-Path -LiteralPath $EvidencePath) { throw 'Evidence must be a new file.'
 $url = 'https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&country=us&culture=en-us'
 $expected = 'BC3F24086EBADC94489066B5AD78089E2CF5C3491E90E790BB81A2B199C10E38'
 $name = 'theia-ci-guest-'+[Guid]::NewGuid().ToString('N')
+$peerName = $name+'-peer'
 $work = Join-Path $env:RUNNER_TEMP $name
+$bundle = Join-Path $work 'handoff'
 $iso = Join-Path $work 'windows.iso'
 $vhd = Join-Path $work 'guest.vhdx'
 $report = [ordered]@{
     schema = 1; tested_sha = $TestedSha; run_id = $env:GITHUB_RUN_ID
-    scope = 'isolated-windows-guest-infrastructure-only'
+    scope = $(if ($lifecycle) { 'isolated-windows-tun-lifecycle-payload' } else { 'isolated-windows-guest-infrastructure-only' })
     stage = 'preflight'; result = 'failed'; image_sha256 = $null
     private_switch_verified = $false; windows_guest_booted = $false
     powershell_direct_verified = $false; guest_build = $null
-    tun_tested = $false; cleanup_complete = $false; cleanup_errors = @()
+    tun_tested = $false; payload_verified = $false; client_sha256 = $null
+    peer_guest_booted = $false; packet_capture_verified = $false; interactive_uac_verified = $false
+    cleanup_complete = $false; cleanup_errors = @()
 }
 $primaryError = $null
 $vm = $null
+$peerVm = $null
 $switch = $null
 $workCreated = $false
 $isoMounted = $false
@@ -42,11 +59,16 @@ $vhdMounted = $false
 $job = $null
 try {
     if ((Get-Service vmms).Status -ne 'Running') { throw 'Hyper-V unavailable.' }
-    if ((Get-VM | Where-Object Name -ceq $name) -or
+    if ((Get-VM | Where-Object { $_.Name -cin @($name,$peerName) }) -or
         (Get-VMSwitch | Where-Object Name -ceq $name) -or
         (Test-Path -LiteralPath $work)) { throw 'Resource collision.' }
     [void][IO.Directory]::CreateDirectory($work)
     $workCreated = $true
+    if ($lifecycle) {
+        $report.stage = 'prepare_lifecycle_bundle'
+        $report.client_sha256 = New-TheiaLifecycleBundle $bundle $LifecycleClient (Split-Path -Parent $PSScriptRoot)
+        if ($report.client_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid client bundle identity.' }
+    }
     $report.stage = 'download'
     # TLS-only redirects; never execute or mount content before hash verification.
     & curl.exe --fail --location --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 30 --max-time 900 --max-filesize 10737418240 --output $iso $url
@@ -123,18 +145,31 @@ try {
         @(Get-VMNetworkAdapter -ManagementOS | Where-Object SwitchName -eq $name).Count -ne 0) {
         throw 'Guest switch is not private.'
     }
-    $vm = New-VM -Name $name -Generation 2 -MemoryStartupBytes 4GB -VHDPath $vhd -SwitchName $name -Path $work
-    Set-VM -VM $vm -ProcessorCount 2 -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -CheckpointType Disabled
-    Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
-    Set-VMKeyProtector -VMName $name -NewLocalKeyProtector
-    Enable-VMTPM -VMName $name
-    $adapters = @(Get-VMNetworkAdapter -VM $vm)
-    $drives = @(Get-VMHardDiskDrive -VM $vm)
-    if ($adapters.Count -ne 1 -or $adapters[0].SwitchName -ne $name -or
-        $drives.Count -ne 1 -or $drives[0].Path -ne $vhd) { throw 'Unexpected guest attachments.' }
+    $clientDisk = $vhd
+    if ($lifecycle) {
+        $clientDisk = Join-Path $work 'client-child.vhdx'
+        $peerDisk = Join-Path $work 'peer-child.vhdx'
+        $null = New-VHD -Path $clientDisk -ParentPath $vhd -Differencing
+        $null = New-VHD -Path $peerDisk -ParentPath $vhd -Differencing
+    }
+    function New-IsolatedGuest([string]$VmName,[string]$DiskPath) {
+        $created = New-VM -Name $VmName -Generation 2 -MemoryStartupBytes 4GB -VHDPath $DiskPath -SwitchName $name -Path $work
+        Set-VM -VM $created -ProcessorCount 2 -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -CheckpointType Disabled
+        Set-VMFirmware -VM $created -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
+        Set-VMKeyProtector -VMName $VmName -NewLocalKeyProtector
+        Enable-VMTPM -VMName $VmName
+        $adapters = @(Get-VMNetworkAdapter -VM $created)
+        $drives = @(Get-VMHardDiskDrive -VM $created)
+        if ($adapters.Count -ne 1 -or $adapters[0].SwitchName -ne $name -or
+            $drives.Count -ne 1 -or $drives[0].Path -ne $DiskPath) { throw 'Unexpected guest attachments.' }
+        return $created
+    }
+    $vm = New-IsolatedGuest $name $clientDisk
+    if ($lifecycle) { $peerVm = New-IsolatedGuest $peerName $peerDisk }
     $report.private_switch_verified = $true
     $report.stage = 'powershell_direct'
     Start-VM -VM $vm
+    if ($lifecycle) { Start-VM -VM $peerVm }
     $nonce = [Guid]::NewGuid().ToString('N')
     $job = Start-Job -ArgumentList $vm.Id, $credential, $nonce -ScriptBlock {
         param($id, $cred, $challenge)
@@ -161,6 +196,13 @@ try {
     $report.windows_guest_booted = $true
     $report.powershell_direct_verified = $true
     $report.guest_build = $reply[0].build
+    if ($lifecycle) {
+        $report.stage = 'native_tun_lifecycle'
+        Invoke-TheiaLifecycle $vm $peerVm $credential $name $bundle $LifecycleEvidence $report.client_sha256 (Split-Path -Parent $PSScriptRoot)
+        $report.peer_guest_booted = $true
+        $report.payload_verified = $true
+        $report.tun_tested = $true
+    }
     $report.stage = 'complete'
     $report.result = 'passed'
 } catch {
@@ -174,14 +216,16 @@ try {
     }
     if ($workCreated) {
         # Exact random name was verified absent before creating any resources.
-        try {
-            $remaining = Get-VM | Where-Object Name -ceq $name
-            if ($remaining) {
-                if ($remaining.State -ne 'Off') { Stop-VM -VM $remaining -TurnOff -Force }
-                Remove-VM -VM $remaining -Force
-            }
-            if (Get-VM | Where-Object Name -ceq $name) { throw 'VM remains.' }
-        } catch { $report.cleanup_errors += 'VM' }
+        foreach ($vmName in @($name,$peerName)) {
+            try {
+                $remaining = Get-VM | Where-Object Name -ceq $vmName
+                if ($remaining) {
+                    if ($remaining.State -ne 'Off') { Stop-VM -VM $remaining -TurnOff -Force }
+                    Remove-VM -VM $remaining -Force
+                }
+                if (Get-VM | Where-Object Name -ceq $vmName) { throw 'VM remains.' }
+            } catch { $report.cleanup_errors += 'VM' }
+        }
         try {
             $remainingSwitch = Get-VMSwitch | Where-Object Name -ceq $name
             if ($remainingSwitch) { Remove-VMSwitch -VMSwitch $remainingSwitch -Force }
