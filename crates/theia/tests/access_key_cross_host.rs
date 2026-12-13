@@ -111,7 +111,7 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
 // firewall exception, global capture or production guard bypass.
 #[cfg(target_arch = "x86_64")]
 fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
-    use std::{net::UdpSocket, os::windows::io::AsRawSocket, ptr, thread, time::Instant};
+    use std::{net::{Ipv4Addr, UdpSocket}, os::windows::io::AsRawSocket, ptr, thread, time::Instant};
     use theia::routing::tun_stack::{PacketRing, MTU};
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::*,
@@ -231,7 +231,7 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     assert_eq!(ip4(&route.NextHop), [0; 4]);
     assert_eq!(ip4(&source), LOCAL);
 
-    let socket = UdpSocket::bind((LOCAL, 0)).unwrap();
+    let socket = UdpSocket::bind((Ipv4Addr::from(LOCAL), 0)).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let raw = socket.as_raw_socket() as usize;
     let encoded = index.to_be();
@@ -247,7 +247,7 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     );
     assert_eq!((actual, len), (index, 4));
     let local_port = socket.local_addr().unwrap().port();
-    socket.connect((PEER, PORT)).unwrap();
+    socket.connect((Ipv4Addr::from(PEER), PORT)).unwrap();
     assert_eq!(socket.send(PAYLOAD).unwrap(), PAYLOAD.len());
 
     // Observe the actual OS-produced packet from the ring, ignoring only
