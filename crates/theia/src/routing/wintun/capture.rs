@@ -451,10 +451,10 @@ fn check_inventory(
                 Warn,
                 "tun_owner",
                 "capture_inventory_address_rejected",
-                "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
-                    row.Address.si_family
-                })),
-                "prefix_length" = crate::diagnostics::Value::Count(u64::from(row.OnLinkPrefixLength)),
+                "address_family" =
+                    crate::diagnostics::Value::Count(u64::from(unsafe { row.Address.si_family })),
+                "prefix_length" =
+                    crate::diagnostics::Value::Count(u64::from(row.OnLinkPrefixLength)),
                 "prefix_origin" = crate::diagnostics::Value::Count(row.PrefixOrigin as u64),
                 "suffix_origin" = crate::diagnostics::Value::Count(row.SuffixOrigin as u64),
                 "dad_state" = crate::diagnostics::Value::Count(row.DadState as u64)
@@ -488,9 +488,8 @@ fn check_inventory(
                 "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
                     row.DestinationPrefix.Prefix.si_family
                 })),
-                "prefix_length" = crate::diagnostics::Value::Count(u64::from(
-                    row.DestinationPrefix.PrefixLength
-                )),
+                "prefix_length" =
+                    crate::diagnostics::Value::Count(u64::from(row.DestinationPrefix.PrefixLength)),
                 "route_protocol" = crate::diagnostics::Value::Count(row.Protocol as u64),
                 "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64)
             );
@@ -933,8 +932,12 @@ impl OwnedCapture {
     }
 
     pub fn verify(&self) -> io::Result<()> {
-        verify_stage("verify_ipv4_interface", || self.owner.verify_interface(AF_INET))?;
-        verify_stage("verify_ipv6_interface", || self.owner.verify_interface(AF_INET6))?;
+        verify_stage("verify_ipv4_interface", || {
+            self.owner.verify_interface(AF_INET)
+        })?;
+        verify_stage("verify_ipv6_interface", || {
+            self.owner.verify_interface(AF_INET6)
+        })?;
         verify_stage("verify_pool_conflicts", || {
             check_pool_conflicts(Some(unsafe { self.owner.luid.Value }))
         })?;
