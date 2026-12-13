@@ -200,13 +200,19 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
             "tun_owner",
             "operation_failed",
             "os_code" = Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)),
-            "service_code" = Value::Count(u64::from(ConnectIssue::from_error(error).unwrap_or(ConnectIssue::Stopped).code()))
+            "service_code" = Value::Count(u64::from(
+                ConnectIssue::from_error(error)
+                    .unwrap_or(ConnectIssue::Stopped)
+                    .code()
+            ))
         ),
         Err(_) => crate::diag!(Error, "tun_owner", "operation_panicked"),
     };
     let failure = match &result {
         Ok(Ok(())) => 0,
-        Ok(Err(error)) => ConnectIssue::from_error(error).unwrap_or(ConnectIssue::Stopped).code(),
+        Ok(Err(error)) => ConnectIssue::from_error(error)
+            .unwrap_or(ConnectIssue::Stopped)
+            .code(),
         Err(_) => ConnectIssue::Runtime.code(),
     };
     SERVICE_FAILED.store(failure != 0, Ordering::Release);
@@ -425,7 +431,10 @@ fn run_operation(
             if action == Operation::ConnectNew {
                 if !crate::anti_dpi::authority::tun_floor_absent(candidate.path())
                     .map_err(|_| ConnectIssue::Policy.error())?
-                    || ConnectIssue::Policy.at(std::fs::read_dir(&installed.ledger))?.next().is_some()
+                    || ConnectIssue::Policy
+                        .at(std::fs::read_dir(&installed.ledger))?
+                        .next()
+                        .is_some()
                 {
                     return Err(ConnectIssue::Policy.error());
                 }
@@ -446,14 +455,19 @@ fn run_operation(
         }
         Operation::Connect => {}
     }
-    let active = Arc::new(connect_stage(ConnectIssue::Policy, "activate_policy", || {
-        candidate.activate().map_err(|_| denied())
-    })?);
+    let active = Arc::new(connect_stage(
+        ConnectIssue::Policy,
+        "activate_policy",
+        || candidate.activate().map_err(|_| denied()),
+    )?);
     let settings = &active.document().anti_dpi;
     if !settings.consent.direct_egress || STOP.load(Ordering::Acquire) {
         return Err(ConnectIssue::Policy.error());
     }
-    let resolver = settings.resolver.as_ref().ok_or_else(|| ConnectIssue::Policy.error())?;
+    let resolver = settings
+        .resolver
+        .as_ref()
+        .ok_or_else(|| ConnectIssue::Policy.error())?;
     let controls: Vec<_> = resolver
         .bootstrap
         .iter()
@@ -461,17 +475,22 @@ fn run_operation(
         .collect();
     let mut index = None;
     for peer in &controls {
-        let (_, actual) = windows_route_binding(*peer).ok_or_else(|| ConnectIssue::PhysicalScope.error())?;
+        let (_, actual) =
+            windows_route_binding(*peer).ok_or_else(|| ConnectIssue::PhysicalScope.error())?;
         if index.is_some_and(|prior| prior != actual) {
             return Err(ConnectIssue::PhysicalScope.error());
         }
         index = Some(actual);
     }
-    let physical = connect_stage(ConnectIssue::PhysicalScope, "pin_physical_interface", || {
-        PhysicalInterface::pin(index.ok_or_else(denied)?)
-    })?;
+    let physical = connect_stage(
+        ConnectIssue::PhysicalScope,
+        "pin_physical_interface",
+        || PhysicalInterface::pin(index.ok_or_else(denied)?),
+    )?;
     // Refuse existing foreign VPN/forwarding scopes before native mutation.
-    connect_stage(ConnectIssue::PhysicalScope, "verify_physical_scope", || physical.verify())?;
+    connect_stage(ConnectIssue::PhysicalScope, "verify_physical_scope", || {
+        physical.verify()
+    })?;
     let store = connect_stage(ConnectIssue::Policy, "open_ledger", || {
         Store::open(&installed.ledger, installed.lineage).map_err(|_| denied())
     })?;
@@ -730,12 +749,19 @@ impl ConnectIssue {
             Self::ControlPipe => "Не удалось подтвердить защищённый канал управления службы.",
             Self::ReadyBinding => "Служба не подтвердила готовность нужной ревизии TUN.",
             Self::Installation => "Не удалось проверить защищённые компоненты установки TUN.",
-            Self::PhysicalScope => "Не удалось подтвердить физический сетевой интерфейс или маршруты DNS.",
+            Self::PhysicalScope => {
+                "Не удалось подтвердить физический сетевой интерфейс или маршруты DNS."
+            }
             Self::Driver => "Не удалось загрузить проверенный Wintun.",
-            Self::Owner => "Не удалось подготовить системный адаптер, защиту или сетевые настройки TUN.",
+            Self::Owner => {
+                "Не удалось подготовить системный адаптер, защиту или сетевые настройки TUN."
+            }
             Self::Runtime => "Сетевой процесс TUN завершился или не запустился.",
         };
-        format!("TUN-{}: {detail} Проверьте восстановление сети. Журналы: F8.", self.code())
+        format!(
+            "TUN-{}: {detail} Проверьте восстановление сети. Журналы: F8.",
+            self.code()
+        )
     }
     pub(super) fn error(self) -> io::Error {
         io::Error::other(self)
@@ -838,9 +864,13 @@ async fn connect_operation(
             return Err(ConnectIssue::ReadyBinding.error());
         }
         if state.dwCurrentState == SERVICE_STOPPED {
-            crate::diag!(Warn, "tun_service", "startup_stopped",
+            crate::diag!(
+                Warn,
+                "tun_service",
+                "startup_stopped",
                 "os_code" = Value::Count(u64::from(state.dwWin32ExitCode)),
-                "service_code" = Value::Count(u64::from(state.dwServiceSpecificExitCode)));
+                "service_code" = Value::Count(u64::from(state.dwServiceSpecificExitCode))
+            );
             return Err(ConnectIssue::stopped(&state).error());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -2874,7 +2874,10 @@ impl Panel {
             Ok(()) => "Запрошено открытие папки журналов. Если Проводник не открылся, используйте путь ниже.".into(),
             Err(error) => format!("Не удалось открыть папку журналов: {:?}.", error.kind()),
         };
-        self.trace_result = Some(format!("{message}\n\n{}", crate::diagnostics::trace_status()));
+        self.trace_result = Some(format!(
+            "{message}\n\n{}",
+            crate::diagnostics::trace_status()
+        ));
     }
 
     fn log_shortcut(&mut self, code: KeyCode, open: impl FnOnce() -> io::Result<()>) -> bool {
@@ -5177,8 +5180,12 @@ pub(super) fn run_in(
                     } else {
                         key.code
                     };
-                    if panel.routing.is_some() && panel.review.is_none() && !panel.help
-                        && panel.trace_result.is_none() && code != KeyCode::F(8) {
+                    if panel.routing.is_some()
+                        && panel.review.is_none()
+                        && !panel.help
+                        && panel.trace_result.is_none()
+                        && code != KeyCode::F(8)
+                    {
                         panel.routing_key(if code == KeyCode::Esc {
                             KeyEvent::new(code, KeyModifiers::NONE)
                         } else {
@@ -5683,7 +5690,11 @@ mod tests {
         panel.help = true;
         assert!(panel.log_shortcut(KeyCode::F(8), || Ok(())));
         assert!(panel.help);
-        assert!(panel.trace_result.as_ref().unwrap().contains("Запрошено открытие"));
+        assert!(panel
+            .trace_result
+            .as_ref()
+            .unwrap()
+            .contains("Запрошено открытие"));
         assert!(panel.review.is_none());
         panel.key(KeyCode::Enter).unwrap();
         assert!(panel.trace_result.is_none());

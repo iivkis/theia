@@ -601,8 +601,12 @@ async fn install_with_progress(
 }
 
 fn operation_error(code: u32) -> String {
-    crate::diag!(Warn, "tun_setup", "broker_operation_failed",
-        "code" = crate::diagnostics::Value::Count(u64::from(code)));
+    crate::diag!(
+        Warn,
+        "tun_setup",
+        "broker_operation_failed",
+        "code" = crate::diagnostics::Value::Count(u64::from(code))
+    );
     if let Some(issue) = service::ConnectIssue::from_code(code) {
         return issue.message();
     }
