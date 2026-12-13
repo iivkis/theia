@@ -90,13 +90,19 @@ impl MachineOwner {
             check_pool_conflicts(None)
         })?;
         let journal = &reservation.journal;
-        if journal.read()?.is_some() {
-            return Err(denied());
-        }
-        if !super::continuity::live() {
-            return Err(denied());
-        }
-        preparing()?;
+        io_stage("tun_owner", "journal_preflight", || {
+            if journal.read()?.is_some() {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        io_stage("tun_owner", "continuity_preflight", || {
+            if !super::continuity::live() {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        io_stage("tun_owner", "cancel_preflight", preparing)?;
         let mut record = io_stage("tun_owner", "journal_begin", || journal.begin(expected))?;
         // Once intent is durable, install the baseline before any capture
         // change. On cancellation thereafter retain journal/Guard for recovery.
