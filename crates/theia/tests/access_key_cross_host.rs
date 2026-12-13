@@ -68,8 +68,9 @@ fn load_installed_wintun() -> theia::routing::wintun::Driver {
 }
 
 // This component smoke test deliberately does not activate the product
-// owner, install WFP filters, assign addresses, routes or DNS, or require
-// network traffic. Full Connect/Disconnect stays in the isolated guest.
+// owner, install WFP filters, default routes or DNS. The UDP exchange below
+// uses only the newly created adapter and a reserved documentation subnet.
+// Full Connect/Disconnect stays in the isolated guest.
 #[cfg(target_arch = "x86_64")]
 #[test]
 #[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
@@ -89,7 +90,7 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
         .create_adapter(guid)
         .expect("native Wintun adapter creation");
     let index = adapter.interface_index().expect("native adapter index");
-    let ring = adapter.start().expect("native Wintun session");
+    let mut ring = adapter.start().expect("native Wintun session");
     assert_eq!(ring.interface_index().unwrap(), index);
     // Independent OS readback while the actual adapter and ring are live.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
@@ -100,9 +101,208 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
     assert_eq!(row.InterfaceGuid.data2, guid.data2);
     assert_eq!(row.InterfaceGuid.data3, guid.data3);
     assert_eq!(row.InterfaceGuid.data4, guid.data4);
+    native_wintun_udp_roundtrip(&mut ring);
     // Ring::drop ends the session; Adapter::drop closes the native adapter.
     // The PowerShell parent independently verifies absence after the test.
     drop(ring);
+}
+
+// Independent test-only IPv4 UDP peer on the native ring. No public target,
+// firewall exception, global capture or production guard bypass.
+#[cfg(target_arch = "x86_64")]
+fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
+    use std::{net::UdpSocket, os::windows::io::AsRawSocket, ptr, thread, time::Instant};
+    use theia::routing::tun_stack::{PacketRing, MTU};
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::{
+            getsockopt, setsockopt, IpDadStatePreferred, IpDadStateTentative,
+            IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IPPROTO_IP,
+            IP_UNICAST_IF, SOCKADDR_INET,
+        },
+    };
+
+    const LOCAL: [u8; 4] = [192, 0, 2, 1];
+    const PEER: [u8; 4] = [192, 0, 2, 2];
+    const PORT: u16 = 49123;
+    const PAYLOAD: &[u8] = b"theia-native-ring-smoke";
+    fn sockaddr(ip: [u8; 4]) -> SOCKADDR_INET {
+        let mut addr = SOCKADDR_INET::default();
+        let raw = unsafe {
+            std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+        };
+        raw[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+        raw[4..8].copy_from_slice(&ip);
+        addr
+    }
+    fn ip4(addr: &SOCKADDR_INET) -> [u8; 4] {
+        assert_eq!(unsafe { addr.si_family }, AF_INET);
+        let raw = unsafe {
+            std::slice::from_raw_parts((addr as *const SOCKADDR_INET).cast::<u8>(), 28)
+        };
+        raw[4..8].try_into().unwrap()
+    }
+    // A non-default route overlapping the fixture subnet is a conflict,
+    // including an exact host route or a broader existing private route.
+    let mut table = ptr::null_mut::<MIB_IPFORWARD_TABLE2>();
+    assert_eq!(unsafe { GetIpForwardTable2(AF_INET, &mut table) }, 0);
+    assert!(!table.is_null());
+    struct Routes(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for Routes {
+        fn drop(&mut self) {
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+    let table = Routes(table);
+    let count = unsafe { (*table.0).NumEntries } as usize;
+    assert!(count <= 65536);
+    let rows = unsafe { ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
+    for i in 0..count {
+        let prefix = unsafe { &(*rows.add(i)).DestinationPrefix };
+        let n = prefix.PrefixLength;
+        assert!(n <= 32);
+        if n > 0 {
+            let shift = 32 - n.min(30);
+            assert_ne!(
+                u32::from_be_bytes(ip4(&prefix.Prefix)) >> shift,
+                u32::from_be_bytes(LOCAL) >> shift,
+                "fixture subnet overlaps an existing route"
+            );
+        }
+    }
+    drop(table);
+
+    // Only the new adapter receives this address. Windows creates its local
+    // connected /30 route; no explicit route or gateway is installed.
+    let index = ring.interface_index().unwrap();
+    let mut addr = MIB_UNICASTIPADDRESS_ROW::default();
+    unsafe { InitializeUnicastIpAddressEntry(&mut addr) };
+    addr.InterfaceIndex = index;
+    addr.InterfaceLuid = *ring.luid();
+    addr.Address = sockaddr(LOCAL);
+    addr.PrefixOrigin = IpPrefixOriginManual;
+    addr.SuffixOrigin = IpSuffixOriginManual;
+    addr.OnLinkPrefixLength = 30;
+    addr.ValidLifetime = u32::MAX;
+    addr.PreferredLifetime = u32::MAX;
+    addr.SkipAsSource = false;
+    assert_eq!(unsafe { CreateUnicastIpAddressEntry(&addr) }, 0);
+    struct OwnedAddress(MIB_UNICASTIPADDRESS_ROW, bool);
+    impl Drop for OwnedAddress {
+        fn drop(&mut self) {
+            if self.1 {
+                unsafe { DeleteUnicastIpAddressEntry(&self.0) };
+            }
+        }
+    }
+    let mut owned = OwnedAddress(addr, true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut observed = owned.0;
+        assert_eq!(unsafe { GetUnicastIpAddressEntry(&mut observed) }, 0);
+        assert_eq!(observed.InterfaceIndex, index);
+        assert_eq!(ip4(&observed.Address), LOCAL);
+        assert_eq!(observed.OnLinkPrefixLength, 30);
+        if observed.DadState == IpDadStatePreferred {
+            break;
+        }
+        assert_eq!(observed.DadState, IpDadStateTentative);
+        assert!(Instant::now() < deadline, "fixture address DAD timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Require a connected route and bind/pin the actual socket to the new
+    // interface before sending. Refuse all fallback or default-route traffic.
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    assert_eq!(
+        unsafe {
+            GetBestRoute2(
+                ring.luid(), index, &sockaddr(LOCAL), &sockaddr(PEER),
+                0, &mut route, &mut source,
+            )
+        },
+        0
+    );
+    assert_eq!(route.InterfaceIndex, index);
+    assert_eq!(unsafe { route.InterfaceLuid.Value }, unsafe { ring.luid().Value });
+    assert_eq!(route.DestinationPrefix.PrefixLength, 30);
+    assert_eq!(ip4(&route.DestinationPrefix.Prefix), [192, 0, 2, 0]);
+    assert_eq!(ip4(&route.NextHop), [0; 4]);
+    assert_eq!(ip4(&source), LOCAL);
+
+    let socket = UdpSocket::bind((LOCAL, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let raw = socket.as_raw_socket() as usize;
+    let encoded = index.to_be();
+    assert_eq!(
+        unsafe { setsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, (&encoded as *const u32).cast(), 4) },
+        0
+    );
+    let mut actual = 0u32;
+    let mut len = 4;
+    assert_eq!(
+        unsafe { getsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, (&mut actual as *mut u32).cast(), &mut len) },
+        0
+    );
+    assert_eq!((actual, len), (index, 4));
+    let local_port = socket.local_addr().unwrap().port();
+    socket.connect((PEER, PORT)).unwrap();
+    assert_eq!(socket.send(PAYLOAD).unwrap(), PAYLOAD.len());
+
+    // Observe the actual OS-produced packet from the ring, ignoring only
+    // unrelated native background packets, with a bounded polling deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut packet = [0u8; MTU];
+    loop {
+        if let Some(n) = ring.receive(&mut packet).unwrap() {
+            if n >= 28 && packet[0] >> 4 == 4 && packet[9] == 17
+                && packet[12..16] == LOCAL && packet[16..20] == PEER
+            {
+                let ihl = usize::from(packet[0] & 15) * 4;
+                assert!(ihl >= 20 && n >= ihl + 8);
+                assert_eq!(u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff, 0);
+                assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])), n);
+                let udp = &packet[ihl..n];
+                assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), local_port);
+                assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), PORT);
+                assert_eq!(usize::from(u16::from_be_bytes([udp[4], udp[5]])), udp.len());
+                assert_eq!(&udp[8..], PAYLOAD);
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "native ring did not receive UDP");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Return a test-only IPv4 UDP datagram; checksum zero is permitted for
+    // IPv4 UDP. The IPv4 header itself has a complete independent checksum.
+    let mut reply = vec![0u8; 28 + PAYLOAD.len()];
+    let total = reply.len() as u16;
+    reply[0] = 0x45;
+    reply[2..4].copy_from_slice(&total.to_be_bytes());
+    reply[8] = 64;
+    reply[9] = 17;
+    reply[12..16].copy_from_slice(&PEER);
+    reply[16..20].copy_from_slice(&LOCAL);
+    let sum = reply[..20].chunks_exact(2).fold(0u32, |acc, word| {
+        acc + u32::from(u16::from_be_bytes([word[0], word[1]]))
+    });
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let checksum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+    reply[10..12].copy_from_slice(&checksum.to_be_bytes());
+    reply[20..22].copy_from_slice(&PORT.to_be_bytes());
+    reply[22..24].copy_from_slice(&local_port.to_be_bytes());
+    reply[24..26].copy_from_slice(&(total - 20).to_be_bytes());
+    reply[28..].copy_from_slice(PAYLOAD);
+    assert!(ring.try_send(&reply).unwrap());
+    let mut received = [0u8; 128];
+    let n = socket.recv(&mut received).unwrap();
+    assert_eq!(&received[..n], PAYLOAD);
+    drop(socket);
+    assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
+    owned.1 = false;
+    eprintln!("native Wintun UDP roundtrip PASS");
 }
 
 // Independent native SCM oracle: query the kernel-returned owner, group
