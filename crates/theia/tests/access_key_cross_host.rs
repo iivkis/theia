@@ -26,12 +26,16 @@ use tokio::{
 };
 
 // Reuse the already compiled Windows harness for the native installer job.
-// Loading the pinned real DLL resolves every production ABI symbol without
-// creating an adapter or changing the control-plane host's networking.
+// Loading the pinned real DLL resolves every production ABI symbol.
 #[cfg(target_arch = "x86_64")]
 #[test]
 #[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
 fn installed_wintun_loads_native_abi_and_rejects_wrong_digest() {
+    drop(load_installed_wintun());
+}
+
+#[cfg(target_arch = "x86_64")]
+fn load_installed_wintun() -> theia::routing::wintun::Driver {
     assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
@@ -60,8 +64,43 @@ fn installed_wintun_loads_native_abi_and_rejects_wrong_digest() {
     // SAFETY: mandatory installer harness verified the pinned official
     // package signature and protected installation ACLs before invocation.
     assert!(unsafe { Driver::load_verified(&path, wrong) }.is_err());
-    let driver = unsafe { Driver::load_verified(&path, digest) }.unwrap();
-    drop(driver);
+    unsafe { Driver::load_verified(&path, digest) }.unwrap()
+}
+
+// This component smoke test deliberately does not activate the product
+// owner, install WFP filters, assign addresses, routes or DNS, or require
+// network traffic. Full Connect/Disconnect stays in the isolated guest.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
+fn installed_wintun_native_adapter_and_ring_lifecycle() {
+    use windows_sys::{
+        core::GUID,
+        Win32::{
+            NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2},
+            System::Com::CoCreateGuid,
+        },
+    };
+
+    let driver = load_installed_wintun();
+    let mut guid = GUID::default();
+    assert_eq!(unsafe { CoCreateGuid(&mut guid) }, 0);
+    let adapter = driver.create_adapter(guid).expect("native Wintun adapter creation");
+    let index = adapter.interface_index().expect("native adapter index");
+    let ring = adapter.start().expect("native Wintun session");
+    assert_eq!(ring.interface_index().unwrap(), index);
+    // Independent OS readback while the actual adapter and ring are live.
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = index;
+    assert_eq!(unsafe { GetIfEntry2(&mut row) }, 0);
+    assert_eq!(row.InterfaceIndex, index);
+    assert_eq!(row.InterfaceGuid.data1, guid.data1);
+    assert_eq!(row.InterfaceGuid.data2, guid.data2);
+    assert_eq!(row.InterfaceGuid.data3, guid.data3);
+    assert_eq!(row.InterfaceGuid.data4, guid.data4);
+    // Ring::drop ends the session; Adapter::drop closes the native adapter.
+    // The PowerShell parent independently verifies absence after the test.
+    drop(ring);
 }
 
 // Independent native SCM oracle: query the kernel-returned owner, group
