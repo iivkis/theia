@@ -75,6 +75,7 @@ impl Runtime {
                     "stage_failed",
                     "stage" = crate::diagnostics::Value::Label("network_epoch")
                 );
+                crate::network_scope::report_notification_counts("network_epoch_changed");
             }
             self.revoke();
             return false;
