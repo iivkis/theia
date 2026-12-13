@@ -383,9 +383,18 @@ pub enum CliError {
     SystemProxy(windows_system_proxy::ProxyError),
     Tui(&'static str),
     TunRecovery,
+    #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
+    TunConnect(u32),
 }
 
 impl CliError {
+    #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
+    pub(crate) fn tun_connect(error: std::io::Error) -> Self {
+        routing::windows_guard::service::ConnectIssue::from_error(&error)
+            .map_or(Self::TunRecovery, |issue| Self::TunConnect(issue.code()))
+    }
+
+
     /// The distinction allows scripts to separate bad syntax from unavailable features.
     pub fn exit_code(self) -> i32 {
         match self {
@@ -415,6 +424,13 @@ impl fmt::Display for CliError {
             Self::SystemProxy(error) => write!(f, "Windows system proxy: {error}"),
             Self::Tui(message) => write!(f, "TUI failed: {message}"),
             Self::TunRecovery => write!(f, "TUN recovery refused or uncertain; inspect recovery status; no unconditional reset performed"),
+            #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
+            Self::TunConnect(code) => {
+                match routing::windows_guard::service::ConnectIssue::from_code(*code) {
+                    Some(issue) => write!(f, "{issue}"),
+                    None => write!(f, "TUN connection refused; inspect recovery status"),
+                }
+            }
             Self::NotImplemented(feature) => write!(
                 f,
                 "{feature} is not implemented; no network or system proxy was started"

@@ -186,7 +186,7 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                     None => Ok(candidate.connect_preview()),
                     Some(digest) if candidate.document().anti_dpi.ingress_mode == theia::config::IngressMode::Tun => {
                         #[cfg(all(windows, target_arch = "x86_64"))]
-                        { theia::routing::windows_guard::service::connect(candidate, digest).await.map_err(|_| CliError::TunRecovery) }
+                        { theia::routing::windows_guard::service::connect(candidate, digest).await.map_err(CliError::tun_connect) }
                         #[cfg(not(all(windows, target_arch = "x86_64")))]
                         { let _ = (candidate, digest); Err(CliError::NotImplemented("Windows TUN")) }
                     }
@@ -781,6 +781,8 @@ async fn run(product: theia::product::Product, command: Result<Command, CliError
                 CliError::SystemProxy(_) => "system_proxy",
                 CliError::Tui(_) => "tui",
                 CliError::TunRecovery => "tun_recovery",
+                #[cfg(all(feature = "client-runtime", windows, target_arch = "x86_64"))]
+                CliError::TunConnect(_) => "tun_connect",
             };
             theia::diag!(
                 Error,
