@@ -2,6 +2,7 @@
 //! Requires a durable owner plan and a live, independent WFP Guard.
 //! No changes to another adapter, DNS, firewall or global IPv6 settings.
 use super::{denied, same_guid, Adapter, Ring};
+use crate::diagnostics::io_stage;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -247,8 +248,16 @@ impl Identity {
         row.AdvertisingEnabled = false;
         row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
         row.DisableDefaultRoutes = false;
-        status(unsafe { SetIpInterfaceEntry(&mut row) })?;
-        self.verify_interface(family)
+        normalize_interface_set_row(&mut row);
+        let (set_stage, read_stage) = if family == AF_INET {
+            ("capture_set_ipv4_interface", "capture_verify_ipv4_interface")
+        } else {
+            ("capture_set_ipv6_interface", "capture_verify_ipv6_interface")
+        };
+        io_stage("tun_owner", set_stage, || {
+            status(unsafe { SetIpInterfaceEntry(&mut row) })
+        })?;
+        io_stage("tun_owner", read_stage, || self.verify_interface(family))
     }
     fn verify_interface(self, family: u16) -> io::Result<()> {
         let row = self.ip_interface(family)?;
@@ -265,6 +274,14 @@ impl Identity {
             return Err(denied());
         }
         Ok(())
+    }
+}
+
+// SetIpInterfaceEntry requires SitePrefixLength == 0 for IPv4, even if
+// GetIpInterfaceEntry returned a nonzero value. Preserve the IPv6 value.
+fn normalize_interface_set_row(row: &mut MIB_IPINTERFACE_ROW) {
+    if row.Family == AF_INET {
+        row.SitePrefixLength = 0;
     }
 }
 
@@ -639,11 +656,15 @@ impl OwnedCapture {
         if !guard() {
             return Err(denied());
         }
-        self.owner.configure_interface(AF_INET)?;
+        io_stage("tun_owner", "capture_configure_ipv4", || {
+            self.owner.configure_interface(AF_INET)
+        })?;
         if !guard() {
             return Err(denied());
         }
-        self.owner.configure_interface(AF_INET6)?;
+        io_stage("tun_owner", "capture_configure_ipv6", || {
+            self.owner.configure_interface(AF_INET6)
+        })?;
         for row in &self.addresses {
             self.owner.verify()?;
             if !guard() {
@@ -653,7 +674,14 @@ impl OwnedCapture {
             if unsafe { GetUnicastIpAddressEntry(&mut observed) } != ERROR_NOT_FOUND {
                 return Err(denied());
             }
-            status(unsafe { CreateUnicastIpAddressEntry(row) })?;
+            let stage = if unsafe { row.Address.si_family } == AF_INET {
+                "capture_create_ipv4_address"
+            } else {
+                "capture_create_ipv6_address"
+            };
+            io_stage("tun_owner", stage, || {
+                status(unsafe { CreateUnicastIpAddressEntry(row) })
+            })?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 self.owner.verify()?;
@@ -970,6 +998,24 @@ mod tests {
         assert!(automatic_address(&addr));
         addr.Address = sockaddr("2001:db8::1".parse().unwrap());
         assert!(!automatic_address(&addr));
+    }
+
+    #[test]
+    fn ipv4_interface_set_normalizes_site_prefix_without_changing_ipv6() {
+        let mut row = MIB_IPINTERFACE_ROW {
+            Family: AF_INET,
+            SitePrefixLength: 64,
+            Metric: 17,
+            ..Default::default()
+        };
+        normalize_interface_set_row(&mut row);
+        assert_eq!(row.SitePrefixLength, 0);
+        assert_eq!(row.Metric, 17);
+        row.Family = AF_INET6;
+        row.SitePrefixLength = 64;
+        normalize_interface_set_row(&mut row);
+        assert_eq!(row.SitePrefixLength, 64);
+        assert_eq!(row.Metric, 17);
     }
 
     #[test]
