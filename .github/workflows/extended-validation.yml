@@ -8,6 +8,7 @@ on:
     paths:
       - scripts/windows-tun-hyperv-probe.ps1
       - scripts/windows-tun-hyperv-guest.ps1
+      - scripts/windows-tun-hyperv-base.ps1
       - scripts/windows-tun-hyperv-lifecycle.ps1
       - scripts/check-windows-release-imports.py
       - tests/ci/test_windows_release_imports.py
@@ -76,6 +77,8 @@ jobs:
     if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle
     runs-on: windows-2025
     timeout-minutes: 60
+    # Sole extended writer: immutable, credential-free OS base only.
+    cache-mode: write
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
@@ -110,6 +113,24 @@ jobs:
           }
           python -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
           if ($LASTEXITCODE -ne 0) { throw 'TUN evidence verifier tests failed.' }
+      - name: Restore pristine Windows base
+        id: guest-base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/theia-clean-base-v1
+          key: theia-win2025-pristine-v1-${{ hashFiles('scripts/windows-tun-hyperv-base.ps1') }}
+      - name: Prepare or verify pristine Windows base
+        id: guest-base
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\windows-tun-hyperv-base.ps1
+      - name: Save credential-free Windows base
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.guest-base.outputs.created == 'true' && steps.guest-base-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/theia-clean-base-v1
+          key: ${{ steps.guest-base-cache.outputs.cache-primary-key }}
       - name: Compile exact native client for isolated lifecycle
         if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
         shell: pwsh
@@ -121,6 +142,7 @@ jobs:
       - name: Boot verified Windows 11 on exact main source
         env:
           RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}
+          THEIA_GUEST_BASE_CACHE_HIT: ${{ steps.guest-base-cache.outputs.cache-hit }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'

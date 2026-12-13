@@ -97,6 +97,7 @@ require(trigger_contract(extended) == (
     "    paths:\n"
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
     "      - scripts/windows-tun-hyperv-guest.ps1\n"
+    "      - scripts/windows-tun-hyperv-base.ps1\n"
     "      - scripts/windows-tun-hyperv-lifecycle.ps1\n"
     "      - scripts/check-windows-release-imports.py\n"
     "      - tests/ci/test_windows_release_imports.py\n"
@@ -177,10 +178,29 @@ contains(required_step(guest, "Boot verified Windows 11 on exact main source"),
 require("needs:" not in guest and "wintun.dll" not in guest,
         "native lifecycle must remain isolated from mandatory product jobs")
 guest_script = (ROOT / "scripts/windows-tun-hyperv-guest.ps1").read_text(encoding="utf-8")
-contains(guest_script, "'github-hosted'", "'refs/heads/main'",
+base_script = (ROOT / "scripts/windows-tun-hyperv-base.ps1").read_text(encoding="utf-8")
+contains(base_script, "'github-hosted'", "'refs/heads/main'",
          "Get-FileHash -LiteralPath $iso -Algorithm SHA256", "ISO SHA-256 mismatch",
          "Mount-VHD -Path $vhd -Passthru", "$disk.IsBoot -or $disk.IsSystem",
          "Initialize-Disk -InputObject $disk", "/s $efiRoot /f UEFI",
+         "Base cache identity mismatch", "Get-FileHash -LiteralPath $base -Algorithm SHA256",
+         "builder_sha256", "unbooted = $true")
+require("New-VM " not in base_script and "$password" not in base_script
+        and "unattend.xml" not in base_script and "theia-client.exe" not in base_script,
+        "cached image must remain pristine and credential-free")
+restore = required_step(guest, "Restore pristine Windows base")
+save = required_step(guest, "Save credential-free Windows base")
+contains(restore, "actions/cache/restore@v4", "runner.temp }}/theia-clean-base-v1",
+         "hashFiles('scripts/windows-tun-hyperv-base.ps1')")
+contains(save, "actions/cache/save@v4", "github.event_name == 'push'",
+         "github.ref == 'refs/heads/main'", "steps.guest-base.outputs.created == 'true'",
+         "steps.guest-base-cache.outputs.cache-primary-key", "runner.temp }}/theia-clean-base-v1")
+require("restore-keys" not in restore and guest.index("Save credential-free Windows base")
+        < guest.index("Boot verified Windows 11 on exact main source"),
+        "exact base cache only, saved before credentials or guest boot")
+contains(guest_script, "'github-hosted'", "'refs/heads/main'",
+         "windows-tun-hyperv-base.ps1') -VerifyOnly", "Mount-VHD -Path $child -Passthru",
+         "$metadata.ParentPath -ine $vhd", "base_cache_hit", "stage_seconds",
          "New-VMSwitch -Name $name -SwitchType Private", "Get-VMNetworkAdapter -ManagementOS",
          "Set-VMFirmware -VM $created -EnableSecureBoot On", "Enable-VMTPM",
          "Invoke-Command -VMId $id", "Wait-Job -Job $job -Timeout 660",
@@ -192,9 +212,9 @@ contains(guest_script, "'github-hosted'", "'refs/heads/main'",
          "foreach ($vmName in @($name,$peerName))",
          "Remove-VM -VM $remaining -Force", "Remove-VMSwitch -VMSwitch $remainingSwitch -Force",
          "cleanup_complete")
-require(guest_script.index("ISO SHA-256 mismatch") < guest_script.index("Mount-DiskImage"),
+require(base_script.index("ISO SHA-256 mismatch") < base_script.index("Mount-DiskImage"),
         "guest ISO must be verified before mounting")
-require(guest_script.index("Refusing to initialize unexpected disk") < guest_script.index("Initialize-Disk"),
+require(base_script.index("Refusing to initialize unexpected disk") < base_script.index("Initialize-Disk"),
         "only a new non-system guest disk may be initialized")
 require("tun-hyperv-guest" not in workflow and "-SwitchType External" not in guest_script
         and "-SwitchType Internal" not in guest_script and "Install-WindowsFeature" not in guest_script,
@@ -253,8 +273,9 @@ require("gh workflow run" not in workflow + extended and "git push" not in exten
 contains(extended, 'test "$GITHUB_REF" = refs/heads/main',
          'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', 'echo "tested_sha=$GITHUB_SHA"',
          "cache-mode: read")
-require("cache-mode: write" not in extended and "continue-on-error" not in workflow + extended,
-        "no advisory acceptance or extended cache write")
+require(extended.count("cache-mode: write") == 1 and "cache-mode: write" in guest
+        and "continue-on-error" not in workflow + extended,
+        "only pristine guest base cache may be written by extended workflow")
 contains(workflow, "cache-mode: read", "cancel-in-progress: false",
          "ci-main-merge-${{ github.event.pull_request.merge_commit_sha || github.run_id }}")
 # Only trusted Windows cache producers get a cold recovery budget.
