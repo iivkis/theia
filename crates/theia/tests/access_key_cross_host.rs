@@ -336,6 +336,80 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
     owned.1 = false;
     eprintln!("native Wintun UDP roundtrip PASS");
+
+    // Reproduce the host-prefix address shape of the product on this
+    // isolated adapter, without adding any default or explicit route.
+    // Read the Windows-generated route inventory independently of the
+    // production classifier; never print an address on another adapter.
+    addr.OnLinkPrefixLength = 32;
+    assert_eq!(unsafe { CreateUnicastIpAddressEntry(&addr) }, 0);
+    let mut host = OwnedAddress(addr, true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut observed = host.0;
+        assert_eq!(unsafe { GetUnicastIpAddressEntry(&mut observed) }, 0);
+        assert_eq!(observed.InterfaceIndex, index);
+        assert_eq!(ip4(&observed.Address), LOCAL);
+        assert_eq!(observed.OnLinkPrefixLength, 32);
+        if observed.DadState == IpDadStatePreferred {
+            break;
+        }
+        assert_eq!(observed.DadState, IpDadStateTentative);
+        assert!(Instant::now() < deadline, "host-prefix address DAD timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut table = ptr::null_mut::<MIB_IPFORWARD_TABLE2>();
+    assert_eq!(unsafe { GetIpForwardTable2(AF_INET, &mut table) }, 0);
+    assert!(!table.is_null());
+    let table = Routes(table);
+    let count = unsafe { (*table.0).NumEntries } as usize;
+    assert!(count <= 65536);
+    let rows = unsafe { ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
+    let mut host_route_seen = false;
+    for i in 0..count {
+        let row = unsafe { &*rows.add(i) };
+        if unsafe { row.InterfaceLuid.Value != ring.luid().Value } {
+            continue;
+        }
+        assert_eq!(row.InterfaceIndex, index);
+        let prefix = row.DestinationPrefix.PrefixLength;
+        assert!((1..=32).contains(&prefix), "unexpected fixture default route");
+        let ip = ip4(&row.DestinationPrefix.Prefix);
+        let class = if ip == LOCAL {
+            "fixture"
+        } else if ip == [255; 4] {
+            "broadcast"
+        } else if Ipv4Addr::from(ip).is_multicast() {
+            "multicast"
+        } else if Ipv4Addr::from(ip).is_link_local() {
+            "link_local"
+        } else if ip == [0; 4] {
+            "unspecified"
+        } else {
+            "other"
+        };
+        let next = unsafe {
+            std::slice::from_raw_parts((&row.NextHop as *const SOCKADDR_INET).cast::<u8>(), 28)
+        };
+        let zero = next.iter().all(|byte| *byte == 0);
+        let typed_zero = unsafe { row.NextHop.si_family } == AF_INET
+            && next[2..8] == [0; 6];
+        eprintln!(
+            "native host-prefix route: class={class} prefix={prefix} protocol={} origin={} next_family={} on_link={} publish={} loopback={}",
+            row.Protocol, row.Origin, unsafe { row.NextHop.si_family },
+            zero || typed_zero, row.Publish, row.Loopback
+        );
+        if ip == LOCAL && prefix == 32 {
+            assert!(zero || typed_zero);
+            assert!(!row.Publish);
+            host_route_seen = true;
+        }
+    }
+    assert!(host_route_seen, "native host-prefix route missing");
+    drop(table);
+    assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&host.0) }, 0);
+    host.1 = false;
+    eprintln!("native Wintun host-prefix inventory PASS");
 }
 
 // Independent native SCM oracle: query the kernel-returned owner, group
