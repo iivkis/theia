@@ -617,7 +617,8 @@ try {
         Write-Host $out
         if ($err) { Write-Host $err }
         if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok' -or
-            $err -notmatch 'native Wintun UDP roundtrip PASS') {
+            $err -notmatch 'native Wintun UDP roundtrip PASS' -or
+            $err -notmatch 'native Wintun host-prefix inventory PASS') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
     } finally { $proc.Dispose() }
