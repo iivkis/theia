@@ -86,6 +86,8 @@ struct Logger {
     level: Level,
     sender: SyncSender<Message>,
     dropped: std::sync::Arc<AtomicU64>,
+    dropped_total: AtomicU64,
+    queued_total: AtomicU64,
 }
 
 pub fn init() {
@@ -224,9 +226,12 @@ pub fn emit(
     }
     record.push('\n');
     match logger.sender.try_send(Message::Line(record)) {
-        Ok(()) => {}
+        Ok(()) => {
+            logger.queued_total.fetch_add(1, Ordering::Relaxed);
+        }
         Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
             logger.dropped.fetch_add(1, Ordering::Relaxed);
+            logger.dropped_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -334,6 +339,12 @@ fn open_logger() -> io::Result<Logger> {
 }
 
 fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result<Logger> {
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    let directory_pin = if protected {
+        Some(crate::routing::windows_guard::service::pin_machine_directory(directory)?)
+    } else {
+        None
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -361,6 +372,8 @@ fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result
         .spawn(move || {
             // Held until the writer and its files are closed, even after panic.
             let _lease = lease;
+            #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+            let _directory_pin = directory_pin;
             let mut sink = sink;
             while let Ok(message) = receiver.recv() {
                 let count = lost.swap(0, Ordering::Relaxed);
@@ -400,6 +413,8 @@ fn open_logger_in(directory: &Path, level: Level, protected: bool) -> io::Result
         level,
         sender,
         dropped,
+        dropped_total: AtomicU64::new(0),
+        queued_total: AtomicU64::new(0),
     })
 }
 
@@ -458,6 +473,31 @@ fn lock_file(path: &Path, protected: bool) -> io::Result<fs::File> {
     Ok(file)
 }
 
+// A matching generated name is not ownership evidence. In machine
+// storage validate ACL, regular type and single-link identity before
+// rotation/retention; never normalize or overwrite unexpected files.
+fn existing_trace(path: &Path, protected: bool) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !crate::bounded_input::regular_file(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    if protected {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        crate::bounded_input::no_follow(&mut options);
+        let file = options.open(path)?;
+        crate::routing::windows_guard::service::verify_machine_file(&file)?;
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test))))]
+    let _ = protected;
+    Ok(true)
+}
+
 fn reserve_session(
     directory: &Path,
     base: &str,
@@ -509,17 +549,23 @@ fn reserve_session(
         if lease.try_lock().is_err() {
             continue; // a live writer owns this session
         }
-        let mut removed = true;
+        let mut inventory = Vec::new();
+        let mut verified = true;
         for suffix in [".log", ".log.1"] {
             let path = directory.join(format!("{old}{suffix}"));
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if crate::bounded_input::regular_file(&meta) => {
-                    if fs::remove_file(path).is_err() {
-                        removed = false;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => removed = false,
+            match existing_trace(&path, protected) {
+                Ok(true) => inventory.push(path),
+                Ok(false) => {}
+                Err(_) => verified = false,
+            }
+        }
+        if !verified {
+            continue;
+        }
+        let mut removed = true;
+        for path in inventory {
+            if fs::remove_file(path).is_err() {
+                removed = false;
             }
         }
         drop(lease);
@@ -558,6 +604,13 @@ pub fn trace_status() -> String {
         .collect();
     let result =
         format!("{status}\nКаталог: {display}\nОбычные логи: папка logs рядом с программой.");
+    let result = if let Some(Some(logger)) = LOGGER.get() {
+        format!("{result}\nОчередь журнала (этот процесс): принято {}, отброшено {}. Принято не означает записано на диск.",
+            logger.queued_total.load(Ordering::Relaxed),
+            logger.dropped_total.load(Ordering::Relaxed))
+    } else {
+        result
+    };
     #[cfg(all(
         windows,
         target_arch = "x86_64",
@@ -652,6 +705,12 @@ pub(crate) fn export_message() -> String {
 }
 
 pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathBuf> {
+    #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+    let _directory_pin = if protected {
+        Some(crate::routing::windows_guard::service::pin_machine_directory(directory)?)
+    } else {
+        None
+    };
     private_directory(directory)?;
     let mut sources = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -691,6 +750,10 @@ pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathB
             let Ok(mut source) = options.open(directory.join(&name)) else {
                 continue;
             };
+            #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+            if protected && crate::routing::windows_guard::service::verify_machine_file(&source).is_err() {
+                continue;
+            }
             let meta = source.metadata()?;
             if !crate::bounded_input::regular_file(&meta) {
                 continue;
@@ -776,7 +839,10 @@ impl RotatingFile {
                 file.flush()?;
             }
             drop(self.file.take());
-            if fs::symlink_metadata(&self.previous).is_ok() {
+            if !existing_trace(&self.active, self.protected)? {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if existing_trace(&self.previous, self.protected)? {
                 fs::remove_file(&self.previous)?;
             }
             fs::rename(&self.active, &self.previous)?;
@@ -844,6 +910,25 @@ mod tests {
         let dir = env::temp_dir().join(format!("theia-trace-test-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn retention_preserves_complete_inventory_when_a_segment_is_foreign() {
+        let dir = directory();
+        let old = "theia-1-1.trace";
+        let lease = reserve_session(&dir, old, 2, UNIX_EPOCH, false).unwrap();
+        let active = dir.join(format!("{old}.log"));
+        let foreign = dir.join(format!("{old}.log.1"));
+        fs::write(&active, b"old\n").unwrap();
+        fs::create_dir(&foreign).unwrap();
+        drop(lease);
+        let now = UNIX_EPOCH + Duration::from_secs(9 * 24 * 60 * 60);
+        let lease = reserve_session(&dir, "theia-2-777600000000000.trace", 2, now, false).unwrap();
+        assert_eq!(fs::read(&active).unwrap(), b"old\n");
+        assert!(foreign.is_dir());
+        assert!(dir.join(format!("{old}.lease")).is_file());
+        drop(lease);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -75,10 +75,10 @@ pub(crate) fn machine_root() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(MACHINE_DIR))
 }
 
-/// The foreign server profile must never downgrade access to protected
-/// machine state to ordinary user file I/O. Compare canonical parent
-/// ancestors with the fixed OS-known installation and bootstrap log roots.
-#[cfg(all(target_arch = "x86_64", any(not(feature = "client-runtime"), test)))]
+/// The foreign server profile and portable maintenance client must never
+/// treat protected machine state as an ordinary source directory. Resolve
+/// parent aliases before comparison, including the fixed staging namespace.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn reject_machine_path(path: &std::path::Path) -> io::Result<()> {
     use std::path::Path;
     let root = machine_root()?;
@@ -94,17 +94,24 @@ pub(crate) fn reject_machine_path(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_arch = "x86_64", any(not(feature = "client-runtime"), test)))]
+#[cfg(target_arch = "x86_64")]
 fn protected_parent(program_files: &std::path::Path, parent: &std::path::Path) -> bool {
     let root = program_files.join(MACHINE_DIR);
     let logs = program_files.join(MACHINE_LOG_DIR);
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    };
     parent.ancestors().any(|ancestor| {
-        [root.as_path(), logs.as_path()].iter().any(|expected| {
-            ancestor
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
-        })
+        if same(ancestor, &root) || same(ancestor, &logs) {
+            return true;
+        }
+        // Only exact native staging names under Program Files are reserved.
+        ancestor.parent().is_some_and(|p| same(p, program_files))
+            && ancestor.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                let prefix = format!("{}.setup-", MACHINE_DIR.to_ascii_lowercase());
+                name.strip_prefix(&prefix).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
     })
 }
 
@@ -121,12 +128,15 @@ mod tests {
             r"c:\program files\THEIAANTIDPI\ledger",
             r"C:\Program Files\TheiaAntiDpi\logs\old",
             r"C:\Program Files\TheiaAntiDpiLogs",
+            r"c:\program files\THEIAANTIDPI.SETUP-0123456789abcdef0123456789abcdef\geodata",
         ] {
             assert!(protected_parent(root, Path::new(protected)));
         }
         for ordinary in [
             r"C:\Program Files",
             r"C:\Program Files\TheiaAntiDpi-other",
+            r"C:\Program Files\TheiaAntiDpi.setup-not-a-transaction",
+            r"C:\Other\TheiaAntiDpi.setup-0123456789abcdef0123456789abcdef",
             r"C:\TheiaServer",
         ] {
             assert!(!protected_parent(root, Path::new(ordinary)));

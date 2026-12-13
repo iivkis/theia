@@ -9,7 +9,7 @@ use super::{
     spawn_elevated, verify_installed, Plan, Process, EXIT_CHANGED, EXIT_CONFLICT, EXIT_INSTALL,
     MAX_CONFIG, MAX_IMAGE,
 };
-use crate::anti_dpi::session::Binding;
+use crate::anti_dpi::session::{Binding, TunCounters};
 use crate::anti_dpi::{authority::Candidate, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
@@ -164,11 +164,9 @@ impl BrokerPlan {
     }
     pub(crate) fn prepare_maintenance(op: MaintenanceOperation) -> io::Result<Self> {
         let mut plan = Self::prepare_management()?;
-        let root = installation::root()?;
-        // Never try to replace or retire the executable hosting this UI.
-        if plan.image.starts_with(&root) {
-            return Err(denied());
-        }
+        // Compare canonical protected scope, not case-sensitive lexical
+        // prefixes (which miss DOS aliases and alternate path spelling).
+        crate::windows_paths::reject_machine_path(&plan.image)?;
         plan.mode = Mode::Maintenance(op);
         Ok(plan)
     }
@@ -199,6 +197,13 @@ pub(crate) struct BrokerView {
     pub revision: Option<u64>,
     pub notice: String,
     pub generation: u64,
+    metrics: Option<(TunCounters, std::time::Instant)>,
+}
+impl BrokerView {
+    pub(crate) fn counters(&self) -> Option<TunCounters> {
+        let (metrics, at) = self.metrics?;
+        (self.state == UiState::Connected && at.elapsed() <= Duration::from_secs(2)).then_some(metrics)
+    }
 }
 impl Default for BrokerView {
     fn default() -> Self {
@@ -208,6 +213,7 @@ impl Default for BrokerView {
             revision: None,
             notice: "Подключение TUN · подтверждение Windows…".into(),
             generation: 0,
+            metrics: None,
         }
     }
 }
@@ -364,10 +370,16 @@ fn set_view(
         view.state = state;
         view.release = release;
         view.revision = revision;
+        view.metrics = None;
         if let Some(notice) = notice {
             view.notice = notice;
             view.generation = view.generation.saturating_add(1);
         }
+    }
+}
+fn set_observation_metrics(view: &Mutex<BrokerView>, metrics: Option<TunCounters>) {
+    if let Ok(mut view) = view.lock() {
+        view.metrics = metrics.map(|sample| (sample, std::time::Instant::now()));
     }
 }
 fn broker_pipe_name(nonce: [u8; 32]) -> String {
@@ -578,21 +590,22 @@ async fn install_with_progress(
 }
 
 fn operation_error(code: u32) -> String {
-    match code {
-        10 => "Настройки или программа изменились после подтверждения.".into(),
-        11 => "Обнаружена другая сессия или требуется восстановление сети.".into(),
-        12 => "Не удалось подтвердить установленные компоненты.".into(),
-        38 => "Установленный профиль отличается от выбранного. Настройки не заменены.".into(),
-        39 => "Служба не подтвердила подключение. Проверьте восстановление сети.".into(),
-        40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.".into(),
-        41 => "Настройки сохранены локально, но изменение TUN не подтверждено.".into(),
-        42 => "Подготовка отменена до активации. Незавершённая установка может потребовать восстановления.".into(),
-        43 => "Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.".into(),
-        code if super::install_status(code).is_some() => {
-            super::install_status_message(code).unwrap_or_default()
-        }
-        _ => "Результат операции TUN неизвестен. Подробности в журнале.".into(),
+    if let Some(message) = super::install_status_message(code) {
+        return message;
     }
+    let detail = match code {
+        10 => "Настройки или программа изменились после подтверждения.",
+        11 => "Обнаружена другая сессия или требуется восстановление сети.",
+        12 => "Не удалось подтвердить установленные компоненты.",
+        38 => "Установленный профиль отличается от выбранного. Настройки не заменены.",
+        39 => "Служба не подтвердила подключение. Проверьте восстановление сети.",
+        40 => "Не удалось подтвердить отключение. Сеть может оставаться заблокированной.",
+        41 => "Настройки сохранены локально, но изменение TUN не подтверждено.",
+        42 => "Подготовка отменена до активации. Незавершённая установка может потребовать восстановления.",
+        43 => "Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.",
+        _ => "Результат операции TUN неизвестен. Подробности в журнале.",
+    };
+    format!("TUN-{code}: {detail} Журналы: F8.")
 }
 fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>)> {
     let fields: Vec<_> = line.split(' ').collect();
@@ -620,6 +633,17 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         _ => Err(denied()),
     }
 }
+type Observation = (UiState, Option<[u8; 32]>, Option<u64>, Option<TunCounters>);
+fn observation(line: &str) -> io::Result<Observation> {
+    let (base, metrics) = match line.split_once(" metrics ") {
+        Some((base, raw)) => (base, Some(TunCounters::parse(raw).ok_or_else(denied)?)),
+        None => (line, None),
+    };
+    let (state, pin, revision) = parse_state(base)?;
+    if metrics.is_some() && state != UiState::Connected { return Err(denied()); }
+    Ok((state, pin, revision, metrics))
+}
+
 fn parent(
     plan: BrokerPlan,
     view: &Mutex<BrokerView>,
@@ -797,7 +821,7 @@ fn parent(
                 sleep(POLL).await;
             }
         }
-        let (state, pin, revision) = parse_state(&initial)?;
+        let (state, pin, revision, metrics) = observation(&initial)?;
         set_view(
             view,
             state,
@@ -816,6 +840,7 @@ fn parent(
                 _ => "Состояние TUN требует проверки.".into(),
             }),
         );
+        set_observation_metrics(view, metrics);
         // Release source pin after initial setup, so the UI can edit its file.
         drop(_source);
         loop {
@@ -857,7 +882,7 @@ fn parent(
                     Some(operation_error(code)),
                 );
             } else {
-                let (state, pin, revision) = parse_state(&response)?;
+                let (state, pin, revision, metrics) = observation(&response)?;
                 set_view(
                     view,
                     state,
@@ -869,6 +894,7 @@ fn parent(
                         _ => "Результат операции требует проверки.".into(),
                     }),
                 );
+                set_observation_metrics(view, metrics);
                 if mutation && state == UiState::Disconnected {
                     pending.store(false, Ordering::Release);
                     return Ok(None);
@@ -899,16 +925,31 @@ async fn live_binding() -> io::Result<Binding> {
     let status = pipe::query(&handle, "status").await?;
     pipe::connected_binding(&status).ok_or_else(denied)
 }
+async fn with_metrics(mut line: String, binding: Binding) -> String {
+    // An unavailable or stale snapshot is not a connection failure. Keep
+    // this optional read well inside the normal broker observation budget.
+    let sample = timeout(Duration::from_millis(400), async {
+        let handle = installation::ServiceHandle::open_for_status().ok()?;
+        let response = pipe::query(&handle, &format!("metrics {} {} {}", hex(binding.instance), binding.revision, hex(binding.digest))).await.ok()?;
+        pipe::parse_metrics(&response, binding)
+    }).await.ok().flatten();
+    if let Some(sample) = sample {
+        line.push_str(" metrics ");
+        line.push_str(&sample.wire());
+    }
+    line
+}
+
 async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
     match service::ui_state(policy).await {
         UiState::Connected => {
             if let Ok(binding) = live_binding().await {
                 if Some(binding) == owned {
-                    return format!(
+                    return with_metrics(format!(
                         "state connected {} {}",
                         hex(pipe::confirm(binding)),
                         binding.revision
-                    );
+                    ), binding).await;
                 }
             }
             "state unknown".into()
@@ -962,8 +1003,9 @@ async fn management_state_line(policy: &Path, owned: Option<Binding>) -> String 
         // Initial attachment verifies the complete package. Polling only
         // checks the exact same live binding through verified SCM/IPC,
         // never reattaches to a new generation or rehashes the EXE each tick.
-        if let Some(line) = attached_state(owned, live_binding().await.ok()) {
-            return line;
+        let live = live_binding().await.ok();
+        if let (Some(line), Some(binding)) = (attached_state(owned, live), live) {
+            return with_metrics(line, binding).await;
         }
     }
     // Recovery must work without the installed policy or a running service.
@@ -1121,8 +1163,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
         if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut actual) } == 0 || actual != pid || unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return EXIT_CHANGED; }
         if !matches!(timeout(IO_WAIT, read_line(&mut server)).await, Ok(Ok(line)) if line == "begin") { return EXIT_CHANGED; }
         if let Mode::Maintenance(op) = mode {
-            let Ok(root) = installation::root() else { return EXIT_INSTALL; };
-            if image.starts_with(root) { return EXIT_CHANGED; }
+            if crate::windows_paths::reject_machine_path(&image).is_err() { return EXIT_CHANGED; }
             if wait_for_activation(&mut server, || unsafe { WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT }).await.is_err() { return 42; }
             let pin = match maintenance::preview(op, image_hash) {
                 Ok(pin) => pin,
@@ -1305,6 +1346,33 @@ mod tests {
         }
         assert!(attached_state(None, Some(binding)).is_none());
         assert!(attached_state(Some(binding), None).is_none());
+    }
+
+    #[test]
+    fn optional_metrics_never_claim_disconnected_or_invalid_counts() {
+        let connected = format!("state connected {} 2", hex([1;32]));
+        assert!(observation(&connected).unwrap().3.is_none());
+        assert_eq!(observation(&format!("{connected} metrics 2 4 1")).unwrap().3, Some(TunCounters { active: 2, created: 4, rejected: 1 }));
+        for bad in ["state disconnected metrics 0 0 0".into(), format!("{connected} metrics 4 2 1"), format!("{connected} metrics 0 0 0 extra")] {
+            assert!(observation(&bad).is_err());
+        }
+        let view = Mutex::new(BrokerView::default());
+        set_view(&view, UiState::Connected, Some([1;32]), Some(2), None);
+        set_observation_metrics(&view, Some(TunCounters::default()));
+        assert!(view.lock().unwrap().counters().is_some());
+        set_view(&view, UiState::Recovery, None, None, None);
+        assert!(view.lock().unwrap().counters().is_none());
+    }
+
+    #[test]
+    fn broker_failure_notices_keep_numeric_code_and_recovery_guidance() {
+        for code in [10, 11, 12, 38, 39, 40, 41, 42, 43, 999] {
+            let notice = operation_error(code);
+            assert!(notice.starts_with(&format!("TUN-{code}:")));
+            assert!(notice.contains("F8"));
+        }
+        assert!(operation_error(40).contains("заблокированной"));
+        assert!(operation_error(42).contains("отменена"));
     }
 
     #[test]

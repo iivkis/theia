@@ -23,7 +23,8 @@ use windows_sys::Win32::{
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
     },
     Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
     },
     System::{Services::*, Threading::GetCurrentProcessId},
@@ -164,7 +165,7 @@ fn command(image: &Path) -> io::Result<std::ffi::OsString> {
     Ok(result)
 }
 pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
-    if !path.is_absolute() {
+    if !crate::bounded_input::explicit_file_path(path) {
         return Err(denied());
     }
     for part in path.ancestors() {
@@ -195,7 +196,23 @@ pub(super) fn protected(path: &Path, directory: bool) -> io::Result<File> {
         return Err(denied());
     }
     verify_file_acl(&file)?;
+    if !directory {
+        verify_single_link(&file)?;
+    }
     Ok(file)
+}
+
+/// Inspect the exact opened regular-file handle, including on writable
+/// locks. An otherwise correct ACL does not establish a unique pathname.
+pub(super) fn verify_single_link(file: &File) -> io::Result<()> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 /// Check the actual opened handle, not a second pathname lookup.
@@ -748,5 +765,29 @@ mod setup_tests {
         std::fs::remove_file(root.join("wintun.dll")).unwrap();
         std::fs::create_dir(root.join("wintun.dll")).unwrap();
         assert_eq!(layout_at(&root), Err(SetupIssue::InvalidInstallation));
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn opened_handle_refuses_a_second_hardlink() {
+        let root = std::env::temp_dir().join(format!("theia-protected-link-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let original = root.join("original");
+        let alias = root.join("alias");
+        std::fs::write(&original, b"unchanged").unwrap();
+        let file = File::open(&original).unwrap();
+        assert!(verify_single_link(&file).is_ok());
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert_eq!(verify_single_link(&file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_file(alias).unwrap();
+        assert!(verify_single_link(&file).is_ok());
+        drop(file);
+        assert_eq!(std::fs::read(&original).unwrap(), b"unchanged");
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

@@ -1193,15 +1193,29 @@ fn setup_text(issue: SetupIssue) -> &'static str {
     }
 }
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn tun_error_text(error: &io::Error) -> String {
+    if let Some(issue) = SetupIssue::from_error(error) {
+        return format!("{} Журналы: F8.", setup_text(issue));
+    }
+    // Never surface arbitrary provider error text, paths or untrusted
+    // external process output. Keep only a fixed category and OS code.
+    let (category, detail) = match error.kind() {
+        io::ErrorKind::PermissionDenied => ("ACCESS", "Windows отказала в доступе."),
+        io::ErrorKind::NotFound => ("MISSING", "Компонент управления недоступен."),
+        io::ErrorKind::TimedOut => ("TIMEOUT", "Время ожидания операции истекло."),
+        io::ErrorKind::Interrupted => ("INTERRUPTED", "Операция прервана."),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => ("INVALID", "Проверка данных не пройдена."),
+        _ => ("UNKNOWN", "Результат операции не подтверждён."),
+    };
+    let os = error.raw_os_error().map_or_else(String::new, |code| format!(" Windows: {code}."));
+    format!("TUN-{category}: {detail}{os} Проверьте состояние восстановления. Журналы: F8.")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn tun_call<T>(future: impl std::future::Future<Output = io::Result<T>>) -> Result<T, String> {
     tun_runtime()
         .and_then(|runtime| runtime.block_on(future))
-        .map_err(|error| {
-            SetupIssue::from_error(&error).map_or_else(
-                || format!("TUN: {error}. Проверьте состояние восстановления."),
-                |issue| setup_text(issue).to_owned(),
-            )
-        })
+        .map_err(|error| tun_error_text(&error))
 }
 
 #[derive(Default)]
@@ -1332,6 +1346,7 @@ struct Panel {
     confirm_selected: bool,
     help: bool,
     details: bool,
+    details_viewport: super::Viewport,
     group: usize,
     column: usize,
     report_context: Option<ReportContext>,
@@ -1432,6 +1447,7 @@ impl Panel {
             confirm_selected: false,
             help: false,
             details: false,
+            details_viewport: super::Viewport::default(),
             group: 0,
             column: 0,
             report_context: None,
@@ -3357,8 +3373,18 @@ impl Panel {
             return Ok(false);
         }
         if self.details {
-            if matches!(code, KeyCode::Esc | KeyCode::F(7)) {
-                self.details = false;
+            match code {
+                KeyCode::Esc | KeyCode::F(7) => {
+                    self.details = false;
+                    self.details_viewport.reset();
+                }
+                KeyCode::Up => self.details_viewport.move_by(-1),
+                KeyCode::Down => self.details_viewport.move_by(1),
+                KeyCode::PageUp => self.details_viewport.move_by(-(self.details_viewport.page.get() as isize)),
+                KeyCode::PageDown => self.details_viewport.move_by(self.details_viewport.page.get() as isize),
+                KeyCode::Home => self.details_viewport.move_by(isize::MIN),
+                KeyCode::End => self.details_viewport.move_by(isize::MAX),
+                _ => {}
             }
             return Ok(false);
         }
@@ -3474,7 +3500,10 @@ impl Panel {
                 }
             }
             KeyCode::Char('d') if self.page != DIAGNOSTICS => self.open_page(DIAGNOSTICS),
-            KeyCode::Char('j') if self.page == CONNECTION => self.details = true,
+            KeyCode::Char('j') if self.page == CONNECTION => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Char('o') if matches!(self.page, CONNECTION | SETTINGS) => {
                 self.notice = crate::diagnostics::open_log_directory().map_or_else(
                     |error| format!("Не удалось открыть папку журналов: {:?}", error.kind()),
@@ -3766,7 +3795,10 @@ impl Panel {
                 self.group = (self.group + 1).min(Protocol::ALL.len() - 1);
                 self.column = 0;
             }
-            KeyCode::F(7) | KeyCode::Char('j') if self.page == DIAGNOSTICS => self.details = true,
+            KeyCode::F(7) | KeyCode::Char('j') if self.page == DIAGNOSTICS => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Char('z') if self.page == DIAGNOSTICS => self.begin_export(),
             KeyCode::Char('u') if self.page == DIAGNOSTICS => self.recommend_route(),
             KeyCode::Char('b') if self.page == DIAGNOSTICS => {
@@ -3870,7 +3902,10 @@ impl Panel {
                     self.set_overlay(next);
                 }
             }
-            KeyCode::Enter if self.page == DIAGNOSTICS && self.report_only => self.details = true,
+            KeyCode::Enter if self.page == DIAGNOSTICS && self.report_only => {
+                self.details_viewport.reset();
+                self.details = true;
+            }
             KeyCode::Enter | KeyCode::Char('k')
                 if self.page == DIAGNOSTICS && !self.report_only =>
             {
@@ -3993,6 +4028,15 @@ impl Panel {
                 "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}",
                 s.accepted, s.errors, s.uploaded, s.downloaded
             );
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if self.selected_tun() || self.broker.as_ref().is_some_and(|broker| broker.management_only()) {
+            let view = self.broker.as_ref().filter(|broker| !broker.finished()).map(|broker| broker.snapshot());
+            if let Some(counters) = view.as_ref().and_then(|view| view.counters()) {
+                let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}", counters.active, counters.created, counters.rejected);
+            } else {
+                text.push_str("\n\nСчётчики TUN: неизвестны (нет свежего снимка владельца).");
+            }
         }
         text
     }
@@ -4814,7 +4858,8 @@ impl Panel {
         let modal = self.draft.is_some()
             || self.catalogue_draft.is_some()
             || self.review.is_some()
-            || self.trace_result.is_some();
+            || self.trace_result.is_some()
+            || self.details;
         let body = if modal {
             parts[1]
         } else if let Some([nav, _, details]) = workspace_columns(parts[1]) {
@@ -4932,7 +4977,11 @@ impl Panel {
             tui_widgets::confirmation_bar(
                 frame,
                 parts[2],
-                "↑↓ / PgUp PgDn просмотр · ←→ выбор · Enter · Esc отменить",
+                if area.width < 70 {
+                    "↑↓ просмотр · ←→ выбор · Enter · Esc"
+                } else {
+                    "↑↓ / PgUp PgDn просмотр · ←→ выбор · Enter · Esc отменить"
+                },
                 false,
                 label,
                 self.confirm_selected,
@@ -4961,7 +5010,7 @@ impl Panel {
                 "↑ ↓ выбор · Tab действия · Enter открыть · s сохранить · Esc назад · F6 GeoData"
                     .into();
         } else if self.details {
-            super::panel(
+            super::panel_at(
                 frame,
                 body,
                 if self.page == CONNECTION {
@@ -4975,8 +5024,9 @@ impl Panel {
                     self.detail_text()
                 },
                 true,
+                Some(&self.details_viewport),
             );
-            footer = "Esc назад · F7 закрыть".into();
+            footer = "↑↓ просмотр · PgUp/PgDn · Esc назад".into();
         } else if self.page == DIAGNOSTICS && self.diagnostic_menu {
             let items = self.diagnostic_actions();
             let host = self
@@ -5561,6 +5611,64 @@ mod tests {
         assert_eq!(ConnectionView::Retired.primary().unwrap().key, 'k');
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn tun_error_text_does_not_expose_provider_error_contents() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "SECRET_PROVIDER_DETAIL");
+        let text = tun_error_text(&error);
+        assert!(text.contains("TUN-ACCESS"));
+        assert!(text.contains("F8"));
+        assert!(!text.contains("SECRET_PROVIDER_DETAIL"));
+        assert!(tun_error_text(&io::Error::from_raw_os_error(5)).contains("Windows: 5"));
+    }
+
+    #[test]
+    fn compact_details_are_scrollable_and_do_not_dispatch_actions() {
+        let root = std::env::temp_dir().join(format!("theia-compact-details-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("anti-dpi.toml");
+        let bytes = format!("{}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n", include_str!("../../../../examples/anti-dpi.toml"));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.open_page(CONNECTION);
+        panel.key(KeyCode::Char('j')).unwrap();
+        assert!(panel.details);
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert!(panel.details_viewport.max.get() > 0);
+        panel.key(KeyCode::End).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        assert_eq!(panel.details_viewport.offset.get(), panel.details_viewport.max.get());
+        panel.key(KeyCode::Home).unwrap();
+        assert_eq!(panel.details_viewport.offset.get(), 0);
+        panel.key(KeyCode::Enter).unwrap();
+        assert!(panel.review.is_none());
+        assert!(panel.worker.is_none());
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(!panel.details);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compact_confirmation_keeps_cancel_and_confirm_visible() {
+        let path = std::env::temp_dir().join(format!("theia-compact-confirm-{}", std::process::id())).join("anti-dpi.toml");
+        let mut panel = Panel::new(path.clone()).unwrap();
+        panel.key(KeyCode::Esc).unwrap();
+        panel.review = Some(Review::TraceExport);
+        panel.confirm_selected = false;
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| panel.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer.content().iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(rendered.contains("Отменить"));
+        assert!(rendered.contains("Экспортировать"));
+        assert!(rendered.contains("Enter · Esc"));
+        panel.key(KeyCode::Esc).unwrap();
+        assert!(panel.review.is_none());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn four_sections_render_at_common_terminal_sizes_without_network() {
         let path = std::env::temp_dir()
@@ -5573,7 +5681,7 @@ mod tests {
         panel.key(KeyCode::Esc).unwrap();
         for page in 0..SECTIONS.len() {
             panel.open_page(page);
-            for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            for (width, height) in [(40, 14), (60, 18), (80, 24), (120, 40), (160, 50)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| panel.draw(frame)).unwrap();
                 assert!(terminal
