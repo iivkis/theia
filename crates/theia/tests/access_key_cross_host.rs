@@ -4,6 +4,10 @@
 //! This test is intentionally ignored outside that mandatory CI job.
 #![cfg(windows)]
 
+#[cfg(target_arch = "x86_64")]
+#[path = "fixtures/native_wintun_peer.rs"]
+mod native_wintun_peer;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     fs,
@@ -335,6 +339,7 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     let n = socket.recv(&mut received).unwrap();
     assert_eq!(&received[..n], PAYLOAD);
     drop(socket);
+    native_wintun_peer::exercise(ring, Ipv4Addr::from(LOCAL).into(), Ipv4Addr::from(PEER).into());
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
     owned.1 = false;
     eprintln!("native Wintun UDP roundtrip PASS");
@@ -698,6 +703,7 @@ fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         assert_eq!(&received[..n], payload.as_slice());
     }
     drop(socket);
+    native_wintun_peer::exercise(ring, Ipv6Addr::from(local).into(), Ipv6Addr::from(peer).into());
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
     owned.1 = false;
     eprintln!("native Wintun IPv6 UDP roundtrip PASS");
