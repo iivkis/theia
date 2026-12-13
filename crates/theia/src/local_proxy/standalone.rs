@@ -736,9 +736,13 @@ fn tun_tcp_failure(bit: u32, stage: &'static str, error: ClientError) -> ClientE
     static SEEN: AtomicU32 = AtomicU32::new(0);
     let flag = 1u32 << bit;
     if SEEN.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
-        crate::diag!(Error, "tun_runtime", "stage_failed",
+        crate::diag!(
+            Error,
+            "tun_runtime",
+            "stage_failed",
             "stage" = crate::diagnostics::Value::Label(stage),
-            "category" = crate::diagnostics::Value::Label(crate::client::error_kind(&error)));
+            "category" = crate::diagnostics::Value::Label(crate::client::error_kind(&error))
+        );
     }
     error
 }
@@ -813,15 +817,18 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         Decision::Pass => {
             let pin = pass_pin(&runtime, &target)
                 .map_err(|error| tun_tcp_failure(1, "tcp_policy_pin", error))?;
-            let flow = runtime.begin_flow(
-                pin,
-                Protocol::Tcp,
-                address,
-                port,
-                PacketAction::Pass,
-                Some(key),
-            ).map_err(|error| tun_tcp_failure(2, "tcp_flow_reservation", error))?;
-            let (origin, _admission) = tcp(&runtime, &target).await
+            let flow = runtime
+                .begin_flow(
+                    pin,
+                    Protocol::Tcp,
+                    address,
+                    port,
+                    PacketAction::Pass,
+                    Some(key),
+                )
+                .map_err(|error| tun_tcp_failure(2, "tcp_flow_reservation", error))?;
+            let (origin, _admission) = tcp(&runtime, &target)
+                .await
                 .map_err(|error| tun_tcp_failure(3, "tcp_carrier_connect", error))?;
             let flow = Arc::new(flow);
             let mut life = publish_tcp_permit(
@@ -833,7 +840,8 @@ async fn relay_tun_tcp<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 incarnation,
                 PacketAction::Pass,
                 None,
-            ).map_err(|error| tun_tcp_failure(4, "tcp_permit_publish", error))?;
+            )
+            .map_err(|error| tun_tcp_failure(4, "tcp_permit_publish", error))?;
             let result = flow
                 .guard(async {
                     tokio::select! {

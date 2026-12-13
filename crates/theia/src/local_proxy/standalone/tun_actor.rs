@@ -901,9 +901,13 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.evidence_at = Instant::now();
                 self.last_evidence = Some(snapshot);
                 crate::diag!(
-                    Info, "tun_runtime", "path_counters",
-                    "received_packets" = crate::diagnostics::Value::Count(self.counters.received_packets),
-                    "injected_packets" = crate::diagnostics::Value::Count(self.counters.injected_packets),
+                    Info,
+                    "tun_runtime",
+                    "path_counters",
+                    "received_packets" =
+                        crate::diagnostics::Value::Count(self.counters.received_packets),
+                    "injected_packets" =
+                        crate::diagnostics::Value::Count(self.counters.injected_packets),
                     "created_flows" = crate::diagnostics::Value::Count(self.counters.created),
                     "rejected_flows" = crate::diagnostics::Value::Count(self.counters.rejected),
                     "invalid_frames" = crate::diagnostics::Value::Count(self.path.invalid),
@@ -1138,10 +1142,18 @@ mod cleanup_tests {
 
     #[test]
     fn path_evidence_is_bounded_and_classifies_ingress_rejections() {
-        let mut path = PathEvidence { invalid: u64::MAX, ..Default::default() };
+        let mut path = PathEvidence {
+            invalid: u64::MAX,
+            ..Default::default()
+        };
         for error in [
-            StackError::Invalid, StackError::Unsupported, StackError::Capacity,
-            StackError::Backpressure, StackError::Closed, StackError::Stack, StackError::Stale,
+            StackError::Invalid,
+            StackError::Unsupported,
+            StackError::Capacity,
+            StackError::Backpressure,
+            StackError::Closed,
+            StackError::Stack,
+            StackError::Stale,
         ] {
             path.ingest_rejected(error);
         }
