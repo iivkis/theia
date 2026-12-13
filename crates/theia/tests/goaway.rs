@@ -248,7 +248,15 @@ async fn h3_echo((_request, mut stream): H3Leg, down: Option<H3Leg>) {
     }
     assert!(rx.recv_trailers().await.unwrap().is_none());
     echo.finish();
-    tx.finish().await.unwrap();
+    // The client independently waits for both application FIN and wire EOF
+    // before its relay returns and releases the final connection lease.
+    // Once the last FIN is queued, a graceful close may reach this fixture
+    // before the finish future observes its completion. Only H3_NO_ERROR
+    // here can be reconciled with the independent client-side success;
+    // all data, request EOF, trailer and echo-state checks above remain strict.
+    if let Err(error) = tx.finish().await {
+        assert!(error.is_h3_no_error(), "H3 fixture final FIN: {error}");
+    }
 }
 
 type Drain = (oneshot::Receiver<()>, oneshot::Sender<()>);
