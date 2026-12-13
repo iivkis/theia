@@ -707,10 +707,10 @@ impl OwnedCapture {
                         Warn,
                         "tun_owner",
                         "capture_address_not_ready",
-                        "phase" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                        "address_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
                             row.Address.si_family
                         })),
-                        "os_code" = crate::diagnostics::Value::Count(observed.DadState as u64)
+                        "dad_state" = crate::diagnostics::Value::Count(observed.DadState as u64)
                     );
                     return Err(denied());
                 }
