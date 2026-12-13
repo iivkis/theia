@@ -43,6 +43,7 @@ $report = [ordered]@{
     base_sha256 = $null; base_cache_hit = ($env:THEIA_GUEST_BASE_CACHE_HIT -eq 'true'); stage_seconds = @{}
     private_switch_verified = $false; windows_guest_booted = $false
     powershell_direct_verified = $false; guest_build = $null
+    direct_probe = $null
     tun_tested = $false; payload_verified = $false; client_sha256 = $null
     peer_guest_booted = $false; packet_capture_verified = $false; interactive_uac_verified = $false
     cleanup_complete = $false; cleanup_errors = @()
@@ -156,23 +157,43 @@ try {
     $report.private_switch_verified = $true
     Stage 'powershell_direct'
     Start-VM -VM $vm
-    if ($lifecycle) { Start-VM -VM $peerVm }
+    # Avoid simultaneous first-boot OOBE disk/CPU contention. Start the
+    # peer after the client challenge passes, overlapping the native handoff.
     $nonce = [Guid]::NewGuid().ToString('N')
     $job = Start-Job -ArgumentList $vm.Id, $credential, $nonce -ScriptBlock {
         param($id, $cred, $challenge)
         $ErrorActionPreference = 'Stop'
         $clock = [Diagnostics.Stopwatch]::StartNew()
+        $attempts = 0
+        $category = $null
+        $hresult = $null
         do {
+            $attempts++
             try {
-                Invoke-Command -VMId $id -Credential $cred -ArgumentList $challenge -ScriptBlock {
+                $answer = @(Invoke-Command -VMId $id -Credential $cred -ArgumentList $challenge -ScriptBlock {
                     param($value)
                     $os = Get-CimInstance Win32_OperatingSystem
                     [pscustomobject]@{ nonce = $value; build = $os.BuildNumber; product_type = $os.ProductType; architecture = $os.OSArchitecture }
-                } -ErrorAction Stop
+                } -ErrorAction Stop)
+                [pscustomobject]@{
+                    ready = $true; attempts = $attempts
+                    last_error_category = $category; last_hresult = $hresult
+                    answer = $answer
+                }
                 return
-            } catch { Start-Sleep -Seconds 5 }
+            } catch {
+                # Numeric diagnostics only: never serialize the exception,
+                # credentials, VM identity, or arbitrary remote error text.
+                $category = [int]$_.CategoryInfo.Category
+                $hresult = [int]$_.Exception.HResult
+                Start-Sleep -Seconds 5
+            }
         } while ($clock.Elapsed.TotalSeconds -lt 600)
-        throw 'PowerShell Direct readiness expired.'
+        [pscustomobject]@{
+            ready = $false; attempts = $attempts
+            last_error_category = $category; last_hresult = $hresult
+            answer = @()
+        }
     }
     # The exact client is being compiled on another runner. Prepare the
     # independent peer, pinned Wintun and ephemeral CA while OOBE runs.
@@ -183,7 +204,15 @@ try {
     }
     if (!(Wait-Job -Job $job -Timeout 660)) { throw 'PowerShell Direct deadline exceeded.' }
     if ($job.State -ne 'Completed') { throw 'PowerShell Direct job failed.' }
-    $reply = @(Receive-Job -Job $job -ErrorAction Stop)
+    $probe = @(Receive-Job -Job $job -ErrorAction Stop)
+    if ($probe.Count -ne 1 -or $probe[0].attempts -lt 1) { throw 'Invalid PowerShell Direct probe evidence.' }
+    $report.direct_probe = [ordered]@{
+        attempts = [int]$probe[0].attempts
+        last_error_category = $probe[0].last_error_category
+        last_hresult = $probe[0].last_hresult
+    }
+    if ($probe[0].ready -ne $true) { throw 'PowerShell Direct readiness expired.' }
+    $reply = @($probe[0].answer)
     if ($reply.Count -ne 1 -or $reply[0].nonce -cne $nonce -or
         $reply[0].product_type -ne 1 -or $reply[0].architecture -ne '64-bit' -or
         [int]$reply[0].build -lt 22000) { throw 'Guest identity or challenge mismatch.' }
@@ -191,6 +220,8 @@ try {
     $report.powershell_direct_verified = $true
     $report.guest_build = $reply[0].build
     if ($lifecycle) {
+        Stage 'start_peer_guest'
+        Start-VM -VM $peerVm
         # Only join the producer after pristine-image validation and guest
         # readiness, without executing an unverified client or using a cache.
         Stage 'receive_native_client'

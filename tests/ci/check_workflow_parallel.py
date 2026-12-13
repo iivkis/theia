@@ -236,6 +236,19 @@ require(guest_script.index("Start-VM -VM $vm")
         < guest_script.index("Windows portable import contract failed.")
         < guest_script.index("Invoke-TheiaLifecycle $vm $peerVm"),
         "prepare bundle during guest boot; join verified client only after readiness")
+require(guest_script.count("Start-VM -VM $peerVm") == 1
+        and guest_script.index("$report.powershell_direct_verified = $true")
+        < guest_script.index("Start-VM -VM $peerVm")
+        < guest_script.index("receive --output $clientHandoff"),
+        "stagger initial guest boot and overlap peer readiness with exact client handoff")
+contains(guest_script, "last_error_category = $category", "last_hresult = $hresult",
+         "$category = [int]$_.CategoryInfo.Category", "$hresult = [int]$_.Exception.HResult",
+         "$report.direct_probe = [ordered]@{",
+         "if ($probe[0].ready -ne $true) { throw 'PowerShell Direct readiness expired.' }")
+require(guest_script.index("$report.direct_probe = [ordered]@{")
+        < guest_script.index("if ($probe[0].ready -ne $true)")
+        < guest_script.index("$report.powershell_direct_verified = $true"),
+        "readiness failures retain numeric evidence and never claim guest boot")
 require(guest_script.index("Remove-Item Env:\\GH_TOKEN")
         < guest_script.index("Start-VM -VM $vm")
         < guest_script.index("$env:GH_TOKEN = $clientToken")
