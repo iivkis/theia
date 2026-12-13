@@ -393,6 +393,7 @@ impl WindowsRegistrar {
         record: &Record,
         capture: &OwnedCapture,
         ring: &Ring,
+        settled_epoch: u64,
     ) -> io::Result<()> {
         use crate::diagnostics::io_stage;
 
@@ -437,7 +438,11 @@ impl WindowsRegistrar {
         // Subscribe before the final native transaction and bracket it with
         // the same OS generation. Unknown/delayed topology changes fail closed.
         let epoch = io_stage("tun_owner", "capture_admission_epoch", || {
-            crate::network_scope::generation().ok_or_else(denied)
+            let current = crate::network_scope::generation().ok_or_else(denied)?;
+            if current != settled_epoch {
+                return Err(denied());
+            }
+            Ok(current)
         })?;
         let rng = SystemRandom::new();
         let mut keys = [[0; 16]; 8];
