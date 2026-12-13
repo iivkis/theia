@@ -32,7 +32,7 @@ use std::{
 };
 use tokio::net::{TcpSocket, UdpSocket};
 use windows_sys::Win32::{
-    Foundation::FWP_E_FILTER_NOT_FOUND,
+    Foundation::{SetHandleInformation, FWP_E_FILTER_NOT_FOUND, HANDLE, HANDLE_FLAG_INHERIT},
     NetworkManagement::WindowsFilteringPlatform::*,
     Networking::WinSock::{
         WSADuplicateSocketW, WSAGetLastError, WSASocketW, FROM_PROTOCOL_INFO, INVALID_SOCKET,
@@ -134,7 +134,7 @@ impl Identity {
 // Hold the same kernel socket object until its filters are gone. Generic
 // DuplicateHandle is not the Winsock socket duplication API.
 fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
-    verify_carrier_socket(socket)?;
+    carrier_stage(8, "carrier_retain_original_verify", verify_carrier_socket(socket))?;
     let mut info = WSAPROTOCOL_INFOW::default();
     if unsafe {
         WSADuplicateSocketW(
@@ -144,7 +144,8 @@ fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
         )
     } != 0
     {
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        return carrier_stage(9, "carrier_duplicate_info",
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })));
     }
     let raw = unsafe {
         WSASocketW(
@@ -157,10 +158,17 @@ fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
         )
     };
     if raw == INVALID_SOCKET {
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        return carrier_stage(10, "carrier_duplicate_open",
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })));
     }
     let duplicate = unsafe { OwnedSocket::from_raw_socket(raw as _) };
-    verify_carrier_socket(&duplicate)?;
+    // Preserve the non-inheritance invariant even if the provider does
+    // not apply the requested creation flag to a duplicated descriptor.
+    // The full independent verification still follows this operation.
+    if unsafe { SetHandleInformation(raw as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return carrier_stage(11, "carrier_duplicate_no_inherit", Err(io::Error::last_os_error()));
+    }
+    carrier_stage(12, "carrier_duplicate_verify", verify_carrier_socket(&duplicate))?;
     Ok(duplicate)
 }
 
@@ -698,6 +706,19 @@ mod continuity_tests {
             assert_ne!(local.port(), 0);
             let retained = retain_socket(&socket).unwrap();
             verify_carrier_socket(&retained).unwrap();
+            // Independently read the retained descriptor's inheritance
+            // flag rather than trusting the creation flag.
+            let mut handle_flags = 0u32;
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Foundation::GetHandleInformation(
+                        retained.as_raw_socket() as usize as HANDLE,
+                        &mut handle_flags,
+                    )
+                },
+                0
+            );
+            assert_eq!(handle_flags & HANDLE_FLAG_INHERIT, 0);
             drop(socket);
             // The retained reference must still own the bound endpoint.
             let conflict = if address.is_ipv4() {

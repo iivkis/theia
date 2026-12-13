@@ -317,8 +317,17 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("pub fn allowed_destination(", address_policy)
         self.assertIn("allowed_destination(candidate.ip(), allow_private)", implementation)
         factory = read("crates/theia/src/routing/carrier_socket.rs")
-        self.assertIn("socket.connect(peer).await?", factory)
-        self.assertIn("admit_tcp_dial(&socket, peer)?", factory)
+        # Admission precedes the native connect, including the diagnostic
+        # wrapper. The successful socket must retain its admission lease.
+        dial = factory.split("async fn connect_tcp_for(", 1)[1].split(
+            "pub(crate) async fn connect_plain_tcp(", 1)[0]
+        self.assertIn("admit_tcp_dial(&socket, peer)?", dial)
+        self.assertIn("admit_tcp_dial_for(&socket, peer, true)?", dial)
+        connect = 'native_tcp_stage(4, "carrier_os_connect", socket.connect(peer).await)?'
+        self.assertIn(connect, dial)
+        self.assertLess(dial.index("admit_tcp_dial(&socket, peer)?"), dial.index(connect))
+        self.assertLess(dial.index("admit_tcp_dial_for(&socket, peer, true)?"), dial.index(connect))
+        self.assertIn("Ok((stream, lease))", dial)
         policy = read("crates/theia/src/transport_policy.rs")
         for term in ("MAX_BIDI_STREAMS: u32 = 32", "MAX_HEADER_LIST_BYTES: u32 = 8192",
                      "builder.max_concurrent_streams(MAX_BIDI_STREAMS)",
