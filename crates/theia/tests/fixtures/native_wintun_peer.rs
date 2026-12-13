@@ -21,6 +21,90 @@ use windows_sys::Win32::Networking::WinSock::{
     getsockopt, setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
 };
 
+// Independent native ABI pressure oracle. The production Driver is still
+// alive and pins the verified DLL; open only the exact adapter it owns.
+// Reserve buffers without submission, so no IP packet enters the host.
+// Ending the saturated session is the cancellation boundary; the caller
+// then starts the production Ring on the very same adapter and exchanges
+// real packets. No routing or WFP changes are made here.
+pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
+    use std::{os::windows::ffi::OsStrExt, path::PathBuf};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE},
+        NetworkManagement::{IpHelper::{GetIfEntry2, MIB_IF_ROW2}, Ndis::NET_LUID_LH},
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    };
+    type Open = unsafe extern "system" fn(*const u16) -> HANDLE;
+    type Close = unsafe extern "system" fn(HANDLE);
+    type Luid = unsafe extern "system" fn(HANDLE, *mut NET_LUID_LH);
+    type Start = unsafe extern "system" fn(HANDLE, u32) -> HANDLE;
+    type End = unsafe extern "system" fn(HANDLE);
+    type Allocate = unsafe extern "system" fn(HANDLE, u32) -> *mut u8;
+
+    let clock = Instant::now();
+    let path = PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+        .join("TheiaAntiDpi").join("wintun.dll");
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Borrow the existing verified module; do not load a second DLL.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    assert!(!module.is_null());
+    macro_rules! symbol {
+        ($name:literal,$ty:ty) => {{
+            let p = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }.unwrap();
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p) }
+        }};
+    }
+    let open = symbol!("WintunOpenAdapter", Open);
+    let close = symbol!("WintunCloseAdapter", Close);
+    let luid = symbol!("WintunGetAdapterLUID", Luid);
+    let start = symbol!("WintunStartSession", Start);
+    let end = symbol!("WintunEndSession", End);
+    let allocate = symbol!("WintunAllocateSendPacket", Allocate);
+    struct OwnedHandle(HANDLE, unsafe extern "system" fn(HANDLE));
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe { (self.1)(self.0) };
+        }
+    }
+
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceIndex = adapter.interface_index().unwrap();
+    assert_eq!(unsafe { GetIfEntry2(&mut row) }, 0);
+    assert_eq!(unsafe { row.InterfaceLuid.Value }, unsafe { adapter.luid().Value });
+    assert!(row.Alias[0] != 0 && row.Alias.contains(&0));
+    let handle = unsafe { open(row.Alias.as_ptr()) };
+    assert!(!handle.is_null(), "native pressure adapter open failed");
+    let opened = OwnedHandle(handle, close);
+    let mut actual: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    unsafe { luid(opened.0, &mut actual) };
+    assert_eq!(unsafe { actual.Value }, unsafe { adapter.luid().Value });
+
+    // Match the production 2 MiB capacity and MTU. No buffer is submitted;
+    // hence the kernel cannot consume our reservations concurrently.
+    let handle = unsafe { start(opened.0, 0x20_0000) };
+    assert!(!handle.is_null(), "native pressure session start failed");
+    let session = OwnedHandle(handle, end);
+    let mut count = 0usize;
+    for _ in 0..4096 {
+        let slot = unsafe { allocate(session.0, MTU as u32) };
+        if slot.is_null() {
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(ERROR_BUFFER_OVERFLOW as i32));
+            break;
+        }
+        count += 1;
+    }
+    assert!(count > 0 && count < 4096, "actual driver ring must saturate within its capacity");
+    let slot = unsafe { allocate(session.0, MTU as u32) };
+    assert!(slot.is_null());
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(ERROR_BUFFER_OVERFLOW as i32));
+    // End cancels outstanding unsubmitted reservations. Never dereference
+    // them or call SendPacket; no stale pointer escapes this function.
+    drop(session);
+    drop(opened);
+    assert_eq!(adapter.interface_index().unwrap(), row.InterfaceIndex);
+    eprintln!("native Wintun allocation exhaustion and session cancellation PASS count={count} ms={}", clock.elapsed().as_millis());
+}
+
 const DNS: u16 = 53;
 const SYN: u8 = 2;
 const ACK: u8 = 16;
