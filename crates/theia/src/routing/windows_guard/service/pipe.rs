@@ -236,18 +236,14 @@ pub(super) async fn query(service: &ServiceHandle, request: &str) -> io::Result<
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 pub(super) fn parse_metrics(response: &str, expected: Binding) -> Option<TunCounters> {
-    let (header, counters) = response.rsplit_once(' ')?;
-    let (header, created) = header.rsplit_once(' ')?;
-    let (header, active) = header.rsplit_once(' ')?;
-    let fields = header.split(' ').collect::<Vec<_>>();
-    let ["theia-anti-dpi-machine-v1", "metrics", instance, revision, policy] = fields.as_slice()
-    else {
-        return None;
-    };
-    if parse_binding(instance, revision, policy)? != expected {
+    let mut fields = response.splitn(6, ' ');
+    if fields.next()? != "theia-anti-dpi-machine-v1" || fields.next()? != "metrics" {
         return None;
     }
-    TunCounters::parse(&format!("{active} {created} {counters}"))
+    if parse_binding(fields.next()?, fields.next()?, fields.next()?)? != expected {
+        return None;
+    }
+    TunCounters::parse(fields.next()?)
 }
 pub(super) fn connected_binding(response: &str) -> Option<Binding> {
     let fields = response.split(' ').collect::<Vec<_>>();
@@ -352,7 +348,13 @@ mod tests {
             active: 1,
             created: 3,
             rejected: 2,
+            received_packets: 5,
+            received_bytes: 320,
+            injected_packets: 3,
+            injected_bytes: 192,
+            strategy_prepared: [0, 0, 1, 0, 0, 0],
         };
+        control.note_tcp_prepared(crate::routing::dpi::Strategy::Balanced);
         control.publish_tun_counters(counters);
         let request = format!(
             "metrics {} {} {}",
@@ -364,6 +366,21 @@ mod tests {
         server.unwrap();
         let response = response.unwrap();
         assert_eq!(parse_metrics(&response, binding), Some(counters));
+        // Even saturated cumulative counters fit the existing bounded
+        // response, with no truncation or expansion of the IPC limit.
+        let maximum = TunCounters {
+            active: 4096,
+            created: u64::MAX,
+            rejected: u64::MAX,
+            received_packets: u64::MAX,
+            received_bytes: u64::MAX,
+            injected_packets: u64::MAX,
+            injected_bytes: u64::MAX,
+            strategy_prepared: [u64::MAX; 6],
+        };
+        let largest = format!("theia-anti-dpi-machine-v1 metrics {} {} {} {}", hex(binding.instance), u64::MAX, hex(binding.digest), maximum.wire());
+        assert!(largest.len() < LIMIT);
+        assert_eq!(parse_metrics(&largest, Binding { revision: u64::MAX, ..binding }), Some(maximum));
         assert_eq!(
             parse_metrics(
                 &response,

@@ -658,6 +658,8 @@ impl<R: PacketRing> Actor<'_, R> {
             if n == 0 || n > MTU {
                 continue;
             }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            self.counters.receive_packet(n);
             match self.stack.ingest(&frame[..n], true) {
                 Ok(Ingress::New(id, tuple)) => {
                     let result = self.new_job(id, tuple);
@@ -777,6 +779,8 @@ impl<R: PacketRing> Actor<'_, R> {
             if !sent {
                 break;
             } // exact ticket and UDP receipt retained
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            self.counters.inject_packet(packet.len());
             self.stack.commit_output(ticket).map_err(stack_error)?;
             let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
             if let Some(lease) = &job.diagnostic {
