@@ -650,7 +650,7 @@ fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         if bytes.len() % 2 != 0 {
             bytes.push(0);
         }
-        let mut sum = bytes.chunks_exact(2).fold(0u32, |acc, word| {
+        let mut sum = bytes.as_chunks::<2>().0.iter().fold(0u32, |acc, word| {
             acc + u32::from(u16::from_be_bytes([word[0], word[1]]))
         });
         while sum >> 16 != 0 {
