@@ -750,7 +750,10 @@ fn startup_failure(line: &str) -> io::Result<Option<(u32, &str)>> {
     let code = raw.parse::<u32>().map_err(|_| denied())?;
     if raw != code.to_string()
         || !(matches!(code, EXIT_INSTALL | 38) || service::ConnectIssue::from_code(code).is_some())
-        || !matches!(parse_state(state)?.0, UiState::Recovery | UiState::Disconnected)
+        || !matches!(
+            parse_state(state)?.0,
+            UiState::Recovery | UiState::Disconnected
+        )
     {
         return Err(denied());
     }
@@ -957,14 +960,17 @@ fn parent(
         if failure.is_some() && (plan.manages() || !activation.committed()) {
             return Err(denied());
         }
-        let (state, pin, revision, metrics) = observation(
-            failure.map_or(initial.as_str(), |(_, state)| state),
-        )?;
+        let (state, pin, revision, metrics) =
+            observation(failure.map_or(initial.as_str(), |(_, state)| state))?;
         let notice = if let Some((code, _)) = failure {
             let message = operation_error(code);
             match state {
-                UiState::Recovery => format!("{message} Требуется отдельное подтверждение восстановления сети."),
-                UiState::Disconnected => format!("{message} Служба остановлена; защитное состояние не обнаружено."),
+                UiState::Recovery => {
+                    format!("{message} Требуется отдельное подтверждение восстановления сети.")
+                }
+                UiState::Disconnected => {
+                    format!("{message} Служба остановлена; защитное состояние не обнаружено.")
+                }
                 _ => return Err(denied()),
             }
         } else {
@@ -1532,9 +1538,16 @@ mod tests {
             revision: 1,
             digest: [2; 32],
         };
-        assert_eq!(reviewed_start_binding([2; 32], [2; 32], binding), Some(binding));
+        assert_eq!(
+            reviewed_start_binding([2; 32], [2; 32], binding),
+            Some(binding)
+        );
         assert_eq!(reviewed_start_binding([2; 32], [3; 32], binding), None);
-        let replacement = Binding { digest: [3; 32], revision: 2, ..binding };
+        let replacement = Binding {
+            digest: [3; 32],
+            revision: 2,
+            ..binding
+        };
         assert_eq!(reviewed_start_binding([2; 32], [3; 32], replacement), None);
         assert_eq!(reviewed_start_binding([2; 32], [2; 32], replacement), None);
     }
@@ -1824,7 +1837,13 @@ mod tests {
             thread: thread::spawn(|| {}),
         };
         let pin = [7; 32];
-        set_view(&view, UiState::Recovery, None, None, Some(operation_error(52)));
+        set_view(
+            &view,
+            UiState::Recovery,
+            None,
+            None,
+            Some(operation_error(52)),
+        );
         assert!(broker.recover(pin).is_err());
         assert!(receiver.try_recv().is_err());
         set_view(&view, UiState::Recovery, Some(pin), None, None);
@@ -1864,9 +1883,15 @@ mod tests {
                 assert_eq!(result, response);
                 if let Some((code, state)) = startup_failure(&result).unwrap() {
                     assert_eq!(code, 52);
-                    assert_eq!(parse_state(state).unwrap(), (UiState::Recovery, Some([7; 32]), None));
+                    assert_eq!(
+                        parse_state(state).unwrap(),
+                        (UiState::Recovery, Some([7; 32]), None)
+                    );
                 } else {
-                    assert_eq!(parse_state(&result).unwrap(), (UiState::Connected, Some([7; 32]), Some(1)));
+                    assert_eq!(
+                        parse_state(&result).unwrap(),
+                        (UiState::Connected, Some([7; 32]), Some(1))
+                    );
                 }
             }
         });
