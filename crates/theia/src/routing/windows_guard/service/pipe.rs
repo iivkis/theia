@@ -352,8 +352,9 @@ mod tests {
             received_bytes: 320,
             injected_packets: 3,
             injected_bytes: 192,
-            strategy_prepared: [0; 6],
+            strategy_prepared: [0, 0, 1, 0, 0, 0],
         };
+        control.note_tcp_prepared(crate::routing::dpi::Strategy::Balanced);
         control.publish_tun_counters(counters);
         let request = format!(
             "metrics {} {} {}",
@@ -365,6 +366,21 @@ mod tests {
         server.unwrap();
         let response = response.unwrap();
         assert_eq!(parse_metrics(&response, binding), Some(counters));
+        // Even saturated cumulative counters fit the existing bounded
+        // response, with no truncation or expansion of the IPC limit.
+        let maximum = TunCounters {
+            active: 4096,
+            created: u64::MAX,
+            rejected: u64::MAX,
+            received_packets: u64::MAX,
+            received_bytes: u64::MAX,
+            injected_packets: u64::MAX,
+            injected_bytes: u64::MAX,
+            strategy_prepared: [u64::MAX; 6],
+        };
+        let largest = format!("theia-anti-dpi-machine-v1 metrics {} {} {} {}", hex(binding.instance), u64::MAX, hex(binding.digest), maximum.wire());
+        assert!(largest.len() < LIMIT);
+        assert_eq!(parse_metrics(&largest, Binding { revision: u64::MAX, ..binding }), Some(maximum));
         assert_eq!(
             parse_metrics(
                 &response,

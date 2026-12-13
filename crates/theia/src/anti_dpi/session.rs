@@ -498,6 +498,9 @@ mod tests {
         second.note_tcp_prepared(Strategy::Balanced);
         assert_eq!(first.strategy_counts(), [1;6]);
         assert_eq!(second.strategy_counts(), [0,0,1,0,0,0]);
+        first.strategy_prepared[0].store(u64::MAX, Ordering::Relaxed);
+        first.note_tcp_prepared(Strategy::Header);
+        assert_eq!(first.strategy_counts()[0], u64::MAX);
     }
 
     #[test]

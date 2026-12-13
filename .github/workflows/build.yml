@@ -172,7 +172,9 @@ jobs:
           }
           $stage = Join-Path $env:RUNNER_TEMP 'theia-dist'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          $binary = Join-Path $stage $env:RELEASE_ARTIFACT
+          # With archive:false the basename, not the name input, identifies
+          # the raw artifact. Never reuse a previous attempt's executable.
+          $binary = Join-Path $stage "$env:RELEASE_ARTIFACT-a$env:GITHUB_RUN_ATTEMPT"
           Copy-Item -LiteralPath $exe -Destination $binary
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
           $originalDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
@@ -194,7 +196,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/theia-dist/${{ matrix.artifact }}
+          path: ${{ runner.temp }}/theia-dist/${{ matrix.artifact }}-a${{ github.run_attempt }}
           archive: false
           if-no-files-found: error
           retention-days: 90
@@ -231,6 +233,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$ASSET_DIR"
+          test -s "theia-server-a$GITHUB_RUN_ATTEMPT"
+          test -s "theia-client.exe-a$GITHUB_RUN_ATTEMPT"
+          mv -- "theia-server-a$GITHUB_RUN_ATTEMPT" theia-server
+          mv -- "theia-client.exe-a$GITHUB_RUN_ATTEMPT" theia-client.exe
           test -s theia-server
           test -s theia-client.exe
           python3 - <<'PY'
