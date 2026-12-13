@@ -1,13 +1,23 @@
 name: Extended research and post-MVP acceptance
 
 on:
-  # Revalidate only when an isolated Hyper-V probe changes on main.
-  # No ordinary main or dev commits start this extended diagnostic.
+  # Revalidate isolated native lifecycle when its inputs change on main.
+  # Do not extend the ordinary 500-second merge gate.
   push:
     branches: [main]
     paths:
       - scripts/windows-tun-hyperv-probe.ps1
       - scripts/windows-tun-hyperv-guest.ps1
+      - scripts/windows-tun-hyperv-lifecycle.ps1
+      - .github/workflows/extended-validation.yml
+      - drivers/windows/wintun/test-owner-vm.ps1
+      - drivers/windows/wintun/install-owner.ps1
+      - drivers/windows/wintun/owner-peer.py
+      - drivers/windows/wintun/owner-doh.py
+      - crates/theia/src/routing/windows_guard/**
+      - crates/theia/src/routing/wintun/**
+      - crates/theia/src/routing/wintun.rs
+      - crates/theia/src/local_proxy/standalone/tun_actor.rs
   workflow_dispatch:
     inputs:
       tun_hyperv_probe:
@@ -16,6 +26,10 @@ on:
         default: false
       tun_hyperv_guest:
         description: "Boot a verified isolated Windows 11 guest and check PowerShell Direct (no TUN)"
+        type: boolean
+        default: false
+      tun_hyperv_lifecycle:
+        description: "Run native TUN lifecycle in isolated Windows guests"
         type: boolean
         default: false
 
@@ -55,16 +69,51 @@ jobs:
           retention-days: 7
 
   tun-hyperv-guest:
-    name: TUN isolated Windows guest and PowerShell Direct
-    if: github.event_name == 'push' || inputs.tun_hyperv_guest
+    name: TUN isolated Windows guest / native lifecycle
+    if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        with:
+          key: release-build-v2-windows-latest-x86_64-pc-windows-msvc
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: false
+      - name: Validate isolated lifecycle scripts and evidence verifier
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem scripts -Filter 'windows-tun-hyperv-*.ps1' | ForEach-Object {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)
+            if ($errors.Count -ne 0) { throw "PowerShell parser rejected $($_.Name): $errors" }
+          }
+          python -m unittest discover -s tests/ci -p 'test_tun_owner_peer.py'
+          if ($LASTEXITCODE -ne 0) { throw 'TUN evidence verifier tests failed.' }
+      - name: Compile exact native client for isolated lifecycle
+        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
+        shell: pwsh
+        run: |
+          cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Native client build failed.' }
       - name: Boot verified Windows 11 on exact main source
+        env:
+          RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -72,17 +121,27 @@ jobs:
               (git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) {
             throw 'Wrong immutable main source.'
           }
-          & .\scripts\windows-tun-hyperv-guest.ps1 -EvidencePath (Join-Path $env:GITHUB_WORKSPACE 'tun-hyperv-guest.json') -TestedSha $env:GITHUB_SHA
+          $parameters = @{
+            EvidencePath = Join-Path $env:GITHUB_WORKSPACE 'tun-hyperv-guest.json'
+            TestedSha = $env:GITHUB_SHA
+          }
+          if ($env:RUN_TUN_LIFECYCLE -eq 'true') {
+            $parameters.LifecycleClient = Join-Path $env:GITHUB_WORKSPACE 'target/x86_64-pc-windows-msvc/release/theia-client.exe'
+            $parameters.LifecycleEvidence = Join-Path $env:GITHUB_WORKSPACE 'tun-lifecycle-evidence'
+          }
+          & .\scripts\windows-tun-hyperv-guest.ps1 @parameters
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: tun-hyperv-guest
-          path: tun-hyperv-guest.json
+          path: |
+            tun-hyperv-guest.json
+            tun-lifecycle-evidence/
           if-no-files-found: error
           retention-days: 7
 
   specification:
-    if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
+    if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest && !inputs.tun_hyperv_lifecycle
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -565,7 +624,7 @@ jobs:
 
   extended-gate:
     needs: [specification, native-performance, classifier-performance, btls-h2-production-feature, browser-e2e, native-backend-build, network-kernel, release-profile]
-    if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest
+    if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest && !inputs.tun_hyperv_lifecycle
     runs-on: ubuntu-latest
     steps:
       - name: Require every requested extended job

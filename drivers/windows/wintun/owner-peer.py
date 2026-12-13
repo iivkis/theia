@@ -560,6 +560,41 @@ def verify_packets(guest, peer, capture):
     return count
 
 
+def verify_payload_lifecycle(echo_guest, echo_peer, dns_guest, dns_peer, doh, sha256):
+    """Bind the two actual guest payload matrices and authenticated DoH evidence.
+
+    Unlike verify_lifecycle, this Windows-peer mode cannot attest packet-level
+    absence of egress. Never substitute it for the independent AF_PACKET oracle.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise ValueError("invalid expected image digest")
+    count = verify(echo_guest, echo_peer) + verify(dns_guest, dns_peer)
+    if (echo_peer[0]["port"] != 49003 or dns_peer[0]["port"] != 53
+            or echo_guest[0]["run"] != dns_guest[0]["run"]
+            or echo_guest[0]["sha256"] != sha256 or dns_guest[0]["sha256"] != sha256):
+        raise ValueError("mixed lifecycle evidence")
+    probes = [row for rows in (echo_guest, dns_guest) for row in rows if row["kind"] == "probe"]
+    if (len({row["nonce"] for row in probes}) != count
+            or len({row.get("source_port") for row in probes}) != count
+            or any(type(row.get("source_port")) is not int
+                   or not 1 <= row["source_port"] <= 65535 for row in probes)):
+        raise ValueError("reused or invalid probe identity")
+    expected = {"kind": "ready", "resolver": "resolver.theia-fixture.com",
+                "domain": "origin.theia-fixture.com", "bind": "11.77.1.2",
+                "answer4": "11.77.1.2", "answer6": "2001:4860:77:2::2"}
+    if len(doh) < 4 or doh[0] != expected or doh[-1].get("kind") != "complete":
+        raise ValueError("incomplete or different DoH fixture")
+    observed = collections.Counter()
+    for row in doh[1:-1]:
+        if set(row) != {"kind", "qtype"} or row["kind"] != "query" or type(row["qtype"]) is not int or row["qtype"] not in (1, 28):
+            raise ValueError("unexpected DoH evidence")
+        observed[row["qtype"]] += 1
+    if not observed[1] or not observed[28] or doh[-1] != {
+            "kind": "complete", "a": observed[1], "aaaa": observed[28]}:
+        raise ValueError("incomplete A/AAAA DoH evidence")
+    return count
+
+
 def verify_lifecycle(echo_guest, echo_peer, echo_packets,
                      dns_guest, dns_peer, dns_packets, sha256):
     """Require both independent packet matrices for the same guest run/image."""
@@ -1135,6 +1170,12 @@ def main():
     check.add_argument("--guest", type=Path, required=True)
     check.add_argument("--peer", type=Path, required=True)
     check.add_argument("--packets", type=Path, help="require independent TCP/UDP packet evidence")
+    payload = sub.add_parser("verify-payload-lifecycle", help="require both native guest payload matrices and DoH; no packet claim")
+    for kind in ("echo", "dns"):
+        for source in ("guest", "peer"):
+            payload.add_argument(f"--{kind}-{source}", type=Path, required=True)
+    payload.add_argument("--doh", type=Path, required=True)
+    payload.add_argument("--sha256", required=True)
     both = sub.add_parser("verify-lifecycle", help="require both echo and DNS packet matrices")
     for kind in ("echo", "dns"):
         for source in ("guest", "peer", "packets"):
@@ -1177,6 +1218,11 @@ def main():
         count = verify_guard(load(args.guest), load(args.peer), load(args.packets), args.sha256,
                              require_link_scope=args.require_link_scope)
         print(f"OWNER_STANDARD_USER_GUARD_PACKET_MATRIX_OK: {count} probes")
+    elif args.command == "verify-payload-lifecycle":
+        count = verify_payload_lifecycle(load(args.echo_guest), load(args.echo_peer),
+                                         load(args.dns_guest), load(args.dns_peer),
+                                         load(args.doh), args.sha256)
+        print(f"OWNER_ECHO_DNS_PAYLOAD_MATRIX_OK: {count} probes; no packet-level claim")
     elif args.command == "verify-lifecycle":
         count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
                                  load(args.dns_guest), load(args.dns_peer), load(args.dns_packets),

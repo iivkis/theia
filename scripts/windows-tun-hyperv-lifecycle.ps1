@@ -1,0 +1,247 @@
+# Invoked only by the disposable Hyper-V guest controller. The controller
+# never changes its own routes, DNS, firewall or WFP. Both guests have one
+# private-switch NIC; fixture addresses cannot reach the public Internet.
+function New-TheiaLifecycleBundle([string]$Root, [string]$Client, [string]$Repository) {
+    $ErrorActionPreference = 'Stop'
+    $guest = Join-Path $Root 'client'
+    $peer = Join-Path $Root 'peer'
+    $pythonRoot = Join-Path $Root 'python'
+    foreach ($dir in @($guest,$peer,$pythonRoot)) {
+        [void][IO.Directory]::CreateDirectory($dir)
+    }
+    $source = Join-Path $Repository 'drivers\windows\wintun'
+    Copy-Item -LiteralPath $Client -Destination (Join-Path $guest 'theia-client.exe')
+    foreach ($file in @('test-owner-vm.ps1','install-owner.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $source $file) -Destination $guest
+    }
+    foreach ($file in @('owner-peer.py','owner-doh.py')) {
+        Copy-Item -LiteralPath (Join-Path $source $file) -Destination $peer
+    }
+    $archive = Join-Path $guest 'wintun.zip'
+    & curl.exe --fail --proto '=https' --connect-timeout 20 --max-time 60 --max-filesize 33554432 --output $archive https://www.wintun.net/builds/wintun-0.14.1.zip
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+        throw 'Official Wintun archive could not be verified.'
+    }
+    # Reuse setup-python on the controller; no guest package downloads.
+    $base = (& python -c 'import sys; print(sys.base_prefix)').Trim()
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $base 'python.exe'))) {
+        throw 'Missing staged Python runtime.'
+    }
+    foreach ($file in @('python.exe','python3.dll','python312.dll','vcruntime140.dll','vcruntime140_1.dll','DLLs','Lib')) {
+        Copy-Item -LiteralPath (Join-Path $base $file) -Destination $pythonRoot -Recurse
+    }
+    & python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --target (Join-Path $pythonRoot 'deps') h2==4.2.0 hpack==4.1.0 hyperframe==6.1.0 | Write-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Independent DoH dependencies unavailable.' }
+    Compress-Archive -Path (Join-Path $pythonRoot '*') -DestinationPath (Join-Path $peer 'python.zip')
+    Remove-Item -LiteralPath $pythonRoot -Recurse -Force
+
+    # Ephemeral private CA: only its public certificate is imported into the
+    # disposable client guest. No trust store changes on the controller.
+    $openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+    if (!(Test-Path -LiteralPath $openssl)) { throw 'Missing fixture OpenSSL.' }
+    $caKey = Join-Path $Root 'ca.key'
+    $ca = Join-Path $Root 'ca.pem'
+    $leafKey = Join-Path $peer 'leaf.key'
+    $leaf = Join-Path $peer 'leaf.pem'
+    $csr = Join-Path $Root 'leaf.csr'
+    $ext = Join-Path $Root 'leaf.ext'
+    & $openssl req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 -subj '/CN=Theia isolated test CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout $caKey -out $ca
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture CA generation failed.' }
+    & $openssl req -new -newkey rsa:2048 -nodes -sha256 -subj '/CN=resolver.theia-fixture.com' -keyout $leafKey -out $csr
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture TLS request failed.' }
+    [IO.File]::WriteAllText($ext, "basicConstraints=critical,CA:FALSE"+[Environment]::NewLine+"keyUsage=critical,digitalSignature,keyEncipherment"+[Environment]::NewLine+"extendedKeyUsage=serverAuth"+[Environment]::NewLine+"subjectAltName=DNS:resolver.theia-fixture.com"+[Environment]::NewLine)
+    & $openssl x509 -req -in $csr -CA $ca -CAkey $caKey -CAcreateserial -days 2 -sha256 -extfile $ext -out $leaf
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture TLS certificate failed.' }
+    & $openssl x509 -in $ca -outform DER -out (Join-Path $guest 'root.cer')
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture CA export failed.' }
+    Remove-Item -LiteralPath $caKey -Force
+
+    # Public-class synthetic addresses are needed by production ACLs. They
+    # exist ONLY on the two guests' verified private switch, with no uplink.
+    $policy = @'
+schema_version = 1
+[anti_dpi]
+id = "isolated-tun-ci"
+revision = 1
+ingress_mode = "tun"
+rules = []
+[anti_dpi.proxy]
+http_listen = "127.0.0.1:8080"
+socks5_listen = "127.0.0.1:1080"
+[anti_dpi.consent]
+direct_egress = true
+direct_dpi = false
+direct_dpi_stun = false
+[anti_dpi.resolver]
+hostname = "resolver.theia-fixture.com"
+bootstrap = ["11.77.1.2"]
+[management]
+ipc = "auto"
+log_level = "info"
+[ui]
+language = "ru"
+'@
+    [IO.File]::WriteAllText((Join-Path $guest 'config.toml'), $policy, [Text.UTF8Encoding]::new($false))
+    return (Get-FileHash -LiteralPath (Join-Path $guest 'theia-client.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Open-TheiaGuestSession($Vm, $Credential) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            return New-PSSession -VMId $Vm.Id -Credential $Credential -ErrorAction Stop
+        } catch { Start-Sleep -Seconds 5 }
+    } while ($clock.Elapsed.TotalSeconds -lt 600)
+    throw 'PowerShell Direct guest session unavailable.'
+}
+
+function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchName,
+                               [string]$Bundle, [string]$Evidence, [string]$ImageSha,
+                               [string]$Repository) {
+    $ErrorActionPreference = 'Stop'
+    $switch = Get-VMSwitch -Name $SwitchName
+    if ($switch.SwitchType -ne 'Private' -or
+        @(Get-VMNetworkAdapter -ManagementOS | Where-Object SwitchName -eq $SwitchName).Count -ne 0) {
+        throw 'Refusing fixture outside a private switch.'
+    }
+    $clientNic = @(Get-VMNetworkAdapter -VM $ClientVm)
+    $peerNic = @(Get-VMNetworkAdapter -VM $PeerVm)
+    $attachments = @(Get-VM | Get-VMNetworkAdapter | Where-Object SwitchName -eq $SwitchName)
+    if ($ClientVm.Id -eq $PeerVm.Id -or $clientNic.Count -ne 1 -or $peerNic.Count -ne 1 -or
+        $clientNic[0].SwitchName -ne $SwitchName -or $peerNic[0].SwitchName -ne $SwitchName -or
+        $attachments.Count -ne 2 -or $clientNic[0].MacAddress -eq $peerNic[0].MacAddress) {
+        throw 'Unexpected isolated VM attachments.'
+    }
+    if (Test-Path -LiteralPath $Evidence) { throw 'Evidence directory must be new.' }
+    [void][IO.Directory]::CreateDirectory($Evidence)
+    $client = $null
+    $peer = $null
+    $job = $null
+    try {
+        $client = Open-TheiaGuestSession $ClientVm $Credential
+        $peer = Open-TheiaGuestSession $PeerVm $Credential
+        $configure = {
+            param($Mac, [bool]$IsPeer)
+            $ErrorActionPreference = 'Stop'
+            $os = Get-CimInstance Win32_OperatingSystem
+            if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $env:GITHUB_ACTIONS -eq 'true') {
+                throw 'Expected an isolated Windows desktop guest.'
+            }
+            $all = @(Get-NetAdapter | Where-Object Status -eq 'Up')
+            $nic = @($all | Where-Object { ($_.MacAddress -replace '-') -ieq $Mac })
+            if ($all.Count -ne 1 -or $nic.Count -ne 1) { throw 'Unexpected guest NIC inventory.' }
+            $index = $nic[0].ifIndex
+            Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -Dhcp Disabled -Forwarding Disabled
+            Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv6 -RouterDiscovery Disabled -Forwarding Disabled
+            if (@(Get-NetRoute -InterfaceIndex $index | Where-Object DestinationPrefix -in @('0.0.0.0/0','::/0')).Count -ne 0) {
+                throw 'Unexpected pre-existing default route.'
+            }
+            if ($IsPeer) {
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '11.77.0.1' -PrefixLength 24 | Out-Null
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '2001:4860:77:1::1' -PrefixLength 64 | Out-Null
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '11.77.1.2' -PrefixLength 32 | Out-Null
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '2001:4860:77:2::2' -PrefixLength 128 | Out-Null
+                # Peer-local addresses and ports only, not a firewall bypass
+                # on the product guest or on the CI controller.
+                foreach ($protocol in @('TCP','UDP')) {
+                    $ports = if ($protocol -eq 'TCP') { @(53,443,49003) } else { @(53,49003) }
+                    New-NetFirewallRule -DisplayName "Theia fixture $protocol" -Direction Inbound -Action Allow -Protocol $protocol -LocalAddress @('11.77.1.2','2001:4860:77:2::2') -RemoteAddress @('11.77.0.10','2001:4860:77:1::10') -LocalPort $ports | Out-Null
+                }
+            } else {
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '11.77.0.10' -PrefixLength 24 | Out-Null
+                New-NetIPAddress -InterfaceIndex $index -IPAddress '2001:4860:77:1::10' -PrefixLength 64 | Out-Null
+                New-NetRoute -InterfaceIndex $index -DestinationPrefix '0.0.0.0/0' -NextHop '11.77.0.1' | Out-Null
+                New-NetRoute -InterfaceIndex $index -DestinationPrefix '::/0' -NextHop '2001:4860:77:1::1' | Out-Null
+            }
+            $expected = if ($IsPeer) { @('11.77.0.1','2001:4860:77:1::1','11.77.1.2','2001:4860:77:2::2') } else { @('11.77.0.10','2001:4860:77:1::10') }
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $addresses = @(Get-NetIPAddress -InterfaceIndex $index | Where-Object AddressState -eq 'Preferred')
+                if (@($expected | Where-Object { $_ -notin $addresses.IPAddress }).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 250
+            } while ($clock.Elapsed.TotalSeconds -lt 20)
+            if (@($expected | Where-Object { $_ -notin $addresses.IPAddress }).Count -ne 0) {
+                throw 'Guest fixture addresses not ready.'
+            }
+            $null = New-Item -ItemType Directory -Path 'C:\theia-fixture'
+            return $index
+        }
+        $peerIndex = Invoke-Command -Session $peer -ScriptBlock $configure -ArgumentList $peerNic[0].MacAddress,$true
+        $clientIndex = Invoke-Command -Session $client -ScriptBlock $configure -ArgumentList $clientNic[0].MacAddress,$false
+        if ([int]$peerIndex -le 0 -or [int]$clientIndex -le 0) { throw 'Invalid guest interface indices.' }
+        Copy-Item -Path (Join-Path $Bundle 'peer\*') -Destination 'C:\theia-fixture' -ToSession $peer -Recurse
+        Copy-Item -Path (Join-Path $Bundle 'client\*') -Destination 'C:\theia-fixture' -ToSession $client -Recurse
+        Invoke-Command -Session $peer -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            Set-Location C:\theia-fixture
+            Expand-Archive -LiteralPath python.zip -DestinationPath python
+            $env:PYTHONPATH = 'C:\theia-fixture\python\deps'
+            $python = 'C:\theia-fixture\python\python.exe'
+            & $python -c 'import ssl,h2; assert ssl.HAS_TLSv1_3'
+            if ($LASTEXITCODE -ne 0) { throw 'Offline peer Python failed.' }
+            $global:theiaFixtureProcesses = @()
+            foreach ($port in @(49003,53)) {
+                $log = if ($port -eq 53) { 'dns-peer.jsonl' } else { 'echo-peer.jsonl' }
+                $global:theiaFixtureProcesses += Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-peer.py','serve','--isolated-fixture','--ipv4','11.77.1.2','--ipv6','2001:4860:77:2::2','--port',"$port",'--log',$log,'--seconds','900','--stop-file','stop') -PassThru -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+            }
+            $global:theiaFixtureProcesses += Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-doh.py','--isolated-fixture','--bind','11.77.1.2','--resolver','resolver.theia-fixture.com','--domain','origin.theia-fixture.com','--answer4','11.77.1.2','--answer6','2001:4860:77:2::2','--cert','leaf.pem','--key','leaf.key','--log','doh.jsonl','--stop-file','stop','--seconds','900') -PassThru -RedirectStandardOutput 'doh.stdout' -RedirectStandardError 'doh.stderr'
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                if (@($global:theiaFixtureProcesses | Where-Object HasExited).Count -ne 0) { throw 'Peer process exited before readiness.' }
+                $ready = @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl') | Where-Object {
+                    (Test-Path -LiteralPath $_) -and (Get-Content -LiteralPath $_ -TotalCount 1) -match '"kind"\s*:\s*"ready"'
+                }
+                if (@($ready).Count -eq 3) { return }
+                Start-Sleep -Milliseconds 200
+            } while ($clock.Elapsed.TotalSeconds -lt 30)
+            throw 'Independent peer readiness expired.'
+        }
+        $job = Invoke-Command -Session $client -AsJob -ArgumentList $ImageSha,([int]$clientIndex) -ScriptBlock {
+            param($ExpectedSha,$Index)
+            $ErrorActionPreference = 'Stop'
+            Set-Location C:\theia-fixture
+            if ((Get-FileHash -LiteralPath theia-client.exe -Algorithm SHA256).Hash -ine $ExpectedSha) { throw 'Client transfer digest mismatch.' }
+            $null = Import-Certificate -FilePath root.cer -CertStoreLocation Cert:\LocalMachine\Root
+            $version = & .\theia-client.exe --version
+            if ($LASTEXITCODE -ne 0 -or $version -notmatch '^theia-client ') { throw 'Clean client failed to start.' }
+            & .\test-owner-vm.ps1 -IsolatedVm -TheiaExe 'C:\theia-fixture\theia-client.exe' -TheiaSha256 $ExpectedSha -WintunArchive 'C:\theia-fixture\wintun.zip' -Config 'C:\theia-fixture\config.toml' -TestPeer '11.77.1.2' -TestPeerV6 '2001:4860:77:2::2' -TestPort 49003 -PhysicalInterfaceIndex $Index -EvidencePath 'C:\theia-fixture\echo-guest.jsonl' -DnsEvidencePath 'C:\theia-fixture\dns-guest.jsonl' -DnsFixtureDomain 'origin.theia-fixture.com'
+        }
+        if (!(Wait-Job -Job $job -Timeout 660)) { throw 'Native TUN lifecycle deadline expired.' }
+        Receive-Job -Job $job -ErrorAction Stop | Write-Host
+        if ($job.State -ne 'Completed') { throw 'Guest lifecycle failed.' }
+        Invoke-Command -Session $peer -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            Set-Location C:\theia-fixture
+            [IO.File]::WriteAllText('C:\theia-fixture\stop','stop')
+            foreach ($process in $global:theiaFixtureProcesses) {
+                if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) { throw 'Independent peer did not complete successfully.' }
+            }
+        }
+        foreach ($file in @('echo-guest.jsonl','dns-guest.jsonl')) {
+            Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $client -Destination $Evidence
+        }
+        foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl')) {
+            Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $peer -Destination $Evidence
+        }
+        & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --sha256 $ImageSha
+        if ($LASTEXITCODE -ne 0) { throw 'Independent lifecycle payload evidence rejected.' }
+    } finally {
+        if ($null -ne $job) {
+            if ($job.State -notin @('Completed','Failed','Stopped')) { Stop-Job -Job $job }
+            Remove-Job -Job $job -Force
+        }
+        # Preserve partial evidence, including peer errors, without exporting
+        # fixture certificates, credentials, or protected machine settings.
+        foreach ($entry in @(@{ session=$client; names=@('echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
+            if ($null -ne $entry.session) {
+                foreach ($file in $entry.names) {
+                    try {
+                        Copy-Item -LiteralPath "C:\theia-fixture\$file" -FromSession $entry.session -Destination $Evidence -ErrorAction Stop
+                    } catch { Write-Host "Partial evidence unavailable: $file" }
+                }
+                Remove-PSSession -Session $entry.session
+            }
+        }
+        # Exact VM disposal is owned by the outer controller, even on failure.
+    }
+}

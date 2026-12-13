@@ -108,6 +108,37 @@ def dns_fixture():
     return guest, peer, packets
 
 
+class PayloadLifecycleTests(unittest.TestCase):
+    def test_native_payload_matrix_requires_same_image_and_real_doh(self):
+        echo, echo_peer, _ = packet_fixture()
+        dns, dns_peer, _ = dns_fixture()
+        doh = [
+            {"kind": "ready", "resolver": "resolver.theia-fixture.com",
+             "domain": "origin.theia-fixture.com", "bind": "11.77.1.2",
+             "answer4": "11.77.1.2", "answer6": "2001:4860:77:2::2"},
+            {"kind": "query", "qtype": 1}, {"kind": "query", "qtype": 28},
+            {"kind": "complete", "a": 1, "aaaa": 1},
+        ]
+        args = (echo, echo_peer, dns, dns_peer, doh, "b" * 64)
+        self.assertEqual(PEER.verify_payload_lifecycle(*args), 56)
+        for index, value in ((5, "a" * 64), (4, doh[:-1]), (4, [doh[0], doh[1], doh[-1]])):
+            changed = list(args)
+            changed[index] = value
+            with self.assertRaises(ValueError):
+                PEER.verify_payload_lifecycle(*changed)
+        stale = copy.deepcopy(dns)
+        for row in stale:
+            row["run"] = "e" * 32
+        with self.assertRaises(ValueError):
+            PEER.verify_payload_lifecycle(echo, echo_peer, stale, dns_peer, doh, "b" * 64)
+        reused = copy.deepcopy(dns)
+        for row in reused:
+            if row["kind"] == "probe":
+                row["source_port"] -= 100
+        with self.assertRaises(ValueError):
+            PEER.verify_payload_lifecycle(echo, echo_peer, reused, dns_peer, doh, "b" * 64)
+
+
 def guard_fixture(scenario="reboot"):
     run, sid, boot = "a"*32, "S-1-5-21-1-2-3-1001", "638000000000000000"
     next_boot = "638000000100000000"
