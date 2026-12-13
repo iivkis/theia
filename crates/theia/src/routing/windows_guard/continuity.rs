@@ -62,7 +62,9 @@ struct Fence {
 impl Fence {
     fn invalidate(&self, cause: Cause, code: u32) {
         let reason = ((cause as u64) << 32) | u64::from(code);
-        let _ = self.invalid.compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self
+            .invalid
+            .compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn live(&self) -> bool {
@@ -90,9 +92,13 @@ fn report_revocation() {
         3 => "bfe_readback",
         _ => "observer_failure",
     };
-    crate::diag!(Warn, "tun_owner", "continuity_revoked",
+    crate::diag!(
+        Warn,
+        "tun_owner",
+        "continuity_revoked",
         "stage" = crate::diagnostics::Value::Label(stage),
-        "os_code" = crate::diagnostics::Value::Count(reason & 0xffff_ffff));
+        "os_code" = crate::diagnostics::Value::Count(reason & 0xffff_ffff)
+    );
 }
 static SUBSCRIBED: OnceLock<bool> = OnceLock::new();
 // The SCM handle is retained for process lifetime. Store its opaque value
@@ -167,28 +173,33 @@ const BFE_LOSS_MASK: u32 = SERVICE_NOTIFY_STOPPED
 unsafe extern "system" fn bfe_changed(parameter: *mut c_void) {
     // The APC receives the SERVICE_NOTIFY buffer allocated for this request.
     // It is retained for process lifetime and never reused.
-    let code = unsafe { parameter.cast::<SERVICE_NOTIFY_2W>().as_ref() }
-        .map_or(0, |notice| {
-            if notice.dwNotificationStatus == 0 {
-                notice.dwNotificationTriggered
-            } else {
-                notice.dwNotificationStatus
-            }
-        });
+    let code = unsafe { parameter.cast::<SERVICE_NOTIFY_2W>().as_ref() }.map_or(0, |notice| {
+        if notice.dwNotificationStatus == 0 {
+            notice.dwNotificationTriggered
+        } else {
+            notice.dwNotificationStatus
+        }
+    });
     FENCE.invalidate(Cause::BfeNotification, code);
 }
 
 fn bfe_observer(ready: mpsc::SyncSender<bool>) {
     let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
     if manager.is_null() {
-        FENCE.invalidate(Cause::ObserverFailure, io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+        FENCE.invalidate(
+            Cause::ObserverFailure,
+            io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+        );
         return;
     }
     let manager = Service(manager);
     let name = [b'B' as u16, b'F' as u16, b'E' as u16, 0];
     let handle = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
     if handle.is_null() {
-        FENCE.invalidate(Cause::ObserverFailure, io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+        FENCE.invalidate(
+            Cause::ObserverFailure,
+            io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
+        );
         return;
     }
     let service = Service(handle);
@@ -302,9 +313,18 @@ mod tests {
     fn loss_subscription_never_requests_baseline_running() {
         use windows_sys::Win32::System::Services::SERVICE_NOTIFY_RUNNING;
         assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_RUNNING, 0);
-        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_STOPPED, SERVICE_NOTIFY_STOPPED);
-        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_STOP_PENDING, SERVICE_NOTIFY_STOP_PENDING);
-        assert_eq!(BFE_LOSS_MASK & SERVICE_NOTIFY_START_PENDING, SERVICE_NOTIFY_START_PENDING);
+        assert_eq!(
+            BFE_LOSS_MASK & SERVICE_NOTIFY_STOPPED,
+            SERVICE_NOTIFY_STOPPED
+        );
+        assert_eq!(
+            BFE_LOSS_MASK & SERVICE_NOTIFY_STOP_PENDING,
+            SERVICE_NOTIFY_STOP_PENDING
+        );
+        assert_eq!(
+            BFE_LOSS_MASK & SERVICE_NOTIFY_START_PENDING,
+            SERVICE_NOTIFY_START_PENDING
+        );
     }
 
     #[test]
@@ -312,14 +332,20 @@ mod tests {
         let fence = Fence::default();
         fence.invalidate(Cause::BfeNotification, SERVICE_NOTIFY_STOPPED);
         fence.invalidate(Cause::PowerEvent, 18);
-        assert_eq!(fence.reason(), ((Cause::BfeNotification as u64) << 32) | u64::from(SERVICE_NOTIFY_STOPPED));
+        assert_eq!(
+            fence.reason(),
+            ((Cause::BfeNotification as u64) << 32) | u64::from(SERVICE_NOTIFY_STOPPED)
+        );
         assert!(!fence.live());
     }
     #[test]
     fn concurrent_observation_cannot_restore_revoked_scope() {
         let fence = Fence::default();
         std::thread::scope(|scope| {
-            scope.spawn(|| fence.invalidate(Cause::BfeReadback, 0)).join().unwrap();
+            scope
+                .spawn(|| fence.invalidate(Cause::BfeReadback, 0))
+                .join()
+                .unwrap();
             scope.spawn(|| assert!(!fence.live())).join().unwrap();
         });
         assert!(!fence.live());
