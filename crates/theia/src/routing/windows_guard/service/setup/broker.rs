@@ -1373,9 +1373,11 @@ mod tests {
         let connected = format!("state connected {} 2", hex([1; 32]));
         assert!(observation(&connected).unwrap().3.is_none());
         assert_eq!(
-            observation(&format!("{connected} metrics 2 4 1 3 192 2 128 1 2 3 4 5 6"))
-                .unwrap()
-                .3,
+            observation(&format!(
+                "{connected} metrics 2 4 1 3 192 2 128 1 2 3 4 5 6"
+            ))
+            .unwrap()
+            .3,
             Some(TunCounters {
                 active: 2,
                 created: 4,
@@ -1384,7 +1386,7 @@ mod tests {
                 received_bytes: 192,
                 injected_packets: 2,
                 injected_bytes: 128,
-                strategy_prepared: [1,2,3,4,5,6],
+                strategy_prepared: [1, 2, 3, 4, 5, 6],
             })
         );
         for bad in [

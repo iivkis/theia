@@ -4018,7 +4018,7 @@ impl Panel {
 
     #[cfg(windows)]
     fn prepared_strategy_text(counts: [u64; 6]) -> String {
-        let [a,b,c,d,e,f] = counts;
+        let [a, b, c, d, e, f] = counts;
         format!("\nПодготовленные relay за сессию (не доставка):\nTCP Header {a} · Middle {b} · Balanced {c}\nUDP QUIC v1 {d} · v2 {e} · STUN {f}")
     }
 
@@ -4042,7 +4042,9 @@ impl Panel {
                 "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}",
                 s.accepted, s.errors, s.uploaded, s.downloaded
             );
-            text.push_str(&Self::prepared_strategy_text(session.control.strategy_counts()));
+            text.push_str(&Self::prepared_strategy_text(
+                session.control.strategy_counts(),
+            ));
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if self.selected_tun()

@@ -438,7 +438,9 @@ async fn open_modify_tcp(
         })
         .await?;
     flow.check_pending()?;
-    runtime.control.note_tcp_prepared(tunnel.prepared_strategy());
+    runtime
+        .control
+        .note_tcp_prepared(tunnel.prepared_strategy());
     Ok((tunnel, flow))
 }
 

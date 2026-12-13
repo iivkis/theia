@@ -378,9 +378,24 @@ mod tests {
             injected_bytes: u64::MAX,
             strategy_prepared: [u64::MAX; 6],
         };
-        let largest = format!("theia-anti-dpi-machine-v1 metrics {} {} {} {}", hex(binding.instance), u64::MAX, hex(binding.digest), maximum.wire());
+        let largest = format!(
+            "theia-anti-dpi-machine-v1 metrics {} {} {} {}",
+            hex(binding.instance),
+            u64::MAX,
+            hex(binding.digest),
+            maximum.wire()
+        );
         assert!(largest.len() < LIMIT);
-        assert_eq!(parse_metrics(&largest, Binding { revision: u64::MAX, ..binding }), Some(maximum));
+        assert_eq!(
+            parse_metrics(
+                &largest,
+                Binding {
+                    revision: u64::MAX,
+                    ..binding
+                }
+            ),
+            Some(maximum)
+        );
         assert_eq!(
             parse_metrics(
                 &response,

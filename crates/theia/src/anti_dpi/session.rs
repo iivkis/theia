@@ -88,11 +88,17 @@ impl TunCounters {
             injected_packets: count(fields.next()?)?,
             injected_bytes: count(fields.next()?)?,
             strategy_prepared: [
-                count(fields.next()?)?, count(fields.next()?)?, count(fields.next()?)?,
-                count(fields.next()?)?, count(fields.next()?)?, count(fields.next()?)?,
+                count(fields.next()?)?,
+                count(fields.next()?)?,
+                count(fields.next()?)?,
+                count(fields.next()?)?,
+                count(fields.next()?)?,
+                count(fields.next()?)?,
             ],
         };
-        (fields.next().is_none() && result.active <= result.created && result.active <= 4096
+        (fields.next().is_none()
+            && result.active <= result.created
+            && result.active <= 4096
             && result.received_bytes >= result.received_packets
             && result.injected_bytes >= result.injected_packets
             && (result.received_packets != 0 || result.received_bytes == 0)
@@ -100,9 +106,17 @@ impl TunCounters {
             .then_some(result)
     }
     pub(crate) fn wire(self) -> String {
-        let [a,b,c,d,e,f] = self.strategy_prepared;
-        format!("{} {} {} {} {} {} {} {a} {b} {c} {d} {e} {f}", self.active, self.created, self.rejected,
-            self.received_packets, self.received_bytes, self.injected_packets, self.injected_bytes)
+        let [a, b, c, d, e, f] = self.strategy_prepared;
+        format!(
+            "{} {} {} {} {} {} {} {a} {b} {c} {d} {e} {f}",
+            self.active,
+            self.created,
+            self.rejected,
+            self.received_packets,
+            self.received_bytes,
+            self.injected_packets,
+            self.injected_bytes
+        )
     }
 }
 
@@ -249,7 +263,11 @@ impl Control {
     }
 
     fn note_prepared(&self, index: usize) {
-        let _ = self.strategy_prepared[index].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| Some(value.saturating_add(1)));
+        let _ = self.strategy_prepared[index].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_add(1)),
+        );
     }
     pub(crate) fn note_tcp_prepared(&self, strategy: crate::routing::dpi::Strategy) {
         use crate::routing::dpi::Strategy;
@@ -486,7 +504,10 @@ mod tests {
 
     #[test]
     fn prepared_strategy_counts_do_not_cross_owners() {
-        use crate::{quic_core::wire::Version, routing::dpi::{Strategy, UdpStrategy}};
+        use crate::{
+            quic_core::wire::Version,
+            routing::dpi::{Strategy, UdpStrategy},
+        };
         let (first, _) = Control::channel().unwrap();
         let (second, _) = Control::channel().unwrap();
         first.note_tcp_prepared(Strategy::Header);
@@ -494,10 +515,12 @@ mod tests {
         first.note_tcp_prepared(Strategy::Balanced);
         first.note_udp_prepared(UdpStrategy::Quic(Version::V1));
         first.note_udp_prepared(UdpStrategy::Quic(Version::V2));
-        first.note_udp_prepared(UdpStrategy::StunBinding(crate::routing::dpi::udp::BindingStrategy::Fingerprint));
+        first.note_udp_prepared(UdpStrategy::StunBinding(
+            crate::routing::dpi::udp::BindingStrategy::Fingerprint,
+        ));
         second.note_tcp_prepared(Strategy::Balanced);
-        assert_eq!(first.strategy_counts(), [1;6]);
-        assert_eq!(second.strategy_counts(), [0,0,1,0,0,0]);
+        assert_eq!(first.strategy_counts(), [1; 6]);
+        assert_eq!(second.strategy_counts(), [0, 0, 1, 0, 0, 0]);
         first.strategy_prepared[0].store(u64::MAX, Ordering::Relaxed);
         first.note_tcp_prepared(Strategy::Header);
         assert_eq!(first.strategy_counts()[0], u64::MAX);
