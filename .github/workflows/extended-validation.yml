@@ -175,20 +175,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/theia-clean-base-v1
           key: ${{ steps.guest-base-cache.outputs.cache-primary-key }}
-      - name: Receive exact current-attempt native client
-        if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python scripts/ci-tun-client-artifact.py receive --output tun-client-handoff
-          if ($LASTEXITCODE -ne 0) { throw 'Native client handoff rejected.' }
-          python scripts/check-windows-release-imports.py tun-client-handoff/theia-client.exe
-          if ($LASTEXITCODE -ne 0) { throw 'Windows portable import contract failed.' }
       - name: Boot verified Windows 11 on exact main source
         env:
           RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}
           THEIA_GUEST_BASE_CACHE_HIT: ${{ steps.guest-base-cache.outputs.cache-hit }}
+          GH_TOKEN: ${{ github.token }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -201,7 +192,6 @@ jobs:
             TestedSha = $env:GITHUB_SHA
           }
           if ($env:RUN_TUN_LIFECYCLE -eq 'true') {
-            $parameters.LifecycleClient = Join-Path $env:GITHUB_WORKSPACE 'tun-client-handoff/theia-client.exe'
             $parameters.LifecycleEvidence = Join-Path $env:GITHUB_WORKSPACE 'tun-lifecycle-evidence'
           }
           & .\scripts\windows-tun-hyperv-guest.ps1 @parameters
