@@ -619,11 +619,12 @@ try {
         if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok' -or
             $err -notmatch 'native Wintun UDP roundtrip PASS' -or
             $err -notmatch 'native Wintun host-prefix inventory PASS' -or
-            $err -notmatch 'native Wintun IPv6 UDP roundtrip PASS') {
+            $err -notmatch 'native Wintun IPv6 UDP roundtrip PASS' -or
+            $err -notmatch 'native Wintun allocation exhaustion and session cancellation PASS count=[1-9][0-9]* ms=[0-9]+') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
         foreach ($family in @('IPv4','IPv6')) {
-            foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS TCP retransmission half-close','TCP refused reset')) {
+            foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS UDP cancellation recovery','DNS TCP retransmission half-close','TCP refused reset')) {
                 $marker = [regex]::Escape("native peer $family $scenario PASS ms=") + '\d+'
                 if ([regex]::Matches($err,$marker).Count -ne 1) {
                     throw 'Native peer scenario evidence missing or duplicated.'
