@@ -438,6 +438,7 @@ async fn open_modify_tcp(
         })
         .await?;
     flow.check_pending()?;
+    runtime.control.note_tcp_prepared(tunnel.prepared_strategy());
     Ok((tunnel, flow))
 }
 
@@ -1673,6 +1674,7 @@ async fn modify_udp(
             engine.open_standalone_udp(name, port, &[target.peer.ip()], &pin, strategy).await
         } => result?.ok_or_else(denied)?,
     };
+    runtime.control.note_udp_prepared(verified.strategy);
     let delivery = Arc::new(verified.fallback_policy());
     let (tx, rx) = mpsc::channel::<Vec<u8>>(udp_relay::QUEUE);
     let down = forward_modified_udp(

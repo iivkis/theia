@@ -1569,6 +1569,10 @@ pub(crate) async fn relay_diagnostic_modify<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 impl Tunnel {
+    #[cfg(windows)]
+    pub(crate) fn prepared_strategy(&self) -> Strategy {
+        self.strategy
+    }
     pub(crate) fn diagnostic_strategy(&self) -> &'static str {
         match self.strategy {
             Strategy::Header => "Header",

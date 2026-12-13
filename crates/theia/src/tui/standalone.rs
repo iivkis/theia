@@ -4016,6 +4016,12 @@ impl Panel {
             .status()
     }
 
+    #[cfg(windows)]
+    fn prepared_strategy_text(counts: [u64; 6]) -> String {
+        let [a,b,c,d,e,f] = counts;
+        format!("\nПодготовленные relay за сессию (не доставка):\nTCP Header {a} · Middle {b} · Balanced {c}\nUDP QUIC v1 {d} · v2 {e} · STUN {f}")
+    }
+
     fn connection_details_text(&self) -> String {
         let mut text = self.connection_text(Document::read(&self.path).ok().as_ref());
         use std::fmt::Write as _;
@@ -4036,6 +4042,7 @@ impl Panel {
                 "\nПринято соединений: {}\nОшибок: {}\nБайт к цели: {}\nБайт от цели: {}",
                 s.accepted, s.errors, s.uploaded, s.downloaded
             );
+            text.push_str(&Self::prepared_strategy_text(session.control.strategy_counts()));
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if self.selected_tun()
@@ -4051,6 +4058,7 @@ impl Panel {
                 .map(|broker| broker.snapshot());
             if let Some(counters) = view.as_ref().and_then(|view| view.counters()) {
                 let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}\nИз адаптера: {} пакетов, {} байт\nВ адаптер: {} пакетов, {} байт\nЛокальные IP-пакеты, включая служебные и повторные; не доставка peer.", counters.active, counters.created, counters.rejected, counters.received_packets, counters.received_bytes, counters.injected_packets, counters.injected_bytes);
+                text.push_str(&Self::prepared_strategy_text(counters.strategy_prepared));
             } else {
                 text.push_str("\n\nСчётчики TUN: неизвестны (нет свежего снимка владельца).");
             }

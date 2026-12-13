@@ -352,6 +352,7 @@ mod tests {
             received_bytes: 320,
             injected_packets: 3,
             injected_bytes: 192,
+            strategy_prepared: [0; 6],
         };
         control.publish_tun_counters(counters);
         let request = format!(
