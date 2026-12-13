@@ -85,7 +85,9 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
     let driver = load_installed_wintun();
     let mut guid = GUID::default();
     assert_eq!(unsafe { CoCreateGuid(&mut guid) }, 0);
-    let adapter = driver.create_adapter(guid).expect("native Wintun adapter creation");
+    let adapter = driver
+        .create_adapter(guid)
+        .expect("native Wintun adapter creation");
     let index = adapter.interface_index().expect("native adapter index");
     let ring = adapter.start().expect("native Wintun session");
     assert_eq!(ring.interface_index().unwrap(), index);
