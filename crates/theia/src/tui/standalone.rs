@@ -2461,6 +2461,43 @@ impl Panel {
         self.diagnostic_menu = false;
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn maintenance_actions(&self) -> Vec<ActionItem> {
+        if self.session.is_some()
+            || self.broker.is_some()
+            || matches!(
+                self.tun_state,
+                TunState::Connected | TunState::Preparing | TunState::Stopping | TunState::Recovery
+            )
+        {
+            return Vec::new();
+        }
+        // Unknown ordinary-user observations permit a reviewed privileged
+        // preview only, not a direct change to the installed components.
+        let options: &[(char, &'static str)] = match self.tun_state {
+            TunState::Unavailable(
+                SetupIssue::MissingInstallation | SetupIssue::IncompleteInstallation,
+            ) => &[],
+            TunState::Unavailable(SetupIssue::RetirementPending) => &[
+                ('x', "Завершить удаление TUN"),
+                ('k', "Восстановить компоненты TUN"),
+            ],
+            TunState::Unavailable(SetupIssue::MaintenancePending) => {
+                &[('u', "Завершить обновление TUN")]
+            }
+            TunState::Disconnected => &[
+                ('u', "Обновить компоненты TUN"),
+                ('x', "Удалить компоненты TUN"),
+            ],
+            _ => &[
+                ('u', "Обновить компоненты TUN"),
+                ('x', "Удалить компоненты TUN"),
+                ('k', "Переустановить компоненты TUN"),
+            ],
+        };
+        options.iter().map(|&(key, label)| ActionItem { key, label }).collect()
+    }
+
     fn actions(&self) -> Vec<ActionItem> {
         let item = |key, label| ActionItem { key, label };
         match self.page {
@@ -2479,44 +2516,12 @@ impl Panel {
                     {
                         actions.push(item('m', "Проверить владельца / восстановление TUN"));
                     }
-                    if self.session.is_none()
-                        && self.broker.is_none()
-                        && !matches!(
-                            self.tun_state,
-                            TunState::Connected
-                                | TunState::Preparing
-                                | TunState::Stopping
-                                | TunState::Recovery
-                        )
-                    {
-                        // Known states expose only applicable operations. An
-                        // ordinary-user unknown observation allows a reviewed
-                        // privileged check, never direct mutation.
-                        let options: &[(char, &'static str)] = match self.tun_state {
-                            TunState::Unavailable(
-                                SetupIssue::MissingInstallation
-                                | SetupIssue::IncompleteInstallation,
-                            ) => &[],
-                            TunState::Unavailable(SetupIssue::RetirementPending) => &[
-                                ('x', "Завершить удаление TUN"),
-                                ('k', "Восстановить компоненты TUN"),
-                            ],
-                            TunState::Unavailable(SetupIssue::MaintenancePending) => {
-                                &[('u', "Завершить обновление TUN")]
-                            }
-                            TunState::Disconnected => &[
-                                ('u', "Обновить компоненты TUN"),
-                                ('x', "Удалить компоненты TUN"),
-                            ],
-                            _ => &[
-                                ('u', "Обновить компоненты TUN"),
-                                ('x', "Удалить компоненты TUN"),
-                                ('k', "Переустановить компоненты TUN"),
-                            ],
-                        };
-                        for &(key, label) in options {
-                            if !actions.iter().any(|action| action.key == key) {
-                                actions.push(item(key, label));
+                    // Pending transactions remain explicit primary actions on
+                    // the connection screen; routine maintenance lives in Settings.
+                    if state == ConnectionView::Retired {
+                        for action in self.maintenance_actions() {
+                            if !actions.iter().any(|existing| existing.key == action.key) {
+                                actions.push(action);
                             }
                         }
                     }
@@ -2581,6 +2586,12 @@ impl Panel {
                     item('l', "Экспорт журналов"),
                     item('o', "Открыть папку журналов"),
                 ];
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let items = {
+                    let mut items = items;
+                    items.extend(self.maintenance_actions());
+                    items
+                };
                 items
             }
             _ => Vec::new(),
@@ -3572,7 +3583,9 @@ impl Panel {
                 self.review_tun_management();
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
-            KeyCode::Char(ch @ ('u' | 'x' | 'k')) if self.page == CONNECTION => {
+            KeyCode::Char(ch @ ('u' | 'x' | 'k'))
+                if matches!(self.page, CONNECTION | SETTINGS) =>
+            {
                 use tun_service::setup::MaintenanceOperation as Op;
                 if self.session.is_some()
                     || self.broker.is_some()
@@ -6095,6 +6108,12 @@ mod tests {
         panel.open_page(CONNECTION);
         panel.tun_state = TunState::Unknown;
         for key in ['u', 'x', 'k'] {
+            assert!(!panel.actions().iter().any(|a| a.key == key));
+            panel.key(KeyCode::Char(key)).unwrap();
+            assert!(panel.review.is_none());
+        }
+        panel.open_page(SETTINGS);
+        for key in ['u', 'x', 'k'] {
             assert!(panel.actions().iter().any(|a| a.key == key));
             panel.key(KeyCode::Char(key)).unwrap();
             assert!(
@@ -6105,7 +6124,16 @@ mod tests {
             assert!(panel.broker.is_none());
             assert!(!path.exists());
         }
-        std::fs::remove_dir(root).unwrap();
+        panel.tun_state = TunState::Recovery;
+        assert!(!panel.actions().iter().any(|a| matches!(a.key, 'u' | 'x' | 'k')));
+        panel.tun_state = TunState::Unavailable(SetupIssue::MaintenancePending);
+        assert!(panel.actions().iter().any(|a| a.key == 'u'));
+        let text = include_str!("../../../../examples/anti-dpi.toml")
+            .replace("system_proxy", "tun");
+        std::fs::write(&path, text).unwrap();
+        panel.open_page(CONNECTION);
+        assert!(panel.actions().iter().any(|a| a.key == 'u'));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
