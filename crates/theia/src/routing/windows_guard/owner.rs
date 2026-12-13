@@ -187,10 +187,9 @@ impl MachineOwner {
                 preparing()?;
                 registrar.verify_live()?;
                 capture.verify_ring(&ring)?;
-                if let Some(epoch) = window.sample(
-                    crate::network_scope::generation(),
-                    Instant::now(),
-                )? {
+                if let Some(epoch) =
+                    window.sample(crate::network_scope::generation(), Instant::now())?
+                {
                     return Ok(epoch);
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -319,7 +318,13 @@ mod tests {
         let at = |ms| now + Duration::from_millis(ms);
         assert_eq!(window.sample(Some(2), at(2999)).unwrap(), None);
         assert_eq!(window.sample(Some(3), at(5998)).unwrap(), None);
-        assert_eq!(window.sample(None, at(6000)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(window.sample(Some(3), at(8000)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            window.sample(None, at(6000)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            window.sample(Some(3), at(8000)).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 }

@@ -46,11 +46,15 @@ pub(crate) fn generation() -> Option<u64> {
 #[cfg(windows)]
 pub(crate) fn report_notification_counts(stage: &'static str) {
     let (route, interface, address) = platform::counts();
-    crate::diag!(Info, "tun_runtime", "network_notifications",
+    crate::diag!(
+        Info,
+        "tun_runtime",
+        "network_notifications",
         "stage" = crate::diagnostics::Value::Label(stage),
         "route_notifications" = crate::diagnostics::Value::Count(route),
         "interface_notifications" = crate::diagnostics::Value::Count(interface),
-        "address_notifications" = crate::diagnostics::Value::Count(address));
+        "address_notifications" = crate::diagnostics::Value::Count(address)
+    );
 }
 
 pub(crate) fn observe(remote: SocketAddr) -> Option<Scope> {
@@ -205,7 +209,11 @@ mod platform {
     static ADDRESS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn counts() -> (u64, u64, u64) {
-        (ROUTE.load(Ordering::Acquire), INTERFACE.load(Ordering::Acquire), ADDRESS.load(Ordering::Acquire))
+        (
+            ROUTE.load(Ordering::Acquire),
+            INTERFACE.load(Ordering::Acquire),
+            ADDRESS.load(Ordering::Acquire),
+        )
     }
 
     fn changed() {

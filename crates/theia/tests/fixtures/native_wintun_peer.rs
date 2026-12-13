@@ -693,7 +693,9 @@ fn tcp_reset(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
         let mut frame = [0; MTU];
         let mut retries = 0u32;
         while !worker.is_finished() {
-            if let Some(raw) = ring.receive(&mut frame).unwrap()
+            if let Some(raw) = ring
+                .receive(&mut frame)
+                .unwrap()
                 .and_then(|n| segment(&frame[..n], local, peer, 6))
                 .filter(|raw| raw.len() >= 20 && u16::from_be_bytes([raw[2], raw[3]]) == PORT)
             {
