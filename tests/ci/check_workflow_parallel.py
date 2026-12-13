@@ -204,11 +204,15 @@ contains(lifecycle_script, "Get-VMNetworkAdapter -ManagementOS", "SwitchType -ne
          "New-PSSession -VMId", "Copy-Item", "-ToSession",
          "Receive-TheiaFixtureEvidence", "startup.json", "WaitForExit(15000)",
          "Evidence transfer digest mismatch.", "Clean startup evidence rejected.",
+         "guest-setup.json", "Guest setup evidence rejected.",
+         "Fixture handoff identity mismatch.", "Fixture CA readback mismatch.",
+         "'-ExecutionPolicy','RemoteSigned','-File'", "[IO.FileShare]::ReadWrite",
          "test-owner-vm.ps1", "verify-payload-lifecycle",
          "Official Wintun archive could not be verified.", "Client transfer digest mismatch.",
          "Independent lifecycle payload evidence rejected.")
 require("-SwitchType External" not in lifecycle_script and "-SwitchType Internal" not in lifecycle_script
-        and "Install-WindowsFeature" not in lifecycle_script,
+        and "Install-WindowsFeature" not in lifecycle_script
+        and "Set-ExecutionPolicy" not in lifecycle_script and "'Bypass'" not in lifecycle_script,
         "no host network attachment in the isolated lifecycle controller")
 dev_merge = ("github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev'"
              " && github.event.pull_request.head.repo.full_name == github.repository")

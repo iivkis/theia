@@ -101,7 +101,7 @@ function Open-TheiaGuestSession($Vm, $Credential) {
 function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
     $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
         param($Name)
-        if ($Name -notin @('startup.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
+        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
             throw 'Unexpected evidence filename.'
         }
         $path = Join-Path 'C:\theia-fixture' $Name
@@ -109,8 +109,20 @@ function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destinat
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 1MB) {
             throw 'Unexpected fixture evidence object.'
         }
-        $bytes = [IO.File]::ReadAllBytes($path)
-        if ($bytes.Length -gt 1MB) { throw 'Fixture evidence exceeds bound.' }
+        # Peer processes may still hold their JSONL files open on failure.
+        # Read a bounded snapshot without requiring exclusive writer access.
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            if ($stream.Length -gt 1MB) { throw 'Fixture evidence exceeds bound.' }
+            $length = [int]$stream.Length
+            $bytes = [byte[]]::new($length)
+            $offset = 0
+            while ($offset -lt $length) {
+                $read = $stream.Read($bytes, $offset, $length-$offset)
+                if ($read -eq 0) { throw 'Fixture evidence shortened during transfer.' }
+                $offset += $read
+            }
+        } finally { $stream.Dispose() }
         $sha = [Security.Cryptography.SHA256]::Create()
         try {
             [pscustomobject]@{
@@ -234,8 +246,11 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
             } while ($clock.Elapsed.TotalSeconds -lt 30)
             throw 'Independent peer readiness expired.'
         }
-        $job = Invoke-Command -Session $client -AsJob -ArgumentList $ImageSha,([int]$clientIndex) -ScriptBlock {
-            param($ExpectedSha,$Index)
+        $scriptSha = (Get-FileHash -LiteralPath (Join-Path $Bundle 'client\test-owner-vm.ps1') -Algorithm SHA256).Hash
+        $installSha = (Get-FileHash -LiteralPath (Join-Path $Bundle 'client\install-owner.ps1') -Algorithm SHA256).Hash
+        $rootSha = (Get-FileHash -LiteralPath (Join-Path $Bundle 'client\root.cer') -Algorithm SHA256).Hash
+        $job = Invoke-Command -Session $client -AsJob -ArgumentList $ImageSha,([int]$clientIndex),$scriptSha,$installSha,$rootSha -ScriptBlock {
+            param($ExpectedSha,$Index,$ScriptSha,$InstallSha,$RootSha)
             $ErrorActionPreference = 'Stop'
             Set-Location C:\theia-fixture
             if ((Get-FileHash -LiteralPath theia-client.exe -Algorithm SHA256).Hash -ine $ExpectedSha) { throw 'Client transfer digest mismatch.' }
@@ -292,8 +307,69 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 [IO.File]::WriteAllText('C:\theia-fixture\startup.json', (ConvertTo-Json -InputObject $startup -Depth 4), [Text.UTF8Encoding]::new($false))
                 Write-Host "Clean startup: stage=$($startup.stage) exit=$($startup.exit_hex) win32=$($startup.win32_error) timeout=$($startup.timed_out) verified=$($startup.version_verified)"
             }
-            $null = Import-Certificate -FilePath root.cer -CertStoreLocation Cert:\LocalMachine\Root
-            & .\test-owner-vm.ps1 -IsolatedVm -TheiaExe 'C:\theia-fixture\theia-client.exe' -TheiaSha256 $ExpectedSha -WintunArchive 'C:\theia-fixture\wintun.zip' -Config 'C:\theia-fixture\config.toml' -TestPeer '11.77.1.2' -TestPeerV6 '2001:4860:77:2::2' -TestPort 49003 -PhysicalInterfaceIndex $Index -EvidencePath 'C:\theia-fixture\echo-guest.jsonl' -DnsEvidencePath 'C:\theia-fixture\dns-guest.jsonl' -DnsFixtureDomain 'origin.theia-fixture.com'
+            $setup = [ordered]@{
+                schema = 1; sha256 = $ExpectedSha; stage = 'verify_guest_token'
+                elevated = $false; script_verified = $false; ca_verified = $false
+                policy = @{}; category = $null; hresult = $null; line = $null
+                exit_code = $null; result = 'failed'
+            }
+            $worker = $null
+            try {
+                $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+                $setup.elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                if (!$setup.elevated -or ![Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') {
+                    throw 'Fixture requires an elevated 64-bit Windows PowerShell guest session.'
+                }
+                $setup.stage = 'verify_local_scripts'
+                foreach ($entry in @(@{name='test-owner-vm.ps1';sha=$ScriptSha},@{name='install-owner.ps1';sha=$InstallSha},@{name='root.cer';sha=$RootSha})) {
+                    $file = Get-Item -LiteralPath (Join-Path 'C:\theia-fixture' $entry.name)
+                    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                        (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $entry.sha) {
+                        throw 'Fixture handoff identity mismatch.'
+                    }
+                    if ($entry.name -like '*.ps1' -and @(Get-Item -LiteralPath $file.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue).Count -ne 0) {
+                        throw 'Unexpected remote-origin mark on local fixture script.'
+                    }
+                }
+                $setup.script_verified = $true
+                foreach ($scope in @(Get-ExecutionPolicy -List)) { $setup.policy[$scope.Scope.ToString()] = $scope.ExecutionPolicy.ToString() }
+                $setup.stage = 'import_fixture_ca'
+                $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new('C:\theia-fixture\root.cer')
+                try {
+                    $installed = Import-Certificate -FilePath 'C:\theia-fixture\root.cer' -CertStoreLocation Cert:\LocalMachine\Root -ErrorAction Stop
+                    if ($installed.Thumbprint -cne $cert.Thumbprint -or
+                        !(Test-Path -LiteralPath ("Cert:\LocalMachine\Root\"+$cert.Thumbprint))) {
+                        throw 'Fixture CA readback mismatch.'
+                    }
+                    $setup.ca_verified = $true
+                } finally { $cert.Dispose() }
+                $setup.stage = 'execute_local_lifecycle'
+                # The stock desktop may use Restricted by default. Allow
+                # only local, exact-hash scripts in this one child process.
+                # MachinePolicy/UserPolicy still take precedence. No global
+                # policy, UAC, driver integrity or ACL change.
+                $powershell = Join-Path $PSHOME 'powershell.exe'
+                $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File','C:\theia-fixture\test-owner-vm.ps1','-IsolatedVm','-TheiaExe','C:\theia-fixture\theia-client.exe','-TheiaSha256',$ExpectedSha,'-WintunArchive','C:\theia-fixture\wintun.zip','-Config','C:\theia-fixture\config.toml','-TestPeer','11.77.1.2','-TestPeerV6','2001:4860:77:2::2','-TestPort','49003','-PhysicalInterfaceIndex',"$Index",'-EvidencePath','C:\theia-fixture\echo-guest.jsonl','-DnsEvidencePath','C:\theia-fixture\dns-guest.jsonl','-DnsFixtureDomain','origin.theia-fixture.com')
+                $worker = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory 'C:\theia-fixture' -NoNewWindow -PassThru -RedirectStandardOutput 'C:\theia-fixture\guest-lifecycle.stdout' -RedirectStandardError 'C:\theia-fixture\guest-lifecycle.stderr'
+                $null = $worker.Handle
+                if (!$worker.WaitForExit(600000)) {
+                    $worker.Kill()
+                    $null = $worker.WaitForExit(5000)
+                    throw 'Local lifecycle deadline expired.'
+                }
+                $setup.exit_code = $worker.ExitCode
+                if ($setup.exit_code -ne 0) { throw "Local lifecycle process failed (exit=$($setup.exit_code))." }
+                $setup.result = 'passed'
+            } catch {
+                $setup.category = [int]$_.CategoryInfo.Category
+                $setup.hresult = [int]$_.Exception.GetBaseException().HResult
+                $setup.line = [int]$_.InvocationInfo.ScriptLineNumber
+                throw
+            } finally {
+                if ($null -ne $worker) { $worker.Dispose() }
+                [IO.File]::WriteAllText('C:\theia-fixture\guest-setup.json', (ConvertTo-Json -InputObject $setup -Depth 4), [Text.UTF8Encoding]::new($false))
+                Write-Host "Guest setup: stage=$($setup.stage) elevated=$($setup.elevated) scripts=$($setup.script_verified) CA=$($setup.ca_verified) category=$($setup.category) hresult=$($setup.hresult) exit=$($setup.exit_code)"
+            }
         }
         if (!(Wait-Job -Job $job -Timeout 660)) { throw 'Native TUN lifecycle deadline expired.' }
         Receive-Job -Job $job -ErrorAction Stop | Write-Host
@@ -306,12 +382,16 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) { throw 'Independent peer did not complete successfully.' }
             }
         }
-        foreach ($file in @('startup.json','echo-guest.jsonl','dns-guest.jsonl')) {
+        foreach ($file in @('startup.json','guest-setup.json','echo-guest.jsonl','dns-guest.jsonl')) {
             Receive-TheiaFixtureEvidence $client $file $Evidence
         }
         $startup = Get-Content -LiteralPath (Join-Path $Evidence 'startup.json') -Raw | ConvertFrom-Json
         if ($startup.result -cne 'passed' -or !$startup.version_verified -or $startup.sha256 -cne $ImageSha -or $startup.exit_code -ne 0) {
             throw 'Clean startup evidence rejected.'
+        }
+        $setup = Get-Content -LiteralPath (Join-Path $Evidence 'guest-setup.json') -Raw | ConvertFrom-Json
+        if ($setup.result -cne 'passed' -or !$setup.elevated -or !$setup.script_verified -or !$setup.ca_verified -or $setup.sha256 -cne $ImageSha -or $setup.exit_code -ne 0) {
+            throw 'Guest setup evidence rejected.'
         }
         foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl')) {
             Receive-TheiaFixtureEvidence $peer $file $Evidence
@@ -325,7 +405,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
             if ($null -ne $entry.session) {
                 Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
                 $collection = $null
