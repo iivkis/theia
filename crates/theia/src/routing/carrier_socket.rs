@@ -182,15 +182,38 @@ pub(crate) fn admit_tcp_dial(socket: &TcpSocket, peer: SocketAddr) -> io::Result
     admit_tcp_dial_for(socket, peer, false)
 }
 
+// Only report native Windows carrier failures. Bounded by fixed stages,
+// and preserve the original error without formatting endpoints.
+fn native_tcp_stage<T>(bit: u32, stage: &'static str, result: io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    if active() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        if let Err(error) = &result {
+            let mask = 1u32 << bit;
+            if SEEN.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+                crate::diag!(Error, "tun_runtime", "stage_failed",
+                    "stage" = crate::diagnostics::Value::Label(stage),
+                    "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (bit, stage);
+    result
+}
+
 fn admit_tcp_dial_for(socket: &TcpSocket, peer: SocketAddr, control: bool) -> io::Result<Lease> {
     if active() {
-        prepare_tcp(socket).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        let mut source = selected_source(peer).map_err(|_| io::ErrorKind::PermissionDenied)?;
+        native_tcp_stage(0, "carrier_prepare_tcp", prepare_tcp(socket))
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        let mut source = native_tcp_stage(1, "carrier_source", selected_source(peer))
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
         if source.ip().is_unspecified() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         source.set_port(0);
-        socket.bind(source)?;
+        native_tcp_stage(2, "carrier_bind", socket.bind(source))?;
     }
     let lease = if control {
         CURRENT
@@ -202,7 +225,8 @@ fn admit_tcp_dial_for(socket: &TcpSocket, peer: SocketAddr, control: bool) -> io
     } else {
         tcp(socket, peer)
     };
-    lease.map_err(|_| io::ErrorKind::PermissionDenied.into())
+    native_tcp_stage(3, "carrier_register", lease)
+        .map_err(|_| io::ErrorKind::PermissionDenied.into())
 }
 
 pub(crate) async fn connect_tcp(peer: SocketAddr, nodelay: bool) -> io::Result<(TcpStream, Lease)> {
@@ -225,7 +249,7 @@ async fn connect_tcp_for(
     } else {
         admit_tcp_dial(&socket, peer)?
     };
-    let stream = socket.connect(peer).await?;
+    let stream = native_tcp_stage(4, "carrier_os_connect", socket.connect(peer).await)?;
     if nodelay {
         stream.set_nodelay(true)?;
     }
