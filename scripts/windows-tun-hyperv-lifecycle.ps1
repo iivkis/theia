@@ -27,12 +27,21 @@ function New-TheiaLifecycleBundle([string]$Root, [string]$Repository) {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $base 'python.exe'))) {
         throw 'Missing staged Python runtime.'
     }
+    $pythonClock = [Diagnostics.Stopwatch]::StartNew()
     foreach ($file in @('python.exe','python3.dll','python312.dll','vcruntime140.dll','vcruntime140_1.dll','DLLs','Lib')) {
         Copy-Item -LiteralPath (Join-Path $base $file) -Destination $pythonRoot -Recurse
     }
     & python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --target (Join-Path $pythonRoot 'deps') h2==4.2.0 hpack==4.1.0 hyperframe==6.1.0 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw 'Independent DoH dependencies unavailable.' }
-    Compress-Archive -Path (Join-Path $pythonRoot '*') -DestinationPath (Join-Path $peer 'python.zip')
+    Write-Host "Fixture Python staging: seconds=$([math]::Round($pythonClock.Elapsed.TotalSeconds,2))"
+    $pythonClock.Restart()
+    # Native ZipFile avoids per-entry PowerShell pipeline overhead. Fastest
+    # retains the complete runtime and pinned dependencies with the same
+    # archive root layout expected by the isolated guest.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $pythonArchive = Join-Path $peer 'python.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($pythonRoot, $pythonArchive, [IO.Compression.CompressionLevel]::Fastest, $false)
+    Write-Host "Fixture Python archive: seconds=$([math]::Round($pythonClock.Elapsed.TotalSeconds,2)) bytes=$((Get-Item -LiteralPath $pythonArchive).Length)"
     Remove-Item -LiteralPath $pythonRoot -Recurse -Force
 
     # Ephemeral private CA: only its public certificate is imported into the
