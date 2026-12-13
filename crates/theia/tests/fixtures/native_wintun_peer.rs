@@ -149,10 +149,10 @@ fn receive(
 ) -> Vec<u8> {
     let mut packet = [0; MTU];
     loop {
-        if let Some(n) = ring.receive(&mut packet).unwrap()
-            && let Some(bytes) = segment(&packet[..n], local, peer, protocol)
-            && bytes.len() >= 4
-            && u16::from_be_bytes([bytes[2], bytes[3]]) == port
+        let received = ring.receive(&mut packet).unwrap();
+        if let Some(bytes) = received
+            .and_then(|n| segment(&packet[..n], local, peer, protocol))
+            .filter(|bytes| bytes.len() >= 4 && u16::from_be_bytes([bytes[2], bytes[3]]) == port)
         {
             return bytes.to_vec();
         }
