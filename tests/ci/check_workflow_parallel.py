@@ -216,7 +216,16 @@ require("needs:" not in client_build and "cargo build" not in guest
         "native build and guest provisioning must overlap until guest readiness")
 contains(required_step(guest, "Validate isolated lifecycle scripts and evidence verifier"),
          "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
-         "Parser]::ParseFile", "test_tun_owner_peer.py")
+         "Parser]::ParseFile", "test_tun_owner_peer.py",
+         "Read-CaptureIdentity", "Select-CaptureAdapter",
+         "Test-CaptureIdentityOracle", "FunctionDefinitionAst")
+owner_fixture = (ROOT / "drivers/windows/wintun/test-owner-vm.ps1").read_text(encoding="utf-8")
+contains(owner_fixture, "RegistryView]::Registry64", "RegistryValueKind]::Binary",
+         "Read-CaptureIdentity $bytes", "Select-CaptureAdapter $identity $rows",
+         "$row.NetLuid", "$row.ifIndex", "$script:observedCaptureGuids.Contains",
+         "@(Capture-Adapters).Count", "Capture journal changed during independent observation.")
+require(owner_fixture.count(" = Assert-CaptureIdentity") == 2,
+        "verify exact journal and capture identity at both Connect and Reconnect")
 contains(required_step(guest, "Boot verified Windows 11 on exact main source"),
          "RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}",
          "GH_TOKEN:", "$parameters.LifecycleEvidence",
