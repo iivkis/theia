@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 from pathlib import Path
 import subprocess
 import unittest
@@ -101,6 +103,26 @@ class WslProvisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wsl.provision(lambda: None, execute)
             execute.assert_called_once()
+
+    def test_terminal_install_failure_logs_only_numeric_hresult(self):
+        execute = self.execute()
+        base = execute.side_effect
+
+        def invoke(args, **kw):
+            if "--install" in args:
+                return subprocess.CompletedProcess(
+                    args, 4294967295, stdout=b"private-path 0x80072ee2",
+                    stderr="private-account 0x80070005".encode("utf-16-le"))
+            return base(args, **kw)
+
+        execute.side_effect = invoke
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), self.assertRaisesRegex(ValueError, "install failed"):
+            wsl.provision(lambda: None, execute)
+        self.assertIn("0X80072EE2", log.getvalue())
+        self.assertIn("0X80070005", log.getvalue())
+        self.assertNotIn("private-", log.getvalue())
+        self.assertEqual(execute.call_count, 2)
 
     def test_global_deadline_prevents_new_operation(self):
         execute = self.execute()
