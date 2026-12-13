@@ -227,6 +227,53 @@ fn dns_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     }
 }
 
+// A bounded burst verifies queue continuity after invalid-frame rejection,
+// not forced exhaustion of the asynchronously drained native driver ring.
+fn udp_burst(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
+    for frame in [Vec::new(), vec![0; MTU + 1]] {
+        assert_eq!(ring.try_send(&frame).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    let socket = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
+    pin(&socket, local, index);
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.connect(SocketAddr::new(peer, DNS)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    const COUNT: usize = 32;
+    let pairs: Vec<_> = (0..COUNT).map(|i| dns_pair(0x7000 + i as u16)).collect();
+    for (query, _) in &pairs {
+        assert_eq!(socket.send(query).unwrap(), query.len());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = [false; COUNT];
+    for _ in 0..COUNT {
+        let udp = receive(ring, local, peer, 17, DNS, deadline);
+        assert!(udp.len() >= 10);
+        assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), port);
+        assert_eq!(usize::from(u16::from_be_bytes([udp[4], udp[5]])), udp.len());
+        let id = u16::from_be_bytes([udp[8], udp[9]]);
+        let i = usize::from(id.checked_sub(0x7000).unwrap());
+        assert!(i < COUNT && !seen[i]);
+        assert_eq!(&udp[8..], pairs[i].0.as_slice());
+        seen[i] = true;
+    }
+    assert!(seen.iter().all(|v| *v));
+    for (_, answer) in pairs.iter().rev() {
+        assert!(ring.try_send(&udp_reply(peer, local, port, answer)).unwrap());
+    }
+    seen.fill(false);
+    for _ in 0..COUNT {
+        let mut actual = [0; 512];
+        let n = socket.recv(&mut actual).unwrap();
+        assert!(n >= 2);
+        let id = u16::from_be_bytes([actual[0], actual[1]]);
+        let i = usize::from(id.checked_sub(0x7000).unwrap());
+        assert!(i < COUNT && !seen[i]);
+        assert_eq!(&actual[..n], pairs[i].1.as_slice());
+        seen[i] = true;
+    }
+    assert!(seen.iter().all(|v| *v));
+}
+
 struct TcpPacket {
     port: u16,
     seq: u32,
@@ -392,6 +439,7 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
     for (name, check) in [
         ("DNS UDP concurrent flows", dns_udp as fn(&mut Ring, IpAddr, IpAddr, u32)),
+        ("DNS UDP bounded burst", udp_burst),
         ("DNS TCP retransmission half-close", dns_tcp),
         ("TCP refused reset", tcp_reset),
     ] {
