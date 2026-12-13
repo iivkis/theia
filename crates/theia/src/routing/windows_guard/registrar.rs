@@ -394,29 +394,53 @@ impl WindowsRegistrar {
         capture: &OwnedCapture,
         ring: &Ring,
     ) -> io::Result<()> {
-        if record.phase() != Phase::Pending
-            || record.guard() != &self.inner.plan
-            || !same(record.adapter_guid(), *ring.guid())
-        {
-            return Err(denied());
-        }
-        capture.verify_ring(ring)?;
+        use crate::diagnostics::io_stage;
+
+        io_stage("tun_owner", "capture_admission_record", || {
+            if record.phase() != Phase::Pending
+                || record.guard() != &self.inner.plan
+                || !same(record.adapter_guid(), *ring.guid())
+            {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        io_stage("tun_owner", "capture_admission_ring", || {
+            capture.verify_ring(ring)
+        })?;
         let luid = unsafe { ring.luid().Value };
-        let index = ring.interface_index()?;
-        if luid == self.inner.physical.luid()
-            || !record.recorded_capture_matches(luid, index)
-            || record.observed_capture()?.is_none()
-        {
-            return Err(denied());
-        }
-        let mut state = self.inner.lock()?;
-        state.check_continuity()?;
-        if state.capture.is_some() || state.network_epoch.is_some() {
-            return Err(denied());
-        }
+        let index = io_stage("tun_owner", "capture_admission_index", || {
+            ring.interface_index()
+        })?;
+        io_stage("tun_owner", "capture_admission_binding", || {
+            if luid == self.inner.physical.luid()
+                || !record.recorded_capture_matches(luid, index)
+            {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        io_stage("tun_owner", "capture_admission_observed", || {
+            if record.observed_capture()?.is_none() {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        let mut state = io_stage("tun_owner", "capture_admission_lock", || self.inner.lock())?;
+        io_stage("tun_owner", "capture_admission_continuity_before", || {
+            state.check_continuity()
+        })?;
+        io_stage("tun_owner", "capture_admission_state", || {
+            if state.capture.is_some() || state.network_epoch.is_some() {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
         // Subscribe before the final native transaction and bracket it with
         // the same OS generation. Unknown/delayed topology changes fail closed.
-        let epoch = crate::network_scope::generation().ok_or_else(denied)?;
+        let epoch = io_stage("tun_owner", "capture_admission_epoch", || {
+            crate::network_scope::generation().ok_or_else(denied)
+        })?;
         let rng = SystemRandom::new();
         let mut keys = [[0; 16]; 8];
         for key in &mut keys {
@@ -427,37 +451,59 @@ impl WindowsRegistrar {
         }
         let result = (|| {
             let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
-            let security = Security::new()?;
-            let tx = engine.transaction(false)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact {
-                return Err(denied());
-            }
+            let security = io_stage("tun_owner", "capture_admission_security", Security::new)?;
+            let tx = io_stage("tun_owner", "capture_admission_write_begin", || {
+                engine.transaction(false)
+            })?;
+            io_stage("tun_owner", "capture_admission_guard_before", || {
+                if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
             for (i, key) in keys.into_iter().enumerate() {
                 with_capture_filter(&self.inner.plan, luid, key, i, |rule| {
-                    check(unsafe { FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut()) })?;
-                    verify(engine, &self.inner.plan, rule)
+                    io_stage("tun_owner", "capture_admission_filter_add", || {
+                        check(unsafe {
+                            FwpmFilterAdd0(engine.0, rule, security.0, ptr::null_mut())
+                        })
+                    })?;
+                    io_stage("tun_owner", "capture_admission_filter_readback", || {
+                        verify(engine, &self.inner.plan, rule)
+                    })
                 })?;
             }
-            tx.commit()?;
-            let tx = engine.transaction(true)?;
-            if inspect(engine, &self.inner.plan)? != Observation::Exact {
-                return Err(denied());
-            }
+            io_stage("tun_owner", "capture_admission_write_commit", || tx.commit())?;
+            let tx = io_stage("tun_owner", "capture_admission_read_begin", || {
+                engine.transaction(true)
+            })?;
+            io_stage("tun_owner", "capture_admission_guard_after", || {
+                if inspect(engine, &self.inner.plan)? != Observation::Exact {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
             for (i, key) in keys.into_iter().enumerate() {
                 with_capture_filter(&self.inner.plan, luid, key, i, |rule| {
-                    verify(engine, &self.inner.plan, rule)
+                    io_stage("tun_owner", "capture_admission_filter_committed", || {
+                        verify(engine, &self.inner.plan, rule)
+                    })
                 })?;
             }
-            tx.commit()?;
-            capture.verify_ring(ring)
+            io_stage("tun_owner", "capture_admission_read_commit", || tx.commit())?;
+            io_stage("tun_owner", "capture_admission_ring_after", || {
+                capture.verify_ring(ring)
+            })
         })();
         if let Err(error) = result {
-            state.retire()?;
+            io_stage("tun_owner", "capture_admission_retire", || state.retire())?;
             return Err(error);
         }
         state.capture = Some(CapturePermits { luid, keys });
         state.network_epoch = Some(epoch);
-        state.check_continuity()
+        io_stage("tun_owner", "capture_admission_continuity_after", || {
+            state.check_continuity()
+        })
     }
 
     fn register(
