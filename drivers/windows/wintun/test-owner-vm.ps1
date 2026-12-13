@@ -120,7 +120,7 @@ function Read-CaptureIdentity([byte[]]$Bytes) {
     if ($versions.Count -ne 1 -or $phases.Count -ne 1 -or $adapters.Count -ne 1 -or $sections.Count -ne 1) {
         throw 'Unexpected capture journal version, phase or identity shape.'
     }
-    $words = @($adapters[0].Groups[1].Value.Trim().TrimEnd(',').Split(',') | ForEach-Object { $_.Trim() })
+    $words = @($adapters[0].Groups[1].Value.Trim().TrimEnd([char]',').Split(',') | ForEach-Object { $_.Trim() })
     if ($words.Count -ne 16) { throw 'Invalid journal adapter GUID length.' }
     $octets = [byte[]]::new(16)
     for ($i=0; $i -lt 16; $i++) {
@@ -161,6 +161,47 @@ function Select-CaptureAdapter($Identity, [object[]]$Rows, [uint32]$PhysicalInde
     })
     if ($other.Count -ne 0) { throw 'Additional Theia adapter in capture inventory.' }
     $row
+}
+
+# Exercise the exact projection/selection code before any installation.
+# A singleton PSCustomObject intentionally has no Count property in PS 5.1.
+function Test-CaptureIdentityOracle {
+    $fixture = @'
+version = 1
+adapter = [18, 52, 86, 120, 154, 188, 77, 239, 128, 1, 2, 3, 4, 5, 6, 7]
+phase = "pending"
+[guard]
+[capture]
+luid = 123456789
+index = 42
+'@
+    $encode = { param($value) [Text.Encoding]::UTF8.GetBytes($value) }
+    $identity = Read-CaptureIdentity (& $encode $fixture)
+    if ($identity.Guid -ne [Guid]'12345678-9abc-4def-8001-020304050607' -or
+        $identity.Luid -ne 123456789 -or $identity.Index -ne 42) {
+        throw 'Capture identity oracle GUID byte order or scalar readback regression.'
+    }
+    $row = [pscustomobject]@{ InterfaceGuid=$identity.Guid; ifIndex=42; NetLuid=[uint64]123456789; Status='Up'; Name='test-alias' }
+    $selected = Select-CaptureAdapter -Identity $identity -Rows @($row) -PhysicalIndex 7
+    if ($selected.InterfaceGuid -ne $identity.Guid) { throw 'Singleton adapter selection regression.' }
+
+    $reject = {
+        param([scriptblock]$Action)
+        $failed = $false
+        try { $null = & $Action } catch { $failed = $true }
+        if (!$failed) { throw 'Capture identity oracle accepted negative fixture.' }
+    }
+    & $reject { Read-CaptureIdentity (& $encode ($fixture.Replace('"pending"','"release_authorized"'))) }
+    & $reject { Read-CaptureIdentity (& $encode ($fixture.Replace('luid = 123456789','luid = 0'))) }
+    & $reject { Read-CaptureIdentity (& $encode ($fixture.Replace('index = 42',('index = 42'+[Environment]::NewLine+'index = 43')))) }
+    & $reject { Select-CaptureAdapter -Identity $identity -Rows @() -PhysicalIndex 7 }
+    & $reject { Select-CaptureAdapter -Identity $identity -Rows @($row,$row) -PhysicalIndex 7 }
+    & $reject { Select-CaptureAdapter -Identity $identity -Rows @($row) -PhysicalIndex 42 }
+    $wrong = [pscustomobject]@{ InterfaceGuid=$identity.Guid; ifIndex=42; NetLuid=[uint64]123456790; Status='Up'; Name='test-alias' }
+    & $reject { Select-CaptureAdapter -Identity $identity -Rows @($wrong) -PhysicalIndex 7 }
+    $foreign = [pscustomobject]@{ InterfaceGuid=[Guid]'11111111-2222-4333-8444-555555555555'; ifIndex=43; NetLuid=[uint64]123456790; Status='Up'; Name='Theia-11111111-2222-4333-8444-555555555555' }
+    & $reject { Select-CaptureAdapter -Identity $identity -Rows @($row,$foreign) -PhysicalIndex 7 }
+    Write-Host 'Capture identity oracle positive and negative fixtures PASS.'
 }
 
 function Assert-CaptureIdentity {
@@ -352,6 +393,7 @@ function Capture-Adapters {
     }
 }
 if (@(Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaAntiDpiOwner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
+Test-CaptureIdentityOracle
 $script:physicalBefore = Physical-Settings
 Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
