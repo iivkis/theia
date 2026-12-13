@@ -20,6 +20,23 @@ $base = Join-Path $root 'base.vhdx'
 $manifestPath = Join-Path $root 'manifest.json'
 $scriptSha = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
 $clock = [Diagnostics.Stopwatch]::StartNew()
+function Get-BaseDigest {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    # Read every byte, with a large sequential buffer. Do not rely on
+    # timestamps, cache metadata or sampled blocks for image integrity.
+    $stream = [IO.FileStream]::new($base,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1MB,[IO.FileOptions]::SequentialScan)
+    try {
+        $length = $stream.Length
+        if ($length -le 0 -or $length -gt 32GB) { throw 'Invalid base digest input size.' }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')
+            if ($stream.Position -ne $length -or $stream.Length -ne $length) { throw 'Base changed during digest.' }
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+    Write-Host "Base full SHA-256: seconds=$([math]::Round($timer.Elapsed.TotalSeconds,2)) bytes=$length"
+    $digest
+}
 function Read-VerifiedBase {
     $dir = Get-Item -LiteralPath $root -Force
     if (!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe base cache directory.' }
@@ -34,10 +51,12 @@ function Read-VerifiedBase {
     if ($manifest.schema -ne 1 -or $manifest.iso_sha256 -cne $expected -or
         $manifest.builder_sha256 -cne $scriptSha -or $manifest.base_sha256 -cnotmatch '^[A-F0-9]{64}$' -or
         $manifest.length -ne $file.Length -or $manifest.unbooted -ne $true -or
-        (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash -cne $manifest.base_sha256) {
+        (Get-BaseDigest) -cne $manifest.base_sha256) {
         throw 'Base cache identity mismatch; refusing to mount or boot.'
     }
+    $metadataClock = [Diagnostics.Stopwatch]::StartNew()
     $disk = Get-VHD -Path $base
+    Write-Host "Base VHDX metadata: seconds=$([math]::Round($metadataClock.Elapsed.TotalSeconds,2))"
     if ($disk.VhdFormat -ne 'VHDX' -or $disk.VhdType -ne 'Dynamic' -or
         $disk.Size -ne 64GB -or $disk.Attached -or $disk.ParentPath) {
         throw 'Unexpected base VHDX metadata.'
@@ -111,7 +130,7 @@ if (Test-Path -LiteralPath $manifestPath) {
         Move-Item -LiteralPath $vhd -Destination $base
         $manifest = [ordered]@{
             schema = 1; iso_sha256 = $expected; builder_sha256 = $scriptSha
-            base_sha256 = (Get-FileHash -LiteralPath $base -Algorithm SHA256).Hash
+            base_sha256 = (Get-BaseDigest)
             length = (Get-Item -LiteralPath $base).Length; unbooted = $true
         }
         [IO.File]::WriteAllText($manifestPath,(ConvertTo-Json -InputObject $manifest -Compress),[Text.UTF8Encoding]::new($false))
