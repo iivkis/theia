@@ -658,7 +658,10 @@ fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
                     && packet[8..24] == local
                     && packet[24..40] == peer
                 {
-                    assert_eq!(usize::from(u16::from_be_bytes([packet[4], packet[5]])), n - 40);
+                    assert_eq!(
+                        usize::from(u16::from_be_bytes([packet[4], packet[5]])),
+                        n - 40
+                    );
                     let udp = &packet[40..n];
                     assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), local_port);
                     assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), PORT);
@@ -667,7 +670,10 @@ fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
                     break;
                 }
             }
-            assert!(Instant::now() < deadline, "native ring did not receive IPv6 UDP");
+            assert!(
+                Instant::now() < deadline,
+                "native ring did not receive IPv6 UDP"
+            );
             thread::sleep(Duration::from_millis(5));
         }
         let udp_len = (8 + payload.len()) as u16;
