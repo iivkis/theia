@@ -579,6 +579,60 @@ try {
         throw 'Verified native Wintun ABI test failed or did not run.'
     }
 
+    # A standalone adapter/ring smoke on the already-disposable runner.
+    # No owner activation, global filters, address, route or DNS writes.
+    Assert-NoCapture
+    function Get-SmokeDefaultRoutes {
+        @(Get-NetRoute -PolicyStore ActiveStore | Where-Object {
+            $_.DestinationPrefix -in @('0.0.0.0/0','::/0')
+        } | ForEach-Object {
+            '{0}|{1}|{2}' -f $_.DestinationPrefix,$_.InterfaceIndex,$_.NextHop
+        } | Sort-Object)
+    }
+    $defaultBefore = @(Get-SmokeDefaultRoutes)
+    if (@($defaultBefore | Where-Object { $_ -like '0.0.0.0/0|*' }).Count -eq 0) {
+        throw 'Native smoke requires a known runner control-plane default route.'
+    }
+    $smokeClock = [Diagnostics.Stopwatch]::StartNew()
+    Write-Host 'Native Wintun smoke: create real adapter, open ring, close and verify cleanup'
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Harness
+    $start.Arguments = '--ignored --exact installed_wintun_native_adapter_and_ring_lifecycle --nocapture'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit(60000)) {
+            $proc.Kill()
+            $proc.WaitForExit()
+            throw 'Native Wintun smoke timed out.'
+        }
+        $out = $stdout.GetAwaiter().GetResult()
+        $err = $stderr.GetAwaiter().GetResult()
+        Write-Host $out
+        if ($err) { Write-Host $err }
+        if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok') {
+            throw 'Native Wintun adapter/ring smoke failed or did not run.'
+        }
+    } finally { $proc.Dispose() }
+    # Device removal can settle asynchronously. Never remove an unknown
+    # interface or alter host routing to make this check pass.
+    $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+    while (@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -like 'Theia-*' }).Count -ne 0) {
+        if ($cleanupClock.ElapsedMilliseconds -ge 15000) { throw 'Native Wintun adapter cleanup did not settle.' }
+        Start-Sleep -Milliseconds 250
+    }
+    $defaultAfter = @(Get-SmokeDefaultRoutes)
+    if ($defaultAfter.Count -eq 0 -or ($defaultBefore -join "`n") -cne ($defaultAfter -join "`n")) {
+        throw 'Native Wintun smoke changed runner default-route identity.'
+    }
+    Assert-NoCapture
+    Write-Host "Native Wintun smoke PASS: seconds=$([math]::Round($smokeClock.Elapsed.TotalSeconds,2))"
+
     # The fixture has no resolver and no direct egress consent. Enrollment
     # and Apply are real SCM operations but must not activate Wintun or WFP.
     Assert-NoCapture
