@@ -92,16 +92,36 @@ require("contents: write" not in axiom and "actions: write" not in axiom
         and "continue-on-error" not in axiom and "git push" not in axiom,
         "no privilege or publication in diagnostic workflow")
 require(trigger_contract(extended) == (
-    "push:\n    branches: [main]\n    paths:\n"
+    "push:\n"
+    "    branches: [main]\n"
+    "    paths:\n"
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
     "      - scripts/windows-tun-hyperv-guest.ps1\n"
-    "  workflow_dispatch:\n    inputs:\n      tun_hyperv_probe:\n"
-    '        description: "Only probe isolated Hyper-V capability on windows-2025 (no Windows image or TUN)"\n'
-    "        type: boolean\n        default: false\n"
+    "      - scripts/windows-tun-hyperv-lifecycle.ps1\n"
+    "      - .github/workflows/extended-validation.yml\n"
+    "      - drivers/windows/wintun/test-owner-vm.ps1\n"
+    "      - drivers/windows/wintun/install-owner.ps1\n"
+    "      - drivers/windows/wintun/owner-peer.py\n"
+    "      - drivers/windows/wintun/owner-doh.py\n"
+    "      - crates/theia/src/routing/windows_guard/**\n"
+    "      - crates/theia/src/routing/wintun/**\n"
+    "      - crates/theia/src/routing/wintun.rs\n"
+    "      - crates/theia/src/local_proxy/standalone/tun_actor.rs\n"
+    "  workflow_dispatch:\n"
+    "    inputs:\n"
+    "      tun_hyperv_probe:\n"
+    "        description: \"Only probe isolated Hyper-V capability on windows-2025 (no Windows image or TUN)\"\n"
+    "        type: boolean\n"
+    "        default: false\n"
     "      tun_hyperv_guest:\n"
-    '        description: "Boot a verified isolated Windows 11 guest and check PowerShell Direct (no TUN)"\n'
-    "        type: boolean\n        default: false"
-), "extended trigger must isolate probe changes on main and explicit dispatch")
+    "        description: \"Boot a verified isolated Windows 11 guest and check PowerShell Direct (no TUN)\"\n"
+    "        type: boolean\n"
+    "        default: false\n"
+    "      tun_hyperv_lifecycle:\n"
+    "        description: \"Run native TUN lifecycle in isolated Windows guests\"\n"
+    "        type: boolean\n"
+    "        default: false"
+), "extended trigger must isolate TUN changes on main and explicit dispatch")
 probe = job("tun-hyperv-probe", extended)
 contains(probe, "if: github.event_name == 'push' || inputs.tun_hyperv_probe",
          "runs-on: windows-2025", "timeout-minutes: 5", "persist-credentials: false",
@@ -112,9 +132,9 @@ contains(probe, "if: github.event_name == 'push' || inputs.tun_hyperv_probe",
 require("needs:" not in probe and "cargo " not in probe and "wintun.dll" not in probe,
         "host capability probe must remain independent of native product runs")
 contains(job("specification", extended),
-         "if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest")
+         "if: github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest && !inputs.tun_hyperv_lifecycle")
 contains(job("extended-gate", extended),
-         "if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest")
+         "if: always() && github.event_name == 'workflow_dispatch' && !inputs.tun_hyperv_probe && !inputs.tun_hyperv_guest && !inputs.tun_hyperv_lifecycle")
 probe_script = (ROOT / "scripts/windows-tun-hyperv-probe.ps1").read_text(encoding="utf-8")
 contains(probe_script, "'github-hosted'", "'refs/heads/main'", "New-VMSwitch -Name $name -SwitchType Private",
          "Get-VMNetworkAdapter -ManagementOS", "-NoVHD", "Get-VMHardDiskDrive",
@@ -126,23 +146,39 @@ require("tun-hyperv-probe" not in workflow and "-SwitchType External" not in pro
         and "-SwitchType Internal" not in probe_script and "Install-WindowsFeature" not in probe_script,
         "no host network mutation or extra mandatory CI job")
 guest = job("tun-hyperv-guest", extended)
-contains(guest, "if: github.event_name == 'push' || inputs.tun_hyperv_guest",
-         "runs-on: windows-2025", "timeout-minutes: 45", "persist-credentials: false",
+contains(guest, "if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle",
+         "runs-on: windows-2025", "timeout-minutes: 60", "persist-credentials: false",
          "ref: ${{ github.sha }}", "$env:GITHUB_REF -ne 'refs/heads/main'",
          "(git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA",
-         "windows-tun-hyperv-guest.ps1", "-TestedSha $env:GITHUB_SHA",
-         "path: tun-hyperv-guest.json", "if-no-files-found: error")
-require("needs:" not in guest and "cargo " not in guest and "wintun.dll" not in guest,
-        "guest infrastructure probe must remain independent of native product runs")
+         "windows-tun-hyperv-guest.ps1 @parameters", "TestedSha = $env:GITHUB_SHA",
+         "tun-hyperv-guest.json", "tun-lifecycle-evidence/", "if-no-files-found: error")
+compile_client = required_step(guest, "Compile exact native client for isolated lifecycle")
+contains(compile_client, "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
+         "cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc",
+         "if ($LASTEXITCODE -ne 0)")
+contains(required_step(guest, "Validate isolated lifecycle scripts and evidence verifier"),
+         "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
+         "Parser]::ParseFile", "test_tun_owner_peer.py")
+contains(required_step(guest, "Boot verified Windows 11 on exact main source"),
+         "RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}",
+         "$parameters.LifecycleClient", "$parameters.LifecycleEvidence",
+         "windows-tun-hyperv-guest.ps1 @parameters")
+require("needs:" not in guest and "wintun.dll" not in guest,
+        "native lifecycle must remain isolated from mandatory product jobs")
 guest_script = (ROOT / "scripts/windows-tun-hyperv-guest.ps1").read_text(encoding="utf-8")
 contains(guest_script, "'github-hosted'", "'refs/heads/main'",
          "Get-FileHash -LiteralPath $iso -Algorithm SHA256", "ISO SHA-256 mismatch",
          "Mount-VHD -Path $vhd -Passthru", "$disk.IsBoot -or $disk.IsSystem",
          "Initialize-Disk -InputObject $disk", "/s $efiRoot /f UEFI",
          "New-VMSwitch -Name $name -SwitchType Private", "Get-VMNetworkAdapter -ManagementOS",
-         "Set-VMFirmware -VM $vm -EnableSecureBoot On", "Enable-VMTPM",
+         "Set-VMFirmware -VM $created -EnableSecureBoot On", "Enable-VMTPM",
          "Invoke-Command -VMId $id", "Wait-Job -Job $job -Timeout 660",
          "$reply[0].nonce -cne $nonce", "tun_tested = $false",
+         "packet_capture_verified = $false", "interactive_uac_verified = $false",
+         "New-VHD -Path $clientDisk -ParentPath $vhd -Differencing",
+         "New-VHD -Path $peerDisk -ParentPath $vhd -Differencing",
+         "Invoke-TheiaLifecycle $vm $peerVm",
+         "foreach ($vmName in @($name,$peerName))",
          "Remove-VM -VM $remaining -Force", "Remove-VMSwitch -VMSwitch $remainingSwitch -Force",
          "cleanup_complete")
 require(guest_script.index("ISO SHA-256 mismatch") < guest_script.index("Mount-DiskImage"),
@@ -152,6 +188,15 @@ require(guest_script.index("Refusing to initialize unexpected disk") < guest_scr
 require("tun-hyperv-guest" not in workflow and "-SwitchType External" not in guest_script
         and "-SwitchType Internal" not in guest_script and "Install-WindowsFeature" not in guest_script,
         "no host network mutation or extra mandatory CI job")
+lifecycle_script = (ROOT / "scripts/windows-tun-hyperv-lifecycle.ps1").read_text(encoding="utf-8")
+contains(lifecycle_script, "Get-VMNetworkAdapter -ManagementOS", "SwitchType -ne 'Private'",
+         "New-PSSession -VMId", "Copy-Item", "-ToSession", "-FromSession",
+         "test-owner-vm.ps1", "verify-payload-lifecycle",
+         "Official Wintun archive could not be verified.", "Client transfer digest mismatch.",
+         "Independent lifecycle payload evidence rejected.")
+require("-SwitchType External" not in lifecycle_script and "-SwitchType Internal" not in lifecycle_script
+        and "Install-WindowsFeature" not in lifecycle_script,
+        "no host network attachment in the isolated lifecycle controller")
 dev_merge = ("github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev'"
              " && github.event.pull_request.head.repo.full_name == github.repository")
 spec, gate = job("specification"), job("ci-gate")
