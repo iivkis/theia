@@ -57,9 +57,15 @@ fn carrier_stage<T>(bit: u32, stage: &'static str, result: io::Result<T>) -> io:
     if let Err(error) = &result {
         let mask = 1u32 << bit;
         if SEEN.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
-            crate::diag!(Error, "tun_runtime", "stage_failed",
+            crate::diag!(
+                Error,
+                "tun_runtime",
+                "stage_failed",
                 "stage" = crate::diagnostics::Value::Label(stage),
-                "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                "os_code" = crate::diagnostics::Value::Count(u64::from(
+                    error.raw_os_error().unwrap_or(0) as u32
+                ))
+            );
         }
     }
     result
@@ -134,7 +140,11 @@ impl Identity {
 // Hold the same kernel socket object until its filters are gone. Generic
 // DuplicateHandle is not the Winsock socket duplication API.
 fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
-    carrier_stage(8, "carrier_retain_original_verify", verify_carrier_socket(socket))?;
+    carrier_stage(
+        8,
+        "carrier_retain_original_verify",
+        verify_carrier_socket(socket),
+    )?;
     let mut info = WSAPROTOCOL_INFOW::default();
     if unsafe {
         WSADuplicateSocketW(
@@ -144,8 +154,11 @@ fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
         )
     } != 0
     {
-        return carrier_stage(9, "carrier_duplicate_info",
-            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })));
+        return carrier_stage(
+            9,
+            "carrier_duplicate_info",
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
+        );
     }
     let raw = unsafe {
         WSASocketW(
@@ -158,17 +171,28 @@ fn retain_socket(socket: &impl AsRawSocket) -> io::Result<OwnedSocket> {
         )
     };
     if raw == INVALID_SOCKET {
-        return carrier_stage(10, "carrier_duplicate_open",
-            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })));
+        return carrier_stage(
+            10,
+            "carrier_duplicate_open",
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
+        );
     }
     let duplicate = unsafe { OwnedSocket::from_raw_socket(raw as _) };
     // Preserve the non-inheritance invariant even if the provider does
     // not apply the requested creation flag to a duplicated descriptor.
     // The full independent verification still follows this operation.
     if unsafe { SetHandleInformation(raw as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
-        return carrier_stage(11, "carrier_duplicate_no_inherit", Err(io::Error::last_os_error()));
+        return carrier_stage(
+            11,
+            "carrier_duplicate_no_inherit",
+            Err(io::Error::last_os_error()),
+        );
     }
-    carrier_stage(12, "carrier_duplicate_verify", verify_carrier_socket(&duplicate))?;
+    carrier_stage(
+        12,
+        "carrier_duplicate_verify",
+        verify_carrier_socket(&duplicate),
+    )?;
     Ok(duplicate)
 }
 
@@ -549,7 +573,11 @@ impl WindowsRegistrar {
             luid: self.inner.physical.luid(),
         };
         carrier_stage(0, "carrier_tuple", tuple.validate())?;
-        carrier_stage(1, "carrier_physical_pin", self.inner.physical.pin_socket(socket, peer, local))?;
+        carrier_stage(
+            1,
+            "carrier_physical_pin",
+            self.inner.physical.pin_socket(socket, peer, local),
+        )?;
         let retained = carrier_stage(2, "carrier_retain_socket", retain_socket(socket))?;
         let mut state = carrier_stage(3, "carrier_lock", self.inner.lock())?;
         carrier_stage(4, "carrier_continuity", state.check_continuity())?;

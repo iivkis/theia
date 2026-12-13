@@ -192,9 +192,15 @@ fn native_tcp_stage<T>(bit: u32, stage: &'static str, result: io::Result<T>) -> 
         if let Err(error) = &result {
             let mask = 1u32 << bit;
             if SEEN.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
-                crate::diag!(Error, "tun_runtime", "stage_failed",
+                crate::diag!(
+                    Error,
+                    "tun_runtime",
+                    "stage_failed",
                     "stage" = crate::diagnostics::Value::Label(stage),
-                    "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                    "os_code" = crate::diagnostics::Value::Count(u64::from(
+                        error.raw_os_error().unwrap_or(0) as u32
+                    ))
+                );
             }
         }
     }
