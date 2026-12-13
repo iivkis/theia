@@ -99,6 +99,11 @@ require(trigger_contract(extended) == (
     "      - scripts/windows-tun-hyperv-guest.ps1\n"
     "      - scripts/windows-tun-hyperv-base.ps1\n"
     "      - scripts/ci-tun-client-artifact.py\n"
+    "      - scripts/ci-boringssl-cache.py\n"
+    "      - vendor/btls-sys/**\n"
+    "      - Cargo.lock\n"
+    "      - Cargo.toml\n"
+    "      - crates/theia/Cargo.toml\n"
     "      - scripts/ci-wait-coverage.py\n"
     "      - tests/ci/test_tun_client_artifact.py\n"
     "      - scripts/windows-tun-hyperv-lifecycle.ps1\n"
@@ -166,14 +171,40 @@ contains(release_workflow, portable_flag, "v3-static-crt",
          "Windows portable import contract failed.")
 client_build = job("tun-hyperv-client", extended)
 contains(client_build, "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
-         portable_flag, "release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc",
-         "save-if: false", "persist-credentials: false", "Wrong immutable main source.")
+         portable_flag, "tun-release-client-v1-static-crt-x86_64-pc-windows-msvc",
+         "cache-mode: write", "persist-credentials: false", "Wrong immutable main source.",
+         "git rev-parse HEAD:vendor/btls-sys", "key: ${{ steps.native-source.outputs.vendor_tree }}",
+         "env-vars: ImageOS ImageVersion", "cache-workspace-crates: false",
+         "cache-bin: false", "cache-all-crates: false", "cache-on-failure: false",
+         "save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}")
+native_plan = required_step(client_build, "Plan exact release BoringSSL dependency cache")
+native_restore = required_step(client_build, "Restore exact release BoringSSL archives")
+native_ready = required_step(client_build, "Validate release BoringSSL cache payload")
+native_save = required_step(client_build, "Save verified release BoringSSL archives")
+contains(native_plan, "ci-boringssl-cache.py plan native", "id: tun-boringssl-key")
+contains(native_restore, "actions/cache/restore@v4", "steps.tun-boringssl-key.outputs.enabled == 'true'",
+         "steps.tun-boringssl-key.outputs.path",
+         "steps.tun-boringssl-key.outputs.key }}-tun-release-static-crt-v1")
+contains(native_ready, "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'",
+         "steps.tun-boringssl-cache.outputs.cache-hit != 'true'", "ci-boringssl-cache.py ready")
+contains(native_save, "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'",
+         "steps.tun-boringssl-ready.outputs.ready == 'true'", "actions/cache/save@v4",
+         "steps.tun-boringssl-key.outputs.path",
+         "steps.tun-boringssl-key.outputs.key }}-tun-release-static-crt-v1")
+require("restore-keys" not in native_restore and client_build.index("Publish exact native client handoff")
+        < client_build.index("Validate release BoringSSL cache payload")
+        < client_build.index("Save verified release BoringSSL archives"),
+        "release native archive cache is exact, dependency-only and success-gated")
 contains(job("specification"), "test_windows_release_imports.py", "test_tun_client_artifact.py")
 compile_client = required_step(client_build, "Compile exact native client for isolated lifecycle")
 contains(compile_client,
          "cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc",
-         "if ($LASTEXITCODE -ne 0)", "python scripts/check-windows-release-imports.py",
-         "Windows portable import contract failed.")
+         "if ($buildCode -ne 0)", "python scripts/check-windows-release-imports.py",
+         "Windows portable import contract failed.", "--timings",
+         "Native release compilation seconds:", "Rust dependency cache hit:",
+         "BoringSSL release archive cache hit:")
+contains(required_step(client_build, "Upload native release compilation timing"),
+         "target/cargo-timings/cargo-timing.html", "actions/upload-artifact@v4")
 contains(required_step(client_build, "Publish exact native client handoff"),
          "actions/upload-artifact@v4", "tun-native-client-a" + "${{ github.run_attempt }}",
          "tun-client-handoff/", "if-no-files-found: error")
@@ -309,9 +340,9 @@ require("gh workflow run" not in workflow + extended and "git push" not in exten
 contains(extended, 'test "$GITHUB_REF" = refs/heads/main',
          'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', 'echo "tested_sha=$GITHUB_SHA"',
          "cache-mode: read")
-require(extended.count("cache-mode: write") == 1 and "cache-mode: write" in guest
-        and "continue-on-error" not in workflow + extended,
-        "only pristine guest base cache may be written by extended workflow")
+require(extended.count("cache-mode: write") == 2 and "cache-mode: write" in guest
+        and "cache-mode: write" in client_build and "continue-on-error" not in workflow + extended,
+        "extended writers limited to pristine guest base and trusted release dependencies")
 contains(workflow, "cache-mode: read", "cancel-in-progress: false",
          "ci-main-merge-${{ github.event.pull_request.merge_commit_sha || github.run_id }}")
 # Only trusted Windows cache producers get a cold recovery budget.
