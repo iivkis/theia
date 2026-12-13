@@ -638,16 +638,31 @@ impl<R: PacketRing> Actor<'_, R> {
         // A silent/idle ring must not mask policy loss or a DNS/route
         // change. WFP is checked separately by Runtime before egress.
         if !self.runtime.live() {
-            crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("runtime_live"));
+            crate::diag!(
+                Error,
+                "tun_runtime",
+                "stage_failed",
+                "stage" = crate::diagnostics::Value::Label("runtime_live")
+            );
             return Err(denied());
         }
         if !self.runtime.snapshot()?.live() {
-            crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("active_policy_live"));
+            crate::diag!(
+                Error,
+                "tun_runtime",
+                "stage_failed",
+                "stage" = crate::diagnostics::Value::Label("active_policy_live")
+            );
             return Err(denied());
         }
         if self.capture_checked.elapsed() >= Duration::from_millis(250) {
             if !(self.capture_live)() {
-                crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("capture_inventory"));
+                crate::diag!(
+                    Error,
+                    "tun_runtime",
+                    "stage_failed",
+                    "stage" = crate::diagnostics::Value::Label("capture_inventory")
+                );
                 return Err(denied());
             }
             self.capture_checked = Instant::now();
@@ -659,11 +674,18 @@ impl<R: PacketRing> Actor<'_, R> {
                 return Err(denied());
             }
             let Some(n) = self.ring.receive(&mut frame).map_err(|error| {
-                crate::diag!(Error, "tun_runtime", "stage_failed",
+                crate::diag!(
+                    Error,
+                    "tun_runtime",
+                    "stage_failed",
                     "stage" = crate::diagnostics::Value::Label("ring_receive"),
-                    "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                    "os_code" = crate::diagnostics::Value::Count(u64::from(
+                        error.raw_os_error().unwrap_or(0) as u32
+                    ))
+                );
                 ClientError::Io
-            })? else {
+            })?
+            else {
                 break;
             };
             if n == 0 || n > MTU {
@@ -690,7 +712,12 @@ impl<R: PacketRing> Actor<'_, R> {
                     }
                 }
                 Err(StackError::Stack | StackError::Stale) => {
-                    crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("stack_ingest"));
+                    crate::diag!(
+                        Error,
+                        "tun_runtime",
+                        "stage_failed",
+                        "stage" = crate::diagnostics::Value::Label("stack_ingest")
+                    );
                     return Err(ClientError::Protocol);
                 }
                 Err(_) => {} // bounded overload, unsupported protocol or invalid frame
@@ -779,9 +806,15 @@ impl<R: PacketRing> Actor<'_, R> {
                     Ok(())
                 }
                 Err(error) => {
-                    crate::diag!(Error, "tun_runtime", "stage_failed",
+                    crate::diag!(
+                        Error,
+                        "tun_runtime",
+                        "stage_failed",
                         "stage" = crate::diagnostics::Value::Label("ring_send"),
-                        "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32)));
+                        "os_code" = crate::diagnostics::Value::Count(u64::from(
+                            error.raw_os_error().unwrap_or(0) as u32
+                        ))
+                    );
                     ring_failed = true;
                     Err(ClientError::Io)
                 }
@@ -889,7 +922,12 @@ impl<R: PacketRing> Actor<'_, R> {
             ("flow_cleanup", cleanup.is_err()),
         ] {
             if failed {
-                crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label(stage));
+                crate::diag!(
+                    Error,
+                    "tun_runtime",
+                    "stage_failed",
+                    "stage" = crate::diagnostics::Value::Label(stage)
+                );
             }
         }
         result.and(diagnostic_cleanup).and(revoked).and(cleanup)

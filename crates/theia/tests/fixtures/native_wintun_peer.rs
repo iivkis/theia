@@ -31,7 +31,10 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
     use std::{os::windows::ffi::OsStrExt, path::PathBuf};
     use windows_sys::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE},
-        NetworkManagement::{IpHelper::{GetIfEntry2, MIB_IF_ROW2}, Ndis::NET_LUID_LH},
+        NetworkManagement::{
+            IpHelper::{GetIfEntry2, MIB_IF_ROW2},
+            Ndis::NET_LUID_LH,
+        },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     };
     type Open = unsafe extern "system" fn(*const u16) -> HANDLE;
@@ -43,7 +46,8 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
 
     let clock = Instant::now();
     let path = PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
-        .join("TheiaAntiDpi").join("wintun.dll");
+        .join("TheiaAntiDpi")
+        .join("wintun.dll");
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // Borrow the existing verified module; do not load a second DLL.
     let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
@@ -70,7 +74,9 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceIndex = adapter.interface_index().unwrap();
     assert_eq!(unsafe { GetIfEntry2(&mut row) }, 0);
-    assert_eq!(unsafe { row.InterfaceLuid.Value }, unsafe { adapter.luid().Value });
+    assert_eq!(unsafe { row.InterfaceLuid.Value }, unsafe {
+        adapter.luid().Value
+    });
     assert!(row.Alias[0] != 0 && row.Alias.contains(&0));
     let handle = unsafe { open(row.Alias.as_ptr()) };
     assert!(!handle.is_null(), "native pressure adapter open failed");
@@ -88,21 +94,33 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
     for _ in 0..4096 {
         let slot = unsafe { allocate(session.0, MTU as u32) };
         if slot.is_null() {
-            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(ERROR_BUFFER_OVERFLOW as i32));
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_BUFFER_OVERFLOW as i32)
+            );
             break;
         }
         count += 1;
     }
-    assert!(count > 0 && count < 4096, "actual driver ring must saturate within its capacity");
+    assert!(
+        count > 0 && count < 4096,
+        "actual driver ring must saturate within its capacity"
+    );
     let slot = unsafe { allocate(session.0, MTU as u32) };
     assert!(slot.is_null());
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(ERROR_BUFFER_OVERFLOW as i32));
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(ERROR_BUFFER_OVERFLOW as i32)
+    );
     // End cancels outstanding unsubmitted reservations. Never dereference
     // them or call SendPacket; no stale pointer escapes this function.
     drop(session);
     drop(opened);
     assert_eq!(adapter.interface_index().unwrap(), row.InterfaceIndex);
-    eprintln!("native Wintun allocation exhaustion and session cancellation PASS count={count} ms={}", clock.elapsed().as_millis());
+    eprintln!(
+        "native Wintun allocation exhaustion and session cancellation PASS count={count} ms={}",
+        clock.elapsed().as_millis()
+    );
 }
 
 const DNS: u16 = 53;
@@ -126,7 +144,15 @@ fn pin(socket: &impl AsRawSocket, local: IpAddr, index: u32) {
     let mut actual = 0u32;
     let mut len = 4;
     assert_eq!(
-        unsafe { getsockopt(raw, level, option, (&mut actual as *mut u32).cast(), &mut len) },
+        unsafe {
+            getsockopt(
+                raw,
+                level,
+                option,
+                (&mut actual as *mut u32).cast(),
+                &mut len,
+            )
+        },
         0
     );
     assert_eq!((actual, len), (index, 4));
@@ -206,7 +232,10 @@ fn segment(packet: &[u8], src: IpAddr, dst: IpAddr, protocol: u8) -> Option<&[u8
             let header = usize::from(packet[0] & 15) * 4;
             assert!(header >= 20 && header <= packet.len());
             assert_eq!(u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff, 0);
-            assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])), packet.len());
+            assert_eq!(
+                usize::from(u16::from_be_bytes([packet[2], packet[3]])),
+                packet.len()
+            );
             Some(&packet[header..])
         }
         (IpAddr::V6(a), IpAddr::V6(b))
@@ -216,7 +245,10 @@ fn segment(packet: &[u8], src: IpAddr, dst: IpAddr, protocol: u8) -> Option<&[u8
                 && packet[8..24] == a.octets()
                 && packet[24..40] == b.octets() =>
         {
-            assert_eq!(usize::from(u16::from_be_bytes([packet[4], packet[5]])), packet.len() - 40);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([packet[4], packet[5]])),
+                packet.len() - 40
+            );
             Some(&packet[40..])
         }
         _ => None,
@@ -250,8 +282,8 @@ fn dns_pair(id: u16) -> (Vec<u8>, Vec<u8>) {
     // fixed TEST-NET answer. Never use the system resolver or a public DNS.
     let mut query = Vec::from(id.to_be_bytes());
     query.extend_from_slice(&[
-        1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'f', b'i', b'x', b't', b'u', b'r', b'e',
-        7, b'i', b'n', b'v', b'a', b'l', b'i', b'd', 0, 0, 1, 0, 1,
+        1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'f', b'i', b'x', b't', b'u', b'r', b'e', 7, b'i', b'n',
+        b'v', b'a', b'l', b'i', b'd', 0, 0, 1, 0, 1,
     ]);
     let mut answer = query.clone();
     answer[2..4].copy_from_slice(&[0x81, 0x80]);
@@ -280,7 +312,9 @@ fn dns_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     let lanes = [0x1234, 0x5678].map(|id| {
         let socket = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
         pin(&socket, local, index);
-        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         socket.connect(SocketAddr::new(peer, DNS)).unwrap();
         let port = socket.local_addr().unwrap().port();
         let (query, answer) = dns_pair(id);
@@ -302,7 +336,9 @@ fn dns_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     }
     assert_eq!(seen, [true; 2]);
     for (_, port, _, answer) in lanes.iter().rev() {
-        assert!(ring.try_send(&udp_reply(peer, local, *port, answer)).unwrap());
+        assert!(ring
+            .try_send(&udp_reply(peer, local, *port, answer))
+            .unwrap());
     }
     for (socket, _, _, answer) in &lanes {
         let mut actual = [0; 512];
@@ -315,11 +351,16 @@ fn dns_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
 // not forced exhaustion of the asynchronously drained native driver ring.
 fn udp_burst(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     for frame in [Vec::new(), vec![0; MTU + 1]] {
-        assert_eq!(ring.try_send(&frame).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            ring.try_send(&frame).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
     let socket = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
     pin(&socket, local, index);
-    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     socket.connect(SocketAddr::new(peer, DNS)).unwrap();
     let port = socket.local_addr().unwrap().port();
     const COUNT: usize = 32;
@@ -342,7 +383,9 @@ fn udp_burst(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     }
     assert!(seen.iter().all(|v| *v));
     for (_, answer) in pairs.iter().rev() {
-        assert!(ring.try_send(&udp_reply(peer, local, port, answer)).unwrap());
+        assert!(ring
+            .try_send(&udp_reply(peer, local, port, answer))
+            .unwrap());
     }
     seen.fill(false);
     for _ in 0..COUNT {
@@ -374,7 +417,14 @@ fn cancel_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     let (old_query, old_answer) = dns_pair(0xcafe);
     let (next_query, next_answer) = dns_pair(0xbeef);
     assert_eq!(old.send(&old_query).unwrap(), old_query.len());
-    let outgoing = receive(ring, local, peer, 17, DNS, Instant::now() + Duration::from_secs(5));
+    let outgoing = receive(
+        ring,
+        local,
+        peer,
+        17,
+        DNS,
+        Instant::now() + Duration::from_secs(5),
+    );
     assert!(outgoing.len() >= 8);
     assert_eq!(u16::from_be_bytes([outgoing[0], outgoing[1]]), old_port);
     assert_eq!(&outgoing[8..], old_query.as_slice());
@@ -384,7 +434,10 @@ fn cancel_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     let (entered, pending) = std::sync::mpsc::channel();
     thread::scope(|scope| {
         let task = scope.spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 timeout(Duration::from_secs(5), async {
                     let socket = tokio::net::UdpSocket::from_std(old).unwrap();
@@ -392,22 +445,22 @@ fn cancel_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
                     let read = socket.recv(&mut buffer);
                     tokio::pin!(read);
                     let mut entered = Some(entered);
-                    let observed = std::future::poll_fn(|cx| {
-                        match read.as_mut().poll(cx) {
-                            Poll::Pending => {
-                                if let Some(entered) = entered.take() {
-                                    entered.send(()).unwrap();
-                                }
-                                Poll::<()>::Pending
+                    let observed = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
+                        Poll::Pending => {
+                            if let Some(entered) = entered.take() {
+                                entered.send(()).unwrap();
                             }
-                            Poll::Ready(_) => panic!("abandoned request unexpectedly completed"),
+                            Poll::<()>::Pending
                         }
+                        Poll::Ready(_) => panic!("abandoned request unexpectedly completed"),
                     });
                     tokio::select! {
                         _ = observed => unreachable!(),
                         result = cancelled => result.unwrap(),
                     }
-                }).await.expect("native cancellation deadline");
+                })
+                .await
+                .expect("native cancellation deadline");
             });
         });
         pending.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -417,12 +470,23 @@ fn cancel_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
 
     next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     assert_eq!(next.send(&next_query).unwrap(), next_query.len());
-    let outgoing = receive(ring, local, peer, 17, DNS, Instant::now() + Duration::from_secs(5));
+    let outgoing = receive(
+        ring,
+        local,
+        peer,
+        17,
+        DNS,
+        Instant::now() + Duration::from_secs(5),
+    );
     assert!(outgoing.len() >= 8);
     assert_eq!(u16::from_be_bytes([outgoing[0], outgoing[1]]), next_port);
     assert_eq!(&outgoing[8..], next_query.as_slice());
-    assert!(ring.try_send(&udp_reply(peer, local, old_port, &old_answer)).unwrap());
-    assert!(ring.try_send(&udp_reply(peer, local, next_port, &next_answer)).unwrap());
+    assert!(ring
+        .try_send(&udp_reply(peer, local, old_port, &old_answer))
+        .unwrap());
+    assert!(ring
+        .try_send(&udp_reply(peer, local, next_port, &next_answer))
+        .unwrap());
     let mut actual = [0; 512];
     let n = next.recv(&mut actual).unwrap();
     assert_eq!(&actual[..n], next_answer.as_slice());
@@ -435,7 +499,13 @@ struct TcpPacket {
     flags: u8,
     data: Vec<u8>,
 }
-fn tcp_read(ring: &mut Ring, local: IpAddr, peer: IpAddr, port: u16, deadline: Instant) -> TcpPacket {
+fn tcp_read(
+    ring: &mut Ring,
+    local: IpAddr,
+    peer: IpAddr,
+    port: u16,
+    deadline: Instant,
+) -> TcpPacket {
     let raw = receive(ring, local, peer, 6, port, deadline);
     assert!(raw.len() >= 20);
     let offset = usize::from(raw[12] >> 4) * 4;
@@ -471,7 +541,9 @@ impl TcpPeer {
         let sum = transport_checksum(self.remote, self.local, 6, &tcp);
         tcp[16..18].copy_from_slice(&sum.to_be_bytes());
         assert_eq!(transport_checksum(self.remote, self.local, 6, &tcp), 0);
-        assert!(ring.try_send(&frame(self.remote, self.local, 6, &tcp)).unwrap());
+        assert!(ring
+            .try_send(&frame(self.remote, self.local, 6, &tcp))
+            .unwrap());
     }
 }
 
@@ -483,10 +555,18 @@ fn dns_tcp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     response.extend_from_slice(&answer);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 timeout(Duration::from_secs(15), async {
-                    let socket = if local.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.unwrap();
+                    let socket = if local.is_ipv4() {
+                        TcpSocket::new_v4()
+                    } else {
+                        TcpSocket::new_v6()
+                    }
+                    .unwrap();
                     socket.bind(SocketAddr::new(local, 0)).unwrap();
                     pin(&socket, local, index);
                     let mut stream = socket.connect(SocketAddr::new(peer, DNS)).await.unwrap();
@@ -496,7 +576,9 @@ fn dns_tcp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
                     stream.read_exact(&mut bytes).await.unwrap();
                     assert_eq!(bytes, response);
                     assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
-                }).await.expect("native TCP client deadline");
+                })
+                .await
+                .expect("native TCP client deadline");
             });
         });
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -563,18 +645,37 @@ fn tcp_reset(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     const PORT: u16 = 49125;
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 timeout(Duration::from_secs(5), async {
-                    let socket = if local.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.unwrap();
+                    let socket = if local.is_ipv4() {
+                        TcpSocket::new_v4()
+                    } else {
+                        TcpSocket::new_v6()
+                    }
+                    .unwrap();
                     socket.bind(SocketAddr::new(local, 0)).unwrap();
                     pin(&socket, local, index);
-                    let error = socket.connect(SocketAddr::new(peer, PORT)).await.unwrap_err();
+                    let error = socket
+                        .connect(SocketAddr::new(peer, PORT))
+                        .await
+                        .unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-                }).await.expect("native TCP reset deadline");
+                })
+                .await
+                .expect("native TCP reset deadline");
             });
         });
-        let syn = tcp_read(ring, local, peer, PORT, Instant::now() + Duration::from_secs(5));
+        let syn = tcp_read(
+            ring,
+            local,
+            peer,
+            PORT,
+            Instant::now() + Duration::from_secs(5),
+        );
         assert_eq!(syn.flags & (SYN | ACK | RST), SYN);
         TcpPeer {
             local,
@@ -583,7 +684,8 @@ fn tcp_reset(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
             client_port: syn.port,
             seq: 0,
             ack: syn.seq.wrapping_add(1),
-        }.send(ring, RST | ACK, &[]);
+        }
+        .send(ring, RST | ACK, &[]);
         worker.join().unwrap();
     });
 }
@@ -592,7 +694,10 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     let index = ring.interface_index().unwrap();
     let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
     for (name, check) in [
-        ("DNS UDP concurrent flows", dns_udp as fn(&mut Ring, IpAddr, IpAddr, u32)),
+        (
+            "DNS UDP concurrent flows",
+            dns_udp as fn(&mut Ring, IpAddr, IpAddr, u32),
+        ),
         ("DNS UDP bounded burst", udp_burst),
         ("DNS UDP cancellation recovery", cancel_udp),
         ("DNS TCP retransmission half-close", dns_tcp),
@@ -600,7 +705,10 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     ] {
         let clock = Instant::now();
         check(ring, local, peer, index);
-        eprintln!("native peer {family} {name} PASS ms={}", clock.elapsed().as_millis());
+        eprintln!(
+            "native peer {family} {name} PASS ms={}",
+            clock.elapsed().as_millis()
+        );
     }
 }
 
@@ -623,8 +731,14 @@ fn independent_peer_dns_fixture_has_exact_question_and_answer() {
         b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07fixture\x07invalid\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\x00\x02\x63"
     );
     for (peer, local) in [
-        ("192.0.2.2".parse::<IpAddr>().unwrap(), "192.0.2.1".parse::<IpAddr>().unwrap()),
-        ("2001:db8:7468:6569::2".parse().unwrap(), "2001:db8:7468:6569::1".parse().unwrap()),
+        (
+            "192.0.2.2".parse::<IpAddr>().unwrap(),
+            "192.0.2.1".parse::<IpAddr>().unwrap(),
+        ),
+        (
+            "2001:db8:7468:6569::2".parse().unwrap(),
+            "2001:db8:7468:6569::1".parse().unwrap(),
+        ),
     ] {
         let reply = udp_reply(peer, local, 49126, &answer);
         let udp = segment(&reply, peer, local, 17).unwrap();

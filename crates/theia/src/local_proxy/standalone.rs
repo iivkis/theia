@@ -69,13 +69,23 @@ impl Runtime {
     fn live(&self) -> bool {
         if network_scope::generation() != Some(self.epoch) {
             if self.native_tun {
-                crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("network_epoch"));
+                crate::diag!(
+                    Error,
+                    "tun_runtime",
+                    "stage_failed",
+                    "stage" = crate::diagnostics::Value::Label("network_epoch")
+                );
             }
             self.revoke();
             return false;
         }
         if self.native_tun && !self.native_guard.as_ref().is_some_and(|guard| guard()) {
-            crate::diag!(Error, "tun_runtime", "stage_failed", "stage" = crate::diagnostics::Value::Label("guard_continuity"));
+            crate::diag!(
+                Error,
+                "tun_runtime",
+                "stage_failed",
+                "stage" = crate::diagnostics::Value::Label("guard_continuity")
+            );
             self.revoke();
             return false;
         }

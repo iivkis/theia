@@ -95,7 +95,9 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
         .expect("native Wintun adapter creation");
     let index = adapter.interface_index().expect("native adapter index");
     native_wintun_peer::exhaust_unsubmitted(&adapter);
-    let mut ring = adapter.start().expect("native Wintun session after saturated session cancellation");
+    let mut ring = adapter
+        .start()
+        .expect("native Wintun session after saturated session cancellation");
     assert_eq!(ring.interface_index().unwrap(), index);
     // Independent OS readback while the actual adapter and ring are live.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
@@ -340,7 +342,11 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     let n = socket.recv(&mut received).unwrap();
     assert_eq!(&received[..n], PAYLOAD);
     drop(socket);
-    native_wintun_peer::exercise(ring, Ipv4Addr::from(LOCAL).into(), Ipv4Addr::from(PEER).into());
+    native_wintun_peer::exercise(
+        ring,
+        Ipv4Addr::from(LOCAL).into(),
+        Ipv4Addr::from(PEER).into(),
+    );
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
     owned.1 = false;
     eprintln!("native Wintun UDP roundtrip PASS");
@@ -704,7 +710,11 @@ fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
         assert_eq!(&received[..n], payload.as_slice());
     }
     drop(socket);
-    native_wintun_peer::exercise(ring, Ipv6Addr::from(local).into(), Ipv6Addr::from(peer).into());
+    native_wintun_peer::exercise(
+        ring,
+        Ipv6Addr::from(local).into(),
+        Ipv6Addr::from(peer).into(),
+    );
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
     owned.1 = false;
     eprintln!("native Wintun IPv6 UDP roundtrip PASS");
