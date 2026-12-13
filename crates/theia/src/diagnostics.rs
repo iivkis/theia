@@ -751,7 +751,9 @@ pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathB
                 continue;
             };
             #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
-            if protected && crate::routing::windows_guard::service::verify_machine_file(&source).is_err() {
+            if protected
+                && crate::routing::windows_guard::service::verify_machine_file(&source).is_err()
+            {
                 continue;
             }
             let meta = source.metadata()?;

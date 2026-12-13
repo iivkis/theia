@@ -24,8 +24,8 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
     },
     System::{Services::*, Threading::GetCurrentProcessId},
 };
@@ -774,7 +774,8 @@ mod identity_tests {
 
     #[test]
     fn opened_handle_refuses_a_second_hardlink() {
-        let root = std::env::temp_dir().join(format!("theia-protected-link-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("theia-protected-link-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let original = root.join("original");
         let alias = root.join("alias");
@@ -782,7 +783,10 @@ mod identity_tests {
         let file = File::open(&original).unwrap();
         assert!(verify_single_link(&file).is_ok());
         std::fs::hard_link(&original, &alias).unwrap();
-        assert_eq!(verify_single_link(&file).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            verify_single_link(&file).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         std::fs::remove_file(alias).unwrap();
         assert!(verify_single_link(&file).is_ok());
         drop(file);

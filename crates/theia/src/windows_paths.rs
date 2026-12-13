@@ -99,7 +99,9 @@ fn protected_parent(program_files: &std::path::Path, parent: &std::path::Path) -
     let root = program_files.join(MACHINE_DIR);
     let logs = program_files.join(MACHINE_LOG_DIR);
     let same = |a: &std::path::Path, b: &std::path::Path| {
-        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
     };
     parent.ancestors().any(|ancestor| {
         if same(ancestor, &root) || same(ancestor, &logs) {
@@ -107,11 +109,16 @@ fn protected_parent(program_files: &std::path::Path, parent: &std::path::Path) -
         }
         // Only exact native staging names under Program Files are reserved.
         ancestor.parent().is_some_and(|p| same(p, program_files))
-            && ancestor.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-                let name = name.to_ascii_lowercase();
-                let prefix = format!("{}.setup-", MACHINE_DIR.to_ascii_lowercase());
-                name.strip_prefix(&prefix).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-            })
+            && ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    let prefix = format!("{}.setup-", MACHINE_DIR.to_ascii_lowercase());
+                    name.strip_prefix(&prefix).is_some_and(|id| {
+                        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                })
     })
 }
 

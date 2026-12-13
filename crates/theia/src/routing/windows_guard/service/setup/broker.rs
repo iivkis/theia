@@ -202,7 +202,8 @@ pub(crate) struct BrokerView {
 impl BrokerView {
     pub(crate) fn counters(&self) -> Option<TunCounters> {
         let (metrics, at) = self.metrics?;
-        (self.state == UiState::Connected && at.elapsed() <= Duration::from_secs(2)).then_some(metrics)
+        (self.state == UiState::Connected && at.elapsed() <= Duration::from_secs(2))
+            .then_some(metrics)
     }
 }
 impl Default for BrokerView {
@@ -640,7 +641,9 @@ fn observation(line: &str) -> io::Result<Observation> {
         None => (line, None),
     };
     let (state, pin, revision) = parse_state(base)?;
-    if metrics.is_some() && state != UiState::Connected { return Err(denied()); }
+    if metrics.is_some() && state != UiState::Connected {
+        return Err(denied());
+    }
     Ok((state, pin, revision, metrics))
 }
 
@@ -930,9 +933,22 @@ async fn with_metrics(mut line: String, binding: Binding) -> String {
     // this optional read well inside the normal broker observation budget.
     let sample = timeout(Duration::from_millis(400), async {
         let handle = installation::ServiceHandle::open_for_status().ok()?;
-        let response = pipe::query(&handle, &format!("metrics {} {} {}", hex(binding.instance), binding.revision, hex(binding.digest))).await.ok()?;
+        let response = pipe::query(
+            &handle,
+            &format!(
+                "metrics {} {} {}",
+                hex(binding.instance),
+                binding.revision,
+                hex(binding.digest)
+            ),
+        )
+        .await
+        .ok()?;
         pipe::parse_metrics(&response, binding)
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     if let Some(sample) = sample {
         line.push_str(" metrics ");
         line.push_str(&sample.wire());
@@ -945,11 +961,15 @@ async fn state_line(policy: &Path, owned: Option<Binding>) -> String {
         UiState::Connected => {
             if let Ok(binding) = live_binding().await {
                 if Some(binding) == owned {
-                    return with_metrics(format!(
-                        "state connected {} {}",
-                        hex(pipe::confirm(binding)),
-                        binding.revision
-                    ), binding).await;
+                    return with_metrics(
+                        format!(
+                            "state connected {} {}",
+                            hex(pipe::confirm(binding)),
+                            binding.revision
+                        ),
+                        binding,
+                    )
+                    .await;
                 }
             }
             "state unknown".into()
@@ -1350,14 +1370,27 @@ mod tests {
 
     #[test]
     fn optional_metrics_never_claim_disconnected_or_invalid_counts() {
-        let connected = format!("state connected {} 2", hex([1;32]));
+        let connected = format!("state connected {} 2", hex([1; 32]));
         assert!(observation(&connected).unwrap().3.is_none());
-        assert_eq!(observation(&format!("{connected} metrics 2 4 1")).unwrap().3, Some(TunCounters { active: 2, created: 4, rejected: 1 }));
-        for bad in ["state disconnected metrics 0 0 0".into(), format!("{connected} metrics 4 2 1"), format!("{connected} metrics 0 0 0 extra")] {
+        assert_eq!(
+            observation(&format!("{connected} metrics 2 4 1"))
+                .unwrap()
+                .3,
+            Some(TunCounters {
+                active: 2,
+                created: 4,
+                rejected: 1
+            })
+        );
+        for bad in [
+            "state disconnected metrics 0 0 0".into(),
+            format!("{connected} metrics 4 2 1"),
+            format!("{connected} metrics 0 0 0 extra"),
+        ] {
             assert!(observation(&bad).is_err());
         }
         let view = Mutex::new(BrokerView::default());
-        set_view(&view, UiState::Connected, Some([1;32]), Some(2), None);
+        set_view(&view, UiState::Connected, Some([1; 32]), Some(2), None);
         set_observation_metrics(&view, Some(TunCounters::default()));
         assert!(view.lock().unwrap().counters().is_some());
         set_view(&view, UiState::Recovery, None, None, None);

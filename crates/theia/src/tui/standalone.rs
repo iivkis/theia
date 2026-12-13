@@ -1204,10 +1204,14 @@ fn tun_error_text(error: &io::Error) -> String {
         io::ErrorKind::NotFound => ("MISSING", "Компонент управления недоступен."),
         io::ErrorKind::TimedOut => ("TIMEOUT", "Время ожидания операции истекло."),
         io::ErrorKind::Interrupted => ("INTERRUPTED", "Операция прервана."),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => ("INVALID", "Проверка данных не пройдена."),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+            ("INVALID", "Проверка данных не пройдена.")
+        }
         _ => ("UNKNOWN", "Результат операции не подтверждён."),
     };
-    let os = error.raw_os_error().map_or_else(String::new, |code| format!(" Windows: {code}."));
+    let os = error
+        .raw_os_error()
+        .map_or_else(String::new, |code| format!(" Windows: {code}."));
     format!("TUN-{category}: {detail}{os} Проверьте состояние восстановления. Журналы: F8.")
 }
 
@@ -3380,8 +3384,12 @@ impl Panel {
                 }
                 KeyCode::Up => self.details_viewport.move_by(-1),
                 KeyCode::Down => self.details_viewport.move_by(1),
-                KeyCode::PageUp => self.details_viewport.move_by(-(self.details_viewport.page.get() as isize)),
-                KeyCode::PageDown => self.details_viewport.move_by(self.details_viewport.page.get() as isize),
+                KeyCode::PageUp => self
+                    .details_viewport
+                    .move_by(-(self.details_viewport.page.get() as isize)),
+                KeyCode::PageDown => self
+                    .details_viewport
+                    .move_by(self.details_viewport.page.get() as isize),
                 KeyCode::Home => self.details_viewport.move_by(isize::MIN),
                 KeyCode::End => self.details_viewport.move_by(isize::MAX),
                 _ => {}
@@ -4030,8 +4038,17 @@ impl Panel {
             );
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if self.selected_tun() || self.broker.as_ref().is_some_and(|broker| broker.management_only()) {
-            let view = self.broker.as_ref().filter(|broker| !broker.finished()).map(|broker| broker.snapshot());
+        if self.selected_tun()
+            || self
+                .broker
+                .as_ref()
+                .is_some_and(|broker| broker.management_only())
+        {
+            let view = self
+                .broker
+                .as_ref()
+                .filter(|broker| !broker.finished())
+                .map(|broker| broker.snapshot());
             if let Some(counters) = view.as_ref().and_then(|view| view.counters()) {
                 let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}", counters.active, counters.created, counters.rejected);
             } else {
@@ -5624,10 +5641,14 @@ mod tests {
 
     #[test]
     fn compact_details_are_scrollable_and_do_not_dispatch_actions() {
-        let root = std::env::temp_dir().join(format!("theia-compact-details-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("theia-compact-details-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("anti-dpi.toml");
-        let bytes = format!("{}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n", include_str!("../../../../examples/anti-dpi.toml"));
+        let bytes = format!(
+            "{}\n[anti_dpi.resolver]\nhostname='dns.example.com'\nbootstrap=['1.1.1.1']\n",
+            include_str!("../../../../examples/anti-dpi.toml")
+        );
         std::fs::write(&path, &bytes).unwrap();
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.open_page(CONNECTION);
@@ -5638,7 +5659,10 @@ mod tests {
         assert!(panel.details_viewport.max.get() > 0);
         panel.key(KeyCode::End).unwrap();
         terminal.draw(|frame| panel.draw(frame)).unwrap();
-        assert_eq!(panel.details_viewport.offset.get(), panel.details_viewport.max.get());
+        assert_eq!(
+            panel.details_viewport.offset.get(),
+            panel.details_viewport.max.get()
+        );
         panel.key(KeyCode::Home).unwrap();
         assert_eq!(panel.details_viewport.offset.get(), 0);
         panel.key(KeyCode::Enter).unwrap();
@@ -5652,7 +5676,9 @@ mod tests {
 
     #[test]
     fn compact_confirmation_keeps_cancel_and_confirm_visible() {
-        let path = std::env::temp_dir().join(format!("theia-compact-confirm-{}", std::process::id())).join("anti-dpi.toml");
+        let path = std::env::temp_dir()
+            .join(format!("theia-compact-confirm-{}", std::process::id()))
+            .join("anti-dpi.toml");
         let mut panel = Panel::new(path.clone()).unwrap();
         panel.key(KeyCode::Esc).unwrap();
         panel.review = Some(Review::TraceExport);
@@ -5660,7 +5686,11 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
         terminal.draw(|frame| panel.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        let rendered = buffer.content().iter().map(|cell| cell.symbol()).collect::<String>();
+        let rendered = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
         assert!(rendered.contains("Отменить"));
         assert!(rendered.contains("Экспортировать"));
         assert!(rendered.contains("Enter · Esc"));

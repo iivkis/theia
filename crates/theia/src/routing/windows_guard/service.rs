@@ -272,7 +272,8 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
         Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
             CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_ALWAYS,
         },
     };
     if !crate::bounded_input::explicit_file_path(path) {
@@ -607,7 +608,9 @@ pub(crate) fn machine_policy_lease(
         return Err(denied());
     }
     match std::fs::symlink_metadata(path) {
-        Ok(_) => { installation::protected(&std::path::absolute(path)?, false)?; }
+        Ok(_) => {
+            installation::protected(&std::path::absolute(path)?, false)?;
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }

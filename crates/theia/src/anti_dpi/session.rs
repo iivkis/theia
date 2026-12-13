@@ -70,7 +70,8 @@ impl TunCounters {
             created: count(fields.next()?)?,
             rejected: count(fields.next()?)?,
         };
-        (fields.next().is_none() && result.active <= result.created && result.active <= 4096).then_some(result)
+        (fields.next().is_none() && result.active <= result.created && result.active <= 4096)
+            .then_some(result)
     }
     pub(crate) fn wire(self) -> String {
         format!("{} {} {}", self.active, self.created, self.rejected)
@@ -219,7 +220,10 @@ impl Control {
     pub(crate) fn publish_tun_counters(&self, counters: TunCounters) {
         let status = self.status();
         if let Ok(mut snapshot) = self.tun_snapshot.lock() {
-            *snapshot = status.admitting.then_some((status.binding, counters, std::time::Instant::now()));
+            *snapshot =
+                status
+                    .admitting
+                    .then_some((status.binding, counters, std::time::Instant::now()));
         }
     }
 
@@ -233,9 +237,13 @@ impl Control {
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn tun_counters(&self, binding: Binding) -> Option<TunCounters> {
         let status = self.status();
-        if !status.admitting || status.binding != binding { return None; }
+        if !status.admitting || status.binding != binding {
+            return None;
+        }
         let (owner, counters, at) = (*self.tun_snapshot.lock().ok()?)?;
-        if owner != binding || at.elapsed() > std::time::Duration::from_secs(2) { return None; }
+        if owner != binding || at.elapsed() > std::time::Duration::from_secs(2) {
+            return None;
+        }
         let after = self.status();
         (after.admitting && after.binding == binding).then_some(counters)
     }
@@ -364,21 +372,32 @@ mod tests {
     fn native_counter_snapshot_is_bound_and_expires() {
         let (control, _) = Control::channel().unwrap();
         control.set_phase(Phase::Connected);
-        control.publication(1, [1;32], true);
+        control.publication(1, [1; 32], true);
         let binding = control.status().binding;
-        let counters = TunCounters { active: 2, created: 3, rejected: 4 };
+        let counters = TunCounters {
+            active: 2,
+            created: 3,
+            rejected: 4,
+        };
         assert_eq!(control.tun_counters(binding), None);
         control.publish_tun_counters(counters);
         assert_eq!(control.tun_counters(binding), Some(counters));
         assert_eq!(TunCounters::parse(&counters.wire()), Some(counters));
-        for malformed in ["2 1 4", "4097 4097 0", "01 2 3", "+1 2 3", "0 0 0 extra", "0 0"] {
+        for malformed in [
+            "2 1 4",
+            "4097 4097 0",
+            "01 2 3",
+            "+1 2 3",
+            "0 0 0 extra",
+            "0 0",
+        ] {
             assert_eq!(TunCounters::parse(malformed), None);
         }
         let expired = std::time::Instant::now() - std::time::Duration::from_secs(3);
         *control.tun_snapshot.lock().unwrap() = Some((binding, counters, expired));
         assert_eq!(control.tun_counters(binding), None);
         control.publish_tun_counters(counters);
-        control.publication(2, [2;32], true);
+        control.publication(2, [2; 32], true);
         assert_eq!(control.tun_counters(binding), None);
         assert_eq!(control.tun_counters(control.status().binding), None);
         control.clear_tun_counters();
