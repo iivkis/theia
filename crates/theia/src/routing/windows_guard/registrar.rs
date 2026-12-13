@@ -706,6 +706,19 @@ mod continuity_tests {
             assert_ne!(local.port(), 0);
             let retained = retain_socket(&socket).unwrap();
             verify_carrier_socket(&retained).unwrap();
+            // Independently read the retained descriptor's inheritance
+            // flag rather than trusting the creation flag.
+            let mut handle_flags = 0u32;
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Foundation::GetHandleInformation(
+                        retained.as_raw_socket() as usize as HANDLE,
+                        &mut handle_flags,
+                    )
+                },
+                0
+            );
+            assert_eq!(handle_flags & HANDLE_FLAG_INHERIT, 0);
             drop(socket);
             // The retained reference must still own the bound endpoint.
             let conflict = if address.is_ipv4() {
