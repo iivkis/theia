@@ -111,14 +111,18 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
 // firewall exception, global capture or production guard bypass.
 #[cfg(target_arch = "x86_64")]
 fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
-    use std::{net::{Ipv4Addr, UdpSocket}, os::windows::io::AsRawSocket, ptr, thread, time::Instant};
+    use std::{
+        net::{Ipv4Addr, UdpSocket},
+        os::windows::io::AsRawSocket,
+        ptr, thread,
+        time::Instant,
+    };
     use theia::routing::tun_stack::{PacketRing, MTU};
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::*,
         Networking::WinSock::{
-            getsockopt, setsockopt, IpDadStatePreferred, IpDadStateTentative,
-            IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IPPROTO_IP,
-            IP_UNICAST_IF, SOCKADDR_INET,
+            getsockopt, setsockopt, IpDadStatePreferred, IpDadStateTentative, IpPrefixOriginManual,
+            IpSuffixOriginManual, AF_INET, IPPROTO_IP, IP_UNICAST_IF, SOCKADDR_INET,
         },
     };
 
@@ -137,9 +141,8 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     }
     fn ip4(addr: &SOCKADDR_INET) -> [u8; 4] {
         assert_eq!(unsafe { addr.si_family }, AF_INET);
-        let raw = unsafe {
-            std::slice::from_raw_parts((addr as *const SOCKADDR_INET).cast::<u8>(), 28)
-        };
+        let raw =
+            unsafe { std::slice::from_raw_parts((addr as *const SOCKADDR_INET).cast::<u8>(), 28) };
         raw[4..8].try_into().unwrap()
     }
     // A non-default route overlapping the fixture subnet is a conflict,
@@ -218,31 +221,56 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     assert_eq!(
         unsafe {
             GetBestRoute2(
-                ring.luid(), index, &sockaddr(LOCAL), &sockaddr(PEER),
-                0, &mut route, &mut source,
+                ring.luid(),
+                index,
+                &sockaddr(LOCAL),
+                &sockaddr(PEER),
+                0,
+                &mut route,
+                &mut source,
             )
         },
         0
     );
     assert_eq!(route.InterfaceIndex, index);
-    assert_eq!(unsafe { route.InterfaceLuid.Value }, unsafe { ring.luid().Value });
+    assert_eq!(unsafe { route.InterfaceLuid.Value }, unsafe {
+        ring.luid().Value
+    });
     assert_eq!(route.DestinationPrefix.PrefixLength, 30);
     assert_eq!(ip4(&route.DestinationPrefix.Prefix), [192, 0, 2, 0]);
     assert_eq!(ip4(&route.NextHop), [0; 4]);
     assert_eq!(ip4(&source), LOCAL);
 
     let socket = UdpSocket::bind((Ipv4Addr::from(LOCAL), 0)).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let raw = socket.as_raw_socket() as usize;
     let encoded = index.to_be();
     assert_eq!(
-        unsafe { setsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, (&encoded as *const u32).cast(), 4) },
+        unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&encoded as *const u32).cast(),
+                4,
+            )
+        },
         0
     );
     let mut actual = 0u32;
     let mut len = 4;
     assert_eq!(
-        unsafe { getsockopt(raw, IPPROTO_IP, IP_UNICAST_IF, (&mut actual as *mut u32).cast(), &mut len) },
+        unsafe {
+            getsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&mut actual as *mut u32).cast(),
+                &mut len,
+            )
+        },
         0
     );
     assert_eq!((actual, len), (index, 4));
@@ -256,8 +284,11 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     let mut packet = [0u8; MTU];
     loop {
         if let Some(n) = ring.receive(&mut packet).unwrap() {
-            if n >= 28 && packet[0] >> 4 == 4 && packet[9] == 17
-                && packet[12..16] == LOCAL && packet[16..20] == PEER
+            if n >= 28
+                && packet[0] >> 4 == 4
+                && packet[9] == 17
+                && packet[12..16] == LOCAL
+                && packet[16..20] == PEER
             {
                 let ihl = usize::from(packet[0] & 15) * 4;
                 assert!(ihl >= 20 && n >= ihl + 8);
