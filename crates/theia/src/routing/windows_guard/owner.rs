@@ -127,6 +127,14 @@ impl MachineOwner {
             OwnedCapture::new(&adapter)
         })?;
         let guarded = || !cancelled() && registrar.verify_live().is_ok();
+        // Wintun's media link becomes usable with an active session.
+        // Keep the durable intent and baseline Guard installed, but start
+        // the ring before waiting for Windows address readiness (DAD).
+        // No packet worker or capture/carrier admission starts here.
+        if !guarded() {
+            return Err(denied());
+        }
+        let ring = io_stage("tun_owner", "wintun_start_ring", || adapter.start())?;
         io_stage("tun_owner", "install_addresses", || {
             capture.install_addresses(guarded)
         })?;
@@ -135,7 +143,6 @@ impl MachineOwner {
         })?;
         io_stage("tun_owner", "install_dns", || capture.install_dns(guarded))?;
         preparing()?;
-        let ring = io_stage("tun_owner", "wintun_start_ring", || adapter.start())?;
         io_stage("tun_owner", "verify_ring", || capture.verify_ring(&ring))?;
         preparing()?;
         io_stage("tun_owner", "authorize_capture", || {
