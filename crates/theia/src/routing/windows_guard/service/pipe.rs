@@ -415,6 +415,19 @@ mod tests {
     #[tokio::test]
     async fn native_pipe_rejects_stale_release_and_acks_exact_owner() {
         let (control, mut commands) = Control::channel().unwrap();
+        // An installed service or a published profile alone is not readiness.
+        for (phase, admitting) in [
+            (Phase::Starting, false),
+            (Phase::Starting, true),
+            (Phase::Connected, false),
+        ] {
+            control.set_phase(phase);
+            control.publication(7, [2; 32], admitting);
+            let (server, response) = exchange(&control, "status").await;
+            server.unwrap();
+            assert!(connected_binding(&response.unwrap()).is_none());
+            assert!(commands.try_recv().is_err());
+        }
         control.set_phase(Phase::Connected);
         control.publication(7, [2; 32], true);
         let binding = control.status().binding;
@@ -477,6 +490,26 @@ mod tests {
         assert!(!control.ready());
         let (server, _) = exchange(&control, &line).await;
         assert!(server.is_err());
+        for phase in [Phase::Stopping, Phase::Stopped] {
+            control.set_phase(phase);
+            let (server, response) = exchange(&control, "status").await;
+            server.unwrap();
+            assert!(connected_binding(&response.unwrap()).is_none());
+        }
+        // A reconnect is a fresh owner even with the same saved profile.
+        let (next, mut next_commands) = Control::channel().unwrap();
+        next.publication(7, [2; 32], true);
+        next.set_phase(Phase::Connected);
+        let (server, response) = exchange(&next, "status").await;
+        server.unwrap();
+        let replacement = connected_binding(&response.unwrap()).unwrap();
+        assert_ne!(replacement.instance, binding.instance);
+        assert_eq!(replacement.digest, binding.digest);
+        let (server, client) = exchange(&next, &line).await;
+        assert!(server.is_err());
+        assert!(client.is_err());
+        assert!(next_commands.try_recv().is_err());
+        assert!(next.ready());
     }
 
     #[test]

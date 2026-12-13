@@ -740,6 +740,29 @@ fn parse_state(line: &str) -> io::Result<(UiState, Option<[u8; 32]>, Option<u64>
         _ => Err(denied()),
     }
 }
+// A startup failure can carry independently observed recovery/disconnected
+// evidence, but can never confer authority to attach to a running owner.
+fn startup_failure(line: &str) -> io::Result<Option<(u32, &str)>> {
+    let Some(rest) = line.strip_prefix("failed ") else {
+        return Ok(None);
+    };
+    let (raw, state) = rest.split_once(' ').ok_or_else(denied)?;
+    let code = raw.parse::<u32>().map_err(|_| denied())?;
+    if raw != code.to_string()
+        || !(matches!(code, EXIT_INSTALL | 38) || service::ConnectIssue::from_code(code).is_some())
+        || !matches!(parse_state(state)?.0, UiState::Recovery | UiState::Disconnected)
+    {
+        return Err(denied());
+    }
+    Ok(Some((code, state)))
+}
+
+fn startup_failure_line(code: u32, state: &str) -> Option<String> {
+    let line = format!("failed {code} {state}");
+    startup_failure(&line).ok().flatten()?;
+    Some(line)
+}
+
 type Observation = (UiState, Option<[u8; 32]>, Option<u64>, Option<TunCounters>);
 fn observation(line: &str) -> io::Result<Observation> {
     let (base, metrics) = match line.split_once(" metrics ") {
@@ -930,13 +953,22 @@ fn parent(
                 sleep(POLL).await;
             }
         }
-        let (state, pin, revision, metrics) = observation(&initial)?;
-        set_view(
-            view,
-            state,
-            pin,
-            revision,
-            Some(match (plan.manages(), state) {
+        let failure = startup_failure(&initial)?;
+        if failure.is_some() && (plan.manages() || !activation.committed()) {
+            return Err(denied());
+        }
+        let (state, pin, revision, metrics) = observation(
+            failure.map_or(initial.as_str(), |(_, state)| state),
+        )?;
+        let notice = if let Some((code, _)) = failure {
+            let message = operation_error(code);
+            match state {
+                UiState::Recovery => format!("{message} Требуется отдельное подтверждение восстановления сети."),
+                UiState::Disconnected => format!("{message} Служба остановлена; защитное состояние не обнаружено."),
+                _ => return Err(denied()),
+            }
+        } else {
+            match (plan.manages(), state) {
                 (true, UiState::Connected) => {
                     "Подтверждена существующая сессия TUN. Можно отключить её отдельным действием."
                         .into()
@@ -947,9 +979,15 @@ fn parent(
                 (true, UiState::Disconnected) => "Активная сессия TUN не обнаружена.".into(),
                 (_, UiState::Connected) => "TUN подключён.".into(),
                 _ => "Состояние TUN требует проверки.".into(),
-            }),
-        );
+            }
+        };
+        set_view(view, state, pin, revision, Some(notice));
         set_observation_metrics(view, metrics);
+        if failure.is_some() && state == UiState::Disconnected {
+            // Preserve the actual failure and stopped observation when the
+            // helper exits. A failed start must not be reported as success.
+            return Ok(None);
+        }
         // Release source pin after initial setup, so the UI can edit its file.
         drop(_source);
         loop {
@@ -1009,7 +1047,7 @@ fn parent(
                     }),
                 );
                 set_observation_metrics(view, metrics);
-                if mutation && state == UiState::Disconnected {
+                if (mutation || failure.is_some()) && state == UiState::Disconnected {
                     pending.store(false, Ordering::Release);
                     return Ok(None);
                 }
@@ -1116,6 +1154,14 @@ async fn management_binding() -> Option<Binding> {
     verified_attachment(candidate.digest(), binding, confirmation)
 }
 
+fn reviewed_start_binding(
+    reviewed: [u8; 32],
+    current: [u8; 32],
+    binding: Binding,
+) -> Option<Binding> {
+    (reviewed == current && binding.digest == reviewed).then_some(binding)
+}
+
 fn verified_attachment(
     installed: [u8; 32],
     observed: Binding,
@@ -1188,10 +1234,10 @@ fn reviewed_source(mode: Mode, token: &str, expected: [u8; 32]) -> io::Result<Op
     decode_path(token).map(Some)
 }
 
-async fn start_installed(path: &Path) -> io::Result<()> {
-    let candidate = Candidate::read(path).map_err(|_| service::ConnectIssue::Policy.error())?;
+// Use the exact candidate already checked against the reviewed profile.
+async fn start_installed(candidate: Candidate) -> io::Result<()> {
     let digest = candidate.digest();
-    let enroll = super::first_publication(path);
+    let enroll = super::first_publication(candidate.path());
     service::connect_reviewed(candidate, digest, enroll)
         .await
         .map(|_| ())
@@ -1330,7 +1376,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 wait_for_activation(&mut server, || unsafe {
                     WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
                 }).await.map_err(|_| 42u32)?;
-                return Ok((policy, management_binding().await));
+                return Ok((policy, management_binding().await, None));
             }
             let source = source.as_ref().ok_or(EXIT_CHANGED)?;
             let (_, bytes) = read_pinned(source, MAX_CONFIG).map_err(|_| EXIT_CHANGED)?;
@@ -1361,7 +1407,7 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
                 WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
             }).await.map_err(|_| 42u32)?;
             if state == UiState::Recovery {
-                return Ok((policy, None));
+                return Ok((policy, None, None));
             }
             if normalized != installed {
                 // A portable editor can update an already installed, stopped
@@ -1376,34 +1422,56 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
             if unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT {
                 return Err(42u32);
             }
-            if state == UiState::Disconnected {
-                timeout(IO_WAIT, write_line(&mut server, "progress 60")).await
-                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?
-                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
-                start_installed(&policy).await.map_err(|error| {
-                    service::ConnectIssue::from_error(&error)
-                        .unwrap_or(service::ConnectIssue::Scm).code()
-                })?;
-            } else if state != UiState::Connected {
+            if !matches!(state, UiState::Disconnected | UiState::Connected) {
                 return Err(EXIT_CONFLICT);
             }
-            // Attaching is allowed only to the same reviewed installed policy.
-            timeout(IO_WAIT, write_line(&mut server, "progress 61")).await
-                .map_err(|_| service::ConnectIssue::ControlPipe.code())?
-                .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
-            let live = Candidate::read(&policy).map_err(|_| EXIT_INSTALL)?;
-            let handle = installation::ServiceHandle::open_for_status()
-                .map_err(|_| service::ConnectIssue::Scm.code())?;
-            let line = service::ConnectIssue::ControlPipe.at(pipe::query(&handle, "status").await)
-                .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
-            let binding = pipe::connected_binding(&line)
-                .ok_or(service::ConnectIssue::ReadyBinding.code())?;
-            if binding.digest != live.digest() { return Err(38); }
-            Ok::<_, u32>((policy, Some(binding)))
+            let connected = async {
+                let candidate = Candidate::read(&policy).map_err(|_| EXIT_INSTALL)?;
+                if candidate.document() != &normalized { return Err(38u32); }
+                let reviewed_digest = candidate.digest();
+                if state == UiState::Disconnected {
+                    timeout(IO_WAIT, write_line(&mut server, "progress 60")).await
+                        .map_err(|_| service::ConnectIssue::ControlPipe.code())?
+                        .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
+                    start_installed(candidate).await.map_err(|error| {
+                        service::ConnectIssue::from_error(&error)
+                            .unwrap_or(service::ConnectIssue::Scm).code()
+                    })?;
+                }
+                // Attaching is allowed only to the same reviewed installed policy.
+                timeout(IO_WAIT, write_line(&mut server, "progress 61")).await
+                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?
+                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
+                let live = Candidate::read(&policy).map_err(|_| EXIT_INSTALL)?;
+                let handle = installation::ServiceHandle::open_for_status()
+                    .map_err(|_| service::ConnectIssue::Scm.code())?;
+                let line = service::ConnectIssue::ControlPipe.at(pipe::query(&handle, "status").await)
+                    .map_err(|_| service::ConnectIssue::ControlPipe.code())?;
+                let binding = pipe::connected_binding(&line)
+                    .ok_or(service::ConnectIssue::ReadyBinding.code())?;
+                reviewed_start_binding(reviewed_digest, live.digest(), binding).ok_or(38u32)
+            }.await;
+            match connected {
+                Ok(binding) => Ok((policy, Some(binding), None)),
+                Err(code) => Ok((policy, None, Some(code))),
+            }
         }.await;
-        let (policy, binding) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
+        let (policy, binding, failure) = match initial { Ok(value) => value, Err(code) => { let _ = write_line(&mut server, &format!("error {code}")).await; return code; } };
         let mut owned = binding;
-        if write_line(&mut server, &observed_state(mode, &policy, owned).await).await.is_err() { return EXIT_CHANGED; }
+        let state = observed_state(mode, &policy, owned).await;
+        if let Some(code) = failure {
+            // Keep the original refusal. Only a fresh, independent observation
+            // of stopped/recovery state may accompany it. No binding is owned,
+            // so release/apply cannot succeed on this path.
+            if let Some(line) = startup_failure_line(code, &state) {
+                if write_line(&mut server, &line).await.is_err() { return EXIT_CHANGED; }
+                if state == "state disconnected" { return code; }
+                // Retain the authenticated broker for explicit recovery only.
+            } else {
+                let _ = write_line(&mut server, &format!("error {code}")).await;
+                return code;
+            }
+        } else if write_line(&mut server, &state).await.is_err() { return EXIT_CHANGED; }
         loop {
             if unsafe { WaitForSingleObject(parent.0, 0) } == WAIT_OBJECT_0 { return 0; }
             let line = match timeout(Duration::from_secs(15), read_line(&mut server)).await { Ok(Ok(line)) => line, _ => return 0 };
@@ -1457,6 +1525,20 @@ pub(super) fn dispatch(args: &[String]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_never_attaches_to_policy_replaced_after_review() {
+        let binding = Binding {
+            instance: [1; 32],
+            revision: 1,
+            digest: [2; 32],
+        };
+        assert_eq!(reviewed_start_binding([2; 32], [2; 32], binding), Some(binding));
+        assert_eq!(reviewed_start_binding([2; 32], [3; 32], binding), None);
+        let replacement = Binding { digest: [3; 32], revision: 2, ..binding };
+        assert_eq!(reviewed_start_binding([2; 32], [3; 32], replacement), None);
+        assert_eq!(reviewed_start_binding([2; 32], [2; 32], replacement), None);
+    }
+
     #[test]
     fn external_attachment_requires_exact_policy_and_generation() {
         let binding = Binding {
@@ -1696,6 +1778,96 @@ mod tests {
                 assert_eq!(response.unwrap(), expected);
                 assert_eq!(authorized, !cancel && !disconnected);
                 drop(sender);
+            }
+        });
+    }
+
+    #[test]
+    fn startup_failure_accepts_only_independent_recovery_or_stopped_evidence() {
+        let pin = hex([7; 32]);
+        let recovery = format!("state recovery {pin}");
+        for code in [EXIT_INSTALL, 38, 44, 46, 49, 52, 54] {
+            for state in ["state disconnected", "state recovery", recovery.as_str()] {
+                let line = startup_failure_line(code, state).unwrap();
+                assert_eq!(startup_failure(&line).unwrap(), Some((code, state)));
+                let (state, _, revision) = parse_state(state).unwrap();
+                assert!(matches!(state, UiState::Recovery | UiState::Disconnected));
+                assert!(revision.is_none());
+            }
+        }
+        for state in [
+            "state unknown".into(),
+            "state preparing".into(),
+            "state stopping".into(),
+            format!("state connected {pin} 1"),
+            format!("state recovery {pin} extra"),
+        ] {
+            assert!(startup_failure_line(52, &state).is_none());
+        }
+        for code in [0, 39, 42, 55, 999] {
+            assert!(startup_failure_line(code, "state recovery").is_none());
+        }
+        assert!(startup_failure("failed 052 state recovery").is_err());
+    }
+
+    #[test]
+    fn failed_start_recovery_requires_current_explicit_confirmation() {
+        let view = Arc::new(Mutex::new(BrokerView::default()));
+        let (requests, receiver) = mpsc::sync_channel(1);
+        let broker = Broker {
+            view: view.clone(),
+            requests,
+            pending: Arc::new(AtomicBool::new(false)),
+            activation: Arc::new(ActivationGate::default()),
+            management: false,
+            maintenance: None,
+            thread: thread::spawn(|| {}),
+        };
+        let pin = [7; 32];
+        set_view(&view, UiState::Recovery, None, None, Some(operation_error(52)));
+        assert!(broker.recover(pin).is_err());
+        assert!(receiver.try_recv().is_err());
+        set_view(&view, UiState::Recovery, Some(pin), None, None);
+        assert!(broker.disconnect(pin).is_err());
+        assert!(broker.recover([8; 32]).is_err());
+        assert!(receiver.try_recv().is_err());
+        broker.recover(pin).unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(Request::Recover(value)) if value == pin));
+        assert!(broker.recover(pin).is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn reviewed_start_exchanges_success_or_recovery_only_after_activation() {
+        runtime().unwrap().block_on(async {
+            let pin = hex([7; 32]);
+            let connected = format!("state connected {pin} 1");
+            let recovery = format!("state recovery {pin}");
+            let failure = startup_failure_line(52, &recovery).unwrap();
+            for response in [connected.as_str(), failure.as_str()] {
+                let (mut client, mut server) = tokio::io::duplex(512);
+                let (_sender, receiver) = mpsc::sync_channel(1);
+                let gate = ActivationGate::default();
+                let mut phases = Vec::new();
+                let (result, ()) = tokio::join!(
+                    initial_response(&mut client, &receiver, &gate, |phase| phases.push(phase)),
+                    async {
+                        write_line(&mut server, "progress 20").await.unwrap();
+                        wait_for_activation(&mut server, || true).await.unwrap();
+                        write_line(&mut server, "progress 60").await.unwrap();
+                        write_line(&mut server, response).await.unwrap();
+                    }
+                );
+                let result = result.unwrap();
+                assert!(gate.committed());
+                assert_eq!(phases, vec![20, 60]);
+                assert_eq!(result, response);
+                if let Some((code, state)) = startup_failure(&result).unwrap() {
+                    assert_eq!(code, 52);
+                    assert_eq!(parse_state(state).unwrap(), (UiState::Recovery, Some([7; 32]), None));
+                } else {
+                    assert_eq!(parse_state(&result).unwrap(), (UiState::Connected, Some([7; 32]), Some(1)));
+                }
             }
         });
     }
