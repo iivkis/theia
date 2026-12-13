@@ -579,8 +579,9 @@ try {
         throw 'Verified native Wintun ABI test failed or did not run.'
     }
 
-    # A standalone adapter/ring smoke on the already-disposable runner.
-    # No owner activation, global filters, address, route or DNS writes.
+    # Standalone adapter/ring/UDP smoke on the already-disposable runner.
+    # The test uses only an owned adapter with a documentation subnet;
+    # no owner activation, global filters, default route or DNS writes.
     Assert-NoCapture
     function Get-SmokeDefaultRoutes {
         @(Get-NetRoute -PolicyStore ActiveStore | Where-Object {
@@ -594,7 +595,7 @@ try {
         throw 'Native smoke requires a known runner control-plane default route.'
     }
     $smokeClock = [Diagnostics.Stopwatch]::StartNew()
-    Write-Host 'Native Wintun smoke: create real adapter, open ring, close and verify cleanup'
+    Write-Host 'Native Wintun smoke: create adapter, exchange UDP on ring, close and verify cleanup'
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Harness
     $start.Arguments = '--ignored --exact installed_wintun_native_adapter_and_ring_lifecycle --nocapture'
@@ -615,7 +616,8 @@ try {
         $err = $stderr.GetAwaiter().GetResult()
         Write-Host $out
         if ($err) { Write-Host $err }
-        if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok') {
+        if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok' -or
+            $err -notmatch 'native Wintun UDP roundtrip PASS') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
     } finally { $proc.Dispose() }
@@ -629,6 +631,10 @@ try {
     $defaultAfter = @(Get-SmokeDefaultRoutes)
     if ($defaultAfter.Count -eq 0 -or ($defaultBefore -join "`n") -cne ($defaultAfter -join "`n")) {
         throw 'Native Wintun smoke changed runner default-route identity.'
+    }
+    if (@(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.IPAddress -in @('192.0.2.1','192.0.2.2') }).Count -ne 0 -or
+        @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.DestinationPrefix -in @('192.0.2.0/30','192.0.2.1/32','192.0.2.2/32','192.0.2.3/32') }).Count -ne 0) {
+        throw 'Native Wintun smoke left fixture address or route state.'
     }
     Assert-NoCapture
     Write-Host "Native Wintun smoke PASS: seconds=$([math]::Round($smokeClock.Elapsed.TotalSeconds,2))"
