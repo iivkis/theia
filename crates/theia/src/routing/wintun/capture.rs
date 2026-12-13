@@ -97,25 +97,34 @@ impl<T> Drop for Table<T> {
     }
 }
 
-/// Do not interpret a failed alias lookup as proof of absence.
-pub(super) fn check_alias_absent(expected: &str) -> io::Result<()> {
+/// Require a successful complete interface inventory. A GUID collision
+/// cannot be ignored even when the displayed alias differs.
+pub(super) fn check_interface_absent(guid: &GUID, expected: &str) -> io::Result<()> {
+    if same_guid(guid, &GUID::default()) || expected.is_empty() {
+        return Err(denied());
+    }
     let mut interfaces = Table::<MIB_IF_TABLE2>(ptr::null_mut());
     status(unsafe { GetIfTable2(&mut interfaces.0) })?;
     if interfaces.0.is_null() {
         return Err(denied());
     }
     let count = unsafe { (*interfaces.0).NumEntries } as usize;
-    if count > MAX_ROWS {
+    if count == 0 || count > MAX_ROWS {
         return Err(denied());
     }
     let base = unsafe { ptr::addr_of!((*interfaces.0).Table).cast::<MIB_IF_ROW2>() };
     for i in 0..count {
         let row = unsafe { &*base.add(i) };
-        let len = row.Alias.iter().position(|v| *v == 0).ok_or_else(denied)?;
-        let alias = String::from_utf16(&row.Alias[..len]).map_err(|_| denied())?;
-        if alias.eq_ignore_ascii_case(expected) {
-            return Err(denied());
-        }
+        check_interface_row_absent(row, guid, expected)?;
+    }
+    Ok(())
+}
+
+fn check_interface_row_absent(row: &MIB_IF_ROW2, guid: &GUID, expected: &str) -> io::Result<()> {
+    let len = row.Alias.iter().position(|v| *v == 0).ok_or_else(denied)?;
+    let alias = String::from_utf16(&row.Alias[..len]).map_err(|_| denied())?;
+    if same_guid(&row.InterfaceGuid, guid) || alias.eq_ignore_ascii_case(expected) {
+        return Err(denied());
     }
     Ok(())
 }
@@ -910,6 +919,27 @@ impl OwnedCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_absence_rejects_either_identity_and_malformed_alias() {
+        let guid = GUID { data1: 1, ..Default::default() };
+        let mut row = MIB_IF_ROW2::default();
+        row.InterfaceGuid.data1 = 2;
+        for (out, value) in row.Alias.iter_mut().zip("Foreign".encode_utf16()) {
+            *out = value;
+        }
+        assert!(check_interface_row_absent(&row, &guid, "Theia-new").is_ok());
+        assert!(check_interface_row_absent(&row, &guid, "foreign").is_err());
+        row.InterfaceGuid = guid;
+        assert!(check_interface_row_absent(&row, &guid, "Theia-new").is_err());
+        row.InterfaceGuid.data1 = 2;
+        row.Alias.fill(1);
+        assert!(check_interface_row_absent(&row, &guid, "Theia-new").is_err());
+        row.Alias.fill(0);
+        row.Alias[0] = 0xd800;
+        assert!(check_interface_row_absent(&row, &guid, "Theia-new").is_err());
+    }
+
     #[test]
     fn only_narrow_os_local_rows_are_eligible_for_implicit_adapter_cleanup() {
         let owner = Identity {

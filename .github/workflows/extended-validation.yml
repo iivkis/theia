@@ -10,6 +10,11 @@ on:
       - scripts/windows-tun-hyperv-guest.ps1
       - scripts/windows-tun-hyperv-base.ps1
       - scripts/ci-tun-client-artifact.py
+      - scripts/ci-boringssl-cache.py
+      - vendor/btls-sys/**
+      - Cargo.lock
+      - Cargo.toml
+      - crates/theia/Cargo.toml
       - scripts/ci-wait-coverage.py
       - tests/ci/test_tun_client_artifact.py
       - scripts/windows-tun-hyperv-lifecycle.ps1
@@ -80,7 +85,11 @@ jobs:
     if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle
     runs-on: windows-2025
     timeout-minutes: 30
+    # Trusted main-push producer: dependency caches only. The client itself
+    # is rebuilt and transferred as a current-attempt artifact.
+    cache-mode: write
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
       - uses: actions/checkout@v4
@@ -88,29 +97,60 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require immutable main source for native client
+        id: native-source
         shell: pwsh
         run: |
           if ($env:GITHUB_REF -ne 'refs/heads/main' -or
               (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {
             throw 'Wrong immutable main source.'
           }
+          $vendorTree = (git rev-parse HEAD:vendor/btls-sys).Trim()
+          if ($LASTEXITCODE -ne 0 -or $vendorTree -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Cannot identify pinned native dependency source.'
+          }
+          "vendor_tree=$vendorTree" >> $env:GITHUB_OUTPUT
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: Swatinem/rust-cache@v2
+      # Reuse the existing digest-verified native archive contract. The
+      # outer cache key is release-only; native/debug/coverage keys are not
+      # shared. The helper also separates actual CRT/target/OPT_LEVEL inputs.
+      - name: Plan exact release BoringSSL dependency cache
+        id: tun-boringssl-key
+        shell: pwsh
+        run: python scripts/ci-boringssl-cache.py plan native
+      - name: Restore exact release BoringSSL archives
+        if: steps.tun-boringssl-key.outputs.enabled == 'true'
+        id: tun-boringssl-cache
+        uses: actions/cache/restore@v4
         with:
-          key: release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc
+          path: ${{ steps.tun-boringssl-key.outputs.path }}
+          key: ${{ steps.tun-boringssl-key.outputs.key }}-tun-release-static-crt-v1
+      - uses: Swatinem/rust-cache@v2
+        id: tun-rust-deps
+        with:
+          shared-key: tun-release-client-v1-static-crt-x86_64-pc-windows-msvc
+          key: ${{ steps.native-source.outputs.vendor_tree }}
+          env-vars: ImageOS ImageVersion
           cache-workspace-crates: false
           cache-bin: false
-          save-if: false
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Compile exact native client for isolated lifecycle
         shell: pwsh
         run: |
-          cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'Native client build failed.' }
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc --timings
+          $buildCode = $LASTEXITCODE
+          $clock.Stop()
+          "Native release compilation seconds: $([math]::Round($clock.Elapsed.TotalSeconds,2))" >> $env:GITHUB_STEP_SUMMARY
+          "Rust dependency cache hit: ${{ steps.tun-rust-deps.outputs.cache-hit }}" >> $env:GITHUB_STEP_SUMMARY
+          "BoringSSL release archive cache hit: ${{ steps.tun-boringssl-cache.outputs.cache-hit }}" >> $env:GITHUB_STEP_SUMMARY
+          if ($buildCode -ne 0) { throw 'Native client build failed.' }
           python scripts/check-windows-release-imports.py target/x86_64-pc-windows-msvc/release/theia-client.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows portable import contract failed.' }
           python scripts/ci-tun-client-artifact.py prepare --binary target/x86_64-pc-windows-msvc/release/theia-client.exe --output tun-client-handoff
@@ -122,13 +162,32 @@ jobs:
           path: tun-client-handoff/
           if-no-files-found: error
           retention-days: 7
+      - name: Validate release BoringSSL cache payload
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tun-boringssl-key.outputs.enabled == 'true' && steps.tun-boringssl-cache.outputs.cache-hit != 'true'
+        id: tun-boringssl-ready
+        shell: pwsh
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save verified release BoringSSL archives
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tun-boringssl-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.tun-boringssl-key.outputs.path }}
+          key: ${{ steps.tun-boringssl-key.outputs.key }}-tun-release-static-crt-v1
+      - name: Upload native release compilation timing
+        if: always() && hashFiles('target/cargo-timings/cargo-timing.html') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: tun-release-timings-a${{ github.run_attempt }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: error
+          retention-days: 7
 
   tun-hyperv-guest:
     name: TUN isolated Windows guest / native lifecycle
     if: github.event_name == 'push' || inputs.tun_hyperv_guest || inputs.tun_hyperv_lifecycle
     runs-on: windows-2025
     timeout-minutes: 60
-    # Sole extended writer: immutable, credential-free OS base only.
+    # Guest writer: immutable, credential-free OS base only.
     cache-mode: write
     permissions:
       contents: read

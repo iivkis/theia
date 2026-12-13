@@ -7,6 +7,7 @@ pub(super) mod device;
 pub use super::windows_carrier::PhysicalInterface;
 
 use super::tun_stack::{PacketRing, MTU};
+use crate::diagnostics::io_stage;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -176,27 +177,30 @@ impl Driver {
         if same_guid(&guid, &GUID::default()) {
             return Err(denied());
         }
-        if device::present(&guid)? {
-            return Err(denied());
-        }
+        io_stage("tun_owner", "wintun_pnp_absence", || {
+            if device::present(&guid)? {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
         let name = adapter_name(&guid);
-        // Wintun can rename a foreign connection if the requested alias
-        // exists. Require positive absence in the complete interface table.
-        capture::check_alias_absent(&name)?;
+        // A failed GUID conversion alone is not proof of absence. Windows
+        // documents ERROR_INVALID_PARAMETER for unknown/invalid GUIDs.
+        // Require independent PnP absence and a successful full table scan
+        // for BOTH identifiers; a successful inverse lookup is still a conflict.
+        io_stage("tun_owner", "wintun_interface_absence", || {
+            capture::check_interface_absent(&guid, &name)
+        })?;
+        io_stage("tun_owner", "wintun_guid_lookup", || check_guid_lookup_absent(&guid))?;
         let name = wide(std::ffi::OsStr::new(&name))?;
         let kind = wide(std::ffi::OsStr::new("Theia"))?;
-        let mut existing: NET_LUID_LH = unsafe { std::mem::zeroed() };
-        // Any status other than known absence is a protective refusal.
-        let status = unsafe { ConvertInterfaceGuidToLuid(&guid, &mut existing) };
-        if status != windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND
-            && status != windows_sys::Win32::Foundation::ERROR_NOT_FOUND
-        {
-            return Err(denied());
-        }
-        let handle = unsafe { (self.create)(name.as_ptr(), kind.as_ptr(), &guid) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
+        let handle = io_stage("tun_owner", "wintun_native_create", || {
+            let handle = unsafe { (self.create)(name.as_ptr(), kind.as_ptr(), &guid) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(handle)
+        })?;
         let mut adapter = Adapter {
             driver: self,
             handle,
@@ -206,10 +210,34 @@ impl Driver {
         unsafe {
             (adapter.driver.luid)(handle, &mut adapter.luid);
         }
-        adapter.interface_index()?;
+        io_stage("tun_owner", "wintun_identity_readback", || adapter.interface_index())?;
         Ok(adapter)
     }
 }
+
+/// Valid only after a successful complete GUID/alias inventory and PnP
+/// absence check. Reject a success, a nonzero returned LUID, and every
+/// other failure. Never interpret an arbitrary conversion failure as absence.
+fn check_guid_lookup_absent(guid: &GUID) -> io::Result<()> {
+    let mut existing: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    let code = unsafe { ConvertInterfaceGuidToLuid(guid, &mut existing) };
+    crate::diag!(Info, "tun_owner", "wintun_guid_lookup_result",
+        "os_code" = crate::diagnostics::Value::Count(u64::from(code)));
+    classify_absent_lookup(code, unsafe { existing.Value })
+}
+
+fn classify_absent_lookup(code: u32, luid: u64) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
+    if luid != 0 || code == 0 {
+        return Err(denied());
+    }
+    if matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_INVALID_PARAMETER) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
 pub struct Adapter {
     driver: Driver,
     handle: HANDLE,
@@ -350,5 +378,34 @@ impl PacketRing for Ring {
             (api.send)(self.session, packet);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
+    };
+
+    #[test]
+    fn inverse_lookup_requires_known_absence_and_zero_luid() {
+        for code in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_INVALID_PARAMETER] {
+            assert!(classify_absent_lookup(code, 0).is_ok());
+            assert!(classify_absent_lookup(code, 1).is_err());
+        }
+        assert!(classify_absent_lookup(0, 0).is_err());
+        assert!(classify_absent_lookup(0, 1).is_err());
+        assert!(classify_absent_lookup(ERROR_ACCESS_DENIED, 0).is_err());
+    }
+
+    #[test]
+    fn fresh_guid_native_absence_is_read_only() {
+        let mut guid = GUID::default();
+        assert_eq!(unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) }, 0);
+        assert!(!same_guid(&guid, &GUID::default()));
+        assert!(!device::present(&guid).unwrap());
+        capture::check_interface_absent(&guid, &adapter_name(&guid)).unwrap();
+        check_guid_lookup_absent(&guid).unwrap();
     }
 }
