@@ -427,6 +427,64 @@ pub(super) fn assert_native_capture_readback(engine: &Engine, plan: &GuardPlan) 
     assert_eq!(failures, 0, "native capture filter readback mismatch");
 }
 
+// Same carrier condition constructor and exact native verification used
+// in the service. No live filter is committed and no endpoint is dialed.
+#[cfg(test)]
+pub(super) fn assert_native_carrier_readback(engine: &Engine, plan: &GuardPlan) {
+    use super::{fresh, identity::SERVICE_SID, Security};
+    use ring::rand::SystemRandom;
+
+    let identity = Identity::for_app_sid(&std::env::current_exe().unwrap(), SERVICE_SID).unwrap();
+    let security = Security::new().unwrap();
+    let rng = SystemRandom::new();
+    for (local, peer) in [
+        ("192.0.2.1:49126", "11.77.1.2:49003"),
+        ("[2001:db8::1]:49126", "[2001:4860:77:2::2]:49003"),
+    ] {
+        for protocol in [6, 17] {
+            for inbound in [false, true] {
+                let tuple = Tuple {
+                    local: local.parse().unwrap(),
+                    peer: peer.parse().unwrap(),
+                    protocol,
+                    luid: 42,
+                };
+                let key = fresh(&rng).unwrap();
+                with_filter(plan, &identity, tuple, key, inbound, |expected| {
+                    check(unsafe {
+                        FwpmFilterAdd0(engine.0, expected, security.0, ptr::null_mut())
+                    })?;
+                    let mut raw = Allocated::<FWPM_FILTER0>::empty();
+                    check(unsafe {
+                        FwpmFilterGetByKey0(engine.0, &expected.filterKey, &mut raw.0)
+                    })?;
+                    let actual = raw.as_ref()?;
+                    eprintln!(
+                        "native carrier readback: ipv4={} protocol={} inbound={} flags={} conditions={}",
+                        tuple.local.is_ipv4(), protocol, inbound, actual.flags, actual.numFilterConditions
+                    );
+                    if !actual.filterCondition.is_null() && actual.numFilterConditions == 8 {
+                        let found = unsafe { std::slice::from_raw_parts(actual.filterCondition, 8) };
+                        let wanted = unsafe { std::slice::from_raw_parts(expected.filterCondition, 8) };
+                        for (field, condition) in wanted.iter().enumerate() {
+                            let matched = found.iter().find(|c| same(c.fieldKey, condition.fieldKey));
+                            eprintln!("native carrier condition: field={field} exact={}",
+                                matched.is_some_and(|c| equal_condition(c, condition)));
+                        }
+                    }
+                    verify(engine, plan, expected)?;
+                    with_filter(plan, &identity, Tuple { luid: 43, ..tuple }, key, inbound, |wrong| {
+                        assert!(verify(engine, plan, wrong).is_err());
+                        Ok(())
+                    })?;
+                    check(unsafe { FwpmFilterDeleteByKey0(engine.0, &expected.filterKey) })?;
+                    Ok(())
+                }).unwrap();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
