@@ -394,7 +394,6 @@ impl CliError {
             .map_or(Self::TunRecovery, |issue| Self::TunConnect(issue.code()))
     }
 
-
     /// The distinction allows scripts to separate bad syntax from unavailable features.
     pub fn exit_code(self) -> i32 {
         match self {
