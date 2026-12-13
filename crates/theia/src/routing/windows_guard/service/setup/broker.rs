@@ -62,6 +62,9 @@ impl ActivationGate {
     fn cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == 1
     }
+    fn committed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
+    }
     fn commit(&self) -> bool {
         self.0
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
@@ -600,6 +603,59 @@ async fn install_with_progress(
     }
 }
 
+// Keep timeouts distinct from peer exit, malformed IPC and operation refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrokerDeadline {
+    Handshake,
+    Preparation,
+    Activation,
+    Mutation,
+    Observation,
+}
+impl BrokerDeadline {
+    fn code(self) -> u32 {
+        match self {
+            Self::Handshake => 55,
+            Self::Preparation => 56,
+            Self::Activation => 57,
+            Self::Mutation => 58,
+            Self::Observation => 59,
+        }
+    }
+    fn initial(gate: &ActivationGate) -> Self {
+        if gate.committed() {
+            Self::Activation
+        } else {
+            Self::Preparation
+        }
+    }
+    fn error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, self)
+    }
+}
+impl std::fmt::Display for BrokerDeadline {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "TUN broker deadline {}", self.code())
+    }
+}
+impl std::error::Error for BrokerDeadline {}
+
+fn broker_failure(error: &io::Error) -> String {
+    if let Some(deadline) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<BrokerDeadline>())
+    {
+        return operation_error(deadline.code());
+    }
+    crate::diag!(
+        Warn,
+        "tun_setup",
+        "broker_ipc_failed",
+        "os_code" = crate::diagnostics::Value::Count(u64::from(error.raw_os_error().unwrap_or(0) as u32))
+    );
+    "Связь с управляющим процессом TUN потеряна. Состояние не подтверждено; проверьте журнал и восстановление сети. Журналы: F8.".into()
+}
+
 fn operation_error(code: u32) -> String {
     crate::diag!(
         Warn,
@@ -623,6 +679,11 @@ fn operation_error(code: u32) -> String {
         41 => "Настройки сохранены локально, но изменение TUN не подтверждено.",
         42 => "Подготовка отменена до активации. Незавершённая установка может потребовать восстановления.",
         43 => "Время установки истекло. Незавершённое состояние сохранено; проверьте установку перед повтором.",
+        55 => "Управляющий процесс не подтвердил связь после запроса прав Windows.",
+        56 => "Подготовка не подтверждена вовремя. Проверьте состояние установки перед повтором.",
+        57 => "После подтверждения активации результат не получен вовремя. Проверьте состояние сети.",
+        58 => "Результат операции не получен вовремя. Проверьте состояние перед повтором.",
+        59 => "Служба не ответила на проверку состояния вовремя. Сеть может оставаться защищённой.",
         _ => "Результат операции TUN неизвестен. Подробности в журнале.",
     };
     format!("TUN-{code}: {detail} Журналы: F8.")
@@ -745,14 +806,14 @@ fn parent(
             }
         })
         .await
-        .map_err(|_| denied())??;
+        .map_err(|_| BrokerDeadline::Handshake.error())??;
         if activation.cancelled() || !matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
         {
             return Ok::<_, io::Error>(Some(operation_error(42)));
         }
         timeout(IO_WAIT, write_line(&mut client, "begin"))
             .await
-            .map_err(|_| denied())??;
+            .map_err(|_| BrokerDeadline::Handshake.error())??;
         let initial = timeout(
             OP_WAIT,
             initial_response(&mut client, &receiver, activation, |phase| {
@@ -768,7 +829,7 @@ fn parent(
             }),
         )
         .await
-        .map_err(|_| denied())??;
+        .map_err(|_| BrokerDeadline::initial(activation).error())??;
         if let Some(code) = initial
             .strip_prefix("error ")
             .and_then(|v| v.parse::<u32>().ok())
@@ -802,10 +863,10 @@ fn parent(
                             write_line(&mut client, &format!("commit {}", hex(pin))),
                         )
                         .await
-                        .map_err(|_| denied())??;
+                        .map_err(|_| BrokerDeadline::Mutation.error())??;
                         let response = timeout(OP_WAIT, read_line(&mut client))
                             .await
-                            .map_err(|_| denied())??;
+                            .map_err(|_| BrokerDeadline::Mutation.error())??;
                         if response == "maintenance done" {
                             let notice = match op {
                                 MaintenanceOperation::Update => "Компоненты TUN обновлены.",
@@ -829,10 +890,10 @@ fn parent(
                     Err(mpsc::TryRecvError::Empty) => {
                         timeout(IO_WAIT, write_line(&mut client, "status"))
                             .await
-                            .map_err(|_| denied())??;
+                            .map_err(|_| BrokerDeadline::Observation.error())??;
                         if timeout(IO_WAIT, read_line(&mut client))
                             .await
-                            .map_err(|_| denied())??
+                            .map_err(|_| BrokerDeadline::Observation.error())??
                             != initial
                         {
                             return Err(denied());
@@ -886,12 +947,17 @@ fn parent(
                     Some("Выполняется операция TUN…".into()),
                 );
             }
+            let deadline = if mutation {
+                BrokerDeadline::Mutation
+            } else {
+                BrokerDeadline::Observation
+            };
             timeout(IO_WAIT, write_line(&mut client, &command))
                 .await
-                .map_err(|_| denied())??;
+                .map_err(|_| deadline.error())??;
             let response = timeout(wait, read_line(&mut client))
                 .await
-                .map_err(|_| denied())??;
+                .map_err(|_| deadline.error())??;
             if let Some(code) = response
                 .strip_prefix("error ")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -928,7 +994,11 @@ fn parent(
             sleep(POLL).await;
         }
     });
-    match result { Ok(Some(error)) => Err(error), Ok(None) => Ok(()), Err(_) => Err("Связь с управляющим процессом TUN потеряна. Состояние не подтверждено; проверьте журнал и восстановление сети.".into()) }
+    match result {
+        Ok(Some(error)) => Err(error),
+        Ok(None) => Ok(()),
+        Err(error) => Err(broker_failure(&error)),
+    }
 }
 
 fn protected_source(source: &Document, installed: &Document, root: &Path) -> io::Result<Document> {
@@ -1474,6 +1544,30 @@ mod tests {
             assert!(reviewed_source(mode, "-", [0; 32]).is_err());
             assert!(reviewed_source(mode, "-", [1; 32]).is_err());
         }
+    }
+
+    #[test]
+    fn deadlines_preserve_phase_without_claiming_rollback() {
+        let gate = ActivationGate::default();
+        assert_eq!(BrokerDeadline::initial(&gate), BrokerDeadline::Preparation);
+        assert!(gate.commit());
+        assert_eq!(BrokerDeadline::initial(&gate), BrokerDeadline::Activation);
+        for (deadline, code) in [
+            (BrokerDeadline::Handshake, 55),
+            (BrokerDeadline::Preparation, 56),
+            (BrokerDeadline::Activation, 57),
+            (BrokerDeadline::Mutation, 58),
+            (BrokerDeadline::Observation, 59),
+        ] {
+            let error = deadline.error();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let message = broker_failure(&error);
+            assert!(message.contains(&format!("TUN-{code}:")));
+            assert!(message.contains("F8"));
+        }
+        let message = broker_failure(&io::Error::other("SECRET_PROVIDER_DETAIL"));
+        assert!(!message.contains("SECRET_PROVIDER_DETAIL"));
+        assert!(message.contains("F8"));
     }
 
     #[test]

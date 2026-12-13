@@ -26,7 +26,7 @@ TIMEOUT = 12.0
 
 
 class Terminal:
-    def __init__(self, command):
+    def __init__(self, command, env_overrides=None):
         self.raw = ""
         self.screen = pyte.Screen(160, 42)
         self.stream = pyte.Stream(self.screen)
@@ -39,6 +39,8 @@ class Terminal:
         self.win = None
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
+        if env_overrides is not None:
+            env.update(env_overrides)
         if os.name == "nt":
             # Actual Windows ConPTY: neither pipes nor synthetic keyboard events.
             from winpty import PtyProcess
@@ -866,10 +868,30 @@ def drive_anti_dpi_setup_review(binary, config):
     original = config.read_bytes()
     initial = tomllib.loads(original.decode("utf-8"))["anti_dpi"]
     assert initial["ingress_mode"] == "tun"
-    tty = Terminal([binary, "anti-dpi", "tui", "--config", str(config)])
+    # Point diagnostics at an existing regular file, not a directory.
+    # This exercises the real error-screen fallback without launching Explorer
+    # or requiring elevated access on a headless CI runner.
+    tty = Terminal(
+        [binary, "anti-dpi", "tui", "--config", str(config)],
+        env_overrides={"THEIA_TRACE_DIR": str(config.resolve())},
+    )
     finished = False
     try:
         tty.wait("TUN не установлен")
+        tty.send("\x1b[19~")  # F8 via actual ConPTY input
+        tty.wait("Не удалось открыть папку журналов")
+        tty.wait("Каталог:")
+        tty.send("\x1b")
+        tty.wait("TUN не установлен")
+        assert config.read_bytes() == original
+        assert_no_setup()
+        tty.send("o")
+        tty.wait("Не удалось открыть папку журналов")
+        tty.wait("Каталог:")
+        tty.send("\x1b")
+        tty.wait("TUN не установлен")
+        assert config.read_bytes() == original
+        assert_no_setup()
         tty.send("i")
         tty.wait("Весь TCP/UDP IPv4/IPv6 компьютера")
         tty.wait("официальный Wintun")
