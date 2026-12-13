@@ -460,11 +460,11 @@ fn independent_peer_checksum_known_vector() {
 fn independent_peer_dns_fixture_has_exact_question_and_answer() {
     let (query, answer) = dns_pair(0x1234);
     assert_eq!(
-        query,
+        query.as_slice(),
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07fixture\x07invalid\x00\x00\x01\x00\x01"
     );
     assert_eq!(
-        answer,
+        answer.as_slice(),
         b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07fixture\x07invalid\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\x00\x02\x63"
     );
     for (peer, local) in [
