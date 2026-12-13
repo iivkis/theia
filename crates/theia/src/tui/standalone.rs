@@ -1576,11 +1576,12 @@ impl Panel {
     fn poll_tun(&mut self) {
         if let Some(broker) = &self.broker {
             let (view, finished): (tun_service::setup::BrokerView, bool) = broker.poll_snapshot();
-            let revision = if finished || broker.management_only() || view.state != TunState::Connected {
-                None
-            } else {
-                view.revision
-            };
+            let revision =
+                if finished || broker.management_only() || view.state != TunState::Connected {
+                    None
+                } else {
+                    view.revision
+                };
             let changed = self.tun_state != view.state || self.applied_revision != revision;
             if view.generation != self.broker_generation {
                 self.broker_generation = view.generation;
@@ -2919,8 +2920,12 @@ impl Panel {
                 }
                 KeyCode::Up => self.trace_viewport.move_by(-1),
                 KeyCode::Down => self.trace_viewport.move_by(1),
-                KeyCode::PageUp => self.trace_viewport.move_by(-(self.trace_viewport.page.get() as isize)),
-                KeyCode::PageDown => self.trace_viewport.move_by(self.trace_viewport.page.get() as isize),
+                KeyCode::PageUp => self
+                    .trace_viewport
+                    .move_by(-(self.trace_viewport.page.get() as isize)),
+                KeyCode::PageDown => self
+                    .trace_viewport
+                    .move_by(self.trace_viewport.page.get() as isize),
                 KeyCode::Home => self.trace_viewport.move_by(isize::MIN),
                 KeyCode::End => self.trace_viewport.move_by(isize::MAX),
                 _ => {}
@@ -4974,7 +4979,14 @@ impl Panel {
 
         let footer: String;
         if let Some(result) = &self.trace_result {
-            super::panel_at(frame, body, "Журналы Theia", result, true, Some(&self.trace_viewport));
+            super::panel_at(
+                frame,
+                body,
+                "Журналы Theia",
+                result,
+                true,
+                Some(&self.trace_viewport),
+            );
             footer = "↑↓ просмотр · PgUp/PgDn · Enter / Esc закрыть".into();
         } else if self.help {
             super::panel(frame, body, "Справка Anti-DPI",
@@ -5770,13 +5782,21 @@ mod tests {
         panel.applied_revision = Some(77);
         assert!(panel.confirmed_active_revision().is_none());
         assert!(panel.connection_details_text().contains(&panel.notice));
-        panel.trace_result = Some((0..30).map(|row| format!("Журнал {row}")).collect::<Vec<_>>().join("\n"));
+        panel.trace_result = Some(
+            (0..30)
+                .map(|row| format!("Журнал {row}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
         terminal.draw(|frame| panel.draw(frame)).unwrap();
         assert!(panel.trace_viewport.max.get() > 0);
         panel.key(KeyCode::End).unwrap();
         terminal.draw(|frame| panel.draw(frame)).unwrap();
-        assert_eq!(panel.trace_viewport.offset.get(), panel.trace_viewport.max.get());
+        assert_eq!(
+            panel.trace_viewport.offset.get(),
+            panel.trace_viewport.max.get()
+        );
         panel.key(KeyCode::Home).unwrap();
         assert_eq!(panel.trace_viewport.offset.get(), 0);
         panel.key(KeyCode::Char('i')).unwrap();

@@ -319,7 +319,12 @@ impl Broker {
     pub(crate) fn poll_snapshot(&self) -> (BrokerView, bool) {
         let finished = self.finished();
         let mut view = self.snapshot();
-        if finished && matches!(view.state, UiState::Preparing | UiState::Connected | UiState::Stopping) {
+        if finished
+            && matches!(
+                view.state,
+                UiState::Preparing | UiState::Connected | UiState::Stopping
+            )
+        {
             // A completed worker can no longer attest a live session.
             view.state = UiState::Unknown;
             view.notice = "Управление TUN завершилось без подтверждённого результата. Проверьте состояние сети. Журналы: F8.".into();
@@ -1593,12 +1598,23 @@ mod tests {
 
     #[test]
     fn completed_broker_preserves_terminal_failure_and_cannot_attest_live_state() {
-        for terminal in [UiState::Unknown, UiState::Disconnected, UiState::Connected, UiState::Preparing] {
+        for terminal in [
+            UiState::Unknown,
+            UiState::Disconnected,
+            UiState::Connected,
+            UiState::Preparing,
+        ] {
             let view = Arc::new(Mutex::new(BrokerView::default()));
             let target = view.clone();
             let (requests, _receiver) = mpsc::sync_channel(1);
             let thread = thread::spawn(move || {
-                set_view(&target, terminal, Some([7; 32]), Some(9), Some("terminal observation".into()));
+                set_view(
+                    &target,
+                    terminal,
+                    Some([7; 32]),
+                    Some(9),
+                    Some("terminal observation".into()),
+                );
             });
             let broker = Broker {
                 view,
