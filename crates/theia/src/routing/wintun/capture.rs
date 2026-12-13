@@ -563,7 +563,13 @@ fn cleanup_dns_inventory(servers: &[ObservedDns]) -> bool {
         || servers == [OWN_DNS4]
         || servers == [OWN_DNS6]
         || servers == [OWN_DNS4, OWN_DNS6]
-        || servers == [OWN_DNS4, SITE_DEFAULTS[0], SITE_DEFAULTS[1], SITE_DEFAULTS[2]]
+        || servers
+            == [
+                OWN_DNS4,
+                SITE_DEFAULTS[0],
+                SITE_DEFAULTS[1],
+                SITE_DEFAULTS[2],
+            ]
 }
 
 fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<ObservedDns> {
@@ -1127,12 +1133,18 @@ mod tests {
     fn dns_socket_address_accepts_only_standard_port_and_exact_family_length() {
         for (ip, length) in [(IpAddr::V4(DNS4), 16), (IpAddr::V6(DNS6), 28)] {
             let mut addr = sockaddr(ip);
-            assert_eq!(decode_dns_address(&addr, length), Some(ObservedDns::Address(ip)));
+            assert_eq!(
+                decode_dns_address(&addr, length),
+                Some(ObservedDns::Address(ip))
+            );
             let raw = unsafe {
                 std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
             };
             raw[2..4].copy_from_slice(&53u16.to_be_bytes());
-            assert_eq!(decode_dns_address(&addr, length), Some(ObservedDns::Address(ip)));
+            assert_eq!(
+                decode_dns_address(&addr, length),
+                Some(ObservedDns::Address(ip))
+            );
             assert_eq!(decode(&addr), None);
             assert_eq!(
                 decode_dns_address(&addr, if length == 16 { 28 } else { 16 }),
@@ -1152,7 +1164,10 @@ mod tests {
         for n in 1..=3 {
             let ip = IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0xffff, 0, 0, 0, n));
             let mut addr = sockaddr(ip);
-            assert_eq!(decode_dns_address(&addr, 28), Some(ObservedDns::Address(ip)));
+            assert_eq!(
+                decode_dns_address(&addr, 28),
+                Some(ObservedDns::Address(ip))
+            );
             let raw = unsafe {
                 std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
             };
@@ -1178,7 +1193,9 @@ mod tests {
         partial.insert(1, OWN_DNS6);
         assert!(!cleanup_dns_inventory(&partial));
         assert!(!cleanup_dns_inventory(&[OWN_DNS4, OWN_DNS4]));
-        assert!(!cleanup_dns_inventory(&[ObservedDns::Address("fec0:0:0:ffff::1".parse().unwrap())]));
+        assert!(!cleanup_dns_inventory(&[ObservedDns::Address(
+            "fec0:0:0:ffff::1".parse().unwrap()
+        )]));
     }
 
     #[test]
