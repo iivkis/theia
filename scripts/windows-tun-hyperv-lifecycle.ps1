@@ -1,7 +1,8 @@
 # Invoked only by the disposable Hyper-V guest controller. The controller
 # never changes its own routes, DNS, firewall or WFP. Both guests have one
 # private-switch NIC; fixture addresses cannot reach the public Internet.
-function New-TheiaLifecycleBundle([string]$Root, [string]$Client, [string]$Repository) {
+# The verified product binary is attached separately after the producer joins.
+function New-TheiaLifecycleBundle([string]$Root, [string]$Repository) {
     $ErrorActionPreference = 'Stop'
     $guest = Join-Path $Root 'client'
     $peer = Join-Path $Root 'peer'
@@ -10,7 +11,6 @@ function New-TheiaLifecycleBundle([string]$Root, [string]$Client, [string]$Repos
         [void][IO.Directory]::CreateDirectory($dir)
     }
     $source = Join-Path $Repository 'drivers\windows\wintun'
-    Copy-Item -LiteralPath $Client -Destination (Join-Path $guest 'theia-client.exe')
     foreach ($file in @('test-owner-vm.ps1','install-owner.ps1')) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination $guest
     }
@@ -82,7 +82,6 @@ log_level = "info"
 language = "ru"
 '@
     [IO.File]::WriteAllText((Join-Path $guest 'config.toml'), $policy, [Text.UTF8Encoding]::new($false))
-    return (Get-FileHash -LiteralPath (Join-Path $guest 'theia-client.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 function Open-TheiaGuestSession($Vm, $Credential) {

@@ -3,7 +3,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$TestedSha,
-    [string]$LifecycleClient,
     [string]$LifecycleEvidence
 )
 $ErrorActionPreference = 'Stop'
@@ -17,12 +16,13 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Guest probe requires administrator rights.'
 }
-if ([bool]$LifecycleClient -ne [bool]$LifecycleEvidence) {
-    throw 'Lifecycle requires both the exact client and evidence directory.'
-}
-$lifecycle = [bool]$LifecycleClient
+# Keep the read-only workflow token out of every VM/fixture child process.
+# Reintroduce it only for the local exact-attempt artifact receiver.
+$lifecycle = [bool]$LifecycleEvidence
+$clientToken = $env:GH_TOKEN
+Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
 if ($lifecycle) {
-    $LifecycleClient = (Resolve-Path -LiteralPath $LifecycleClient).Path
+    if ([string]::IsNullOrWhiteSpace($clientToken)) { throw 'Missing native client handoff token.' }
     $LifecycleEvidence = [IO.Path]::GetFullPath($LifecycleEvidence)
     if (Test-Path -LiteralPath $LifecycleEvidence) { throw 'Lifecycle evidence already exists.' }
     . (Join-Path $PSScriptRoot 'windows-tun-hyperv-lifecycle.ps1')
@@ -67,11 +67,6 @@ try {
         (Test-Path -LiteralPath $work)) { throw 'Resource collision.' }
     [void][IO.Directory]::CreateDirectory($work)
     $workCreated = $true
-    if ($lifecycle) {
-        Stage 'prepare_lifecycle_bundle'
-        $report.client_sha256 = New-TheiaLifecycleBundle $bundle $LifecycleClient (Split-Path -Parent $PSScriptRoot)
-        if ($report.client_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid client bundle identity.' }
-    }
     Stage 'verify_clean_base'
     $baseIdentity = & (Join-Path $PSScriptRoot 'windows-tun-hyperv-base.ps1') -VerifyOnly
     $report.image_sha256 = $baseIdentity.iso_sha256
@@ -179,6 +174,13 @@ try {
         } while ($clock.Elapsed.TotalSeconds -lt 600)
         throw 'PowerShell Direct readiness expired.'
     }
+    # The exact client is being compiled on another runner. Prepare the
+    # independent peer, pinned Wintun and ephemeral CA while OOBE runs.
+    if ($lifecycle) {
+        Stage 'prepare_lifecycle_bundle'
+        New-TheiaLifecycleBundle $bundle (Split-Path -Parent $PSScriptRoot) | Out-Null
+        Stage 'powershell_direct_ready'
+    }
     if (!(Wait-Job -Job $job -Timeout 660)) { throw 'PowerShell Direct deadline exceeded.' }
     if ($job.State -ne 'Completed') { throw 'PowerShell Direct job failed.' }
     $reply = @(Receive-Job -Job $job -ErrorAction Stop)
@@ -189,6 +191,29 @@ try {
     $report.powershell_direct_verified = $true
     $report.guest_build = $reply[0].build
     if ($lifecycle) {
+        # Only join the producer after pristine-image validation and guest
+        # readiness, without executing an unverified client or using a cache.
+        Stage 'receive_native_client'
+        $clientHandoff = Join-Path $work 'native-client'
+        $receiver = Join-Path $PSScriptRoot 'ci-tun-client-artifact.py'
+        try {
+            $env:GH_TOKEN = $clientToken
+            & python $receiver receive --output $clientHandoff
+            if ($LASTEXITCODE -ne 0) { throw 'Native client handoff rejected.' }
+        } finally {
+            Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+            $clientToken = $null
+        }
+        $LifecycleClient = Join-Path $clientHandoff 'theia-client.exe'
+        & python (Join-Path $PSScriptRoot 'check-windows-release-imports.py') $LifecycleClient
+        if ($LASTEXITCODE -ne 0) { throw 'Windows portable import contract failed.' }
+        $sourceSha = (Get-FileHash -LiteralPath $LifecycleClient -Algorithm SHA256).Hash.ToLowerInvariant()
+        $bundleClient = Join-Path $bundle 'client\theia-client.exe'
+        if (Test-Path -LiteralPath $bundleClient) { throw 'Unexpected client bundle file.' }
+        Copy-Item -LiteralPath $LifecycleClient -Destination $bundleClient
+        $report.client_sha256 = (Get-FileHash -LiteralPath $bundleClient -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($report.client_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            $report.client_sha256 -cne $sourceSha) { throw 'Invalid client bundle identity.' }
         Stage 'native_tun_lifecycle'
         Invoke-TheiaLifecycle $vm $peerVm $credential $name $bundle $LifecycleEvidence $report.client_sha256 (Split-Path -Parent $PSScriptRoot)
         $report.peer_guest_booted = $true
@@ -202,6 +227,7 @@ try {
     # Do not publish exception text from credential or unattend operations.
     Write-Host "Guest probe failed at $($report.stage): $($_.FullyQualifiedErrorId)"
 } finally {
+    $clientToken = $null
     if ($null -ne $job) {
         try { Stop-Job -Job $job; Remove-Job -Job $job -Force }
         catch { $report.cleanup_errors += 'direct job' }

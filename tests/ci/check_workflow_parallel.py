@@ -178,23 +178,40 @@ contains(required_step(client_build, "Publish exact native client handoff"),
          "actions/upload-artifact@v4", "tun-native-client-a" + "${{ github.run_attempt }}",
          "tun-client-handoff/", "if-no-files-found: error")
 contains(compile_client, "ci-tun-client-artifact.py prepare")
-receive = required_step(guest, "Receive exact current-attempt native client")
-contains(receive, "ci-tun-client-artifact.py receive", "GH_TOKEN:", "Windows portable import contract failed.")
 require("needs:" not in client_build and "cargo build" not in guest
+        and "Receive exact current-attempt native client" not in guest
         and guest.index("Prepare or verify pristine Windows base")
-        < guest.index("Receive exact current-attempt native client")
         < guest.index("Boot verified Windows 11 on exact main source"),
-        "native build and OS provisioning must overlap without weakening handoff")
+        "native build and guest provisioning must overlap until guest readiness")
 contains(required_step(guest, "Validate isolated lifecycle scripts and evidence verifier"),
          "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
          "Parser]::ParseFile", "test_tun_owner_peer.py")
 contains(required_step(guest, "Boot verified Windows 11 on exact main source"),
          "RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}",
-         "$parameters.LifecycleClient", "$parameters.LifecycleEvidence",
+         "GH_TOKEN:", "$parameters.LifecycleEvidence",
          "windows-tun-hyperv-guest.ps1 @parameters")
 require("needs:" not in guest and "wintun.dll" not in guest,
         "native lifecycle must remain isolated from mandatory product jobs")
 guest_script = (ROOT / "scripts/windows-tun-hyperv-guest.ps1").read_text(encoding="utf-8")
+contains(guest_script, "ci-tun-client-artifact.py", "receive --output $clientHandoff",
+         "Windows portable import contract failed.", "Invalid client bundle identity.",
+         "Remove-Item Env:\\GH_TOKEN", "$env:GH_TOKEN = $clientToken",
+         "$report.client_sha256 -cne $sourceSha")
+require(guest_script.index("Start-VM -VM $vm")
+        < guest_script.index("New-TheiaLifecycleBundle $bundle")
+        < guest_script.index("Wait-Job -Job $job -Timeout 660")
+        < guest_script.index("$report.powershell_direct_verified = $true")
+        < guest_script.index("receive --output $clientHandoff")
+        < guest_script.index("Windows portable import contract failed.")
+        < guest_script.index("Invoke-TheiaLifecycle $vm $peerVm"),
+        "prepare bundle during guest boot; join verified client only after readiness")
+require(guest_script.index("Remove-Item Env:\\GH_TOKEN")
+        < guest_script.index("Start-VM -VM $vm")
+        < guest_script.index("$env:GH_TOKEN = $clientToken")
+        < guest_script.index("receive --output $clientHandoff")
+        < guest_script.rindex("Remove-Item Env:\\GH_TOKEN")
+        < guest_script.index("Invoke-TheiaLifecycle $vm $peerVm"),
+        "workflow token confined to local artifact receiver")
 base_script = (ROOT / "scripts/windows-tun-hyperv-base.ps1").read_text(encoding="utf-8")
 contains(base_script, "'github-hosted'", "'refs/heads/main'",
          "Get-FileHash -LiteralPath $iso -Algorithm SHA256", "ISO SHA-256 mismatch",
