@@ -358,6 +358,76 @@ fn udp_burst(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     assert!(seen.iter().all(|v| *v));
 }
 
+// Cancel a genuinely pending native socket receive, then verify that a
+// delayed reply for the abandoned tuple cannot satisfy the new exchange.
+fn cancel_udp(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
+    use std::{future::Future, task::Poll};
+    let old = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
+    let next = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
+    for socket in [&old, &next] {
+        pin(socket, local, index);
+        socket.connect(SocketAddr::new(peer, DNS)).unwrap();
+    }
+    let old_port = old.local_addr().unwrap().port();
+    let next_port = next.local_addr().unwrap().port();
+    assert_ne!(old_port, next_port);
+    let (old_query, old_answer) = dns_pair(0xcafe);
+    let (next_query, next_answer) = dns_pair(0xbeef);
+    assert_eq!(old.send(&old_query).unwrap(), old_query.len());
+    let outgoing = receive(ring, local, peer, 17, DNS, Instant::now() + Duration::from_secs(5));
+    assert!(outgoing.len() >= 8);
+    assert_eq!(u16::from_be_bytes([outgoing[0], outgoing[1]]), old_port);
+    assert_eq!(&outgoing[8..], old_query.as_slice());
+    old.set_nonblocking(true).unwrap();
+
+    let (stop, cancelled) = tokio::sync::oneshot::channel();
+    let (entered, pending) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let task = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    let socket = tokio::net::UdpSocket::from_std(old).unwrap();
+                    let mut buffer = [0; 512];
+                    let read = socket.recv(&mut buffer);
+                    tokio::pin!(read);
+                    let mut entered = Some(entered);
+                    let observed = std::future::poll_fn(|cx| {
+                        match read.as_mut().poll(cx) {
+                            Poll::Pending => {
+                                if let Some(entered) = entered.take() {
+                                    entered.send(()).unwrap();
+                                }
+                                Poll::<()>::Pending
+                            }
+                            Poll::Ready(_) => panic!("abandoned request unexpectedly completed"),
+                        }
+                    });
+                    tokio::select! {
+                        _ = observed => unreachable!(),
+                        result = cancelled => result.unwrap(),
+                    }
+                }).await.expect("native cancellation deadline");
+            });
+        });
+        pending.recv_timeout(Duration::from_secs(3)).unwrap();
+        stop.send(()).unwrap();
+        task.join().unwrap();
+    });
+
+    next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    assert_eq!(next.send(&next_query).unwrap(), next_query.len());
+    let outgoing = receive(ring, local, peer, 17, DNS, Instant::now() + Duration::from_secs(5));
+    assert!(outgoing.len() >= 8);
+    assert_eq!(u16::from_be_bytes([outgoing[0], outgoing[1]]), next_port);
+    assert_eq!(&outgoing[8..], next_query.as_slice());
+    assert!(ring.try_send(&udp_reply(peer, local, old_port, &old_answer)).unwrap());
+    assert!(ring.try_send(&udp_reply(peer, local, next_port, &next_answer)).unwrap());
+    let mut actual = [0; 512];
+    let n = next.recv(&mut actual).unwrap();
+    assert_eq!(&actual[..n], next_answer.as_slice());
+}
+
 struct TcpPacket {
     port: u16,
     seq: u32,
@@ -524,6 +594,7 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     for (name, check) in [
         ("DNS UDP concurrent flows", dns_udp as fn(&mut Ring, IpAddr, IpAddr, u32)),
         ("DNS UDP bounded burst", udp_burst),
+        ("DNS UDP cancellation recovery", cancel_udp),
         ("DNS TCP retransmission half-close", dns_tcp),
         ("TCP refused reset", tcp_reset),
     ] {
