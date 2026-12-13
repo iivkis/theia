@@ -102,6 +102,7 @@ fn installed_wintun_native_adapter_and_ring_lifecycle() {
     assert_eq!(row.InterfaceGuid.data3, guid.data3);
     assert_eq!(row.InterfaceGuid.data4, guid.data4);
     native_wintun_udp_roundtrip(&mut ring);
+    native_wintun_ipv6_udp_roundtrip(&mut ring);
     // Ring::drop ends the session; Adapter::drop closes the native adapter.
     // The PowerShell parent independently verifies absence after the test.
     drop(ring);
@@ -458,6 +459,242 @@ fn native_wintun_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
     assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&host.0) }, 0);
     host.1 = false;
     eprintln!("native Wintun host-prefix inventory PASS");
+}
+
+// Exercise the real Windows IPv6 path on the same disposable adapter.
+// The independent ring peer uses a documentation prefix and never dials
+// a physical network. Unlike IPv4, IPv6 UDP requires a pseudoheader checksum.
+#[cfg(target_arch = "x86_64")]
+fn native_wintun_ipv6_udp_roundtrip(ring: &mut theia::routing::wintun::Ring) {
+    use std::{
+        net::{Ipv6Addr, UdpSocket},
+        os::windows::io::AsRawSocket,
+        ptr, thread,
+        time::Instant,
+    };
+    use theia::routing::tun_stack::{PacketRing, MTU};
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::*,
+        Networking::WinSock::{
+            getsockopt, setsockopt, IpDadStatePreferred, IpDadStateTentative, IpPrefixOriginManual,
+            IpSuffixOriginManual, AF_INET6, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKADDR_INET,
+        },
+    };
+
+    let local = Ipv6Addr::new(0x2001, 0xdb8, 0x7468, 0x6569, 0, 0, 0, 1).octets();
+    let peer = Ipv6Addr::new(0x2001, 0xdb8, 0x7468, 0x6569, 0, 0, 0, 2).octets();
+    let mut network = local;
+    network[15] = 0;
+    const PORT: u16 = 49124;
+
+    fn sockaddr(ip: [u8; 16]) -> SOCKADDR_INET {
+        let mut addr = SOCKADDR_INET::default();
+        let raw = unsafe {
+            std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+        };
+        raw[..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+        raw[8..24].copy_from_slice(&ip);
+        addr
+    }
+    fn ip6(addr: &SOCKADDR_INET) -> [u8; 16] {
+        assert_eq!(unsafe { addr.si_family }, AF_INET6);
+        let raw =
+            unsafe { std::slice::from_raw_parts((addr as *const SOCKADDR_INET).cast::<u8>(), 28) };
+        raw[8..24].try_into().unwrap()
+    }
+    struct Routes(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for Routes {
+        fn drop(&mut self) {
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+    let mut table = ptr::null_mut::<MIB_IPFORWARD_TABLE2>();
+    assert_eq!(unsafe { GetIpForwardTable2(AF_INET6, &mut table) }, 0);
+    assert!(!table.is_null());
+    let table = Routes(table);
+    let count = unsafe { (*table.0).NumEntries } as usize;
+    assert!(count <= 65536);
+    let rows = unsafe { ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
+    for i in 0..count {
+        let prefix = unsafe { &(*rows.add(i)).DestinationPrefix };
+        let n = prefix.PrefixLength;
+        assert!(n <= 128);
+        if n > 0 {
+            let shift = 128 - n.min(126);
+            assert_ne!(
+                u128::from_be_bytes(ip6(&prefix.Prefix)) >> shift,
+                u128::from_be_bytes(local) >> shift,
+                "IPv6 fixture subnet overlaps an existing route"
+            );
+        }
+    }
+    drop(table);
+
+    let index = ring.interface_index().unwrap();
+    let mut addr = MIB_UNICASTIPADDRESS_ROW::default();
+    unsafe { InitializeUnicastIpAddressEntry(&mut addr) };
+    addr.InterfaceIndex = index;
+    addr.InterfaceLuid = *ring.luid();
+    addr.Address = sockaddr(local);
+    addr.PrefixOrigin = IpPrefixOriginManual;
+    addr.SuffixOrigin = IpSuffixOriginManual;
+    addr.OnLinkPrefixLength = 126;
+    addr.ValidLifetime = u32::MAX;
+    addr.PreferredLifetime = u32::MAX;
+    addr.SkipAsSource = false;
+    assert_eq!(unsafe { CreateUnicastIpAddressEntry(&addr) }, 0);
+    struct OwnedAddress(MIB_UNICASTIPADDRESS_ROW, bool);
+    impl Drop for OwnedAddress {
+        fn drop(&mut self) {
+            if self.1 {
+                unsafe { DeleteUnicastIpAddressEntry(&self.0) };
+            }
+        }
+    }
+    let mut owned = OwnedAddress(addr, true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut observed = owned.0;
+        assert_eq!(unsafe { GetUnicastIpAddressEntry(&mut observed) }, 0);
+        assert_eq!(observed.InterfaceIndex, index);
+        assert_eq!(ip6(&observed.Address), local);
+        assert_eq!(observed.OnLinkPrefixLength, 126);
+        if observed.DadState == IpDadStatePreferred {
+            break;
+        }
+        assert_eq!(observed.DadState, IpDadStateTentative);
+        assert!(Instant::now() < deadline, "IPv6 fixture DAD timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    assert_eq!(
+        unsafe {
+            GetBestRoute2(
+                ring.luid(),
+                index,
+                &sockaddr(local),
+                &sockaddr(peer),
+                0,
+                &mut route,
+                &mut source,
+            )
+        },
+        0
+    );
+    assert_eq!(route.InterfaceIndex, index);
+    assert_eq!(unsafe { route.InterfaceLuid.Value }, unsafe {
+        ring.luid().Value
+    });
+    assert_eq!(route.DestinationPrefix.PrefixLength, 126);
+    assert_eq!(ip6(&route.DestinationPrefix.Prefix), network);
+    assert_eq!(ip6(&route.NextHop), [0; 16]);
+    assert_eq!(ip6(&source), local);
+
+    let socket = UdpSocket::bind((Ipv6Addr::from(local), 0)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let raw = socket.as_raw_socket() as usize;
+    // IPV6_UNICAST_IF uses host byte order (unlike the IPv4 setter).
+    assert_eq!(
+        unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                (&index as *const u32).cast(),
+                4,
+            )
+        },
+        0
+    );
+    let mut actual = 0u32;
+    let mut len = 4;
+    assert_eq!(
+        unsafe {
+            getsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                (&mut actual as *mut u32).cast(),
+                &mut len,
+            )
+        },
+        0
+    );
+    assert_eq!((actual, len), (index, 4));
+    let local_port = socket.local_addr().unwrap().port();
+    socket.connect((Ipv6Addr::from(peer), PORT)).unwrap();
+
+    // Independent checksum oracle, including odd-length data and carry.
+    fn udp_checksum(src: &[u8; 16], dst: &[u8; 16], udp: &[u8]) -> u16 {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(src);
+        bytes.extend_from_slice(dst);
+        bytes.extend_from_slice(&(udp.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 17]);
+        bytes.extend_from_slice(udp);
+        if bytes.len() % 2 != 0 {
+            bytes.push(0);
+        }
+        let mut sum = bytes.chunks_exact(2).fold(0u32, |acc, word| {
+            acc + u32::from(u16::from_be_bytes([word[0], word[1]]))
+        });
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+    for payload in [vec![0x31], vec![0x5a; 31], vec![0xa7; 1200]] {
+        assert_eq!(socket.send(&payload).unwrap(), payload.len());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut packet = [0u8; MTU];
+        loop {
+            if let Some(n) = ring.receive(&mut packet).unwrap() {
+                if n >= 48
+                    && packet[0] >> 4 == 6
+                    && packet[6] == 17
+                    && packet[8..24] == local
+                    && packet[24..40] == peer
+                {
+                    assert_eq!(usize::from(u16::from_be_bytes([packet[4], packet[5]])), n - 40);
+                    let udp = &packet[40..n];
+                    assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), local_port);
+                    assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), PORT);
+                    assert_eq!(usize::from(u16::from_be_bytes([udp[4], udp[5]])), udp.len());
+                    assert_eq!(&udp[8..], payload.as_slice());
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "native ring did not receive IPv6 UDP");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let udp_len = (8 + payload.len()) as u16;
+        let mut reply = vec![0u8; 40 + usize::from(udp_len)];
+        reply[0] = 0x60;
+        reply[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        reply[6] = 17;
+        reply[7] = 64;
+        reply[8..24].copy_from_slice(&peer);
+        reply[24..40].copy_from_slice(&local);
+        reply[40..42].copy_from_slice(&PORT.to_be_bytes());
+        reply[42..44].copy_from_slice(&local_port.to_be_bytes());
+        reply[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        reply[48..].copy_from_slice(&payload);
+        let checksum = udp_checksum(&peer, &local, &reply[40..]);
+        let checksum = if checksum == 0 { u16::MAX } else { checksum };
+        reply[46..48].copy_from_slice(&checksum.to_be_bytes());
+        assert_eq!(udp_checksum(&peer, &local, &reply[40..]), 0);
+        assert!(ring.try_send(&reply).unwrap());
+        let mut received = [0u8; 1280];
+        let n = socket.recv(&mut received).unwrap();
+        assert_eq!(&received[..n], payload.as_slice());
+    }
+    drop(socket);
+    assert_eq!(unsafe { DeleteUnicastIpAddressEntry(&owned.0) }, 0);
+    owned.1 = false;
+    eprintln!("native Wintun IPv6 UDP roundtrip PASS");
 }
 
 // Independent native SCM oracle: query the kernel-returned owner, group

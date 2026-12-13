@@ -595,7 +595,7 @@ try {
         throw 'Native smoke requires a known runner control-plane default route.'
     }
     $smokeClock = [Diagnostics.Stopwatch]::StartNew()
-    Write-Host 'Native Wintun smoke: create adapter, exchange UDP on ring, close and verify cleanup'
+    Write-Host 'Native Wintun smoke: create adapter, exchange IPv4/IPv6 UDP on ring, close and verify cleanup'
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Harness
     $start.Arguments = '--ignored --exact installed_wintun_native_adapter_and_ring_lifecycle --nocapture'
@@ -618,7 +618,8 @@ try {
         if ($err) { Write-Host $err }
         if ($proc.ExitCode -ne 0 -or $out -notmatch 'test installed_wintun_native_adapter_and_ring_lifecycle \.\.\. ok' -or
             $err -notmatch 'native Wintun UDP roundtrip PASS' -or
-            $err -notmatch 'native Wintun host-prefix inventory PASS') {
+            $err -notmatch 'native Wintun host-prefix inventory PASS' -or
+            $err -notmatch 'native Wintun IPv6 UDP roundtrip PASS') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
     } finally { $proc.Dispose() }
@@ -634,7 +635,9 @@ try {
         throw 'Native Wintun smoke changed runner default-route identity.'
     }
     if (@(Get-NetIPAddress -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.IPAddress -in @('192.0.2.1','192.0.2.2') }).Count -ne 0 -or
-        @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.DestinationPrefix -in @('192.0.2.0/30','192.0.2.1/32','192.0.2.2/32','192.0.2.3/32') }).Count -ne 0) {
+        @(Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object { $_.DestinationPrefix -in @('192.0.2.0/30','192.0.2.1/32','192.0.2.2/32','192.0.2.3/32') }).Count -ne 0 -or
+        @(Get-NetIPAddress -AddressFamily IPv6 -PolicyStore ActiveStore | Where-Object { $_.IPAddress -in @('2001:db8:7468:6569::1','2001:db8:7468:6569::2') }).Count -ne 0 -or
+        @(Get-NetRoute -AddressFamily IPv6 -PolicyStore ActiveStore | Where-Object { $_.DestinationPrefix -in @('2001:db8:7468:6569::/126','2001:db8:7468:6569::1/128','2001:db8:7468:6569::2/128','2001:db8:7468:6569::3/128') }).Count -ne 0) {
         throw 'Native Wintun smoke left fixture address or route state.'
     }
     Assert-NoCapture

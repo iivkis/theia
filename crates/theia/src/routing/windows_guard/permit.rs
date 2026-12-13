@@ -333,6 +333,87 @@ pub(super) fn verify(engine: &Engine, plan: &GuardPlan, expected: &FWPM_FILTER0)
     Ok(())
 }
 
+// Run inside the existing native machine-plan test's abort-only WFP
+// transaction. Never publish filters or alter the runner's live policy.
+// Use a synthetic LUID: this is a kernel serialization/readback test,
+// not an assertion that packets traverse a real capture interface.
+#[cfg(test)]
+pub(super) fn assert_native_capture_readback(engine: &Engine, plan: &GuardPlan) {
+    use super::{fresh, Security};
+    use ring::rand::SystemRandom;
+
+    let security = Security::new().unwrap();
+    let mut failures = 0;
+    for index in 0..8 {
+        let key = fresh(&SystemRandom::new()).unwrap();
+        with_capture_filter(plan, 42, key, index, |expected| {
+            check(unsafe {
+                FwpmFilterAdd0(engine.0, expected, security.0, ptr::null_mut())
+            })?;
+            let mut raw = Allocated::<FWPM_FILTER0>::empty();
+            check(unsafe {
+                FwpmFilterGetByKey0(engine.0, &expected.filterKey, &mut raw.0)
+            })?;
+            let actual = raw.as_ref()?;
+            // Print only fixed test metadata and equivalence predicates.
+            // These are not runtime identities, addresses or security bytes.
+            eprintln!(
+                "native capture readback: index={index} flags={} count={} layer={} sublayer={} marker={} name={} action={} weight_type={} context_zero={} provider_absent={} reserved_absent={} security={}",
+                actual.flags,
+                actual.numFilterConditions,
+                same(actual.layerKey, expected.layerKey),
+                same(actual.subLayerKey, expected.subLayerKey),
+                exact_marker(actual.providerData, plan),
+                exact_name(actual.displayData),
+                actual.action.r#type,
+                actual.weight.r#type,
+                unsafe { actual.Anonymous.rawContext == 0 },
+                actual.providerKey.is_null(),
+                actual.reserved.is_null(),
+                exact_security(engine, &expected.filterKey, false)?
+            );
+            if !actual.filterCondition.is_null() && actual.numFilterConditions <= 8 {
+                let found = unsafe {
+                    std::slice::from_raw_parts(
+                        actual.filterCondition,
+                        actual.numFilterConditions as usize,
+                    )
+                };
+                let wanted = unsafe {
+                    std::slice::from_raw_parts(
+                        expected.filterCondition,
+                        expected.numFilterConditions as usize,
+                    )
+                };
+                for (field, condition) in wanted.iter().enumerate() {
+                    let matched = found.iter().find(|c| same(c.fieldKey, condition.fieldKey));
+                    eprintln!(
+                        "native capture condition: index={index} field={field} expected_type={} actual_type={:?} match_type={:?} exact={}",
+                        condition.conditionValue.r#type,
+                        matched.map(|c| c.conditionValue.r#type),
+                        matched.map(|c| c.matchType),
+                        matched.is_some_and(|c| equal_condition(c, condition))
+                    );
+                }
+            }
+            if verify(engine, plan, expected).is_err() {
+                failures += 1;
+            } else {
+                // A different expected interface must never authorize the
+                // same kernel filter, even though its key remains equal.
+                with_capture_filter(plan, 43, key, index, |wrong| {
+                    assert!(verify(engine, plan, wrong).is_err());
+                    Ok(())
+                })?;
+            }
+            check(unsafe { FwpmFilterDeleteByKey0(engine.0, &expected.filterKey) })?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(failures, 0, "native capture filter readback mismatch");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
