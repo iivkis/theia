@@ -537,7 +537,36 @@ fn in_buffer<T>(buffer: &[usize], value: *const T) -> bool {
 // DNS server SOCKET_ADDRESS records may carry the standard DNS port.
 // Route and unicast-address decoding still requires port zero. Reject a
 // mismatched sockaddr length, a non-DNS port, and unsupported IPv6 scopes.
-fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<IpAddr> {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ObservedDns {
+    Address(IpAddr),
+    WindowsSiteDefault(u8),
+}
+
+const OWN_DNS4: ObservedDns = ObservedDns::Address(IpAddr::V4(DNS4));
+const OWN_DNS6: ObservedDns = ObservedDns::Address(IpAddr::V6(DNS6));
+const SITE_DEFAULTS: [ObservedDns; 3] = [
+    ObservedDns::WindowsSiteDefault(1),
+    ObservedDns::WindowsSiteDefault(2),
+    ObservedDns::WindowsSiteDefault(3),
+];
+
+// The legacy site-local DNS defaults can appear on a fresh Windows
+// interface, and reappear after resetting static DNS. They are NOT
+// considered empty or acceptable by the live capture verification.
+fn default_dns_only(servers: &[ObservedDns]) -> bool {
+    servers.is_empty() || servers == SITE_DEFAULTS
+}
+
+fn cleanup_dns_inventory(servers: &[ObservedDns]) -> bool {
+    default_dns_only(servers)
+        || servers == [OWN_DNS4]
+        || servers == [OWN_DNS6]
+        || servers == [OWN_DNS4, OWN_DNS6]
+        || servers == [OWN_DNS4, SITE_DEFAULTS[0], SITE_DEFAULTS[1], SITE_DEFAULTS[2]]
+}
+
+fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<ObservedDns> {
     let mut address = *address;
     let raw = unsafe {
         std::slice::from_raw_parts_mut((&mut address as *mut SOCKADDR_INET).cast::<u8>(), 28)
@@ -549,10 +578,21 @@ fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<IpAddr> 
         return None;
     }
     raw[2..4].fill(0);
-    decode(&address)
+    // Windows reports fec0:0:0:ffff::1..3%1 as its well-known
+    // site-local DNS servers. Preserve this distinction in readback
+    // rather than stripping the scope from arbitrary IPv6 servers.
+    if family == AF_INET6
+        && raw[4..8] == [0; 4]
+        && u32::from_ne_bytes(raw[24..28].try_into().ok()?) == 1
+        && raw[8..23] == [0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0]
+        && matches!(raw[23], 1..=3)
+    {
+        return Some(ObservedDns::WindowsSiteDefault(raw[23]));
+    }
+    decode(&address).map(ObservedDns::Address)
 }
 
-fn effective_dns(owner: Identity) -> io::Result<Vec<IpAddr>> {
+fn effective_dns(owner: Identity) -> io::Result<Vec<ObservedDns>> {
     owner.verify()?;
     let mut size = 16384u32;
     for _ in 0..3 {
@@ -794,7 +834,7 @@ impl OwnedCapture {
         let initial = io_stage("tun_owner", "capture_dns_initial_readback", || {
             effective_dns(self.owner)
         })?;
-        if !initial.is_empty() {
+        if !default_dns_only(&initial) {
             crate::diag!(
                 Warn,
                 "tun_owner",
@@ -821,7 +861,7 @@ impl OwnedCapture {
             if !guard() {
                 return Err(denied());
             }
-            if effective_dns(self.owner)? == [IpAddr::V4(DNS4), IpAddr::V6(DNS6)] {
+            if effective_dns(self.owner)? == [OWN_DNS4, OWN_DNS6] {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -861,7 +901,7 @@ impl OwnedCapture {
                 return Err(denied());
             }
         }
-        if effective_dns(self.owner)? != [IpAddr::V4(DNS4), IpAddr::V6(DNS6)] {
+        if effective_dns(self.owner)? != [OWN_DNS4, OWN_DNS6] {
             return Err(denied());
         }
         // Read-only route selection. More-specific foreign routes may
@@ -910,10 +950,7 @@ impl OwnedCapture {
         }
         check_inventory(self.owner, &self.addresses, &self.routes)?;
         let servers = effective_dns(self.owner)?;
-        if servers
-            .iter()
-            .any(|ip| *ip != IpAddr::V4(DNS4) && *ip != IpAddr::V6(DNS6))
-        {
+        if !cleanup_dns_inventory(&servers) {
             return Err(denied());
         }
         // Check all known objects before changing any of them. Missing
@@ -944,13 +981,13 @@ impl OwnedCapture {
         if !guard() || effective_dns(self.owner)? != servers {
             return Err(denied());
         }
-        if servers.contains(&IpAddr::V6(DNS6)) {
+        if servers.contains(&OWN_DNS6) {
             self.dns.set(self.owner, true, "")?;
         }
         if !guard() {
             return Err(denied());
         }
-        if servers.contains(&IpAddr::V4(DNS4)) {
+        if servers.contains(&OWN_DNS4) {
             self.dns.set(self.owner, false, "")?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -960,10 +997,15 @@ impl OwnedCapture {
                 return Err(denied());
             }
             let remaining = effective_dns(self.owner)?;
-            if remaining.is_empty() {
+            if default_dns_only(&remaining) {
                 break;
             }
-            if remaining.iter().any(|ip| !servers.contains(ip)) || Instant::now() >= deadline {
+            if !cleanup_dns_inventory(&remaining)
+                || remaining.iter().any(|server| {
+                    (*server == OWN_DNS4 || *server == OWN_DNS6) && !servers.contains(server)
+                })
+                || Instant::now() >= deadline
+            {
                 return Err(denied());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1018,7 +1060,7 @@ impl OwnedCapture {
 
     pub(in crate::routing) fn verify_cleaned(&self) -> io::Result<()> {
         check_inventory(self.owner, &[], &[])?;
-        if !effective_dns(self.owner)?.is_empty() {
+        if !default_dns_only(&effective_dns(self.owner)?) {
             return Err(denied());
         }
         self.owner.verify()
@@ -1085,12 +1127,12 @@ mod tests {
     fn dns_socket_address_accepts_only_standard_port_and_exact_family_length() {
         for (ip, length) in [(IpAddr::V4(DNS4), 16), (IpAddr::V6(DNS6), 28)] {
             let mut addr = sockaddr(ip);
-            assert_eq!(decode_dns_address(&addr, length), Some(ip));
+            assert_eq!(decode_dns_address(&addr, length), Some(ObservedDns::Address(ip)));
             let raw = unsafe {
                 std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
             };
             raw[2..4].copy_from_slice(&53u16.to_be_bytes());
-            assert_eq!(decode_dns_address(&addr, length), Some(ip));
+            assert_eq!(decode_dns_address(&addr, length), Some(ObservedDns::Address(ip)));
             assert_eq!(decode(&addr), None);
             assert_eq!(
                 decode_dns_address(&addr, if length == 16 { 28 } else { 16 }),
@@ -1102,6 +1144,41 @@ mod tests {
             raw[2..4].copy_from_slice(&5353u16.to_be_bytes());
             assert_eq!(decode_dns_address(&addr, length), None);
         }
+    }
+
+    #[test]
+    fn site_local_dns_defaults_are_distinct_from_live_servers() {
+        let mut defaults = Vec::new();
+        for n in 1..=3 {
+            let ip = IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0xffff, 0, 0, 0, n));
+            let mut addr = sockaddr(ip);
+            assert_eq!(decode_dns_address(&addr, 28), Some(ObservedDns::Address(ip)));
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+            };
+            raw[24..28].copy_from_slice(&1u32.to_ne_bytes());
+            assert_eq!(decode(&addr), None);
+            defaults.push(decode_dns_address(&addr, 28).unwrap());
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut((&mut addr as *mut SOCKADDR_INET).cast::<u8>(), 28)
+            };
+            raw[24..28].copy_from_slice(&2u32.to_ne_bytes());
+            assert_eq!(decode_dns_address(&addr, 28), None);
+        }
+        assert_eq!(defaults, SITE_DEFAULTS);
+        assert!(default_dns_only(&defaults));
+        assert!(default_dns_only(&[]));
+        assert!(!default_dns_only(&defaults[..2]));
+        assert!(!default_dns_only(&[OWN_DNS4, OWN_DNS6]));
+        assert!(cleanup_dns_inventory(&[OWN_DNS4, OWN_DNS6]));
+        assert!(cleanup_dns_inventory(&defaults));
+        let mut partial = vec![OWN_DNS4];
+        partial.extend(defaults);
+        assert!(cleanup_dns_inventory(&partial));
+        partial.insert(1, OWN_DNS6);
+        assert!(!cleanup_dns_inventory(&partial));
+        assert!(!cleanup_dns_inventory(&[OWN_DNS4, OWN_DNS4]));
+        assert!(!cleanup_dns_inventory(&[ObservedDns::Address("fec0:0:0:ffff::1".parse().unwrap())]));
     }
 
     #[test]
