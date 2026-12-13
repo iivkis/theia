@@ -71,8 +71,13 @@ jobs:
         run: |
           $graph = @(cargo tree --locked -p theia --no-default-features --features $env:RELEASE_FEATURES --target $env:RELEASE_TARGET -e normal,build --prefix none)
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve locked MVP dependency graph' }
-          if ($graph -match '^(btls|btls-sys|tokio-btls|quinn|quinn-proto|quinn-udp|h3-quinn) v') {
-            throw 'Experimental BoringSSL dependency is present in the MVP distribution'
+          # Match the accepted native role graph: BoringSSL is mandatory,
+          # and the retired QUIC/TLS engines must not enter either role.
+          if ($graph -match '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v') {
+            throw 'Retired QUIC/TLS engine is present in the MVP distribution'
+          }
+          foreach ($dep in @('btls', 'btls-sys', 'tokio-btls')) {
+            if (!($graph -match "^$dep v")) { throw "Required TLS dependency missing: $dep" }
           }
           if ($env:RELEASE_BIN -eq 'theia-server' -and $graph -match '^(png|quircs|smoltcp) v') { throw 'Client-only dependency in Linux server graph' }
           if ($env:RELEASE_BIN -eq 'theia-client') {
@@ -80,7 +85,7 @@ jobs:
               if (!($graph -match "^$dep v")) { throw "Required client dependency missing: $dep" }
             }
           }
-          "MVP feature graph: $env:RELEASE_FEATURES; no experimental BoringSSL or native ingress labs." >> $env:GITHUB_STEP_SUMMARY
+          "MVP feature graph: $env:RELEASE_FEATURES; mandatory BoringSSL, no retired TLS/QUIC engines or native ingress labs." >> $env:GITHUB_STEP_SUMMARY
           "Dependency cache hit: ${{ steps.deps-cache.outputs.cache-hit }}" >> $env:GITHUB_STEP_SUMMARY
       - name: Compile optimized native binary
         run: |
@@ -188,7 +193,7 @@ jobs:
       - name: Upload raw executable
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ matrix.artifact }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/theia-dist/${{ matrix.artifact }}
           archive: false
           if-no-files-found: error
@@ -208,13 +213,13 @@ jobs:
       - name: Download Linux executable from this run
         uses: actions/download-artifact@v8
         with:
-          name: theia-server
+          name: theia-server-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-assets
           digest-mismatch: error
       - name: Download Windows executable from this run
         uses: actions/download-artifact@v8
         with:
-          name: theia-client.exe
+          name: theia-client.exe-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-assets
           digest-mismatch: error
       - name: Verify and publish both binaries together
@@ -245,7 +250,7 @@ jobs:
           notes="$(mktemp)"
           trap 'rm -f "$notes"' EXIT
           printf '%s\n' \
-            'Experimental MVP-only development build. Optional native ingress laboratories and experimental BoringSSL backend are not compiled. Not a stable release or a release acceptance result.' \
+            'Experimental MVP-only development build. Mandatory BoringSSL TLS; optional native ingress laboratories are not compiled. Not a stable release or a release acceptance result.' \
             '' \
             "Source commit: $GITHUB_SHA" \
             "Source branch: $GITHUB_REF_NAME" \

@@ -1373,19 +1373,23 @@ mod tests {
         let connected = format!("state connected {} 2", hex([1; 32]));
         assert!(observation(&connected).unwrap().3.is_none());
         assert_eq!(
-            observation(&format!("{connected} metrics 2 4 1"))
+            observation(&format!("{connected} metrics 2 4 1 3 192 2 128"))
                 .unwrap()
                 .3,
             Some(TunCounters {
                 active: 2,
                 created: 4,
-                rejected: 1
+                rejected: 1,
+                received_packets: 3,
+                received_bytes: 192,
+                injected_packets: 2,
+                injected_bytes: 128,
             })
         );
         for bad in [
-            "state disconnected metrics 0 0 0".into(),
-            format!("{connected} metrics 4 2 1"),
-            format!("{connected} metrics 0 0 0 extra"),
+            "state disconnected metrics 0 0 0 0 0 0 0".into(),
+            format!("{connected} metrics 4 2 1 0 0 0 0"),
+            format!("{connected} metrics 0 0 0 0 0 0 0 extra"),
         ] {
             assert!(observation(&bad).is_err());
         }

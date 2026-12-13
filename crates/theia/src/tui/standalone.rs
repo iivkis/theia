@@ -4050,7 +4050,7 @@ impl Panel {
                 .filter(|broker| !broker.finished())
                 .map(|broker| broker.snapshot());
             if let Some(counters) = view.as_ref().and_then(|view| view.counters()) {
-                let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}", counters.active, counters.created, counters.rejected);
+                let _ = write!(text, "\n\nИсточник: служба TUN (свежий снимок)\nАктивных задач TCP/UDP/DNS: {}\nСоздано задач за сессию: {}\nОтклонено новых задач: {}\nИз адаптера: {} пакетов, {} байт\nВ адаптер: {} пакетов, {} байт\nЛокальные IP-пакеты, включая служебные и повторные; не доставка peer.", counters.active, counters.created, counters.rejected, counters.received_packets, counters.received_bytes, counters.injected_packets, counters.injected_bytes);
             } else {
                 text.push_str("\n\nСчётчики TUN: неизвестны (нет свежего снимка владельца).");
             }

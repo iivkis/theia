@@ -55,10 +55,23 @@ pub(crate) struct TunCounters {
     pub active: u64,
     pub created: u64,
     pub rejected: u64,
+    // At the local packet-ring boundary, not application or wire bytes.
+    pub received_packets: u64,
+    pub received_bytes: u64,
+    pub injected_packets: u64,
+    pub injected_bytes: u64,
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl TunCounters {
+    pub(crate) fn receive_packet(&mut self, bytes: usize) {
+        self.received_packets = self.received_packets.saturating_add(1);
+        self.received_bytes = self.received_bytes.saturating_add(bytes as u64);
+    }
+    pub(crate) fn inject_packet(&mut self, bytes: usize) {
+        self.injected_packets = self.injected_packets.saturating_add(1);
+        self.injected_bytes = self.injected_bytes.saturating_add(bytes as u64);
+    }
     pub(crate) fn parse(text: &str) -> Option<Self> {
         fn count(raw: &str) -> Option<u64> {
             let value: u64 = raw.parse().ok()?;
@@ -69,12 +82,21 @@ impl TunCounters {
             active: count(fields.next()?)?,
             created: count(fields.next()?)?,
             rejected: count(fields.next()?)?,
+            received_packets: count(fields.next()?)?,
+            received_bytes: count(fields.next()?)?,
+            injected_packets: count(fields.next()?)?,
+            injected_bytes: count(fields.next()?)?,
         };
-        (fields.next().is_none() && result.active <= result.created && result.active <= 4096)
+        (fields.next().is_none() && result.active <= result.created && result.active <= 4096
+            && result.received_bytes >= result.received_packets
+            && result.injected_bytes >= result.injected_packets
+            && (result.received_packets != 0 || result.received_bytes == 0)
+            && (result.injected_packets != 0 || result.injected_bytes == 0))
             .then_some(result)
     }
     pub(crate) fn wire(self) -> String {
-        format!("{} {} {}", self.active, self.created, self.rejected)
+        format!("{} {} {} {} {} {} {}", self.active, self.created, self.rejected,
+            self.received_packets, self.received_bytes, self.injected_packets, self.injected_bytes)
     }
 }
 
@@ -378,18 +400,25 @@ mod tests {
             active: 2,
             created: 3,
             rejected: 4,
+            received_packets: 1,
+            received_bytes: 64,
+            injected_packets: 2,
+            injected_bytes: 120,
         };
         assert_eq!(control.tun_counters(binding), None);
         control.publish_tun_counters(counters);
         assert_eq!(control.tun_counters(binding), Some(counters));
         assert_eq!(TunCounters::parse(&counters.wire()), Some(counters));
         for malformed in [
-            "2 1 4",
-            "4097 4097 0",
-            "01 2 3",
-            "+1 2 3",
-            "0 0 0 extra",
+            "2 1 4 0 0 0 0",
+            "4097 4097 0 0 0 0 0",
+            "01 2 3 0 0 0 0",
+            "+1 2 3 0 0 0 0",
+            "0 0 0 0 0 0 0 extra",
             "0 0",
+            "0 0 0 0 1 0 0",
+            "0 0 0 1 0 0 0",
+            "0 0 0 0 0 2 1",
         ] {
             assert_eq!(TunCounters::parse(malformed), None);
         }
@@ -401,6 +430,23 @@ mod tests {
         assert_eq!(control.tun_counters(binding), None);
         assert_eq!(control.tun_counters(control.status().binding), None);
         control.clear_tun_counters();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn packet_ring_accounting_is_directional_and_saturates() {
+        let mut sample = TunCounters::default();
+        sample.receive_packet(64);
+        sample.receive_packet(128);
+        sample.inject_packet(80);
+        assert_eq!((sample.received_packets, sample.received_bytes), (2, 192));
+        assert_eq!((sample.injected_packets, sample.injected_bytes), (1, 80));
+        sample.received_packets = u64::MAX;
+        sample.received_bytes = u64::MAX;
+        sample.receive_packet(64);
+        assert_eq!(sample.received_packets, u64::MAX);
+        assert_eq!(sample.received_bytes, u64::MAX);
+        assert_eq!(TunCounters::parse(&sample.wire()), Some(sample));
     }
 
     #[test]
