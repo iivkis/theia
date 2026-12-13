@@ -721,7 +721,7 @@ impl ConnectIssue {
     pub(crate) fn code(self) -> u32 {
         self as u32
     }
-    pub(super) fn from_code(code: u32) -> Option<Self> {
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
         Some(match code {
             44 => Self::Policy,
             45 => Self::Scm,
@@ -1019,6 +1019,13 @@ mod tests {
             let issue = ConnectIssue::from_code(code).unwrap();
             assert_eq!(issue.code(), code);
             assert_eq!(ConnectIssue::from_error(&issue.error()), Some(issue));
+            #[cfg(feature = "client-runtime")]
+            {
+                let cli = crate::CliError::tun_connect(issue.error());
+                assert_eq!(cli, crate::CliError::TunConnect(code));
+                assert!(cli.to_string().starts_with(&format!("TUN-{code}:")));
+                assert_eq!(cli.exit_code(), 2);
+            }
             let status = SERVICE_STATUS_PROCESS {
                 dwWin32ExitCode: ERROR_SERVICE_SPECIFIC_ERROR,
                 dwServiceSpecificExitCode: code,

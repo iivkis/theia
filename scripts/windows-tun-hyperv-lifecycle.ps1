@@ -101,7 +101,7 @@ function Open-TheiaGuestSession($Vm, $Credential) {
 function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
     $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
         param($Name)
-        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
+        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
             throw 'Unexpected evidence filename.'
         }
         $path = Join-Path 'C:\theia-fixture' $Name
@@ -143,6 +143,69 @@ function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destinat
         if ($digest -cne $record.sha256) { throw 'Evidence transfer digest mismatch.' }
     } finally { $sha.Dispose() }
     [IO.File]::WriteAllBytes((Join-Path $Destination $File), $bytes)
+}
+
+# Called only from the authenticated disposable client guest session after
+# the child exits. No ACL, service, Guard, routing or trust mutation.
+function Save-TheiaServiceEvidence($Session) {
+    Invoke-Command -Session $Session -ErrorAction Stop -ScriptBlock {
+        $ErrorActionPreference = 'Stop'
+        $snapshot = [ordered]@{ schema = 1; scm = $null; events = @(); sources = 0; read_errors = 0 }
+        $service = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
+        if ($null -ne $service) {
+            $snapshot.scm = [ordered]@{ state = [string]$service.State; exit_code = [uint32]$service.ExitCode; service_code = [uint32]$service.ServiceSpecificExitCode; pid = [uint32]$service.ProcessId }
+        }
+        $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+        $dirs = @((Join-Path $programFiles 'TheiaAntiDpi\logs'),(Join-Path $programFiles 'TheiaAntiDpiLogs'))
+        $records = [Collections.Generic.List[object]]::new()
+        foreach ($dir in $dirs) {
+            if (!(Test-Path -LiteralPath $dir -PathType Container)) { continue }
+            $parent = Get-Item -LiteralPath $dir -Force
+            $trusted = $true
+            while ($null -ne $parent) {
+                if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { $trusted = $false; break }
+                $parent = $parent.Parent
+            }
+            if (!$trusted) { $snapshot.read_errors++; continue }
+            $files = @(Get-ChildItem -LiteralPath $dir -File -Force |
+                Where-Object { $_.Name -cmatch '^theia-[0-9]{1,10}-[0-9]{1,30}\.trace\.log(?:\.1)?$' -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 16)
+            foreach ($file in $files) {
+                try {
+                    $stream = [IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    try {
+                        # Bound each tail and total source count. Never copy
+                        # arbitrary file bytes into CI artifacts.
+                        $start = [Math]::Max([long]0,$stream.Length-65536)
+                        $null = $stream.Seek($start,[IO.SeekOrigin]::Begin)
+                        $buffer = [byte[]]::new([int][Math]::Min([long]65536,$stream.Length-$start))
+                        $read = 0
+                        while ($read -lt $buffer.Length) {
+                            $n = $stream.Read($buffer,$read,$buffer.Length-$read)
+                            if ($n -eq 0) { break }
+                            $read += $n
+                        }
+                        $lines = [Text.Encoding]::UTF8.GetString($buffer,0,$read).Split([char]10)
+                        $snapshot.sources++
+                    } finally { $stream.Dispose() }
+                    foreach ($line in $lines) {
+                        if ($line -notmatch '\bcomponent=(tun_service|tun_owner|tun_runtime|diagnostics)\s+event=([a-z0-9_]{1,64})(?:\s|$)') { continue }
+                        $row = [ordered]@{ component=$Matches[1]; event=$Matches[2] }
+                        foreach ($key in @('unix_ms','pid','seq','phase','os_code','service_code','operation','duration_ms')) {
+                            if ($line -match ('(?:^|\s)'+$key+'=([0-9]{1,20})(?:\s|$)')) { $row[$key] = $Matches[1] }
+                        }
+                        foreach ($key in @('stage','category')) {
+                            if ($line -match ('(?:^|\s)'+$key+'=([a-z0-9_]{1,64})(?:\s|$)')) { $row[$key] = $Matches[1] }
+                        }
+                        $records.Add($row)
+                    }
+                } catch { $snapshot.read_errors++ }
+            }
+        }
+        $snapshot.events = @($records | Sort-Object { [decimal]($_.unix_ms) },{ [decimal]($_.pid) },{ [decimal]($_.seq) } | Select-Object -Last 512)
+        $json = ConvertTo-Json -InputObject $snapshot -Depth 5 -Compress
+        [IO.File]::WriteAllText('C:\theia-fixture\tun-service-evidence.json',$json,[Text.UTF8Encoding]::new($false))
+    }
 }
 
 function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchName,
@@ -405,7 +468,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
             if ($null -ne $entry.session) {
                 Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
                 $collection = $null
@@ -413,6 +476,9 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                     # A failed remote job may poison its session. Use a fresh
                     # bounded connection for the final evidence collection.
                     $collection = New-PSSession -VMId $entry.vm.Id -Credential $Credential -ErrorAction Stop
+                    if ($entry.vm.Id -eq $ClientVm.Id) {
+                        try { Save-TheiaServiceEvidence $collection } catch { Write-Host "Service evidence unavailable ($($_.FullyQualifiedErrorId))" }
+                    }
                     foreach ($file in $entry.names) {
                         if (Test-Path -LiteralPath (Join-Path $Evidence $file)) { continue }
                         try {

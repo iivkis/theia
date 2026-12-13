@@ -55,8 +55,22 @@ $image = Join-Path $root 'theia-client.exe'
 $policy = Join-Path $root 'anti-dpi.toml'
 $record = 'HKLM:\SOFTWARE\TheiaAntiDpiMachineGuardV1'
 function Run-Theia([string[]]$Arguments) {
-    $out = & $image @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Theia refused: $($out -join ' ')" }
+    # Windows PowerShell 5.1 turns native stderr into NativeCommandError.
+    # Preserve the actual CLI exit code and its typed, bounded diagnostic
+    # instead of terminating at the first stderr record.
+    $previous = $ErrorActionPreference
+    $code = $null
+    Write-Host "Fixture command: $($Arguments[1])"
+    try {
+        $ErrorActionPreference = 'Continue'
+        $out = & $image @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previous }
+    if ($code -ne 0 -or $null -eq $code) {
+        $message = ($out -join ' ')
+        if ($message.Length -gt 4096) { $message = $message.Substring(0,4096) }
+        throw "Theia refused ($($Arguments[1]), exit=$code): $message"
+    }
     $out -join [Environment]::NewLine
 }
 function Policy-Digest([string]$Preview) {
