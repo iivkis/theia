@@ -98,6 +98,9 @@ require(trigger_contract(extended) == (
     "      - scripts/windows-tun-hyperv-probe.ps1\n"
     "      - scripts/windows-tun-hyperv-guest.ps1\n"
     "      - scripts/windows-tun-hyperv-lifecycle.ps1\n"
+    "      - scripts/check-windows-release-imports.py\n"
+    "      - tests/ci/test_windows_release_imports.py\n"
+    "      - .github/workflows/build.yml\n"
     "      - .github/workflows/extended-validation.yml\n"
     "      - drivers/windows/wintun/test-owner-vm.ps1\n"
     "      - drivers/windows/wintun/install-owner.ps1\n"
@@ -152,10 +155,18 @@ contains(guest, "if: github.event_name == 'push' || inputs.tun_hyperv_guest || i
          "(git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA",
          "windows-tun-hyperv-guest.ps1 @parameters", "TestedSha = $env:GITHUB_SHA",
          "tun-hyperv-guest.json", "tun-lifecycle-evidence/", "if-no-files-found: error")
+release_workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+portable_flag = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'"
+contains(release_workflow, portable_flag, "v3-static-crt",
+         "python scripts/check-windows-release-imports.py",
+         "Windows portable import contract failed.")
+contains(guest, portable_flag, "release-build-v3-static-crt-windows-latest-x86_64-pc-windows-msvc")
+contains(job("specification"), "test_windows_release_imports.py")
 compile_client = required_step(guest, "Compile exact native client for isolated lifecycle")
 contains(compile_client, "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
          "cargo build --locked --release --no-default-features --features client-runtime --bin theia-client --target x86_64-pc-windows-msvc",
-         "if ($LASTEXITCODE -ne 0)")
+         "if ($LASTEXITCODE -ne 0)", "python scripts/check-windows-release-imports.py",
+         "Windows portable import contract failed.")
 contains(required_step(guest, "Validate isolated lifecycle scripts and evidence verifier"),
          "if: github.event_name == 'push' || inputs.tun_hyperv_lifecycle",
          "Parser]::ParseFile", "test_tun_owner_peer.py")
