@@ -393,12 +393,27 @@ fn automatic_address(row: &MIB_UNICASTIPADDRESS_ROW) -> bool {
     }
 }
 
+// IP Helper describes an on-link next hop as all zeros. Some table
+// entries may represent it with an entirely zeroed SOCKADDR_INET rather
+// than a typed unspecified IP. Accept only that exact representation,
+// only for the already restricted local-route inventory classifier.
+fn local_next_hop(row: &MIB_IPFORWARD_ROW2) -> bool {
+    let raw = unsafe {
+        std::slice::from_raw_parts((&row.NextHop as *const SOCKADDR_INET).cast::<u8>(), 28)
+    };
+    raw.iter().all(|byte| *byte == 0)
+        || local_ip(&row.NextHop, row.InterfaceIndex).is_some_and(|ip| {
+            ip.is_unspecified()
+                && family(ip) == unsafe { row.DestinationPrefix.Prefix.si_family }
+        })
+}
+
 fn automatic_route(row: &MIB_IPFORWARD_ROW2) -> bool {
     // Windows adds local host, multicast, broadcast and link-local
     // routes itself. Never treat a managed route as one of those.
     if row.Protocol != MIB_IPPROTO_LOCAL
         || row.Publish
-        || !local_ip(&row.NextHop, row.InterfaceIndex).is_some_and(|ip| ip.is_unspecified())
+        || !local_next_hop(row)
     {
         return false;
     }
@@ -491,7 +506,30 @@ fn check_inventory(
                 "prefix_length" =
                     crate::diagnostics::Value::Count(u64::from(row.DestinationPrefix.PrefixLength)),
                 "route_protocol" = crate::diagnostics::Value::Count(row.Protocol as u64),
-                "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64)
+                "route_origin" = crate::diagnostics::Value::Count(row.Origin as u64),
+                "next_hop_family" = crate::diagnostics::Value::Count(u64::from(unsafe {
+                    row.NextHop.si_family
+                })),
+                "on_link" = crate::diagnostics::Value::Count(u64::from(local_next_hop(row))),
+                "published" = crate::diagnostics::Value::Count(u64::from(row.Publish)),
+                "loopback" = crate::diagnostics::Value::Count(u64::from(row.Loopback)),
+                "index_match" = crate::diagnostics::Value::Count(u64::from(
+                    row.InterfaceIndex == owner.index
+                )),
+                "destination_class" = crate::diagnostics::Value::Count(match local_ip(
+                    &row.DestinationPrefix.Prefix, row.InterfaceIndex
+                ) {
+                    Some(IpAddr::V4(ip)) if ip == SOURCE4 => 1,
+                    Some(IpAddr::V4(ip)) if ip == Ipv4Addr::BROADCAST => 2,
+                    Some(IpAddr::V4(ip)) if ip.is_link_local() => 3,
+                    Some(IpAddr::V4(ip)) if ip.is_multicast() => 4,
+                    Some(IpAddr::V4(ip)) if ip.is_unspecified() => 5,
+                    Some(IpAddr::V6(ip)) if ip == SOURCE6 => 6,
+                    Some(IpAddr::V6(ip)) if ip.is_unicast_link_local() => 7,
+                    Some(IpAddr::V6(ip)) if ip.is_multicast() => 8,
+                    Some(_) => 9,
+                    None => 0,
+                })
             );
             return Err(denied());
         }
@@ -1204,6 +1242,19 @@ mod tests {
         route.DestinationPrefix.Prefix = sockaddr("224.0.0.0".parse().unwrap());
         route.NextHop = sockaddr("192.0.2.1".parse().unwrap());
         assert!(!automatic_route(&route));
+        // Exact local host route with an untyped zero next hop.
+        let mut host = route_row(owner, SOURCE4.into(), 32);
+        host.Protocol = MIB_IPPROTO_LOCAL;
+        host.NextHop = SOCKADDR_INET::default();
+        assert!(automatic_route(&host));
+        host.NextHop = sockaddr(Ipv6Addr::UNSPECIFIED.into());
+        assert!(!automatic_route(&host));
+        host.NextHop = SOCKADDR_INET::default();
+        host.DestinationPrefix.Prefix = sockaddr("192.0.2.1".parse().unwrap());
+        assert!(!automatic_route(&host));
+        host.DestinationPrefix.Prefix = sockaddr(SOURCE4.into());
+        host.Protocol = MIB_IPPROTO_NETMGMT;
+        assert!(!automatic_route(&host));
         let mut addr = address_row(owner, "fe80::1234".parse().unwrap());
         addr.OnLinkPrefixLength = 64;
         assert!(!automatic_address(&addr));
