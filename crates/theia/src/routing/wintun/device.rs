@@ -48,8 +48,12 @@ fn locate(guid: &GUID) -> io::Result<Option<u32>> {
         CR_SUCCESS if node != 0 => Ok(Some(node)),
         CR_NO_SUCH_DEVNODE => Ok(None),
         code => {
-            crate::diag!(Warn, "tun_owner", "wintun_pnp_lookup_failed",
-                "os_code" = crate::diagnostics::Value::Count(u64::from(code)));
+            crate::diag!(
+                Warn,
+                "tun_owner",
+                "wintun_pnp_lookup_failed",
+                "os_code" = crate::diagnostics::Value::Count(u64::from(code))
+            );
             Err(denied())
         }
     }

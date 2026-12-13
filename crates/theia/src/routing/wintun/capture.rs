@@ -922,7 +922,10 @@ mod tests {
 
     #[test]
     fn interface_absence_rejects_either_identity_and_malformed_alias() {
-        let guid = GUID { data1: 1, ..Default::default() };
+        let guid = GUID {
+            data1: 1,
+            ..Default::default()
+        };
         let mut row = MIB_IF_ROW2::default();
         row.InterfaceGuid.data1 = 2;
         for (out, value) in row.Alias.iter_mut().zip("Foreign".encode_utf16()) {

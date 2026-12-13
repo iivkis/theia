@@ -191,7 +191,9 @@ impl Driver {
         io_stage("tun_owner", "wintun_interface_absence", || {
             capture::check_interface_absent(&guid, &name)
         })?;
-        io_stage("tun_owner", "wintun_guid_lookup", || check_guid_lookup_absent(&guid))?;
+        io_stage("tun_owner", "wintun_guid_lookup", || {
+            check_guid_lookup_absent(&guid)
+        })?;
         let name = wide(std::ffi::OsStr::new(&name))?;
         let kind = wide(std::ffi::OsStr::new("Theia"))?;
         let handle = io_stage("tun_owner", "wintun_native_create", || {
@@ -210,7 +212,9 @@ impl Driver {
         unsafe {
             (adapter.driver.luid)(handle, &mut adapter.luid);
         }
-        io_stage("tun_owner", "wintun_identity_readback", || adapter.interface_index())?;
+        io_stage("tun_owner", "wintun_identity_readback", || {
+            adapter.interface_index()
+        })?;
         Ok(adapter)
     }
 }
@@ -221,17 +225,26 @@ impl Driver {
 fn check_guid_lookup_absent(guid: &GUID) -> io::Result<()> {
     let mut existing: NET_LUID_LH = unsafe { std::mem::zeroed() };
     let code = unsafe { ConvertInterfaceGuidToLuid(guid, &mut existing) };
-    crate::diag!(Info, "tun_owner", "wintun_guid_lookup_result",
-        "os_code" = crate::diagnostics::Value::Count(u64::from(code)));
+    crate::diag!(
+        Info,
+        "tun_owner",
+        "wintun_guid_lookup_result",
+        "os_code" = crate::diagnostics::Value::Count(u64::from(code))
+    );
     classify_absent_lookup(code, unsafe { existing.Value })
 }
 
 fn classify_absent_lookup(code: u32, luid: u64) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
+    };
     if luid != 0 || code == 0 {
         return Err(denied());
     }
-    if matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_INVALID_PARAMETER) {
+    if matches!(
+        code,
+        ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_INVALID_PARAMETER
+    ) {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(code as i32))
@@ -390,7 +403,11 @@ mod create_tests {
 
     #[test]
     fn inverse_lookup_requires_known_absence_and_zero_luid() {
-        for code in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_INVALID_PARAMETER] {
+        for code in [
+            ERROR_FILE_NOT_FOUND,
+            ERROR_NOT_FOUND,
+            ERROR_INVALID_PARAMETER,
+        ] {
             assert!(classify_absent_lookup(code, 0).is_ok());
             assert!(classify_absent_lookup(code, 1).is_err());
         }
@@ -402,7 +419,10 @@ mod create_tests {
     #[test]
     fn fresh_guid_native_absence_is_read_only() {
         let mut guid = GUID::default();
-        assert_eq!(unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) }, 0);
+        assert_eq!(
+            unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&mut guid) },
+            0
+        );
         assert!(!same_guid(&guid, &GUID::default()));
         assert!(!device::present(&guid).unwrap());
         capture::check_interface_absent(&guid, &adapter_name(&guid)).unwrap();
