@@ -1141,26 +1141,24 @@ impl OwnedCapture {
             verify_stage("cleanup_dns4_reset", || self.dns.set(self.owner, false, ""))?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        verify_stage("cleanup_dns_convergence", || {
-            loop {
-                self.owner.verify()?;
-                if !guard() {
-                    return Err(denied());
-                }
-                let remaining = effective_dns(self.owner)?;
-                if default_dns_only(&remaining) {
-                    return Ok(());
-                }
-                if !cleanup_dns_inventory(&remaining)
-                    || remaining.iter().any(|server| {
-                        (*server == OWN_DNS4 || *server == OWN_DNS6) && !servers.contains(server)
-                    })
-                    || Instant::now() >= deadline
-                {
-                    return Err(denied());
-                }
-                std::thread::sleep(Duration::from_millis(100));
+        verify_stage("cleanup_dns_convergence", || loop {
+            self.owner.verify()?;
+            if !guard() {
+                return Err(denied());
             }
+            let remaining = effective_dns(self.owner)?;
+            if default_dns_only(&remaining) {
+                return Ok(());
+            }
+            if !cleanup_dns_inventory(&remaining)
+                || remaining.iter().any(|server| {
+                    (*server == OWN_DNS4 || *server == OWN_DNS6) && !servers.contains(server)
+                })
+                || Instant::now() >= deadline
+            {
+                return Err(denied());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         })?;
         for row in self.routes.iter().rev() {
             self.owner.verify()?;

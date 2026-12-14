@@ -53,7 +53,9 @@ fn classify(
 
 fn snapshot(record: &Record) -> io::Result<Review> {
     let guard = io_stage("tun_recovery", "snapshot_guard", || observe(record.guard()))?;
-    let capture = io_stage("tun_recovery", "snapshot_interface", || record.live_capture())?;
+    let capture = io_stage("tun_recovery", "snapshot_interface", || {
+        record.live_capture()
+    })?;
     let guid = record.adapter_guid();
     let present = io_stage("tun_recovery", "snapshot_device", || device::present(&guid))?;
     if present && (guard != Observation::Exact || record.phase() != Phase::Pending) {
@@ -61,9 +63,11 @@ fn snapshot(record: &Record) -> io::Result<Review> {
     }
     let allow_stub = capture.is_none() && record.may_recover_stub();
     let kind = if present {
-        Some(io_stage("tun_recovery", "snapshot_device_identity", || {
-            device::verify_recovery(&guid, allow_stub)
-        })?)
+        Some(io_stage(
+            "tun_recovery",
+            "snapshot_device_identity",
+            || device::verify_recovery(&guid, allow_stub),
+        )?)
     } else {
         None
     };
@@ -186,7 +190,9 @@ pub(super) fn cleanup_capture(
         let owned = io_stage("tun_recovery", "cleanup_reconstruct_capture", || {
             OwnedCapture::for_recovery(guid, identity.luid, identity.index)
         })?;
-        io_stage("tun_recovery", "cleanup_network_rows", || owned.cleanup(guard))?;
+        io_stage("tun_recovery", "cleanup_network_rows", || {
+            owned.cleanup(guard)
+        })?;
     }
     if !guard() {
         return Err(denied());
@@ -198,22 +204,24 @@ pub(super) fn cleanup_capture(
         if current.is_some() && current != capture {
             return Err(denied());
         }
-        io_stage("tun_recovery", "cleanup_remove_device", || device::remove_owned(&guid, kind, || {
-            if !guard() {
-                return false;
-            }
-            match record.live_capture() {
-                Ok(None) => true,
-                Ok(Some(identity))
-                    if Some(identity) == capture && kind == DeviceKind::Installed =>
-                {
-                    OwnedCapture::for_recovery(guid, identity.luid, identity.index)
-                        .and_then(|owned| owned.verify_cleaned())
-                        .is_ok()
+        io_stage("tun_recovery", "cleanup_remove_device", || {
+            device::remove_owned(&guid, kind, || {
+                if !guard() {
+                    return false;
                 }
-                _ => false,
-            }
-        }))?;
+                match record.live_capture() {
+                    Ok(None) => true,
+                    Ok(Some(identity))
+                        if Some(identity) == capture && kind == DeviceKind::Installed =>
+                    {
+                        OwnedCapture::for_recovery(guid, identity.luid, identity.index)
+                            .and_then(|owned| owned.verify_cleaned())
+                            .is_ok()
+                    }
+                    _ => false,
+                }
+            })
+        })?;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -310,8 +318,17 @@ impl RecoverySteps for NativeRecovery<'_> {
 /// confirmation authorizes cleanup of that journal-owned capture and
 /// release only after positive absence. Unknown objects are never reset.
 pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
-    let _mode = io_stage("tun_recovery", "acquire_mode", crate::windows_mode::ModeLease::machine)?;
-    let Some(journal) = io_stage("tun_recovery", "acquire_journal", MachineJournal::acquire_existing)? else {
+    let _mode = io_stage(
+        "tun_recovery",
+        "acquire_mode",
+        crate::windows_mode::ModeLease::machine,
+    )?;
+    let Some(journal) = io_stage(
+        "tun_recovery",
+        "acquire_journal",
+        MachineJournal::acquire_existing,
+    )?
+    else {
         return if confirm.is_none() {
             Ok("No recorded TUN owner transaction. WFP was not changed.".to_owned())
         } else {
@@ -326,7 +343,9 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         };
     };
     let review = io_stage("tun_recovery", "snapshot", || snapshot(&record))?;
-    let digest = io_stage("tun_recovery", "confirmation_digest", || confirmation(&record, review))?;
+    let digest = io_stage("tun_recovery", "confirmation_digest", || {
+        confirmation(&record, review)
+    })?;
     let Some(confirm) = confirm else {
         let message = match review {
             Review::Ready { .. } => "Recorded interface and PnP device absent. Explicit release removes only exact owned WFP objects.",
@@ -336,7 +355,9 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         };
         return Ok(format!("{message} Subsequent network traffic is not protected by Theia.\nRun: theia anti-dpi tun-recover --confirm {}", hex(digest)));
     };
-    io_stage("tun_recovery", "confirmation_match", || require_confirmation(confirm, digest))?;
+    io_stage("tun_recovery", "confirmation_match", || {
+        require_confirmation(confirm, digest)
+    })?;
     execute(
         &mut NativeRecovery {
             journal: &journal,
