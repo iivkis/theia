@@ -1626,7 +1626,11 @@ mod cleanup_tests {
             peer.write_all(&response).await.unwrap();
             peer.shutdown().await.unwrap();
             let mut extra = [0; 1];
-            assert_eq!(peer.read(&mut extra).await.unwrap(), 0, "unexpected repeated upload");
+            assert_eq!(
+                peer.read(&mut extra).await.unwrap(),
+                0,
+                "unexpected repeated upload"
+            );
         };
         let application = async {
             actor.write_all(&request).await.unwrap();
@@ -1639,7 +1643,9 @@ mod cleanup_tests {
                 let mut cx = Context::from_waker(&waker);
                 let mut buf = [0; 1];
                 let mut read = ReadBuf::new(&mut buf);
-                assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+                assert!(Pin::new(&mut actor)
+                    .poll_read(&mut cx, &mut read)
+                    .is_pending());
             }
             assert!(!hint.pending());
             if revoke {
@@ -1651,7 +1657,11 @@ mod cleanup_tests {
             }
             let mut actual = Vec::new();
             let limit = if revoke { 1 } else { response_len as u64 + 1 };
-            (&mut actor).take(limit).read_to_end(&mut actual).await.unwrap();
+            (&mut actor)
+                .take(limit)
+                .read_to_end(&mut actual)
+                .await
+                .unwrap();
             if revoke {
                 assert!(actual.is_empty(), "revoked reply was delivered");
             } else {
@@ -1674,7 +1684,10 @@ mod cleanup_tests {
         .expect("bounded native TCP reverse fixture");
         assert_eq!(uploaded.load(Ordering::Relaxed), request.len() as u64);
         if revoke {
-            assert!(matches!(result, Err(ClientError::Open(ErrorCode::PolicyDenied))));
+            assert!(matches!(
+                result,
+                Err(ClientError::Open(ErrorCode::PolicyDenied))
+            ));
             assert_eq!(downloaded.load(Ordering::Relaxed), 0);
         } else {
             result.unwrap();
