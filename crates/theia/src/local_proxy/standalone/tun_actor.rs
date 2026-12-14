@@ -76,9 +76,7 @@ impl FlowSchedule {
 
 // Equal-priority ready work is served oldest-first, not newest-arrival
 // first. Idle flows use the fair sweep; no extra authorization is granted.
-fn preferred_ready<T: Copy>(
-    ready: impl Iterator<Item = (T, u8, Instant)>,
-) -> Option<T> {
+fn preferred_ready<T: Copy>(ready: impl Iterator<Item = (T, u8, Instant)>) -> Option<T> {
     ready
         .max_by_key(|(_, priority, last_served)| (*priority, std::cmp::Reverse(*last_served)))
         .map(|(id, _, _)| id)
@@ -417,16 +415,16 @@ impl DnsJob {
         if let Some(prepared) = completed(&mut self.task).await? {
             path.dns_prepared = path.dns_prepared.saturating_add(1);
             if let Some(started) = self.query_started.take() {
-                path.dns_max_prepare_ms = path.dns_max_prepare_ms.max(
-                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                );
+                path.dns_max_prepare_ms = path
+                    .dns_max_prepare_ms
+                    .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             }
             let started = Instant::now();
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
             path.dns_published = path.dns_published.saturating_add(1);
-            path.dns_max_publish_ms = path.dns_max_publish_ms.max(
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
+            path.dns_max_publish_ms = path
+                .dns_max_publish_ms
+                .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             self.written = 0;
         }
         if let Some(reply) = &self.reply {
@@ -1027,54 +1025,50 @@ impl<R: PacketRing> Actor<'_, R> {
         // executor under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
-        let preferred = ids
-            .iter()
-            .copied()
-            .filter_map(|id| {
-                let job = self.jobs.get(&id)?;
-                let pending = self.stack.has_pending_input(id);
-                // Admission completion is actionable even when no data
-                // has been staged yet. A running relay is not a finished task.
-                let priority = match &job.kind {
-                    Kind::Tcp(tcp)
-                        if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
-                            || tcp.pipe_ready.pending() =>
-                    {
-                        2
-                    }
-                    Kind::Tcp(tcp)
-                        if pending
-                            || !tcp.up.is_empty()
-                            || !tcp.down.is_empty()
-                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
-                    {
-                        1
-                    }
-                    Kind::Udp(udp)
-                        if !udp.download.is_empty()
-                            || (udp.pending.is_some() && !udp.staged) =>
-                    {
-                        2
-                    }
-                    Kind::Dns(dns)
-                        if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
-                            || dns
-                                .reply
-                                .as_ref()
-                                .is_some_and(|reply| dns.written < reply.answer.len()) =>
-                    {
-                        2
-                    }
-                    Kind::Udp(_) if pending => 1,
-                    Kind::Dns(dns)
-                        if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
-                    {
-                        1
-                    }
-                    _ => 0,
-                };
-                (priority != 0).then_some((id, priority, job.last_served))
-            });
+        let preferred = ids.iter().copied().filter_map(|id| {
+            let job = self.jobs.get(&id)?;
+            let pending = self.stack.has_pending_input(id);
+            // Admission completion is actionable even when no data
+            // has been staged yet. A running relay is not a finished task.
+            let priority = match &job.kind {
+                Kind::Tcp(tcp)
+                    if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
+                        || tcp.pipe_ready.pending() =>
+                {
+                    2
+                }
+                Kind::Tcp(tcp)
+                    if pending
+                        || !tcp.up.is_empty()
+                        || !tcp.down.is_empty()
+                        || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
+                {
+                    1
+                }
+                Kind::Udp(udp)
+                    if !udp.download.is_empty() || (udp.pending.is_some() && !udp.staged) =>
+                {
+                    2
+                }
+                Kind::Dns(dns)
+                    if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                        || dns
+                            .reply
+                            .as_ref()
+                            .is_some_and(|reply| dns.written < reply.answer.len()) =>
+                {
+                    2
+                }
+                Kind::Udp(_) if pending => 1,
+                Kind::Dns(dns)
+                    if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
+                {
+                    1
+                }
+                _ => 0,
+            };
+            (priority != 0).then_some((id, priority, job.last_served))
+        });
         let preferred = preferred_ready(preferred);
         let batch = self
             .flow_schedule
@@ -1200,8 +1194,10 @@ impl<R: PacketRing> Actor<'_, R> {
                     "dns_queries" = crate::diagnostics::Value::Count(self.path.dns_queries),
                     "dns_prepared" = crate::diagnostics::Value::Count(self.path.dns_prepared),
                     "dns_published" = crate::diagnostics::Value::Count(self.path.dns_published),
-                    "dns_max_prepare_ms" = crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
-                    "dns_max_publish_ms" = crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
+                    "dns_max_prepare_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
+                    "dns_max_publish_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
@@ -1548,7 +1544,10 @@ mod cleanup_tests {
             preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter()),
             Some(2)
         );
-        assert_eq!(preferred_ready(std::iter::empty::<(u64, u8, Instant)>()), None);
+        assert_eq!(
+            preferred_ready(std::iter::empty::<(u64, u8, Instant)>()),
+            None
+        );
     }
 
     #[test]
