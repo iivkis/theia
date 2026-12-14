@@ -330,12 +330,16 @@ impl Adapter {
         Ok(Ring {
             adapter: self,
             session,
+            #[cfg(test)]
+            test_reservations: Vec::new(),
         })
     }
 }
 pub struct Ring {
     adapter: Adapter,
     session: HANDLE,
+    #[cfg(test)]
+    test_reservations: Vec<*mut u8>,
 }
 unsafe impl Send for Ring {}
 impl Drop for Ring {
@@ -356,6 +360,74 @@ impl Ring {
         self.adapter.luid()
     }
 }
+// Only the unit-test binary can reserve driver buffers without submitting
+// them. Ring owns every reservation; dropping it cancels all outstanding
+// reservations. Never expose a raw pointer or a runtime hook.
+#[cfg(test)]
+impl Ring {
+    pub(crate) fn exhaust_unsubmitted_for_test(&mut self) -> usize {
+        use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        assert!(self.test_reservations.is_empty());
+        // First fill with MTU packets, then consume the remaining space
+        // down to the minimum IPv4 header size. A SYN/ACK cannot fit once
+        // a 20-byte allocation has failed.
+        for size in [MTU as u32, 20] {
+            let mut exhausted = false;
+            for _ in 0..4096 {
+                let packet = unsafe { (self.adapter.driver.allocate)(self.session, size) };
+                if packet.is_null() {
+                    assert_eq!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(ERROR_BUFFER_OVERFLOW as i32)
+                    );
+                    exhausted = true;
+                    break;
+                }
+                // The pinned Wintun 0.14.1 receive loop discards IP
+                // versions other than 4/6 before indicating an NDIS packet.
+                // Initialize every reservation, but do not submit yet.
+                unsafe { ptr::write_bytes(packet, 0, size as usize) };
+                self.test_reservations.push(packet);
+            }
+            assert!(exhausted, "native ring did not saturate within capacity");
+        }
+        assert!(!self.test_reservations.is_empty());
+        self.test_reservations.len()
+    }
+
+    pub(crate) fn release_test_reservations(&mut self) {
+        assert!(!self.test_reservations.is_empty());
+        // Submit only initialized zero-version records, on this exact
+        // live session in allocation order. Wintun 0.14.1 drops these
+        // before NDIS indication (driver/wintun.c, skipNbl). The actual
+        // actor retry observes the native allocator, not a mocked flag.
+        for packet in self.test_reservations.drain(..) {
+            unsafe { (self.adapter.driver.send)(self.session, packet) };
+        }
+    }
+
+    pub(crate) fn assert_isolated_test_interface(&self) {
+        use windows_sys::Win32::{
+            NetworkManagement::IpHelper::{GetIpInterfaceEntry, MIB_IPINTERFACE_ROW},
+            Networking::WinSock::{AF_INET, AF_INET6},
+        };
+        let index = self.interface_index().unwrap();
+        for family in [AF_INET, AF_INET6] {
+            let mut row = MIB_IPINTERFACE_ROW {
+                Family: family,
+                InterfaceLuid: *self.luid(),
+                ..Default::default()
+            };
+            assert_eq!(unsafe { GetIpInterfaceEntry(&mut row) }, 0);
+            assert_eq!(row.InterfaceIndex, index);
+            assert_eq!(unsafe { row.InterfaceLuid.Value }, unsafe {
+                self.luid().Value
+            });
+            assert!(!row.ForwardingEnabled && !row.WeakHostReceive && !row.WeakHostSend);
+        }
+    }
+}
+
 impl PacketRing for Ring {
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
         let mut size = 0u32;

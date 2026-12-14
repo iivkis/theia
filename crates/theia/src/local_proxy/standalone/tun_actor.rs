@@ -369,10 +369,20 @@ impl UdpJob {
     }
 }
 
+// Separate worker execution from enqueue/observation delay without changing
+// DNS authorization, scheduling, deadlines or the published response.
+async fn timed_dns_prepare<T>(
+    operation: impl std::future::Future<Output = Result<T, ClientError>>,
+) -> Result<(T, Instant, Instant), ClientError> {
+    let started = Instant::now();
+    let prepared = operation.await?;
+    Ok((prepared, started, Instant::now()))
+}
+
 struct DnsJob {
     resolver: IpAddr,
     framer: TcpFramer,
-    task: Option<Worker<PreparedVirtualDns>>,
+    task: Option<Worker<(PreparedVirtualDns, Instant, Instant)>>,
     query_started: Option<Instant>,
     reply: Option<NativeDnsReply>,
     written: usize,
@@ -397,12 +407,10 @@ impl DnsJob {
         cancellation: &FlowCancellation,
         path: &mut PathEvidence,
     ) -> Result<(), ClientError> {
-        if let Some(prepared) = completed(&mut self.task).await? {
+        if let Some((prepared, worker_started, worker_finished)) = completed(&mut self.task).await? {
             path.dns_prepared = path.dns_prepared.saturating_add(1);
             if let Some(started) = self.query_started.take() {
-                path.dns_max_prepare_ms = path
-                    .dns_max_prepare_ms
-                    .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                path.record_dns_prepare(started, worker_started, worker_finished, Instant::now());
             }
             let started = Instant::now();
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
@@ -463,7 +471,7 @@ impl DnsJob {
             self.task = Some(spawn_scoped(
                 registrar,
                 cancellation,
-                prepare_virtual_dns(
+                timed_dns_prepare(prepare_virtual_dns(
                     runtime.clone(),
                     key,
                     id.incarnation(),
@@ -471,7 +479,7 @@ impl DnsJob {
                     query,
                     cancellation.clone(),
                     self.diagnostic.clone(),
-                ),
+                )),
             ));
         }
         Ok(())
@@ -585,6 +593,17 @@ impl Job {
     }
 }
 
+// The legacy worker_failed total also includes lifecycle-driven retirement.
+// Classify its causes without changing which jobs are retired.
+#[derive(Clone, Copy)]
+enum JobFailure {
+    NotLive,
+    Expired,
+    TcpStep,
+    UdpStep,
+    DnsStep,
+}
+
 // Bounded aggregate evidence, separate from application delivery counters.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PathEvidence {
@@ -593,6 +612,11 @@ struct PathEvidence {
     pressure: u64,
     closed: u64,
     worker_failed: u64,
+    job_not_live: u64,
+    job_expired: u64,
+    tcp_step_failed: u64,
+    udp_step_failed: u64,
+    dns_step_failed: u64,
     output_denied: u64,
     ring_full: u64,
     udp_upload_queued: u64,
@@ -604,6 +628,9 @@ struct PathEvidence {
     dns_prepared: u64,
     dns_published: u64,
     dns_max_prepare_ms: u64,
+    dns_max_queue_ms: u64,
+    dns_max_worker_ms: u64,
+    dns_max_observe_ms: u64,
     dns_max_publish_ms: u64,
     max_ingress_ms: u64,
     max_capture_check_ms: u64,
@@ -621,6 +648,39 @@ struct PathEvidence {
 }
 
 impl PathEvidence {
+    fn record_job_failure(&mut self, reason: JobFailure) {
+        self.worker_failed = self.worker_failed.saturating_add(1);
+        let count = match reason {
+            JobFailure::NotLive => &mut self.job_not_live,
+            JobFailure::Expired => &mut self.job_expired,
+            JobFailure::TcpStep => &mut self.tcp_step_failed,
+            JobFailure::UdpStep => &mut self.udp_step_failed,
+            JobFailure::DnsStep => &mut self.dns_step_failed,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn record_dns_prepare(
+        &mut self,
+        queued: Instant,
+        worker_started: Instant,
+        worker_finished: Instant,
+        observed: Instant,
+    ) {
+        self.dns_max_prepare_ms = self
+            .dns_max_prepare_ms
+            .max(elapsed_millis(observed.saturating_duration_since(queued)));
+        self.dns_max_queue_ms = self
+            .dns_max_queue_ms
+            .max(elapsed_millis(worker_started.saturating_duration_since(queued)));
+        self.dns_max_worker_ms = self
+            .dns_max_worker_ms
+            .max(elapsed_millis(worker_finished.saturating_duration_since(worker_started)));
+        self.dns_max_observe_ms = self
+            .dns_max_observe_ms
+            .max(elapsed_millis(observed.saturating_duration_since(worker_finished)));
+    }
+
     fn record_tick(&mut self, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.max_tick_ms = self.max_tick_ms.max(millis);
@@ -1158,7 +1218,14 @@ impl<R: PacketRing> Actor<'_, R> {
             };
             job.last_served = Instant::now();
             let mut newly_admitted = false;
-            let result = if !job.live(&self.runtime) || job.expired() {
+            let lifecycle_failure = if !job.live(&self.runtime) {
+                Some(JobFailure::NotLive)
+            } else if job.expired() {
+                Some(JobFailure::Expired)
+            } else {
+                None
+            };
+            let result = if lifecycle_failure.is_some() {
                 Err(denied())
             } else {
                 match &mut job.kind {
@@ -1216,7 +1283,12 @@ impl<R: PacketRing> Actor<'_, R> {
                 return Ok(());
             }
             if result.is_err() {
-                self.path.worker_failed = self.path.worker_failed.saturating_add(1);
+                let reason = lifecycle_failure.unwrap_or(match &job.kind {
+                    Kind::Tcp(_) => JobFailure::TcpStep,
+                    Kind::Udp(_) => JobFailure::UdpStep,
+                    Kind::Dns(_) => JobFailure::DnsStep,
+                });
+                self.path.record_job_failure(reason);
                 self.retire(id).await?;
             } else if newly_admitted && output_budget != 0 {
                 // A TCP SYN/ACK must not wait behind unrelated DNS work
@@ -1281,6 +1353,11 @@ impl<R: PacketRing> Actor<'_, R> {
                     "pressure_frames" = crate::diagnostics::Value::Count(self.path.pressure),
                     "closed_frames" = crate::diagnostics::Value::Count(self.path.closed),
                     "worker_failed" = crate::diagnostics::Value::Count(self.path.worker_failed),
+                    "job_not_live" = crate::diagnostics::Value::Count(self.path.job_not_live),
+                    "job_expired" = crate::diagnostics::Value::Count(self.path.job_expired),
+                    "tcp_step_failed" = crate::diagnostics::Value::Count(self.path.tcp_step_failed),
+                    "udp_step_failed" = crate::diagnostics::Value::Count(self.path.udp_step_failed),
+                    "dns_step_failed" = crate::diagnostics::Value::Count(self.path.dns_step_failed),
                     "output_denied" = crate::diagnostics::Value::Count(self.path.output_denied),
                     "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full),
                     "udp_upload_queued" =
@@ -1300,6 +1377,12 @@ impl<R: PacketRing> Actor<'_, R> {
                         crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
                     "dns_max_publish_ms" =
                         crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
+                    "dns_max_queue_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_queue_ms),
+                    "dns_max_worker_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_worker_ms),
+                    "dns_max_observe_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_observe_ms),
                     "max_ingress_ms" = crate::diagnostics::Value::Count(self.path.max_ingress_ms),
                     "max_capture_check_ms" =
                         crate::diagnostics::Value::Count(self.path.max_capture_check_ms),
@@ -1564,18 +1647,19 @@ mod cleanup_tests {
         assert!(!cooperate(0, &control).await);
     }
 
-    // Exercise the real Actor tick/flush/retirement sequence under a
-    // controlled PacketRing failure. No native driver, physical egress or
-    // machine-wide policy is involved. The hosted ABI saturation test is
-    // separate; this fixture does not establish full native enforcement.
-    struct PressureRing {
+    // Exercise the same Actor tick/flush/retirement sequence with either
+    // a controlled refusal or an actually saturated native output ring.
+    // Ingress remains synthetic and all physical carriers are refused;
+    // neither fixture establishes machine-wide native enforcement.
+    struct PressureRing<'a> {
         ingress: std::collections::VecDeque<Vec<u8>>,
+        native: Option<&'a mut crate::routing::wintun::Ring>,
         blocked: bool,
         refused: Vec<Vec<u8>>,
         delivered: Vec<Vec<u8>>,
     }
 
-    impl PacketRing for PressureRing {
+    impl PacketRing for PressureRing<'_> {
         fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
             let Some(frame) = self.ingress.pop_front() else {
                 return Ok(None);
@@ -1586,13 +1670,16 @@ mod cleanup_tests {
         }
 
         fn try_send(&mut self, frame: &[u8]) -> std::io::Result<bool> {
-            if self.blocked {
-                self.refused.push(frame.to_vec());
-                Ok(false)
-            } else {
+            let sent = match &mut self.native {
+                Some(ring) => ring.try_send(frame)?,
+                None => !self.blocked,
+            };
+            if sent {
                 self.delivered.push(frame.to_vec());
-                Ok(true)
+            } else {
+                self.refused.push(frame.to_vec());
             }
+            Ok(sent)
         }
     }
 
@@ -1641,7 +1728,18 @@ mod cleanup_tests {
         }
     }
 
-    async fn actor_pressure_fixture(cancel_while_blocked: bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PressureExit {
+        Retry,
+        Disconnect,
+        Revoke,
+    }
+
+    async fn actor_pressure_fixture(
+        exit: PressureExit,
+        native: Option<&mut crate::routing::wintun::Ring>,
+        family: Option<u8>,
+    ) {
         use crate::routing::tun_stack::flow_stack::tests::TcpComponentPeer;
 
         let dir = PressureDirectory::new();
@@ -1655,12 +1753,18 @@ mod cleanup_tests {
         let active = Arc::new(candidate.activate().unwrap());
         let mut store = Store::enroll(&dir.0, [3; 32]).unwrap();
         let capture = Capture {
-            interface: 1,
+            interface: native.as_ref().map_or(1, |ring| ring.interface_index().unwrap()),
             source4: "192.0.2.1".parse().unwrap(),
             source6: "2001:db8::1".parse().unwrap(),
             dns4: "203.0.113.17".parse().unwrap(),
             dns6: "2001:db8:1::17".parse().unwrap(),
         };
+        if exit == PressureExit::Revoke {
+            assert!(family.is_some(), "revoke fixture owns one held flow");
+        }
+        if exit == PressureExit::Retry {
+            assert!(family.is_none(), "retry fixture exercises both peers");
+        }
         let mut apps = [
             TcpComponentPeer::new(
                 SocketAddr::new(capture.source4, 41001),
@@ -1671,14 +1775,20 @@ mod cleanup_tests {
                 SocketAddr::new(capture.dns6, 53),
             ),
         ];
-        let ingress = apps.iter_mut().flat_map(|app| app.take_frames(0)).collect();
+        let ingress = apps
+            .iter_mut()
+            .flat_map(|app| app.take_frames(0))
+            .filter(|frame| family.is_none_or(|version| frame[0] >> 4 == version))
+            .collect();
         let mut ring = PressureRing {
             ingress,
+            native,
             blocked: true,
             refused: Vec::new(),
             delivered: Vec::new(),
         };
-        assert_eq!(ring.ingress.len(), 2);
+        let expected_jobs = if family.is_some() { 1 } else { 2 };
+        assert_eq!(ring.ingress.len(), expected_jobs);
         let (control, _commands) = Control::channel().unwrap();
         control.set_phase(Phase::Connected);
         let runtime = Arc::new(Runtime {
@@ -1720,10 +1830,13 @@ mod cleanup_tests {
         // These are actual DNS TCP handshake/ACK packets, not protected
         // DNS payloads. The registrar refuses every physical carrier.
         actor.tick().await.unwrap();
-        assert_eq!(actor.jobs.len(), 2);
+        assert_eq!(actor.jobs.len(), expected_jobs);
         assert_eq!(actor.path.ring_full, 1);
         let (held, bytes) = actor.stack.peek_output().unwrap().unwrap();
         let bytes = bytes.to_vec();
+        if let Some(version) = family {
+            assert_eq!(bytes[0] >> 4, version);
+        }
         for _ in 0..2 {
             actor.tick().await.unwrap();
             let (same, packet) = actor.stack.peek_output().unwrap().unwrap();
@@ -1734,12 +1847,49 @@ mod cleanup_tests {
         assert_eq!(actor.ring.refused, vec![bytes.clone(); 3]);
         assert!(actor.ring.delivered.is_empty());
         actor.ring.blocked = false;
-        if cancel_while_blocked {
+        if exit == PressureExit::Disconnect {
             control.disconnect();
             actor.run().await.unwrap();
             assert!(ring.delivered.is_empty(), "cancelled ticket was delivered");
-        } else {
+            assert_eq!(ring.refused.len(), 3, "attempt after cancellation");
+        } else if exit == PressureExit::Revoke {
+            // Revoke the exact incarnation before the next drain, without
+            // stopping the entire actor. Even a writable ring cannot
+            // publish the stale ticket.
+            actor.jobs.get(&held.flow).unwrap().cancellation.retire();
+            if let Some(native) = &mut actor.ring.native {
+                native.release_test_reservations();
+            }
             actor.tick().await.unwrap();
+            assert!(actor.jobs.is_empty());
+            assert!(actor.stack.peek_output().unwrap().is_none());
+            assert_eq!(actor.stack.commit_output(held.ticket), Err(StackError::Stale));
+            assert!(actor.ring.delivered.is_empty());
+            assert_eq!(actor.ring.refused.len(), 3, "revoked ticket retried");
+            control.disconnect();
+            actor.run().await.unwrap();
+        } else {
+            if let Some(native) = &mut actor.ring.native {
+                native.assert_isolated_test_interface();
+                native.release_test_reservations();
+            }
+            // Native reclamation is asynchronous. Poll the real actor,
+            // not an artificial writable flag or a new session. Bound
+            // the wait; every refused attempt must keep the same ticket.
+            let started = Instant::now();
+            loop {
+                actor.tick().await.unwrap();
+                if actor.ring.delivered.len() >= 2 {
+                    break;
+                }
+                if actor.ring.delivered.is_empty() {
+                    let (same, packet) = actor.stack.peek_output().unwrap().unwrap();
+                    assert_eq!(same, held);
+                    assert_eq!(packet, bytes.as_slice());
+                }
+                assert!(started.elapsed() < Duration::from_secs(2), "native retry did not drain");
+                tokio::time::sleep(TICK).await;
+            }
             assert_eq!(actor.ring.delivered.len(), 2);
             assert_eq!(actor.ring.delivered[0], bytes);
             assert_eq!(
@@ -1772,11 +1922,99 @@ mod cleanup_tests {
     #[tokio::test]
     async fn full_actor_retains_output_across_pressure_and_cancels_stale_ticket() {
         timeout(Duration::from_secs(5), async {
-            actor_pressure_fixture(false).await;
-            actor_pressure_fixture(true).await;
+            actor_pressure_fixture(PressureExit::Retry, None, None).await;
+            actor_pressure_fixture(PressureExit::Disconnect, None, None).await;
+            for family in [4, 6] {
+                actor_pressure_fixture(PressureExit::Revoke, None, Some(family)).await;
+            }
         })
         .await
         .expect("bounded full actor pressure fixture");
+    }
+
+    // This ignored test is run only by the existing elevated installer
+    // harness after verifying the installed official DLL. It combines
+    // synthetic TCP ingress with the actual production Ring output, on
+    // the same native session that is deterministically saturated.
+    // No OS capture, address, route, WFP or carrier is created by the actor.
+    #[tokio::test]
+    #[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
+    async fn native_full_actor_saturated_ring_cancellation() {
+        use crate::routing::wintun::Driver;
+        use windows_sys::{core::GUID, Win32::System::Com::CoCreateGuid};
+
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        let root = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+            .join("TheiaAntiDpi");
+        assert!(!root.join("setup-pending").exists());
+        let manifest = std::fs::read_to_string(root.join("install.toml")).unwrap();
+        let pin = manifest
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("dll_sha256 = \"")
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .unwrap();
+        assert_eq!(pin.len(), 64);
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        // SAFETY: the mandatory installer harness verified the official
+        // package and protected installation ACLs before invocation.
+        let driver = unsafe { Driver::load_verified(&root.join("wintun.dll"), digest) }.unwrap();
+        let mut guid = GUID::default();
+        assert_eq!(unsafe { CoCreateGuid(&mut guid) }, 0);
+        let mut ring = driver.create_adapter(guid).unwrap().start().unwrap();
+        let count = ring.exhaust_unsubmitted_for_test();
+        for family in [4, 6] {
+            timeout(
+                Duration::from_secs(5),
+                actor_pressure_fixture(PressureExit::Disconnect, Some(&mut ring), Some(family)),
+            )
+            .await
+            .expect("bounded native actor pressure fixture");
+            eprintln!("native actor IPv{family} saturated ring cancellation PASS count={count}");
+        }
+        // Both address families contend in the same actor tick as well.
+        timeout(
+            Duration::from_secs(5),
+            actor_pressure_fixture(PressureExit::Disconnect, Some(&mut ring), None),
+        )
+        .await
+        .expect("bounded concurrent dual-stack native actor pressure fixture");
+        eprintln!("native actor dual-stack saturated ring cancellation PASS count={count}");
+        // Keep the exact native session after the deterministic full-ring
+        // checks; release the fixture records and prove successful retry
+        // through production Ring::try_send without fresh ingress.
+        timeout(
+            Duration::from_secs(5),
+            actor_pressure_fixture(PressureExit::Retry, Some(&mut ring), None),
+        )
+        .await
+        .expect("bounded same-session native actor retry fixture");
+        eprintln!("native actor dual-stack same-session retry PASS count={count}");
+
+        // A separate saturated session is unnecessary: reserve the same
+        // live ring again and prove per-incarnation revocation.
+        for family in [4, 6] {
+            let count = ring.exhaust_unsubmitted_for_test();
+            timeout(
+                Duration::from_secs(5),
+                actor_pressure_fixture(PressureExit::Revoke, Some(&mut ring), Some(family)),
+            )
+            .await
+            .expect("bounded native actor revocation fixture");
+            eprintln!("native actor IPv{family} saturated ring revocation PASS count={count}");
+        }
+        // EndSession closes the exact native session; the installer
+        // parent independently checks adapter removal.
+        drop(ring);
     }
 
     // Exercise the same guarded Pass copy loop as production using native
@@ -2153,6 +2391,58 @@ mod cleanup_tests {
         assert_eq!(path.pressure, 2);
         assert_eq!(path.closed, 1);
         assert_eq!(path.worker_failed, 0);
+    }
+
+    #[test]
+    fn job_failure_evidence_preserves_aggregate_and_distinguishes_retirement() {
+        let mut path = PathEvidence::default();
+        for reason in [
+            JobFailure::NotLive,
+            JobFailure::Expired,
+            JobFailure::TcpStep,
+            JobFailure::UdpStep,
+            JobFailure::DnsStep,
+            JobFailure::DnsStep,
+        ] {
+            path.record_job_failure(reason);
+        }
+        assert_eq!(path.worker_failed, 6);
+        assert_eq!(path.job_not_live, 1);
+        assert_eq!(path.job_expired, 1);
+        assert_eq!(path.tcp_step_failed, 1);
+        assert_eq!(path.udp_step_failed, 1);
+        assert_eq!(path.dns_step_failed, 2);
+        path.worker_failed = u64::MAX;
+        path.dns_step_failed = u64::MAX;
+        path.record_job_failure(JobFailure::DnsStep);
+        assert_eq!(path.worker_failed, u64::MAX);
+        assert_eq!(path.dns_step_failed, u64::MAX);
+    }
+
+    #[test]
+    fn dns_prepare_evidence_separates_worker_from_scheduling() {
+        let mut path = PathEvidence::default();
+        let start = Instant::now();
+        path.record_dns_prepare(
+            start,
+            start + Duration::from_millis(10),
+            start + Duration::from_millis(30),
+            start + Duration::from_millis(60),
+        );
+        assert_eq!(path.dns_max_prepare_ms, 60);
+        assert_eq!(path.dns_max_queue_ms, 10);
+        assert_eq!(path.dns_max_worker_ms, 20);
+        assert_eq!(path.dns_max_observe_ms, 30);
+        path.record_dns_prepare(
+            start,
+            start + Duration::from_millis(2),
+            start + Duration::from_millis(42),
+            start + Duration::from_millis(43),
+        );
+        assert_eq!(path.dns_max_prepare_ms, 60);
+        assert_eq!(path.dns_max_queue_ms, 10);
+        assert_eq!(path.dns_max_worker_ms, 40);
+        assert_eq!(path.dns_max_observe_ms, 30);
     }
 
     #[test]
