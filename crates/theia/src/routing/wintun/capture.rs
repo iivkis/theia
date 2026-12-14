@@ -665,7 +665,26 @@ fn decode_dns_address(address: &SOCKADDR_INET, length: usize) -> Option<Observed
     decode(&address).map(ObservedDns::Address)
 }
 
-fn effective_dns(owner: Identity) -> io::Result<Vec<ObservedDns>> {
+#[derive(Clone, Copy)]
+enum DnsRead {
+    Live,
+    Cleanup,
+}
+
+impl DnsRead {
+    fn flags(self) -> u32 {
+        let base = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+        match self {
+            Self::Live => base,
+            // A killed Wintun session may leave a journal-owned interface
+            // without an active IP binding. Enumerate all NDIS interfaces
+            // during cleanup; never infer empty DNS from a missing row.
+            Self::Cleanup => base | GAA_FLAG_INCLUDE_ALL_INTERFACES,
+        }
+    }
+}
+
+fn effective_dns(owner: Identity, read: DnsRead) -> io::Result<Vec<ObservedDns>> {
     owner.verify()?;
     let mut size = 16384u32;
     for _ in 0..3 {
@@ -677,7 +696,7 @@ fn effective_dns(owner: Identity) -> io::Result<Vec<ObservedDns>> {
         let result = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC),
-                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                read.flags(),
                 ptr::null(),
                 first,
                 &mut size,
@@ -687,81 +706,91 @@ fn effective_dns(owner: Identity) -> io::Result<Vec<ObservedDns>> {
             continue;
         }
         status(result)?;
-        let mut item = first;
-        for _ in 0..1024 {
-            if item.is_null() {
-                break;
-            }
-            if !in_buffer(&buffer, item) {
-                return Err(denied());
-            }
-            let row = unsafe { &*item };
-            if unsafe { row.Luid.Value == owner.luid.Value } {
-                let mut dns = row.FirstDnsServerAddress;
-                let mut values = Vec::new();
-                while !dns.is_null() {
-                    if values.len() >= 32 || !in_buffer(&buffer, dns) {
-                        return Err(denied());
-                    }
-                    let node = unsafe { &*dns };
-                    let address = node.Address.lpSockaddr.cast::<u8>();
-                    let length =
-                        usize::try_from(node.Address.iSockaddrLength).map_err(|_| denied())?;
-                    if !matches!(length, 16 | 28) || address.is_null() {
-                        return Err(denied());
-                    }
-                    let start = buffer.as_ptr() as usize;
-                    let end = start + std::mem::size_of_val(buffer.as_slice());
-                    if (address as usize) < start
-                        || (address as usize)
-                            .checked_add(length)
-                            .is_none_or(|last| last > end)
-                    {
-                        return Err(denied());
-                    }
-                    let mut addr = SOCKADDR_INET::default();
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            address,
-                            (&mut addr as *mut SOCKADDR_INET).cast::<u8>(),
-                            length,
-                        );
-                    }
-                    values.push(decode_dns_address(&addr, length).ok_or_else(|| {
-                        let raw = unsafe {
-                            std::slice::from_raw_parts(
-                                (&addr as *const SOCKADDR_INET).cast::<u8>(),
-                                28,
-                            )
-                        };
-                        crate::diag!(
-                            Warn,
-                            "tun_owner",
-                            "capture_dns_address_invalid",
-                            "address_family" =
-                                crate::diagnostics::Value::Count(u64::from(u16::from_ne_bytes([
-                                    raw[0], raw[1]
-                                ]))),
-                            "dns_port" =
-                                crate::diagnostics::Value::Count(u64::from(u16::from_be_bytes([
-                                    raw[2], raw[3]
-                                ]))),
-                            "scope_id" = crate::diagnostics::Value::Count(u64::from(
-                                u32::from_ne_bytes(raw[24..28].try_into().unwrap())
-                            ))
-                        );
-                        denied()
-                    })?);
-                    dns = node.Next;
-                }
-                values.sort_unstable();
-                return Ok(values);
-            }
-            item = row.Next;
+        let values = dns_from_buffer(&buffer, unsafe { owner.luid.Value })?;
+        if matches!(read, DnsRead::Cleanup) {
+            owner.verify()?;
         }
-        return Err(denied());
+        return Ok(values);
     }
     Err(denied())
+}
+
+// Positive row identity is required even if its DNS list is empty.
+// Parse the same bounded native buffer in both runtime and recovery.
+fn dns_from_buffer(buffer: &[usize], expected_luid: u64) -> io::Result<Vec<ObservedDns>> {
+    let mut item = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    for _ in 0..1024 {
+        if item.is_null() {
+            break;
+        }
+        if !in_buffer(buffer, item) {
+            return verify_stage("dns_adapter_buffer", || Err(denied()));
+        }
+        let row = unsafe { &*item };
+        if unsafe { row.Luid.Value == expected_luid } {
+            let mut dns = row.FirstDnsServerAddress;
+            let mut values = Vec::new();
+            while !dns.is_null() {
+                if values.len() >= 32 || !in_buffer(buffer, dns) {
+                    return Err(denied());
+                }
+                let node = unsafe { &*dns };
+                let address = node.Address.lpSockaddr.cast::<u8>();
+                let length =
+                    usize::try_from(node.Address.iSockaddrLength).map_err(|_| denied())?;
+                if !matches!(length, 16 | 28) || address.is_null() {
+                    return Err(denied());
+                }
+                let start = buffer.as_ptr() as usize;
+                let end = start + std::mem::size_of_val(buffer);
+                if (address as usize) < start
+                    || (address as usize)
+                        .checked_add(length)
+                        .is_none_or(|last| last > end)
+                {
+                    return Err(denied());
+                }
+                let mut addr = SOCKADDR_INET::default();
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        address,
+                        (&mut addr as *mut SOCKADDR_INET).cast::<u8>(),
+                        length,
+                    );
+                }
+                values.push(decode_dns_address(&addr, length).ok_or_else(|| {
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            (&addr as *const SOCKADDR_INET).cast::<u8>(),
+                            28,
+                        )
+                    };
+                    crate::diag!(
+                        Warn,
+                        "tun_owner",
+                        "capture_dns_address_invalid",
+                        "address_family" =
+                            crate::diagnostics::Value::Count(u64::from(u16::from_ne_bytes([
+                                raw[0], raw[1]
+                            ]))),
+                        "dns_port" =
+                            crate::diagnostics::Value::Count(u64::from(u16::from_be_bytes([
+                                raw[2], raw[3]
+                            ]))),
+                        "scope_id" = crate::diagnostics::Value::Count(u64::from(
+                            u32::from_ne_bytes(raw[24..28].try_into().unwrap())
+                        ))
+                    );
+                    denied()
+                })?);
+                dns = node.Next;
+            }
+            values.sort_unstable();
+            return Ok(values);
+        }
+        item = row.Next;
+    }
+    verify_stage("dns_adapter_missing_or_unbounded", || Err(denied()))
 }
 
 // Verification also runs after setup. Emit only failure evidence, with
@@ -921,7 +950,7 @@ impl OwnedCapture {
             }
         })?;
         let initial = io_stage("tun_owner", "capture_dns_initial_readback", || {
-            effective_dns(self.owner)
+            effective_dns(self.owner, DnsRead::Live)
         })?;
         if !default_dns_only(&initial) {
             crate::diag!(
@@ -950,7 +979,7 @@ impl OwnedCapture {
             if !guard() {
                 return Err(denied());
             }
-            if effective_dns(self.owner)? == [OWN_DNS4, OWN_DNS6] {
+            if effective_dns(self.owner, DnsRead::Live)? == [OWN_DNS4, OWN_DNS6] {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1022,7 +1051,7 @@ impl OwnedCapture {
             })?;
         }
         verify_stage("verify_dns", || {
-            if effective_dns(self.owner)? != [OWN_DNS4, OWN_DNS6] {
+            if effective_dns(self.owner, DnsRead::Live)? != [OWN_DNS4, OWN_DNS6] {
                 return Err(denied());
             }
             Ok(())
@@ -1085,7 +1114,7 @@ impl OwnedCapture {
         verify_stage("cleanup_inventory", || {
             check_inventory(self.owner, &self.addresses, &self.routes)
         })?;
-        let servers = verify_stage("cleanup_dns_read", || effective_dns(self.owner))?;
+        let servers = verify_stage("cleanup_dns_read", || effective_dns(self.owner, DnsRead::Cleanup))?;
         verify_stage("cleanup_dns_inventory", || {
             if !cleanup_dns_inventory(&servers) {
                 return Err(denied());
@@ -1126,7 +1155,7 @@ impl OwnedCapture {
             check_inventory(self.owner, &self.addresses, &self.routes)
         })?;
         verify_stage("cleanup_dns_guard_recheck", || {
-            if !guard() || effective_dns(self.owner)? != servers {
+            if !guard() || effective_dns(self.owner, DnsRead::Cleanup)? != servers {
                 return Err(denied());
             }
             Ok(())
@@ -1146,7 +1175,7 @@ impl OwnedCapture {
             if !guard() {
                 return Err(denied());
             }
-            let remaining = effective_dns(self.owner)?;
+            let remaining = effective_dns(self.owner, DnsRead::Cleanup)?;
             if default_dns_only(&remaining) {
                 return Ok(());
             }
@@ -1220,7 +1249,7 @@ impl OwnedCapture {
 
     pub(in crate::routing) fn verify_cleaned(&self) -> io::Result<()> {
         check_inventory(self.owner, &[], &[])?;
-        if !default_dns_only(&effective_dns(self.owner)?) {
+        if !default_dns_only(&effective_dns(self.owner, DnsRead::Cleanup)?) {
             return Err(denied());
         }
         self.owner.verify()
@@ -1336,6 +1365,65 @@ mod tests {
             raw[2..4].copy_from_slice(&5353u16.to_be_bytes());
             assert_eq!(decode_dns_address(&addr, length), None);
         }
+    }
+
+    #[test]
+    fn dns_cleanup_requests_all_interfaces_without_skipping_dns() {
+        let live = DnsRead::Live.flags();
+        let cleanup = DnsRead::Cleanup.flags();
+        assert_eq!(cleanup, live | GAA_FLAG_INCLUDE_ALL_INTERFACES);
+        assert_eq!(live & GAA_FLAG_INCLUDE_ALL_INTERFACES, 0);
+        for flags in [live, cleanup] {
+            assert_eq!(flags & GAA_FLAG_SKIP_DNS_SERVER, 0);
+        }
+    }
+
+    #[test]
+    fn disconnected_dns_row_is_not_confused_with_missing_adapter() {
+        use std::mem::{align_of, size_of};
+        // Construct a native-layout buffer, including an unrelated first
+        // row. No session or system DNS mutation is needed to exercise the
+        // production parser's positive identity and bounds checks.
+        assert!(align_of::<IP_ADAPTER_ADDRESSES_LH>() <= align_of::<usize>());
+        assert!(align_of::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>() <= align_of::<usize>());
+        assert!(align_of::<SOCKADDR_INET>() <= align_of::<usize>());
+        let words = size_of::<IP_ADAPTER_ADDRESSES_LH>().div_ceil(size_of::<usize>());
+        let dns_words = size_of::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>().div_ceil(size_of::<usize>());
+        let address_words = size_of::<SOCKADDR_INET>().div_ceil(size_of::<usize>());
+        let mut buffer = vec![0usize; words * 2 + dns_words + address_words];
+        let base = buffer.as_mut_ptr();
+        let first = base.cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let owned = unsafe { base.add(words).cast::<IP_ADAPTER_ADDRESSES_LH>() };
+        let node = unsafe { base.add(words * 2).cast::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>() };
+        let address = unsafe { base.add(words * 2 + dns_words).cast::<SOCKADDR_INET>() };
+        unsafe {
+            (*first).Luid.Value = 7;
+            (*first).Next = owned;
+            (*owned).Luid.Value = 8;
+            (*owned).FirstDnsServerAddress = node;
+            (*node).Address.lpSockaddr = address.cast();
+            (*node).Address.iSockaddrLength = 16;
+            address.write(sockaddr(DNS4.into()));
+        }
+        assert_eq!(dns_from_buffer(&buffer, 8).unwrap(), [OWN_DNS4]);
+        assert!(dns_from_buffer(&buffer, 9).is_err());
+        unsafe {
+            (*owned).FirstDnsServerAddress = ptr::null_mut();
+        }
+        assert!(dns_from_buffer(&buffer, 8).unwrap().is_empty());
+        unsafe {
+            (*owned).FirstDnsServerAddress = node;
+            (*node).Address.iSockaddrLength = 17;
+        }
+        assert!(dns_from_buffer(&buffer, 8).is_err());
+        unsafe {
+            (*first).Next = std::ptr::without_provenance_mut(1);
+        }
+        assert!(dns_from_buffer(&buffer, 8).is_err());
+        unsafe {
+            (*first).Next = first;
+        }
+        assert!(dns_from_buffer(&buffer, 8).is_err());
     }
 
     #[test]
