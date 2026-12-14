@@ -234,6 +234,17 @@ fn check_guid_lookup_absent(guid: &GUID) -> io::Result<()> {
     classify_absent_lookup(code, unsafe { existing.Value })
 }
 
+/// Confirm only IP-interface absence. Recovery still independently
+/// checks the exact PnP device, which can remain after this mapping vanishes.
+pub(in crate::routing) fn confirm_interface_lookup_absent(
+    guid: &GUID,
+    code: u32,
+    luid: u64,
+) -> io::Result<()> {
+    classify_absent_lookup(code, luid)?;
+    capture::check_interface_absent(guid, &adapter_name(guid))
+}
+
 fn classify_absent_lookup(code: u32, luid: u64) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,

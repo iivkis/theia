@@ -245,29 +245,35 @@ impl MachineOwner {
         io_stage("tun_owner", "cleanup_capture", || {
             self.capture.cleanup(guard)
         })?;
-        drop(self.ring.take());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.record.capture_absent()? {
+        io_stage("tun_owner", "close_capture_ring", || {
+            drop(self.ring.take());
+            Ok(())
+        })?;
+        io_stage("tun_owner", "confirm_capture_absent", || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.record.capture_absent()? {
+                if !guard() {
+                    return Err(denied());
+                }
+                if Instant::now() >= deadline {
+                    // A failed WintunCloseAdapter can leave a residual device.
+                    // Disconnect is already explicit; finish only exact owned
+                    // cleanup with the same journal and retained Guard.
+                    super::recovery::cleanup_capture(
+                        &self.reservation.journal,
+                        &self.record,
+                        self.record.observed_capture()?,
+                        crate::routing::wintun::device::DeviceKind::Installed,
+                    )?;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             if !guard() {
                 return Err(denied());
             }
-            if Instant::now() >= deadline {
-                // A failed WintunCloseAdapter can leave a residual device.
-                // Disconnect is already explicit; finish only exact owned
-                // cleanup with the same journal and retained Guard.
-                super::recovery::cleanup_capture(
-                    &self.reservation.journal,
-                    &self.record,
-                    self.record.observed_capture()?,
-                    crate::routing::wintun::device::DeviceKind::Installed,
-                )?;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if !guard() {
-            return Err(denied());
-        }
+            Ok(())
+        })?;
         let authorized = io_stage("tun_owner", "authorize_release", || {
             self.reservation.journal.authorize_release(&self.record)
         })?;
