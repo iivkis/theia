@@ -812,12 +812,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let started = std::time::Instant::now();
     if verified_ci_bundle || cache_restored {
-        // The same-attempt native producer or exact trusted dependency
-        // cache generated this file with the
-        // exact source, target, resolved features and Rust toolchain.
-        // ci-boringssl.py has verified the entire bundle's file inventory
-        // and digests before this build starts. No ordinary build can
-        // opt into this path with an arbitrary native library.
+        // The native producer generated these bindings for the exact
+        // source, target, features and compiler inputs. The same-run
+        // bundle verifier or exact CI dependency-cache verifier checked
+        // the complete inventory and digests before reuse. Ordinary
+        // source builds still generate and compile their own bindings.
         let source = if cache_restored {
             config.out_dir.join("theia-ci-native").join("bindings.rs")
         } else {
