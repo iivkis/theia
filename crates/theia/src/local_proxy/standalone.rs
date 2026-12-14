@@ -1651,7 +1651,7 @@ async fn connected_udp_loop(
             received = origin.recv(&mut buffer) => {
                 let count = received.map_err(|_| ClientError::Io)?;
                 if production && runtime.native_tun {
-                    let _ = runtime.native_udp_pass_rx.fetch_update(
+                    let _ = runtime.native_udp_pass_rx.try_update(
                         Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1)));
                 }
                 if !live() { return Err(denied()); }
