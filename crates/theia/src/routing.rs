@@ -52,6 +52,8 @@ pub mod tun_ledger;
     test
 ))]
 pub mod tun_lifecycle;
+#[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
+pub mod tcp_pump;
 #[cfg(any(feature = "client-runtime", all(windows, test)))]
 pub mod tun_stack;
 #[cfg(any(all(feature = "native-ingress-lab", target_os = "windows"), test))]

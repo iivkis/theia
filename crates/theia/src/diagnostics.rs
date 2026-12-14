@@ -24,6 +24,9 @@ const QUEUE_CAPACITY: usize = 4096;
 /// Accommodates 12 simultaneous CLI processes plus owner/helper/runtime headroom.
 pub const MAX_SESSIONS: usize = 16;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+// Bounded startup-only lock acquisition; not a network or CI timeout.
+const ADMISSION_WAIT: Duration = Duration::from_secs(1);
+const ADMISSION_POLL: Duration = Duration::from_millis(2);
 const EXPORT_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -255,8 +258,9 @@ fn start_logger() -> Option<Logger> {
         Err(error) => {
             // Paths are deliberately omitted, even when the path itself is the error.
             eprintln!(
-                "theia: file trace unavailable ({:?}); diagnostics are incomplete",
-                error.kind()
+                "theia: file trace unavailable ({:?}, os={:?}); diagnostics are incomplete",
+                error.kind(),
+                error.raw_os_error()
             );
             None
         }
@@ -498,6 +502,24 @@ fn existing_trace(path: &Path, protected: bool) -> io::Result<bool> {
     Ok(true)
 }
 
+// Retry only actual contention. A permanent lock error must not be
+// disguised as a busy admission, and the budget is monotonic wall time.
+fn acquire_admission(file: &fs::File, budget: Duration) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "trace admission busy"));
+        }
+        thread::sleep(remaining.min(ADMISSION_POLL));
+    }
+}
+
 fn reserve_session(
     directory: &Path,
     base: &str,
@@ -506,19 +528,9 @@ fn reserve_session(
     protected: bool,
 ) -> io::Result<fs::File> {
     let admission = lock_file(&directory.join(".theia-trace-admission.lock"), protected)?;
-    // Short, bounded retry for simultaneous startup. Never wait on a
-    // potentially stalled process while holding a runtime or network lock.
-    let mut acquired = false;
-    for _ in 0..20 {
-        if admission.try_lock().is_ok() {
-            acquired = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    if !acquired {
-        return Err(io::Error::other("trace admission busy"));
-    }
+    // Never wait on a potentially stalled process while holding a
+    // runtime or network lock. All ACL and inventory checks stay intact.
+    acquire_admission(&admission, ADMISSION_WAIT)?;
     let mut sessions = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -912,6 +924,21 @@ mod tests {
         let dir = env::temp_dir().join(format!("theia-trace-test-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn admission_distinguishes_contention_and_recovers_after_release() {
+        let dir = directory();
+        let path = dir.join(".theia-trace-admission.lock");
+        let owner = lock_file(&path, false).unwrap();
+        let contender = lock_file(&path, false).unwrap();
+        acquire_admission(&owner, Duration::ZERO).unwrap();
+        let error = acquire_admission(&contender, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(owner);
+        acquire_admission(&contender, Duration::ZERO).unwrap();
+        drop(contender);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
