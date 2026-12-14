@@ -121,6 +121,15 @@ class PayloadLifecycleTests(unittest.TestCase):
         ]
         args = (echo, echo_peer, dns, dns_peer, doh, "b" * 64)
         self.assertEqual(PEER.verify_payload_lifecycle(*args), 56)
+        negative = {"kind": "background_nxdomain", "qtype": 28}
+        mixed = [doh[0], negative, *doh[1:]]
+        self.assertEqual(PEER.verify_payload_lifecycle(echo, echo_peer, dns, dns_peer, mixed, "b" * 64), 56)
+        for bad in ([doh[0], doh[1], negative, doh[-1]],
+                    [doh[0], *([negative] * 255), *doh[1:]],
+                    [doh[0], {"kind": "rejected", "reason": "invalid DoH query"}, *doh[1:]],
+                    [doh[0], dict(negative, qtype=15), *doh[1:]]):
+            with self.assertRaises(ValueError):
+                PEER.verify_payload_lifecycle(echo, echo_peer, dns, dns_peer, bad, "b" * 64)
         for index, value in ((5, "a" * 64), (4, doh[:-1]), (4, [doh[0], doh[1], doh[-1]])):
             changed = list(args)
             changed[index] = value
@@ -506,6 +515,29 @@ class OwnerPeerTests(unittest.TestCase):
                     DOH.reply(invalid, resolver, domain, addresses)
             with self.assertRaises(ValueError):
                 DOH.reply(headers, resolver, "other.fixture.example", addresses)
+            self.assertEqual(
+                DOH.reply(headers, resolver, "other.fixture.example", addresses,
+                          allow_background=True),
+                (kind, bytes.fromhex("000081830001000000000000") + question[12:]))
+            self.assertEqual(DOH.reply(headers, resolver, domain, addresses,
+                                       allow_background=True), (kind, response))
+            no_data = dict(addresses)
+            no_data[kind] = None
+            self.assertEqual(
+                DOH.reply(headers, resolver, domain, no_data, allow_background=True),
+                (kind, bytes.fromhex("000081800001000000000000") + question[12:]))
+            for raw in (question[:-1], question + b"\x00",
+                        b"\x01" + question[1:],
+                        question[:-4] + struct.pack("!HH", 15, 1),
+                        question[:-2] + b"\x00\x03",
+                        question[:12] + b"\xc0\x0c" + question[-4:]):
+                invalid_path = b"/dns-query?dns=" + base64.urlsafe_b64encode(raw).rstrip(b"=")
+                invalid = [(key, invalid_path if key == b":path" else value)
+                           for key, value in headers]
+                with self.assertRaises(ValueError):
+                    DOH.reply(invalid, resolver, domain, addresses, allow_background=True)
+            with self.assertRaises(ValueError):
+                DOH.reply(headers[:-1], resolver, domain, addresses, allow_background=True)
 
 
     def test_guard_standard_user_reboot_matrix(self):
