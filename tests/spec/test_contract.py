@@ -59,6 +59,16 @@ class SpecContractTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file(), path)
 
+    def test_tun_udp_positive_deadline_does_not_change_negative_controls(self):
+        fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
+        probe = fixture.split("function Test-Echo(", 1)[1].split("function Test-Matrix(", 1)[0]
+        self.assertIn("$positiveTunUdp = $Udp -and !$Dns -and !$Physical -and $Expected", probe)
+        self.assertIn("elseif ($positiveTunUdp) { 5000 } else { 1500 }", probe)
+        self.assertIn("$received -and $responseMs -gt 5000", probe)
+        self.assertIn("within_1500ms=", probe)
+        self.assertEqual(probe.count("$socket.Send($nonce)"), 1)
+        self.assertIn("if ($received -ne $Expected)", probe)
+
     def test_machine_owner_namespace_matches_installer_and_native_fixtures(self):
         # Independent expected DEV identity; no compatibility namespace.
         identity = read("crates/theia/src/routing/windows_guard/identity.rs")
