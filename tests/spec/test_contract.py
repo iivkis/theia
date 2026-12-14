@@ -69,8 +69,25 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("$null -eq $staleCode -or $staleCode -eq 0", stale)
         self.assertIn("TUN recovery refused or uncertain", stale)
         self.assertIn("[Convert]::ToBase64String((Read-RecoveryRecord)) -cne $beforeStaleRelease", stale)
-        self.assertIn("Assert-CaptureIdentity", stale)
-        self.assertIn("connected 1$", stale)
+        self.assertIn("Assert-CaptureIdentity -ExpectedGuid $expectedActiveGuid", stale)
+        status_check = "if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {"
+        self.assertEqual(fixture.splitlines().count(status_check), 2)
+        self.assertEqual(stale.splitlines().count(status_check), 1)
+        self.assertIn("$expectedActiveGuid = [Guid]$reconnectedAdapter.InterfaceGuid", fixture)
+        self.assertIn("$identity.Guid -ne $ExpectedGuid", fixture)
+        self.assertIn("$script:observedCaptureGuids[$script:observedCaptureGuids.Count-1] -ne $ExpectedGuid", fixture)
+        phases = [line for line in fixture.splitlines() if line.startswith("Test-Matrix '")]
+        self.assertEqual(phases, [
+            "Test-Matrix 'baseline' $true $true",
+            "Test-Matrix 'connected' $false $true",
+            "Test-Matrix 'physical-blocked' $true $false",
+            "Test-Matrix 'disconnected' $true $true",
+            "Test-Matrix 'reconnected' $false $true",
+            "Test-Matrix 'killed' $true $false",
+            "Test-Matrix 'recovered' $true $true",
+        ])
+        self.assertEqual(fixture.count("Stop-Process -Id $owner.ProcessId -Force"), 1)
+        self.assertEqual(fixture.count("Guest lifecycle completed;"), 1)
 
     def test_tun_udp_positive_deadline_does_not_change_negative_controls(self):
         fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
