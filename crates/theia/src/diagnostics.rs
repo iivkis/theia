@@ -514,7 +514,10 @@ fn acquire_admission(file: &fs::File, budget: Duration) -> io::Result<()> {
         }
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "trace admission busy"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "trace admission busy",
+            ));
         }
         thread::sleep(remaining.min(ADMISSION_POLL));
     }

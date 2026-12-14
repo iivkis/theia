@@ -935,11 +935,19 @@ fn production_pump_tcp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, 
         .unwrap();
         app.bind(SocketAddr::new(local, 0)).unwrap();
         pin(&app, local, index);
-        let listener = TcpListener::bind(SocketAddr::new(loopback, 0)).await.unwrap();
+        let listener = TcpListener::bind(SocketAddr::new(loopback, 0))
+            .await
+            .unwrap();
         let address = listener.local_addr().unwrap();
         let (carrier, remote) = tokio::join!(TcpStream::connect(address), listener.accept());
         let (pipe, relay) = tokio::io::duplex(TCP_PIPE_BYTES);
-        (app, TcpPump::new(pipe), relay, carrier.unwrap(), remote.unwrap().0)
+        (
+            app,
+            TcpPump::new(pipe),
+            relay,
+            carrier.unwrap(),
+            remote.unwrap().0,
+        )
     }
 
     async fn application(
@@ -1021,9 +1029,9 @@ fn production_pump_tcp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, 
                         let Some(n) = ring.receive(&mut packet).unwrap() else {
                             break;
                         };
-                        let Some(tcp) = segment(&packet[..n], local, peer, 6)
-                            .filter(|tcp| tcp.len() >= 20 && u16::from_be_bytes([tcp[2], tcp[3]]) == PORT)
-                        else {
+                        let Some(tcp) = segment(&packet[..n], local, peer, 6).filter(|tcp| {
+                            tcp.len() >= 20 && u16::from_be_bytes([tcp[2], tcp[3]]) == PORT
+                        }) else {
                             continue;
                         };
                         let source = SocketAddr::new(local, u16::from_be_bytes([tcp[0], tcp[1]]));
@@ -1108,8 +1116,14 @@ fn production_pump_tcp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, 
                 tokio::io::copy_bidirectional(&mut relay_b, &mut carrier_b),
                 driver,
             );
-            assert_eq!(carrier_a.unwrap(), (requests[0].len() as u64, responses[0].len() as u64));
-            assert_eq!(carrier_b.unwrap(), (requests[1].len() as u64, responses[1].len() as u64));
+            assert_eq!(
+                carrier_a.unwrap(),
+                (requests[0].len() as u64, responses[0].len() as u64)
+            );
+            assert_eq!(
+                carrier_b.unwrap(),
+                (requests[1].len() as u64, responses[1].len() as u64)
+            );
         })
         .await
         .expect("bounded native Wintun production TCP pump");
@@ -1128,8 +1142,14 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
         ("DNS UDP cancellation recovery", cancel_udp),
         ("DNS TCP retransmission half-close", dns_tcp),
         ("TCP refused reset", tcp_reset),
-        ("production stack UDP concurrent carrier", production_stack_udp_concurrent),
-        ("production pump TCP concurrent carrier", production_pump_tcp_concurrent),
+        (
+            "production stack UDP concurrent carrier",
+            production_stack_udp_concurrent,
+        ),
+        (
+            "production pump TCP concurrent carrier",
+            production_pump_tcp_concurrent,
+        ),
     ] {
         let clock = Instant::now();
         check(ring, local, peer, index);

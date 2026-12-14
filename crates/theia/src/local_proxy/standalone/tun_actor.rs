@@ -1200,7 +1200,9 @@ impl<R: PacketRing> Actor<'_, R> {
         // have drained. Revocation paths explicitly clear pending output.
         for id in self.stack.ids() {
             let done = self.jobs.get(&id).is_some_and(|job| match &job.kind {
-                Kind::Tcp(tcp) => tcp.finished.is_some() && tcp.pump.download_eof && tcp.pump.down.is_empty(),
+                Kind::Tcp(tcp) => {
+                    tcp.finished.is_some() && tcp.pump.download_eof && tcp.pump.down.is_empty()
+                }
                 Kind::Dns(dns) => dns.finished,
                 _ => false,
             });
@@ -1497,7 +1499,10 @@ pub(super) async fn serve_owned<R: PacketRing>(
 mod cleanup_tests {
     use super::*;
     use crate::routing::tcp_pump::PipeReady;
-    use std::{pin::Pin, task::{Context, Poll, Waker}};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     #[tokio::test]
@@ -1506,10 +1511,9 @@ mod cleanup_tests {
         assert!(cooperate(0, &control).await);
         // join! first polls the real actor boundary to Pending, then the
         // competing control future sets STOP before that boundary resumes.
-        let (may_continue, ()) = tokio::join!(
-            cooperate(COOPERATIVE_BATCH, &control),
-            async { control.disconnect() },
-        );
+        let (may_continue, ()) = tokio::join!(cooperate(COOPERATIVE_BATCH, &control), async {
+            control.disconnect()
+        },);
         assert!(!may_continue);
         assert!(!cooperate(0, &control).await);
     }
