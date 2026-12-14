@@ -5756,7 +5756,7 @@ mod tests {
         });
         assert!(panel.tun_task.is_some());
         assert!(old_tx.send(TunState::Connected).is_err());
-        assert_eq!(panel.connection_view(None), ConnectionView::Preparing);
+        assert!(panel.connection_view(None) == ConnectionView::Preparing);
         // No real SCM operations or asynchronous observation are needed
         // to exercise the exact stale-result branch.
         release.send(()).unwrap();
@@ -5771,7 +5771,7 @@ mod tests {
         assert_eq!(panel.tun_state, TunState::Recovery);
         assert!(panel.applied_revision.is_none());
         assert!(panel.confirmed_active_revision().is_none());
-        assert_eq!(panel.connection_view(None), ConnectionView::Recovery);
+        assert!(panel.connection_view(None) == ConnectionView::Recovery);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
