@@ -1815,7 +1815,7 @@ mod cleanup_tests {
                         check(false);
                         // A final ACK may close the stack after the pump
                         // has already delivered EOF in both directions.
-                        if !job.upload_eof || !job.download_eof {
+                        if !job.upload_eof || !job.download_eof || !job.up.is_empty() || !job.down.is_empty() {
                             job.pump_admitted(&mut stack, selected, &mut path).unwrap();
                         }
                     }
@@ -1841,7 +1841,7 @@ mod cleanup_tests {
                     assert_eq!(actual, response);
                     break;
                 }
-                ms += 1;
+                ms += 20;
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
