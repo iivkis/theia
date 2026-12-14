@@ -22,6 +22,17 @@ use tokio::{
 const PIPE: usize = 16 * 1024;
 const TICK: Duration = Duration::from_millis(5);
 const WORK: usize = 32;
+const COOPERATIVE_BATCH: usize = 4;
+
+// A native Guard readback can be synchronous and expensive. On the
+// current-thread service executor, let ready carrier workers progress
+// between small batches, never between authorization and a ring syscall.
+async fn cooperate(index: usize) {
+    if index != 0 && index.is_multiple_of(COOPERATIVE_BATCH) {
+        tokio::task::yield_now().await;
+    }
+}
+
 const IDLE: Duration = Duration::from_secs(60);
 const DNS_IDLE: Duration = Duration::from_secs(15);
 
@@ -227,14 +238,23 @@ impl UdpJob {
         }
     }
 
-    fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
+    fn step(
+        &mut self,
+        stack: &mut FlowStack,
+        id: FlowId,
+        key: FlowKey,
+        path: &mut PathEvidence,
+    ) -> Result<(), ClientError> {
         // The relay needs the first datagram for classification; no output
         // is admitted until it has an actual committed flow receipt.
         match self.upload.try_reserve() {
             Ok(slot) => {
                 let mut buf = [0; MTU];
                 match stack.read(id, &mut buf) {
-                    Ok(Read::Data(n)) => slot.send(buf[..n].to_vec()),
+                    Ok(Read::Data(n)) => {
+                        slot.send(buf[..n].to_vec());
+                        path.udp_upload_queued = path.udp_upload_queued.saturating_add(1);
+                    }
                     Ok(Read::Pending) | Err(StackError::Backpressure) => {}
                     Ok(Read::Eof) => return Err(denied()),
                     Err(error) => return Err(stack_error(error)),
@@ -248,6 +268,7 @@ impl UdpJob {
                 Ok(reply) => {
                     self.pending = Some(reply);
                     self.staged = false;
+                    path.udp_reply_dequeued = path.udp_reply_dequeued.saturating_add(1);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => return Err(denied()),
@@ -266,6 +287,7 @@ impl UdpJob {
                     Ok(())
                 })?;
                 self.staged = true;
+                path.udp_reply_staged = path.udp_reply_staged.saturating_add(1);
             }
         }
         Ok(())
@@ -473,9 +495,24 @@ struct PathEvidence {
     worker_failed: u64,
     output_denied: u64,
     ring_full: u64,
+    udp_upload_queued: u64,
+    udp_pass_carrier_rx: u64,
+    udp_reply_dequeued: u64,
+    udp_reply_staged: u64,
+    udp_reply_injected: u64,
+    max_tick_ms: u64,
+    slow_ticks: u64,
 }
 
 impl PathEvidence {
+    fn record_tick(&mut self, elapsed: Duration) {
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.max_tick_ms = self.max_tick_ms.max(millis);
+        if elapsed >= Duration::from_millis(100) {
+            self.slow_ticks = self.slow_ticks.saturating_add(1);
+        }
+    }
+
     fn ingest_rejected(&mut self, error: StackError) {
         let count = match error {
             StackError::Invalid => &mut self.invalid,
@@ -665,6 +702,7 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn tick(&mut self) -> Result<(), ClientError> {
+        let tick_started = Instant::now();
         // A silent/idle ring must not mask policy loss or a DNS/route
         // change. WFP is checked separately by Runtime before egress.
         if !self.runtime.live() {
@@ -699,7 +737,8 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         self.diagnostics();
         let mut frame = [0; MTU];
-        for _ in 0..WORK {
+        for index in 0..WORK {
+            cooperate(index).await;
             if !self.runtime.live() {
                 return Err(denied());
             }
@@ -755,7 +794,8 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
         self.stack.poll(ms).map_err(stack_error)?;
-        for id in self.stack.ids() {
+        for (index, id) in self.stack.ids().into_iter().enumerate() {
+            cooperate(index).await;
             let Some(job) = self.jobs.get_mut(&id) else {
                 self.retire(id).await?;
                 continue;
@@ -788,7 +828,7 @@ impl<R: PacketRing> Actor<'_, R> {
                         }
                     }
                     Kind::Udp(udp) => match completed(&mut udp.task).await {
-                        Ok(None) => udp.step(&mut self.stack, id, job.key),
+                        Ok(None) => udp.step(&mut self.stack, id, job.key, &mut self.path),
                         _ => Err(denied()),
                     },
                     Kind::Dns(dns) => {
@@ -810,8 +850,12 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
+        // Worker polling can take time after a cooperative boundary.
+        // Do not feed stale time into the second stack poll.
+        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
         self.stack.poll(ms).map_err(stack_error)?;
-        for _ in 0..WORK {
+        for index in 0..WORK {
+            cooperate(index).await;
             let Some((meta, packet)) = self.stack.peek_output().map_err(stack_error)? else {
                 break;
             };
@@ -874,6 +918,9 @@ impl<R: PacketRing> Actor<'_, R> {
                     continue;
                 }
             }
+            if matches!(&job.kind, Kind::Udp(_)) {
+                self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
+            }
             job.sent();
         }
         // Normal TCP completion: only free after all stack output/ACKs
@@ -888,8 +935,10 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.jobs.remove(&id);
             }
         }
+        self.path.record_tick(tick_started.elapsed());
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
+            self.path.udp_pass_carrier_rx = self.runtime.native_udp_pass_rx.load(Ordering::Relaxed);
             self.counters.active = self.jobs.len() as u64;
             self.runtime.control.publish_tun_counters(self.counters);
             // At most one changed snapshot per second, never per packet.
@@ -916,7 +965,14 @@ impl<R: PacketRing> Actor<'_, R> {
                     "closed_frames" = crate::diagnostics::Value::Count(self.path.closed),
                     "worker_failed" = crate::diagnostics::Value::Count(self.path.worker_failed),
                     "output_denied" = crate::diagnostics::Value::Count(self.path.output_denied),
-                    "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full)
+                    "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full),
+                    "udp_upload_queued" = crate::diagnostics::Value::Count(self.path.udp_upload_queued),
+                    "udp_pass_carrier_rx" = crate::diagnostics::Value::Count(self.path.udp_pass_carrier_rx),
+                    "udp_reply_dequeued" = crate::diagnostics::Value::Count(self.path.udp_reply_dequeued),
+                    "udp_reply_staged" = crate::diagnostics::Value::Count(self.path.udp_reply_staged),
+                    "udp_reply_injected" = crate::diagnostics::Value::Count(self.path.udp_reply_injected),
+                    "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
+                    "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
             }
         }
@@ -1092,6 +1148,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
         tun_evidence: dpi::StandaloneEvidence::new(),
         native_tun: true,
         native_guard: Some(guard.clone()),
+        native_udp_pass_rx: Default::default(),
         control: control.clone(),
     });
     if !guard()
@@ -1162,6 +1219,37 @@ mod cleanup_tests {
         assert_eq!(path.pressure, 2);
         assert_eq!(path.closed, 1);
         assert_eq!(path.worker_failed, 0);
+    }
+
+    #[test]
+    fn tick_evidence_tracks_overruns_and_saturates() {
+        let mut path = PathEvidence::default();
+        path.record_tick(Duration::from_millis(99));
+        assert_eq!(path.max_tick_ms, 99);
+        assert_eq!(path.slow_ticks, 0);
+        path.record_tick(Duration::from_millis(100));
+        path.record_tick(Duration::from_millis(200));
+        path.record_tick(Duration::from_millis(10));
+        assert_eq!(path.max_tick_ms, 200);
+        assert_eq!(path.slow_ticks, 2);
+        path.slow_ticks = u64::MAX;
+        path.record_tick(Duration::from_millis(100));
+        assert_eq!(path.slow_ticks, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn actor_batches_offer_a_cooperative_boundary() {
+        use std::future::Future;
+        for index in 0..WORK {
+            let mut work = Box::pin(cooperate(index));
+            let pending = std::future::poll_fn(|cx| {
+                Poll::Ready(work.as_mut().poll(cx).is_pending())
+            }).await;
+            assert_eq!(pending, index != 0 && index.is_multiple_of(COOPERATIVE_BATCH));
+            if pending {
+                work.await;
+            }
+        }
     }
 
     #[tokio::test]
