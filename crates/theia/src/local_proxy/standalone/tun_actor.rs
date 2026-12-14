@@ -1433,17 +1433,23 @@ mod cleanup_tests {
         let mut cx = Context::from_waker(&wake);
         let mut bytes = [0; 16];
         let mut read = ReadBuf::new(&mut bytes);
-        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+        assert!(Pin::new(&mut actor)
+            .poll_read(&mut cx, &mut read)
+            .is_pending());
         assert!(!hint.pending());
         relay.write_all(b"reply").await.unwrap();
         assert!(hint.pending());
         hint.begin_poll();
         assert!(!hint.pending());
         let mut read = ReadBuf::new(&mut bytes);
-        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_ready());
+        assert!(Pin::new(&mut actor)
+            .poll_read(&mut cx, &mut read)
+            .is_ready());
         assert_eq!(read.filled(), b"reply");
         let mut read = ReadBuf::new(&mut bytes);
-        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+        assert!(Pin::new(&mut actor)
+            .poll_read(&mut cx, &mut read)
+            .is_pending());
         drop(relay);
         assert!(hint.pending());
     }
