@@ -224,6 +224,8 @@ struct UdpJob {
     download: mpsc::Receiver<NativeDatagram>,
     pending: Option<NativeDatagram>,
     staged: bool,
+    created_at: Instant,
+    first_reply_observed: bool,
 }
 impl Drop for UdpJob {
     fn drop(&mut self) {
@@ -642,6 +644,8 @@ impl<R: PacketRing> Actor<'_, R> {
                         download,
                         pending: None,
                         staged: false,
+                        created_at: Instant::now(),
+                        first_reply_observed: false,
                     })
                 }
             }
@@ -773,8 +777,26 @@ impl<R: PacketRing> Actor<'_, R> {
                     continue;
                 }
             }
-            if matches!(&job.kind, Kind::Udp(_)) {
+            if let Kind::Udp(udp) = &mut job.kind {
                 self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
+                if !udp.first_reply_observed {
+                    udp.first_reply_observed = true;
+                    // A fixed small number of first-reply observations,
+                    // with no endpoint, flow identifier or payload data.
+                    if self.path.udp_reply_injected <= 16 {
+                        crate::diag!(
+                            Info,
+                            "tun_runtime",
+                            "udp_first_reply_injected",
+                            "address_family" = crate::diagnostics::Value::Count(
+                                if job.key.source.is_ipv4() { 4 } else { 6 }
+                            ),
+                            "duration_ms" = crate::diagnostics::Value::Count(
+                                u64::try_from(udp.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+                            )
+                        );
+                    }
+                }
             }
             job.sent();
         }
