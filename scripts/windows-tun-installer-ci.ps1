@@ -826,9 +826,18 @@ try {
     }
     $wrongOperation = Invoke-Maintenance $old 'uninstall' $updatePin
     if ($wrongOperation.Code -ne 10) { throw 'Update approval authorized unregistration.' }
-    $result = Invoke-Maintenance $old 'update' $updatePin
-    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
-        throw "Native enrolled update failed: $($result.Code)"
+    # Exercise the reviewed TUI IPC route for Update as well as the
+    # existing Uninstall/Reinstall paths. Preview alone must not mutate
+    # the installed image, protected state, or maintenance markers.
+    Invoke-MaintenanceSession $old 'update' $updatePin
+    if ((Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image) -or
+        (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
+        throw 'Declined update IPC mutated installed state.'
+    }
+    Assert-MachineStateSnapshot $maintenanceState 'Declined update'
+    Invoke-MaintenanceSession $old 'update' $updatePin -Commit
+    if ((Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
+        throw 'Native enrolled update IPC did not install the reviewed image.'
     }
     foreach ($name in @('update-pending','update-new.exe','update-previous.exe')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Unfinalized update artifact: $name" }
