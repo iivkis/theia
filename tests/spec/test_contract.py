@@ -59,6 +59,19 @@ class SpecContractTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file(), path)
 
+    def test_tun_stale_release_checks_native_refusal_and_new_owner(self):
+        fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
+        stale = fixture.split("$beforeStaleRelease =", 1)[1].split("Test-Matrix 'reconnected'", 1)[0]
+        self.assertIn("$ErrorActionPreference = 'Continue'", stale)
+        self.assertIn("$global:LASTEXITCODE = $null", stale)
+        self.assertIn("$staleCode = $LASTEXITCODE", stale)
+        self.assertIn("finally { $ErrorActionPreference = $previous }", stale)
+        self.assertIn("$null -eq $staleCode -or $staleCode -eq 0", stale)
+        self.assertIn("TUN recovery refused or uncertain", stale)
+        self.assertIn("[Convert]::ToBase64String((Read-RecoveryRecord)) -cne $beforeStaleRelease", stale)
+        self.assertIn("Assert-CaptureIdentity", stale)
+        self.assertIn("connected 1$", stale)
+
     def test_tun_udp_positive_deadline_does_not_change_negative_controls(self):
         fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
         probe = fixture.split("function Test-Echo(", 1)[1].split("function Test-Matrix(", 1)[0]
