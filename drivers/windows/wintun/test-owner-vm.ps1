@@ -251,6 +251,16 @@ function Assert-DnsReply([byte[]]$Query, [byte[]]$Reply, [bool]$Physical, [int]$
     $expected[3] = if ($Physical) { 0x83 } else { 0x80 }
     $expected[7] = if ($Physical) { 0 } else { 1 }
     if ([BitConverter]::ToString($Reply,0,$Query.Length) -cne [BitConverter]::ToString($expected)) {
+        # Only fixed predicates and protocol header fields; do not export
+        # DNS transaction IDs, question bytes, hostnames or response data.
+        $idMatch = ($Reply[0] -eq $Query[0] -and $Reply[1] -eq $Query[1])
+        $questionMatch = ([BitConverter]::ToString($Reply,12,$Query.Length-12) -ceq [BitConverter]::ToString($Query,12,$Query.Length-12))
+        $flags = (([int]$Reply[2] -shl 8) -bor [int]$Reply[3])
+        $questions = (([int]$Reply[4] -shl 8) -bor [int]$Reply[5])
+        $answers = (([int]$Reply[6] -shl 8) -bor [int]$Reply[7])
+        $authority = (([int]$Reply[8] -shl 8) -bor [int]$Reply[9])
+        $additional = (([int]$Reply[10] -shl 8) -bor [int]$Reply[11])
+        Write-Host "DNS reply mismatch: family=$Family physical=$Physical id_match=$idMatch question_match=$questionMatch flags=$flags questions=$questions answers=$answers authority=$authority additional=$additional"
         throw 'DNS transaction, question or response flags mismatch.'
     }
     if ($Physical) {
