@@ -809,7 +809,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    generate_bindings(&config).map_err(|e| format!("could not generate bindings: {e}"))?;
+    let started = std::time::Instant::now();
+    if verified_ci_bundle {
+        // The same-attempt native producer generated this file with the
+        // exact source, target, resolved features and Rust toolchain.
+        // ci-boringssl.py has verified the entire bundle's file inventory
+        // and digests before this build starts. No ordinary build can
+        // opt into this path with an arbitrary native library.
+        let source = config.env.path.as_ref().unwrap().join("bindings.rs");
+        println!("cargo:rerun-if-changed={}", source.display());
+        let meta = fs::symlink_metadata(&source)?;
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+            return Err("invalid same-run generated bindings".into());
+        }
+        let bindings = fs::read_to_string(&source)?;
+        fs::write(config.out_dir.join("bindings.rs"), bindings)?;
+    } else {
+        generate_bindings(&config).map_err(|e| format!("could not generate bindings: {e}"))?;
+    }
+    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+        println!("cargo:warning=BoringSSL bindings ready in {} ms (verified_bundle={verified_ci_bundle})",
+            started.elapsed().as_millis());
+    }
     if cache_enabled && !cache_restored {
         stage_ci_native_cache(&config)?;
     }
