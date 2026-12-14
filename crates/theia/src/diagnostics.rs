@@ -690,33 +690,41 @@ pub(crate) fn export_message() -> String {
     #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
-            Ok(paths) => {
-                let display = paths
-                    .iter()
-                    .map(|path| {
-                        path.to_string_lossy()
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("Системные журналы TUN сохранены:\n{display}")
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                "Системных журналов TUN пока нет.".into()
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into()
-            }
-            Err(error) => format!(
-                "Экспорт системного журнала не выполнен ({:?}).",
-                error.kind()
+            Ok([installed, bootstrap]) => format!(
+                "{}\n{}",
+                machine_export_message("Журнал службы TUN", installed),
+                machine_export_message("Журнал установки TUN", bootstrap)
             ),
+            Err(error) => machine_export_message("Системные журналы TUN", Err(error)),
         };
         format!("{result}\n\n{machine}")
     };
     format!("{result}\n\nПеред отправкой проверьте содержимое. Автоматической отправки нет.")
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64", feature = "client-runtime")))]
+fn machine_export_message(label: &str, outcome: io::Result<PathBuf>) -> String {
+    match outcome {
+        Ok(path) => {
+            let display: String = path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            format!("{label}: сохранён локально.\n{display}")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            format!("{label}: записей пока нет.")
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            format!("{label}: доступ запрещён (код ОС: {:?}). Для экспорта откройте Theia от имени администратора.", error.raw_os_error())
+        }
+        Err(error) => format!(
+            "{label}: экспорт не выполнен ({:?}, код ОС: {:?}).",
+            error.kind(),
+            error.raw_os_error()
+        ),
+    }
 }
 
 pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathBuf> {
@@ -1002,6 +1010,26 @@ mod tests {
         assert!(!text.contains("not-for-export"));
         assert!(dir.join("anti-dpi.toml").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_export_reports_success_and_failure_independently() {
+        let installed = machine_export_message(
+            "Журнал службы TUN",
+            Ok(PathBuf::from("installed-report.txt")),
+        );
+        let bootstrap = machine_export_message(
+            "Журнал установки TUN",
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
+        let combined = format!("{installed}\n{bootstrap}");
+        assert!(combined.contains("installed-report.txt"));
+        assert!(combined.contains("Журнал установки TUN: доступ запрещён"));
+        assert!(combined.contains("администратора"));
+        assert!(machine_export_message("Журнал", Err(io::ErrorKind::NotFound.into()))
+            .contains("записей пока нет"));
+        assert!(machine_export_message("Журнал", Err(io::ErrorKind::InvalidData.into()))
+            .contains("InvalidData"));
     }
 
     #[test]
