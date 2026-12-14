@@ -89,6 +89,29 @@ class SpecContractTests(unittest.TestCase):
         self.assertEqual(fixture.count("Stop-Process -Id $owner.ProcessId -Force"), 1)
         self.assertEqual(fixture.count("Guest lifecycle completed;"), 1)
 
+    def test_hyperv_evidence_keeps_recovery_boundaries_without_raw_records(self):
+        script = read("scripts/windows-tun-hyperv-lifecycle.ps1")
+        collector = script.split("function Save-TheiaServiceEvidence(", 1)[1].split(
+            "function ", 1
+        )[0]
+        pattern = re.search(r"component=\(([^)]+)\)", collector)
+        self.assertIsNotNone(pattern)
+        self.assertEqual(set(pattern.group(1).split("|")), {
+            "tun_service", "tun_owner", "tun_runtime", "tun_recovery", "diagnostics"
+        })
+        self.assertIn("Select-Object -Last 512", collector)
+        self.assertIn("$stream.Length-65536", collector)
+        self.assertIn("@('stage','category','guard','device','phase','capture')", collector)
+        self.assertNotIn("$records.Add($line)", collector)
+        recovery = read("crates/theia/src/routing/windows_guard/recovery.rs")
+        for stage in (
+            "acquire_mode", "acquire_journal", "read_journal", "snapshot_guard",
+            "snapshot_interface", "snapshot_device", "snapshot_recheck",
+            "confirmation_match", "cleanup_network_rows", "cleanup_remove_device",
+            "confirm_capture_absent", "authorize_release", "release_wfp", "finish_journal",
+        ):
+            self.assertIn(f'"{stage}"', recovery)
+
     def test_tun_udp_positive_deadline_does_not_change_negative_controls(self):
         fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
         probe = fixture.split("function Test-Echo(", 1)[1].split("function Test-Matrix(", 1)[0]

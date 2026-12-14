@@ -197,12 +197,12 @@ function Save-TheiaServiceEvidence($Session) {
                         $snapshot.sources++
                     } finally { $stream.Dispose() }
                     foreach ($line in $lines) {
-                        if ($line -notmatch '\bcomponent=(tun_service|tun_owner|tun_runtime|diagnostics)\s+event=([a-z0-9_]{1,64})(?:\s|$)') { continue }
+                        if ($line -notmatch '\bcomponent=(tun_service|tun_owner|tun_runtime|tun_recovery|diagnostics)\s+event=([a-z0-9_]{1,64})(?:\s|$)') { continue }
                         $row = [ordered]@{ component=$Matches[1]; event=$Matches[2] }
                         foreach ($key in @('unix_ms','pid','seq','phase','os_code','service_code','operation','duration_ms','address_family','dad_state','dns_port','scope_id','dns_count','prefix_length','prefix_origin','suffix_origin','route_protocol','route_origin','next_hop_family','on_link','published','loopback','index_match','destination_class','route_notifications','interface_notifications','address_notifications','received_packets','injected_packets','created_flows','rejected_flows','invalid_frames','unsupported_frames','pressure_frames','closed_frames','worker_failed','output_denied','ring_full','udp_upload_queued','udp_pass_carrier_rx','udp_reply_dequeued','udp_reply_staged','udp_reply_injected','dns_queries','dns_prepared','dns_published','dns_max_prepare_ms','dns_max_publish_ms','max_ingress_ms','max_jobs_ms','max_output_ms','tcp_admitted','tcp_max_admit_ms','tcp_upload_bytes','tcp_download_bytes','tcp_staged_bytes','tcp_injected_bytes','max_tick_ms','slow_ticks')) {
                             if ($line -match ('(?:^|\s)'+$key+'=([0-9]{1,20})(?:\s|$)')) { $row[$key] = $Matches[1] }
                         }
-                        foreach ($key in @('stage','category')) {
+                        foreach ($key in @('stage','category','guard','device','phase','capture')) {
                             if ($line -match ('(?:^|\s)'+$key+'=([a-z0-9_]{1,64})(?:\s|$)')) { $row[$key] = $Matches[1] }
                         }
                         $records.Add($row)

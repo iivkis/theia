@@ -1078,15 +1078,20 @@ impl OwnedCapture {
     /// On any conflict the caller retains Guard and the durable intent.
     /// The owner closes/deletes the adapter only after this succeeds.
     pub fn cleanup(&self, guard: impl Fn() -> bool) -> io::Result<()> {
-        self.owner.verify()?;
+        verify_stage("cleanup_identity", || self.owner.verify())?;
         if !guard() {
             return Err(denied());
         }
-        check_inventory(self.owner, &self.addresses, &self.routes)?;
-        let servers = effective_dns(self.owner)?;
-        if !cleanup_dns_inventory(&servers) {
-            return Err(denied());
-        }
+        verify_stage("cleanup_inventory", || {
+            check_inventory(self.owner, &self.addresses, &self.routes)
+        })?;
+        let servers = verify_stage("cleanup_dns_read", || effective_dns(self.owner))?;
+        verify_stage("cleanup_dns_inventory", || {
+            if !cleanup_dns_inventory(&servers) {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
         // Check all known objects before changing any of them. Missing
         // objects are expected after interrupted prepare/stop.
         for row in &self.routes {
@@ -1116,13 +1121,13 @@ impl OwnedCapture {
             return Err(denied());
         }
         if servers.contains(&OWN_DNS6) {
-            self.dns.set(self.owner, true, "")?;
+            verify_stage("cleanup_dns6_reset", || self.dns.set(self.owner, true, ""))?;
         }
         if !guard() {
             return Err(denied());
         }
         if servers.contains(&OWN_DNS4) {
-            self.dns.set(self.owner, false, "")?;
+            verify_stage("cleanup_dns4_reset", || self.dns.set(self.owner, false, ""))?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1158,10 +1163,15 @@ impl OwnedCapture {
             if !same_route(row, &observed) {
                 return Err(denied());
             }
-            status(unsafe { DeleteIpForwardEntry2(row) })?;
-            if unsafe { GetIpForwardEntry2(&mut observed) } != ERROR_NOT_FOUND {
-                return Err(denied());
-            }
+            verify_stage("cleanup_route_delete", || {
+                status(unsafe { DeleteIpForwardEntry2(row) })
+            })?;
+            verify_stage("cleanup_route_absent", || {
+                if unsafe { GetIpForwardEntry2(&mut observed) } != ERROR_NOT_FOUND {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
         }
         for row in self.addresses.iter().rev() {
             self.owner.verify()?;
@@ -1177,15 +1187,20 @@ impl OwnedCapture {
             if !same_address(row, &observed) {
                 return Err(denied());
             }
-            status(unsafe { DeleteUnicastIpAddressEntry(row) })?;
-            if unsafe { GetUnicastIpAddressEntry(&mut observed) } != ERROR_NOT_FOUND {
-                return Err(denied());
-            }
+            verify_stage("cleanup_address_delete", || {
+                status(unsafe { DeleteUnicastIpAddressEntry(row) })
+            })?;
+            verify_stage("cleanup_address_absent", || {
+                if unsafe { GetUnicastIpAddressEntry(&mut observed) } != ERROR_NOT_FOUND {
+                    return Err(denied());
+                }
+                Ok(())
+            })?;
         }
         if !guard() {
             return Err(denied());
         }
-        self.verify_cleaned()?;
+        verify_stage("cleanup_final_inventory", || self.verify_cleaned())?;
         if !guard() {
             return Err(denied());
         }
