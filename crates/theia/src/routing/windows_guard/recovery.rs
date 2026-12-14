@@ -663,6 +663,157 @@ mod tests {
         assert_eq!(steps.calls, expected);
     }
 
+    // A restartable durable-state model, not an OS/WFP test. Unlike the
+    // call-order fixture, mutate before faulting to represent a crash
+    // between an operation and its successful readback.
+    struct InterruptedRelease {
+        journal: Option<Phase>,
+        guard: Observation,
+        capture: Option<CaptureIdentity>,
+        fail_after: Option<&'static str>,
+    }
+
+    impl InterruptedRelease {
+        fn review(&self) -> Review {
+            classify(
+                self.guard,
+                self.capture,
+                self.capture.map(|_| DeviceKind::Installed),
+                self.journal.expect("pending transaction"),
+            )
+        }
+
+        fn after(&self, step: &'static str) -> io::Result<()> {
+            if self.fail_after == Some(step) {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RecoverySteps for InterruptedRelease {
+        fn verify(&mut self, review: Review) -> io::Result<()> {
+            if self.review() != review {
+                return Err(denied());
+            }
+            Ok(())
+        }
+
+        fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
+            assert_eq!(self.guard, Observation::Exact);
+            assert_eq!(self.journal, Some(Phase::Pending));
+            assert_eq!(self.capture, capture);
+            assert_eq!(kind, DeviceKind::Installed);
+            self.capture = None;
+            self.after("cleanup")
+        }
+
+        fn confirm_absent(&mut self) -> io::Result<()> {
+            assert!(self.capture.is_none());
+            assert!(self.journal.is_some());
+            Ok(())
+        }
+
+        fn authorize(&mut self) -> io::Result<()> {
+            assert!(self.capture.is_none());
+            assert!(self.journal.is_some());
+            self.journal = Some(Phase::ReleaseAuthorized);
+            self.after("authorize")
+        }
+
+        fn release(&mut self) -> io::Result<()> {
+            assert_eq!(self.journal, Some(Phase::ReleaseAuthorized));
+            assert!(self.capture.is_none());
+            assert_ne!(self.guard, Observation::Conflict);
+            self.guard = Observation::Absent;
+            self.after("release")
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            assert_eq!(self.journal, Some(Phase::ReleaseAuthorized));
+            assert!(self.capture.is_none());
+            assert_eq!(self.guard, Observation::Absent);
+            self.journal = None;
+            self.after("finish")
+        }
+    }
+
+    #[test]
+    fn interrupted_mutation_restarts_from_observed_state_without_old_confirmation() {
+        let record = Record::test_pending();
+        let capture = Some(CaptureIdentity { luid: 7, index: 8 });
+        let initial = Review::CapturePresent { capture, kind: DeviceKind::Installed };
+        let old_pin = confirmation(&record, initial).unwrap();
+        for (stage, phase, guard) in [
+            ("cleanup", Some(Phase::Pending), Observation::Exact),
+            ("authorize", Some(Phase::ReleaseAuthorized), Observation::Exact),
+            ("release", Some(Phase::ReleaseAuthorized), Observation::Absent),
+            ("finish", None, Observation::Absent),
+        ] {
+            let mut state = InterruptedRelease {
+                journal: Some(Phase::Pending),
+                guard: Observation::Exact,
+                capture,
+                fail_after: Some(stage),
+            };
+            assert_eq!(execute(&mut state, initial).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(state.capture, None, "{stage}");
+            assert_eq!(state.journal, phase, "{stage}");
+            assert_eq!(state.guard, guard, "{stage}");
+            // Completion after a failed acknowledgment is already final.
+            if let Some(phase) = phase {
+                let fresh = state.review();
+                assert_eq!(fresh, Review::Ready { guard, phase });
+                let fresh_pin = confirmation(&record, fresh).unwrap();
+                assert!(require_confirmation(old_pin, fresh_pin).is_err());
+                state.fail_after = None;
+                execute(&mut state, fresh).unwrap();
+            }
+            assert_eq!(state.journal, None);
+            assert_eq!(state.guard, Observation::Absent);
+            assert_eq!(state.capture, None);
+        }
+    }
+
+    #[test]
+    fn recovery_confirmation_binds_transaction_and_exact_capture_identity() {
+        let record = Record::test_pending();
+        let other = Record::test_pending();
+        let review = Review::CapturePresent {
+            capture: Some(CaptureIdentity { luid: 7, index: 8 }),
+            kind: DeviceKind::Installed,
+        };
+        let pin = confirmation(&record, review).unwrap();
+        assert_eq!(confirmation(&record, review).unwrap(), pin);
+        assert!(require_confirmation(pin, confirmation(&other, review).unwrap()).is_err());
+        for changed in [
+            Review::CapturePresent {
+                capture: Some(CaptureIdentity { luid: 9, index: 8 }),
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: Some(CaptureIdentity { luid: 7, index: 9 }),
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: None,
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: None,
+                kind: DeviceKind::Stub,
+            },
+            Review::Ready {
+                guard: Observation::Exact,
+                phase: Phase::Pending,
+            },
+        ] {
+            assert!(require_confirmation(pin, confirmation(&record, changed).unwrap()).is_err());
+        }
+        assert!(confirmation(&record, Review::Conflict).is_err());
+    }
+
     #[test]
     fn production_recovery_conflict_never_mutates_and_absent_skips_cleanup() {
         let mut steps = Faults::default();

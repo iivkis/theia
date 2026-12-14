@@ -249,6 +249,11 @@ impl Record {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn test_pending() -> Self {
+        Self::new([1; 32]).unwrap()
+    }
+
     pub fn guard(&self) -> &GuardPlan {
         &self.guard
     }
