@@ -585,10 +585,15 @@ def verify_payload_lifecycle(echo_guest, echo_peer, dns_guest, dns_peer, doh, sh
     if len(doh) < 4 or doh[0] != expected or doh[-1].get("kind") != "complete":
         raise ValueError("incomplete or different DoH fixture")
     observed = collections.Counter()
+    if len(doh) - 2 > 256:
+        raise ValueError("DoH evidence exceeds fixture request cap")
     for row in doh[1:-1]:
-        if set(row) != {"kind", "qtype"} or row["kind"] != "query" or type(row["qtype"]) is not int or row["qtype"] not in (1, 28):
+        if (set(row) != {"kind", "qtype"}
+                or row["kind"] not in ("query", "background_nxdomain")
+                or type(row["qtype"]) is not int or row["qtype"] not in (1, 28)):
             raise ValueError("unexpected DoH evidence")
-        observed[row["qtype"]] += 1
+        if row["kind"] == "query":
+            observed[row["qtype"]] += 1
     if not observed[1] or not observed[28] or doh[-1] != {
             "kind": "complete", "a": observed[1], "aaaa": observed[28]}:
         raise ValueError("incomplete A/AAAA DoH evidence")

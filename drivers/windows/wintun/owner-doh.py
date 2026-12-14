@@ -30,7 +30,30 @@ def question(name, kind):
     return bytes.fromhex("000001000001000000000000") + labels + b"\0" + struct.pack("!HH", kind, 1)
 
 
-def reply(headers, resolver, domain, addresses):
+def background_question(raw):
+    """Recognize only the client's canonical, uncompressed IN A/AAAA query."""
+    if not 17 <= len(raw) <= 271 or raw[:12] != bytes.fromhex("000001000001000000000000"):
+        raise ValueError("invalid background DNS header")
+    kind, qclass = struct.unpack("!HH", raw[-4:])
+    if kind not in (1, 28) or qclass != 1:
+        raise ValueError("invalid background DNS type or class")
+    pos, labels = 12, []
+    while pos < len(raw) - 4:
+        size = raw[pos]
+        pos += 1
+        if size == 0:
+            break
+        if size > 63 or pos + size > len(raw) - 5:
+            raise ValueError("invalid background DNS label")
+        labels.append(raw[pos:pos + size].decode("ascii"))
+        pos += size
+    name = ".".join(labels)
+    if pos != len(raw) - 4 or raw != question(name, kind):
+        raise ValueError("invalid background DNS question")
+    return kind
+
+
+def reply(headers, resolver, domain, addresses, *, allow_background=False):
     values = dict(headers)
     if (len(values) != len(headers) or values.get(b":method") != b"GET"
             or values.get(b":scheme") != b"https"
@@ -54,6 +77,11 @@ def reply(headers, resolver, domain, addresses):
             response = (bytes.fromhex("000081800001000100000000") + raw[12:]
                         + b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 30, len(data)) + data)
             return kind, response
+    if allow_background:
+        kind = background_question(raw)
+        # No recursion or real address for any name outside this fixture.
+        # Negative queries cannot be counted as positive fixture evidence.
+        return kind, bytes.fromhex("000081830001000000000000") + raw[12:]
     raise ValueError("unexpected fixture DNS name or type")
 
 
@@ -80,11 +108,13 @@ async def serve(args):
     active = set()
     errors = []
     observed = {1: 0, 28: 0}
+    background = 0
     with args.log.open("x", encoding="utf-8", buffering=1) as log:
         def record(**fields):
             log.write(json.dumps(fields, separators=(",", ":")) + "\n")
 
         async def handler(reader, writer):
+            nonlocal background
             task = asyncio.current_task()
             active.add(task)
             try:
@@ -108,9 +138,15 @@ async def serve(args):
                         if isinstance(event, h2.events.RequestReceived):
                             if event.stream_ended is None:
                                 raise ValueError("GET must end the request stream")
-                            kind, body = reply(event.headers, args.resolver, args.domain, addresses)
-                            observed[kind] += 1
-                            if sum(observed.values()) > 256:
+                            kind, body = reply(
+                                event.headers, args.resolver, args.domain, addresses,
+                                allow_background=args.allow_background_nxdomain)
+                            negative = (body[3] & 15) == 3
+                            if negative:
+                                background += 1
+                            else:
+                                observed[kind] += 1
+                            if sum(observed.values()) + background > 256:
                                 raise ValueError("DoH fixture request cap")
                             session.send_headers(event.stream_id, [
                                 (b":status", b"200"),
@@ -119,7 +155,7 @@ async def serve(args):
                                 (b"cache-control", b"no-store"),
                             ])
                             session.send_data(event.stream_id, body, end_stream=True)
-                            record(kind="query", qtype=kind)
+                            record(kind="background_nxdomain" if negative else "query", qtype=kind)
                         elif isinstance(event, h2.events.DataReceived):
                             raise ValueError("unexpected DoH request body")
                     writer.write(session.data_to_send())
@@ -127,7 +163,19 @@ async def serve(args):
             except (ConnectionError, ssl.SSLError):
                 pass
             except Exception as error:
-                errors.append(type(error).__name__)
+                # The fixed message set identifies the rejected boundary
+                # without exporting hostnames, raw requests or credentials.
+                reason = str(error) if type(error) is ValueError and str(error) in {
+                    "DoH fixture connection cap", "incorrect TLS/ALPN",
+                    "GET must end the request stream", "unexpected DoH request headers",
+                    "invalid DoH query", "noncanonical DoH query",
+                    "unexpected fixture DNS name or type", "invalid fixture hostname",
+                    "invalid background DNS header", "invalid background DNS type or class",
+                    "invalid background DNS label", "invalid background DNS question",
+                    "DoH fixture request cap", "unexpected DoH request body",
+                } else type(error).__name__
+                errors.append(reason)
+                record(kind="rejected", reason=reason)
             finally:
                 writer.close()
                 try:
@@ -175,6 +223,8 @@ def main():
     for key in ("cert", "key", "log", "stop-file"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--allow-background-nxdomain", action="store_true",
+                        help="isolated Windows lifecycle: deny well-formed other A/AAAA names")
     parser.add_argument("--only-family", choices=(4, 6), type=int,
                         help="native strategy fixture: other family returns NODATA")
     args = parser.parse_args()
