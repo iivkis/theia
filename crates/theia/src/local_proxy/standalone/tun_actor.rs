@@ -1567,6 +1567,134 @@ pub(super) async fn serve_owned<R: PacketRing>(
 mod cleanup_tests {
     use super::*;
 
+    // Exercise the same guarded Pass copy loop as production using native
+    // loopback TCP and the real FlowLease, without machine-wide TUN/Guard.
+    // The test authority is local to this fixture, not OS admission evidence.
+    async fn native_tcp_reverse_fixture(bind: &str, response_len: usize, revoke: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind(bind).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (origin, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let origin = origin.unwrap();
+        let (mut peer, _) = accepted.unwrap();
+        let key = FlowKey {
+            source: origin.local_addr().unwrap(),
+            destination: address,
+            transport: Transport::Tcp,
+            interface: 1,
+        };
+        let target = match address.ip() {
+            IpAddr::V4(ip) => Address::V4(ip.octets()),
+            IpAddr::V6(ip) => Address::V6(ip.octets()),
+        };
+        let authority = PolicyState::standalone([8; 32], Arc::new(|| true), false);
+        authority.set_enabled(false);
+        let table = FlowTable::standalone();
+        let flow = table
+            .begin_native_target_pinned(
+                authority.pin([8; 32]).unwrap(),
+                key,
+                target,
+                PacketAction::Pass,
+            )
+            .unwrap();
+        let live = || flow.check_live(PacketAction::Pass).is_ok();
+        let uploaded = AtomicU64::new(0);
+        let downloaded = AtomicU64::new(0);
+        let request = *b"theia-fixture-01";
+        let response: Vec<u8> = (0..response_len).map(|i| (i % 251) as u8).collect();
+        let (mut actor, relay) = tokio::io::duplex(PIPE);
+        let (received_tx, received_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let remote = async {
+            let mut observed = [0; 16];
+            peer.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, request);
+            received_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            if revoke {
+                // OS may accept a write before noticing the remote close.
+                // Neither outcome permits the relay to publish a byte.
+                let _ = peer.write_all(&response).await;
+                return;
+            }
+            peer.write_all(&response).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut extra = Vec::new();
+            peer.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty(), "unexpected repeated upload");
+        };
+        let application = async {
+            actor.write_all(&request).await.unwrap();
+            received_rx.await.unwrap();
+            // The peer is gated until after a real Pending read. This
+            // reproduces the no-new-application-input reverse boundary.
+            let hint = Arc::new(PipeReady::default());
+            let waker = Waker::from(hint.clone());
+            assert!(std::future::poll_fn(|_| {
+                let mut cx = Context::from_waker(&waker);
+                let mut buf = [0; 1];
+                let mut read = ReadBuf::new(&mut buf);
+                Poll::Ready(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending())
+            })
+            .await);
+            assert!(!hint.pending());
+            if revoke {
+                flow.retire();
+            }
+            release_tx.send(()).unwrap();
+            while !hint.pending() {
+                tokio::task::yield_now().await;
+            }
+            let mut actual = Vec::new();
+            actor.read_to_end(&mut actual).await.unwrap();
+            if revoke {
+                assert!(actual.is_empty(), "revoked reply was delivered");
+            } else {
+                assert_eq!(actual, response);
+                actor.shutdown().await.unwrap();
+            }
+        };
+        let forwarding = flow.guard(copy_pass_tcp_counted(
+            relay,
+            origin,
+            &flow,
+            &live,
+            &uploaded,
+            &downloaded,
+        ));
+        let (result, (), ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(forwarding, remote, application)
+        })
+        .await
+        .expect("bounded native TCP reverse fixture");
+        assert_eq!(uploaded.load(Ordering::Relaxed), request.len() as u64);
+        if revoke {
+            assert!(matches!(result, Err(ClientError::Open(ErrorCode::PolicyDenied))));
+            assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+        } else {
+            result.unwrap();
+            assert_eq!(downloaded.load(Ordering::Relaxed), response.len() as u64);
+            assert_eq!(flow.actual_action().unwrap(), Some(PacketAction::Pass));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_guarded_relay_returns_delayed_exact_tcp_bytes_on_both_families() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            native_tcp_reverse_fixture(bind, 16, false).await;
+            native_tcp_reverse_fixture(bind, PIPE * 2 + 17, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn native_guarded_relay_refuses_reverse_bytes_after_flow_retirement() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            native_tcp_reverse_fixture(bind, 16, true).await;
+        }
+    }
+
     #[test]
     fn path_evidence_is_bounded_and_classifies_ingress_rejections() {
         let mut path = PathEvidence {
