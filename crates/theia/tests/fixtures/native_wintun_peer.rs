@@ -765,30 +765,30 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
     let mut ids: [Option<FlowId>; COUNT] = [None; COUNT];
     let mut packet = [0; MTU];
     while ids.iter().any(Option::is_none) {
-        if let Some(n) = ring.receive(&mut packet).unwrap() {
-            if let Some(udp) = segment(&packet[..n], local, peer, 17)
-                .filter(|udp| udp.len() >= 8 && u16::from_be_bytes([udp[2], udp[3]]) == PORT)
-            {
-                let port = u16::from_be_bytes([udp[0], udp[1]]);
-                let i = lanes
-                    .iter()
-                    .position(|lane| lane.0.local_addr().unwrap().port() == port)
-                    .unwrap();
-                assert!(ids[i].is_none(), "duplicate native ingress");
-                assert_eq!(&udp[8..], lanes[i].2.as_slice());
-                let Ingress::New(id, tuple) = stack.ingest(&packet[..n], true).unwrap() else {
-                    panic!("expected unique native flow");
-                };
-                assert_eq!(tuple.source, lanes[i].0.local_addr().unwrap());
-                assert_eq!(tuple.destination, SocketAddr::new(peer, PORT));
-                assert_eq!(tuple.transport, Transport::Udp);
-                ids[i] = Some(id);
-            }
-        }
         assert!(Instant::now() < deadline, "native stack ingress deadline");
-        if ids.iter().any(Option::is_none) {
+        let Some(n) = ring.receive(&mut packet).unwrap() else {
             thread::sleep(Duration::from_millis(1));
-        }
+            continue;
+        };
+        let Some(udp) = segment(&packet[..n], local, peer, 17)
+            .filter(|udp| udp.len() >= 8 && u16::from_be_bytes([udp[2], udp[3]]) == PORT)
+        else {
+            continue;
+        };
+        let port = u16::from_be_bytes([udp[0], udp[1]]);
+        let i = lanes
+            .iter()
+            .position(|lane| lane.0.local_addr().unwrap().port() == port)
+            .unwrap();
+        assert!(ids[i].is_none(), "duplicate native ingress");
+        assert_eq!(&udp[8..], lanes[i].2.as_slice());
+        let Ingress::New(id, tuple) = stack.ingest(&packet[..n], true).unwrap() else {
+            panic!("expected unique native flow");
+        };
+        assert_eq!(tuple.source, lanes[i].0.local_addr().unwrap());
+        assert_eq!(tuple.destination, SocketAddr::new(peer, PORT));
+        assert_eq!(tuple.transport, Transport::Udp);
+        ids[i] = Some(id);
     }
     let ids = ids.map(Option::unwrap);
     stack.poll(0).unwrap();
@@ -905,6 +905,217 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
     assert!(stack.ids().is_empty());
 }
 
+// Run the actual production TCP pump over the verified Wintun ring and
+// shared FlowStack, using two real application sockets and loopback carriers.
+// The relay bridge deliberately has no physical egress or policy authority;
+// the guarded relay and NativeTcpPermit remain covered by separate fixtures.
+fn production_pump_tcp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use theia::routing::tun_stack::{
+        flow_stack::{Error, FlowId, FlowStack, Ingress, Transport},
+        tcp_pump::{TcpPump, TCP_PIPE_BYTES},
+    };
+    use tokio::{
+        io::DuplexStream,
+        net::{TcpListener, TcpStream},
+        sync::Barrier,
+    };
+
+    const PORT: u16 = 49127;
+    async fn lane(
+        local: IpAddr,
+        index: u32,
+        loopback: IpAddr,
+    ) -> (TcpSocket, TcpPump, DuplexStream, TcpStream, TcpStream) {
+        let app = if local.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .unwrap();
+        app.bind(SocketAddr::new(local, 0)).unwrap();
+        pin(&app, local, index);
+        let listener = TcpListener::bind(SocketAddr::new(loopback, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (carrier, remote) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (pipe, relay) = tokio::io::duplex(TCP_PIPE_BYTES);
+        (app, TcpPump::new(pipe), relay, carrier.unwrap(), remote.unwrap().0)
+    }
+
+    async fn application(
+        app: TcpSocket,
+        peer: SocketAddr,
+        request: &[u8],
+        response: &[u8],
+        done: &AtomicBool,
+    ) {
+        let mut stream = app.connect(peer).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut received = vec![0; response.len()];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, response);
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        done.store(true, Ordering::Release);
+    }
+
+    async fn origin(mut remote: TcpStream, request: &[u8], response: &[u8], barrier: &Barrier) {
+        let mut received = vec![0; request.len()];
+        remote.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, request);
+        assert_eq!(remote.read(&mut [0; 1]).await.unwrap(), 0);
+        // No return payload until both separate native peers observed
+        // their exact request and the corresponding half-close.
+        barrier.wait().await;
+        remote.write_all(response).await.unwrap();
+        remote.shutdown().await.unwrap();
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        timeout(Duration::from_secs(8), async {
+            let loopback = if local.is_ipv4() {
+                "127.0.0.1".parse().unwrap()
+            } else {
+                "::1".parse().unwrap()
+            };
+            let (app_a, pump_a, mut relay_a, mut carrier_a, remote_a) =
+                lane(local, index, loopback).await;
+            let (app_b, pump_b, mut relay_b, mut carrier_b, remote_b) =
+                lane(local, index, loopback).await;
+            let sources = [app_a.local_addr().unwrap(), app_b.local_addr().unwrap()];
+            assert_ne!(sources[0], sources[1]);
+            assert!(sources.iter().all(|addr| addr.port() != 0));
+            let destination = SocketAddr::new(peer, PORT);
+            let requests = [vec![0x21; 16], vec![0x22; 17]];
+            let responses = [
+                vec![0xa1; 31],
+                (0..TCP_PIPE_BYTES * 2 + 17)
+                    .map(|i| (i % 251) as u8)
+                    .collect::<Vec<_>>(),
+            ];
+            let barrier = Barrier::new(2);
+            let done = [AtomicBool::new(false), AtomicBool::new(false)];
+            let driver = async {
+                let mut stack = FlowStack::new(
+                    local.is_ipv4().then_some(local),
+                    local.is_ipv6().then_some(local),
+                    0x746370,
+                )
+                .unwrap();
+                let mut pumps = [pump_a, pump_b];
+                let mut ids: [Option<FlowId>; 2] = [None; 2];
+                let mut uploaded = [0; 2];
+                let mut downloaded = [0; 2];
+                let mut staged = [0; 2];
+                let mut packet = [0; MTU];
+                let mut pending = None;
+                let clock = Instant::now();
+                loop {
+                    // Bounded ring batch; unrelated OS background frames
+                    // never enter the isolated in-memory fixture stack.
+                    for _ in 0..32 {
+                        let Some(n) = ring.receive(&mut packet).unwrap() else {
+                            break;
+                        };
+                        let Some(tcp) = segment(&packet[..n], local, peer, 6)
+                            .filter(|tcp| tcp.len() >= 20 && u16::from_be_bytes([tcp[2], tcp[3]]) == PORT)
+                        else {
+                            continue;
+                        };
+                        let source = SocketAddr::new(local, u16::from_be_bytes([tcp[0], tcp[1]]));
+                        let i = sources.iter().position(|addr| *addr == source).unwrap();
+                        match stack.ingest(&packet[..n], true).unwrap() {
+                            Ingress::New(id, tuple) => {
+                                assert!(ids[i].replace(id).is_none());
+                                assert_eq!(tuple.source, source);
+                                assert_eq!(tuple.destination, destination);
+                                assert_eq!(tuple.transport, Transport::Tcp);
+                                stack.admit(id).unwrap();
+                            }
+                            Ingress::Existing(id) => assert_eq!(ids[i], Some(id)),
+                        }
+                    }
+                    // Use the real monotonic clock with real kernel TCP.
+                    let ms = i64::try_from(clock.elapsed().as_millis()).unwrap();
+                    stack.poll(ms).unwrap();
+                    for i in 0..2 {
+                        if let Some(id) = ids[i].filter(|_| !pumps[i].drained()) {
+                            pumps[i]
+                                .step(
+                                    &mut stack,
+                                    id,
+                                    &mut uploaded[i],
+                                    &mut downloaded[i],
+                                    &mut staged[i],
+                                )
+                                .unwrap();
+                        }
+                    }
+                    stack.poll(ms).unwrap();
+                    for _ in 0..32 {
+                        let Some((meta, frame)) = stack.peek_output().unwrap() else {
+                            break;
+                        };
+                        if let Some(ticket) = pending {
+                            assert_eq!(meta.ticket, ticket);
+                        }
+                        let i = ids.iter().position(|id| *id == Some(meta.flow)).unwrap();
+                        assert_eq!(meta.tuple.source, sources[i]);
+                        assert_eq!(meta.tuple.destination, destination);
+                        let tcp = segment(frame, peer, local, 6).unwrap();
+                        assert_eq!(u16::from_be_bytes([tcp[0], tcp[1]]), PORT);
+                        assert_eq!(u16::from_be_bytes([tcp[2], tcp[3]]), sources[i].port());
+                        assert_eq!(transport_checksum(peer, local, 6, tcp), 0);
+                        if local.is_ipv4() {
+                            assert_eq!(checksum(&frame[..20]), 0);
+                        }
+                        if !ring.try_send(frame).unwrap() {
+                            pending = Some(meta.ticket);
+                            break;
+                        }
+                        stack.commit_output(meta.ticket).unwrap();
+                        assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
+                        pending = None;
+                    }
+                    if done.iter().all(|v| v.load(Ordering::Acquire))
+                        && pumps.iter().all(TcpPump::drained)
+                        && stack.peek_output().unwrap().is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                for i in 0..2 {
+                    assert_eq!(uploaded[i], requests[i].len() as u64);
+                    assert_eq!(downloaded[i], responses[i].len() as u64);
+                    assert_eq!(staged[i], responses[i].len() as u64);
+                    let id = ids[i].unwrap();
+                    stack.revoke(id).unwrap();
+                    stack.reap(id).unwrap();
+                }
+                assert!(stack.ids().is_empty());
+            };
+            let ((), (), (), (), carrier_a, carrier_b, ()) = tokio::join!(
+                application(app_a, destination, &requests[0], &responses[0], &done[0]),
+                application(app_b, destination, &requests[1], &responses[1], &done[1]),
+                origin(remote_a, &requests[0], &responses[0], &barrier),
+                origin(remote_b, &requests[1], &responses[1], &barrier),
+                tokio::io::copy_bidirectional(&mut relay_a, &mut carrier_a),
+                tokio::io::copy_bidirectional(&mut relay_b, &mut carrier_b),
+                driver,
+            );
+            assert_eq!(carrier_a.unwrap(), (requests[0].len() as u64, responses[0].len() as u64));
+            assert_eq!(carrier_b.unwrap(), (requests[1].len() as u64, responses[1].len() as u64));
+        })
+        .await
+        .expect("bounded native Wintun production TCP pump");
+    });
+}
+
 pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     let index = ring.interface_index().unwrap();
     let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -918,6 +1129,7 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
         ("DNS TCP retransmission half-close", dns_tcp),
         ("TCP refused reset", tcp_reset),
         ("production stack UDP concurrent carrier", production_stack_udp_concurrent),
+        ("production pump TCP concurrent carrier", production_pump_tcp_concurrent),
     ] {
         let clock = Instant::now();
         check(ring, local, peer, index);

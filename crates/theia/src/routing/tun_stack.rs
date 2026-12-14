@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 
 pub const MTU: usize = 1500;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod tcp_pump;
+
 /// One L3 ring, owned exclusively by the adapter actor. A full transmit
 /// ring returns Ok(false) without consuming the caller's output ticket.
 /// Receive releases native buffers before returning; Some(0) is a dropped

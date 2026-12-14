@@ -624,7 +624,7 @@ try {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
         foreach ($family in @('IPv4','IPv6')) {
-            foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS UDP cancellation recovery','DNS TCP retransmission half-close','TCP refused reset','production stack UDP concurrent carrier')) {
+            foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS UDP cancellation recovery','DNS TCP retransmission half-close','TCP refused reset','production stack UDP concurrent carrier','production pump TCP concurrent carrier')) {
                 $marker = [regex]::Escape("native peer $family $scenario PASS ms=") + '\d+'
                 if ([regex]::Matches($err,$marker).Count -ne 1) {
                     throw 'Native peer scenario evidence missing or duplicated.'

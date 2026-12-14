@@ -6,20 +6,11 @@ use crate::routing::{
     tun_ledger::{dns::TcpFramer, store::Store},
     tun_stack::{
         flow_stack::{Error as StackError, FlowId, FlowStack, Ingress, OutputMeta, Read, Tuple},
+        tcp_pump::{PumpError, TcpPump, TCP_PIPE_BYTES as PIPE},
         PacketRing, MTU,
     },
 };
-use std::{
-    pin::Pin,
-    task::{Context, Poll, Wake, Waker},
-};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    sync::oneshot,
-    task::JoinHandle,
-};
-
-const PIPE: usize = 16 * 1024;
+use tokio::{sync::oneshot, task::JoinHandle};
 const TICK: Duration = Duration::from_millis(5);
 const WORK: usize = 32;
 const COOPERATIVE_BATCH: usize = 4;
@@ -192,45 +183,12 @@ fn abort<T>(task: &Option<Worker<T>>) {
     }
 }
 
-// A duplex read may become ready between fair sweeps even when the
-// application has no more queued input. Preserve that wake as a bounded
-// per-job scheduling hint, rather than polling the pipe with a noop waker.
-// The hint carries no authority and cannot extend the flow lifetime.
-#[derive(Default)]
-struct PipeReady(std::sync::atomic::AtomicBool);
-
-impl Wake for PipeReady {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-impl PipeReady {
-    fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn begin_poll(&self) {
-        self.0.swap(false, Ordering::AcqRel);
-    }
-}
-
 struct TcpJob {
     task: Option<Worker<()>>,
     ready: oneshot::Receiver<NativeTcpPermit>,
     permit: Option<NativeTcpPermit>,
-    pipe: DuplexStream,
-    pipe_read_ready: Arc<PipeReady>,
-    pipe_write_ready: Arc<PipeReady>,
+    pump: TcpPump,
     created_at: Instant,
-    up: Vec<u8>,
-    down: Vec<u8>,
-    upload_eof: bool,
-    download_eof: bool,
     finished: Option<Instant>,
 }
 impl Drop for TcpJob {
@@ -279,89 +237,27 @@ impl TcpJob {
         self.pump_admitted(stack, id, path)
     }
 
-    // Private data-plane step. Production reaches it only after the
-    // exact NativeTcpPermit check above; tests exercise the same code
-    // with an isolated fixture FlowLease and explicit packet oracle.
+    // The production permit is checked in step before entering this
+    // unprivileged data-plane component. Ring publication remains separately
+    // authorized by the owner and is not part of the pump.
     fn pump_admitted(
         &mut self,
         stack: &mut FlowStack,
         id: FlowId,
         path: &mut PathEvidence,
     ) -> Result<(), ClientError> {
-        // Each direction has one bounded staging chunk and a bounded duplex
-        // buffer. Poll once per actor tick; never wait on a worker while
-        // holding the native ring or smoltcp socket.
-        if self.up.is_empty() && !self.upload_eof {
-            let mut buf = [0; MTU];
-            match stack.read(id, &mut buf) {
-                Ok(Read::Data(n)) => self.up.extend_from_slice(&buf[..n]),
-                Ok(Read::Eof) => self.upload_eof = true,
-                Ok(Read::Pending) | Err(StackError::Backpressure) => {}
-                Err(error) => return Err(stack_error(error)),
-            }
-        }
-        if !self.up.is_empty() {
-            self.pipe_write_ready.begin_poll();
-            let wake = Waker::from(self.pipe_write_ready.clone());
-            let mut cx = Context::from_waker(&wake);
-            match Pin::new(&mut self.pipe).poll_write(&mut cx, &self.up) {
-                Poll::Ready(Ok(n)) if n != 0 && n <= self.up.len() => {
-                    self.up.drain(..n);
-                    if !self.up.is_empty() {
-                        self.pipe_write_ready.wake_by_ref();
-                    }
-                    path.tcp_upload_bytes = path.tcp_upload_bytes.saturating_add(n as u64);
-                }
-                Poll::Pending => {}
-                _ => return Err(ClientError::Io),
-            }
-        }
-        if self.upload_eof && self.up.is_empty() {
-            self.pipe_write_ready.begin_poll();
-            let wake = Waker::from(self.pipe_write_ready.clone());
-            let mut cx = Context::from_waker(&wake);
-            if let Poll::Ready(Err(_)) = Pin::new(&mut self.pipe).poll_shutdown(&mut cx) {
-                return Err(ClientError::Io);
-            }
-        }
-        if self.down.is_empty() && !self.download_eof {
-            self.pipe_read_ready.begin_poll();
-            let wake = Waker::from(self.pipe_read_ready.clone());
-            let mut cx = Context::from_waker(&wake);
-            let mut buf = [0; MTU];
-            let mut read = ReadBuf::new(&mut buf);
-            match Pin::new(&mut self.pipe).poll_read(&mut cx, &mut read) {
-                Poll::Ready(Ok(())) if read.filled().is_empty() => self.download_eof = true,
-                Poll::Ready(Ok(())) => {
-                    self.down.extend_from_slice(read.filled());
-                    path.tcp_download_bytes = path
-                        .tcp_download_bytes
-                        .saturating_add(read.filled().len() as u64);
-                    // A successful bounded read may leave more bytes.
-                    // Poll again after the staged chunk has been consumed.
-                    self.pipe_read_ready.wake_by_ref();
-                }
-                Poll::Pending => {}
-                Poll::Ready(Err(_)) => return Err(ClientError::Io),
-            }
-        }
-        if !self.down.is_empty() {
-            match stack.write(id, &self.down) {
-                Ok(n) if n != 0 && n <= self.down.len() => {
-                    self.down.drain(..n);
-                    path.tcp_staged_bytes = path.tcp_staged_bytes.saturating_add(n as u64);
-                }
-                Ok(_) | Err(StackError::Backpressure) => {}
-                Err(error) => return Err(stack_error(error)),
-            }
-        }
-        if self.download_eof && self.down.is_empty() {
-            match stack.finish_tx(id) {
-                Ok(()) | Err(StackError::Backpressure) => {}
-                Err(error) => return Err(stack_error(error)),
-            }
-        }
-        Ok(())
+        self.pump
+            .step(
+                stack,
+                id,
+                &mut path.tcp_upload_bytes,
+                &mut path.tcp_download_bytes,
+                &mut path.tcp_staged_bytes,
+            )
+            .map_err(|error| match error {
+                PumpError::Stack(error) => stack_error(error),
+                PumpError::Io => ClientError::Io,
+            })
     }
 }
 
@@ -809,14 +705,8 @@ impl<R: PacketRing> Actor<'_, R> {
                         task: Some(task),
                         ready,
                         permit: None,
-                        pipe,
-                        pipe_read_ready: Arc::default(),
-                        pipe_write_ready: Arc::default(),
+                        pump: TcpPump::new(pipe),
                         created_at: Instant::now(),
-                        up: Vec::new(),
-                        down: Vec::new(),
-                        upload_eof: false,
-                        download_eof: false,
                         finished: None,
                     }))
                 }
@@ -1135,17 +1025,17 @@ impl<R: PacketRing> Actor<'_, R> {
                     Kind::Tcp(tcp)
                         if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
                             || tcp_reply_ready(
-                                tcp.pipe_read_ready.pending(),
-                                tcp.down.is_empty(),
-                                tcp.download_eof,
+                                tcp.pump.pipe_read_ready.pending(),
+                                tcp.pump.down.is_empty(),
+                                tcp.pump.download_eof,
                                 self.stack.has_pending_output_capacity(id),
                             ) =>
                     {
                         2
                     }
                     Kind::Tcp(tcp)
-                        if (pending && tcp.up.is_empty())
-                            || (!tcp.up.is_empty() && tcp.pipe_write_ready.pending())
+                        if (pending && tcp.pump.up.is_empty())
+                            || (!tcp.pump.up.is_empty() && tcp.pump.pipe_write_ready.pending())
                             || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
                     {
                         1
@@ -1282,7 +1172,7 @@ impl<R: PacketRing> Actor<'_, R> {
         // have drained. Revocation paths explicitly clear pending output.
         for id in self.stack.ids() {
             let done = self.jobs.get(&id).is_some_and(|job| match &job.kind {
-                Kind::Tcp(tcp) => tcp.finished.is_some() && tcp.download_eof && tcp.down.is_empty(),
+                Kind::Tcp(tcp) => tcp.finished.is_some() && tcp.pump.download_eof && tcp.pump.down.is_empty(),
                 Kind::Dns(dns) => dns.finished,
                 _ => false,
             });
@@ -1578,6 +1468,9 @@ pub(super) async fn serve_owned<R: PacketRing>(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    use crate::routing::tun_stack::tcp_pump::PipeReady;
+    use std::{pin::Pin, task::{Context, Poll, Waker}};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     // Exercise the same guarded Pass copy loop as production using native
     // loopback TCP and the real FlowLease, without machine-wide TUN/Guard.
@@ -1790,14 +1683,8 @@ mod cleanup_tests {
             task: None,
             ready,
             permit: None,
-            pipe,
-            pipe_read_ready: Arc::default(),
-            pipe_write_ready: Arc::default(),
+            pump: TcpPump::new(pipe),
             created_at: Instant::now(),
-            up: Vec::new(),
-            down: Vec::new(),
-            upload_eof: false,
-            download_eof: false,
             finished: None,
         };
         let (received_tx, mut received_rx) = oneshot::channel();
@@ -1856,9 +1743,9 @@ mod cleanup_tests {
                 }
                 if let Some(id) = id {
                     let preferred = tcp_reply_ready(
-                        job.pipe_read_ready.pending(),
-                        job.down.is_empty(),
-                        job.download_eof,
+                        job.pump.pipe_read_ready.pending(),
+                        job.pump.down.is_empty(),
+                        job.pump.download_eof,
                         stack.has_pending_output_capacity(id),
                     )
                     .then_some(id);
@@ -1867,11 +1754,7 @@ mod cleanup_tests {
                         check(false);
                         // A final ACK may close the stack after the pump
                         // has already delivered EOF in both directions.
-                        if !job.upload_eof
-                            || !job.download_eof
-                            || !job.up.is_empty()
-                            || !job.down.is_empty()
-                        {
+                        if !job.pump.drained() {
                             job.pump_admitted(&mut stack, selected, &mut path).unwrap();
                         }
                     }
@@ -1890,7 +1773,7 @@ mod cleanup_tests {
                     app.close();
                     closed = true;
                 }
-                if closed && job.upload_eof && job.download_eof {
+                if closed && job.pump.upload_eof && job.pump.download_eof {
                     assert!(release.is_none());
                     assert_eq!(path.tcp_download_bytes, response.len() as u64);
                     assert_eq!(path.tcp_staged_bytes, response.len() as u64);
