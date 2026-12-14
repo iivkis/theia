@@ -670,6 +670,12 @@ try {
                 throw 'Native actor pressure evidence missing or duplicated.'
             }
         }
+        foreach ($scenario in @('dual-stack same-session retry','IPv4 saturated ring revocation','IPv6 saturated ring revocation')) {
+            $marker = [regex]::Escape("native actor $scenario PASS count=") + '[1-9][0-9]*'
+            if ([regex]::Matches($err,$marker).Count -ne 1) {
+                throw 'Native actor retry/revocation evidence missing or duplicated.'
+            }
+        }
         Write-Host "Native actor pressure PASS: seconds=$($actorClock.Elapsed.TotalSeconds)"
     } finally { $proc.Dispose() }
     # Device removal can settle asynchronously. Never remove an unknown
