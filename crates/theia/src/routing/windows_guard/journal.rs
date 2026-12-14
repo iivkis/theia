@@ -14,7 +14,7 @@ use windows_sys::{
     core::GUID,
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HANDLE, WAIT_ABANDONED,
+            CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED,
             WAIT_OBJECT_0,
         },
         NetworkManagement::{
@@ -287,10 +287,20 @@ impl Record {
     pub(super) fn live_capture(&self) -> io::Result<Option<CaptureIdentity>> {
         let mut luid = NET_LUID_LH::default();
         let result = unsafe { ConvertInterfaceGuidToLuid(&self.adapter_guid(), &mut luid) };
-        if result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND {
+        if result != 0 {
+            crate::diag!(
+                Info,
+                "tun_owner",
+                "journal_interface_lookup_result",
+                "os_code" = crate::diagnostics::Value::Count(u64::from(result))
+            );
+            crate::routing::wintun::confirm_interface_lookup_absent(
+                &self.adapter_guid(),
+                result,
+                unsafe { luid.Value },
+            )?;
             return Ok(None);
         }
-        check(result)?;
         let mut index = 0;
         check(unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) })?;
         let identity = CaptureIdentity {
@@ -492,6 +502,13 @@ impl MachineJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_fresh_record_has_no_interface_or_pnp_device() {
+        let record = Record::new([1; 32]).unwrap();
+        assert_eq!(record.live_capture().unwrap(), None);
+        assert!(record.capture_absent().unwrap());
+    }
 
     #[test]
     fn bounded_intent_roundtrip_and_invalid_lineage_refusal() {
