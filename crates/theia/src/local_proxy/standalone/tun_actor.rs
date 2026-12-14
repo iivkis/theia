@@ -11,7 +11,7 @@ use crate::routing::{
 };
 use std::{
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
@@ -169,11 +169,39 @@ fn abort<T>(task: &Option<Worker<T>>) {
     }
 }
 
+// A duplex read may become ready between fair sweeps even when the
+// application has no more queued input. Preserve that wake as a bounded
+// per-job scheduling hint, rather than polling the pipe with a noop waker.
+// The hint carries no authority and cannot extend the flow lifetime.
+#[derive(Default)]
+struct PipeReady(std::sync::atomic::AtomicBool);
+
+impl Wake for PipeReady {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl PipeReady {
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn begin_poll(&self) {
+        self.0.swap(false, Ordering::AcqRel);
+    }
+}
+
 struct TcpJob {
     task: Option<Worker<()>>,
     ready: oneshot::Receiver<NativeTcpPermit>,
     permit: Option<NativeTcpPermit>,
     pipe: DuplexStream,
+    pipe_ready: Arc<PipeReady>,
     up: Vec<u8>,
     down: Vec<u8>,
     upload_eof: bool,
@@ -210,7 +238,9 @@ impl TcpJob {
         // Each direction has one bounded staging chunk and a bounded duplex
         // buffer. Poll once per actor tick; never wait on a worker while
         // holding the native ring or smoltcp socket.
-        let mut cx = Context::from_waker(Waker::noop());
+        self.pipe_ready.begin_poll();
+        let wake = Waker::from(self.pipe_ready.clone());
+        let mut cx = Context::from_waker(&wake);
         if self.up.is_empty() && !self.upload_eof {
             let mut buf = [0; MTU];
             match stack.read(id, &mut buf) {
@@ -239,7 +269,12 @@ impl TcpJob {
             let mut read = ReadBuf::new(&mut buf);
             match Pin::new(&mut self.pipe).poll_read(&mut cx, &mut read) {
                 Poll::Ready(Ok(())) if read.filled().is_empty() => self.download_eof = true,
-                Poll::Ready(Ok(())) => self.down.extend_from_slice(read.filled()),
+                Poll::Ready(Ok(())) => {
+                    self.down.extend_from_slice(read.filled());
+                    // A successful bounded read may leave more bytes.
+                    // Poll again after the staged chunk has been consumed.
+                    self.pipe_ready.wake_by_ref();
+                }
                 Poll::Pending => {}
                 Poll::Ready(Err(_)) => return Err(ClientError::Io),
             }
@@ -677,6 +712,7 @@ impl<R: PacketRing> Actor<'_, R> {
                         ready,
                         permit: None,
                         pipe,
+                        pipe_ready: Arc::default(),
                         up: Vec::new(),
                         down: Vec::new(),
                         upload_eof: false,
@@ -967,7 +1003,12 @@ impl<R: PacketRing> Actor<'_, R> {
                 // Admission completion is actionable even when no data
                 // has been staged yet. A running relay is not a finished task.
                 let priority = match &job.kind {
-                    Kind::Tcp(tcp) if tcp_permit_ready(&tcp.ready, tcp.permit.is_some()) => 2,
+                    Kind::Tcp(tcp)
+                        if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
+                            || tcp.pipe_ready.pending() =>
+                    {
+                        2
+                    }
                     Kind::Tcp(tcp)
                         if pending
                             || !tcp.up.is_empty()
@@ -1381,6 +1422,30 @@ mod cleanup_tests {
         path.slow_ticks = u64::MAX;
         path.record_tick(Duration::from_millis(100));
         assert_eq!(path.slow_ticks, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn duplex_reply_wake_survives_without_new_application_input() {
+        use tokio::io::AsyncWriteExt;
+        let (mut actor, mut relay) = tokio::io::duplex(16);
+        let hint = Arc::new(PipeReady::default());
+        let wake = Waker::from(hint.clone());
+        let mut cx = Context::from_waker(&wake);
+        let mut bytes = [0; 16];
+        let mut read = ReadBuf::new(&mut bytes);
+        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+        assert!(!hint.pending());
+        relay.write_all(b"reply").await.unwrap();
+        assert!(hint.pending());
+        hint.begin_poll();
+        assert!(!hint.pending());
+        let mut read = ReadBuf::new(&mut bytes);
+        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_ready());
+        assert_eq!(read.filled(), b"reply");
+        let mut read = ReadBuf::new(&mut bytes);
+        assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+        drop(relay);
+        assert!(hint.pending());
     }
 
     #[test]
