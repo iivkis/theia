@@ -1728,8 +1728,15 @@ mod cleanup_tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PressureExit {
+        Retry,
+        Disconnect,
+        Revoke,
+    }
+
     async fn actor_pressure_fixture(
-        cancel_while_blocked: bool,
+        exit: PressureExit,
         native: Option<&mut crate::routing::wintun::Ring>,
         family: Option<u8>,
     ) {
@@ -1752,8 +1759,12 @@ mod cleanup_tests {
             dns4: "203.0.113.17".parse().unwrap(),
             dns6: "2001:db8:1::17".parse().unwrap(),
         };
-        let native_pressure = native.is_some();
-        assert!(!native_pressure || cancel_while_blocked);
+        if exit == PressureExit::Revoke {
+            assert!(family.is_some(), "revoke fixture owns one held flow");
+        }
+        if exit == PressureExit::Retry {
+            assert!(family.is_none(), "retry fixture exercises both peers");
+        }
         let mut apps = [
             TcpComponentPeer::new(
                 SocketAddr::new(capture.source4, 41001),
@@ -1836,13 +1847,49 @@ mod cleanup_tests {
         assert_eq!(actor.ring.refused, vec![bytes.clone(); 3]);
         assert!(actor.ring.delivered.is_empty());
         actor.ring.blocked = false;
-        if cancel_while_blocked {
+        if exit == PressureExit::Disconnect {
             control.disconnect();
             actor.run().await.unwrap();
             assert!(ring.delivered.is_empty(), "cancelled ticket was delivered");
             assert_eq!(ring.refused.len(), 3, "attempt after cancellation");
-        } else {
+        } else if exit == PressureExit::Revoke {
+            // Revoke the exact incarnation before the next drain, without
+            // stopping the entire actor. Even a writable ring cannot
+            // publish the stale ticket.
+            actor.jobs.get(&held.flow).unwrap().cancellation.retire();
+            if let Some(native) = &mut actor.ring.native {
+                native.release_test_reservations();
+            }
             actor.tick().await.unwrap();
+            assert!(actor.jobs.is_empty());
+            assert!(actor.stack.peek_output().unwrap().is_none());
+            assert_eq!(actor.stack.commit_output(held.ticket), Err(StackError::Stale));
+            assert!(actor.ring.delivered.is_empty());
+            assert_eq!(actor.ring.refused.len(), 3, "revoked ticket retried");
+            control.disconnect();
+            actor.run().await.unwrap();
+        } else {
+            if let Some(native) = &mut actor.ring.native {
+                native.assert_isolated_test_interface();
+                native.release_test_reservations();
+            }
+            // Native reclamation is asynchronous. Poll the real actor,
+            // not an artificial writable flag or a new session. Bound
+            // the wait; every refused attempt must keep the same ticket.
+            let started = Instant::now();
+            loop {
+                actor.tick().await.unwrap();
+                if actor.ring.delivered.len() >= 2 {
+                    break;
+                }
+                if actor.ring.delivered.is_empty() {
+                    let (same, packet) = actor.stack.peek_output().unwrap().unwrap();
+                    assert_eq!(same, held);
+                    assert_eq!(packet, bytes.as_slice());
+                }
+                assert!(started.elapsed() < Duration::from_secs(2), "native retry did not drain");
+                tokio::time::sleep(TICK).await;
+            }
             assert_eq!(actor.ring.delivered.len(), 2);
             assert_eq!(actor.ring.delivered[0], bytes);
             assert_eq!(
@@ -1875,8 +1922,11 @@ mod cleanup_tests {
     #[tokio::test]
     async fn full_actor_retains_output_across_pressure_and_cancels_stale_ticket() {
         timeout(Duration::from_secs(5), async {
-            actor_pressure_fixture(false, None, None).await;
-            actor_pressure_fixture(true, None, None).await;
+            actor_pressure_fixture(PressureExit::Retry, None, None).await;
+            actor_pressure_fixture(PressureExit::Disconnect, None, None).await;
+            for family in [4, 6] {
+                actor_pressure_fixture(PressureExit::Revoke, None, Some(family)).await;
+            }
         })
         .await
         .expect("bounded full actor pressure fixture");
@@ -1925,7 +1975,7 @@ mod cleanup_tests {
         for family in [4, 6] {
             timeout(
                 Duration::from_secs(5),
-                actor_pressure_fixture(true, Some(&mut ring), Some(family)),
+                actor_pressure_fixture(PressureExit::Disconnect, Some(&mut ring), Some(family)),
             )
             .await
             .expect("bounded native actor pressure fixture");
@@ -1934,13 +1984,36 @@ mod cleanup_tests {
         // Both address families contend in the same actor tick as well.
         timeout(
             Duration::from_secs(5),
-            actor_pressure_fixture(true, Some(&mut ring), None),
+            actor_pressure_fixture(PressureExit::Disconnect, Some(&mut ring), None),
         )
         .await
         .expect("bounded concurrent dual-stack native actor pressure fixture");
         eprintln!("native actor dual-stack saturated ring cancellation PASS count={count}");
-        // No reservations were submitted. EndSession cancels the exact
-        // native session; the installer parent checks adapter removal.
+        // Keep the exact native session after the deterministic full-ring
+        // checks; release the fixture records and prove successful retry
+        // through production Ring::try_send without fresh ingress.
+        timeout(
+            Duration::from_secs(5),
+            actor_pressure_fixture(PressureExit::Retry, Some(&mut ring), None),
+        )
+        .await
+        .expect("bounded same-session native actor retry fixture");
+        eprintln!("native actor dual-stack same-session retry PASS count={count}");
+
+        // A separate saturated session is unnecessary: reserve the same
+        // live ring again and prove per-incarnation revocation.
+        for family in [4, 6] {
+            let count = ring.exhaust_unsubmitted_for_test();
+            timeout(
+                Duration::from_secs(5),
+                actor_pressure_fixture(PressureExit::Revoke, Some(&mut ring), Some(family)),
+            )
+            .await
+            .expect("bounded native actor revocation fixture");
+            eprintln!("native actor IPv{family} saturated ring revocation PASS count={count}");
+        }
+        // EndSession closes the exact native session; the installer
+        // parent independently checks adapter removal.
         drop(ring);
     }
 
