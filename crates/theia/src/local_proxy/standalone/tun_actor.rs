@@ -1574,7 +1574,11 @@ mod cleanup_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind(bind).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (origin, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (origin, accepted) = timeout(Duration::from_secs(2), async {
+            tokio::join!(TcpStream::connect(address), listener.accept())
+        })
+        .await
+        .expect("bounded loopback connection");
         let origin = origin.unwrap();
         let (mut peer, _) = accepted.unwrap();
         let key = FlowKey {
@@ -1621,9 +1625,8 @@ mod cleanup_tests {
             }
             peer.write_all(&response).await.unwrap();
             peer.shutdown().await.unwrap();
-            let mut extra = Vec::new();
-            peer.read_to_end(&mut extra).await.unwrap();
-            assert!(extra.is_empty(), "unexpected repeated upload");
+            let mut extra = [0; 1];
+            assert_eq!(peer.read(&mut extra).await.unwrap(), 0, "unexpected repeated upload");
         };
         let application = async {
             actor.write_all(&request).await.unwrap();
@@ -1632,13 +1635,12 @@ mod cleanup_tests {
             // reproduces the no-new-application-input reverse boundary.
             let hint = Arc::new(PipeReady::default());
             let waker = Waker::from(hint.clone());
-            assert!(std::future::poll_fn(|_| {
+            {
                 let mut cx = Context::from_waker(&waker);
                 let mut buf = [0; 1];
                 let mut read = ReadBuf::new(&mut buf);
-                Poll::Ready(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending())
-            })
-            .await);
+                assert!(Pin::new(&mut actor).poll_read(&mut cx, &mut read).is_pending());
+            }
             assert!(!hint.pending());
             if revoke {
                 flow.retire();
@@ -1648,7 +1650,8 @@ mod cleanup_tests {
                 tokio::task::yield_now().await;
             }
             let mut actual = Vec::new();
-            actor.read_to_end(&mut actual).await.unwrap();
+            let limit = if revoke { 1 } else { response_len as u64 + 1 };
+            (&mut actor).take(limit).read_to_end(&mut actual).await.unwrap();
             if revoke {
                 assert!(actual.is_empty(), "revoked reply was delivered");
             } else {
