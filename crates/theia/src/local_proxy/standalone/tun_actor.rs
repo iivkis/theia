@@ -33,6 +33,47 @@ async fn cooperate(index: usize) {
     }
 }
 
+// The stack returns ascending incarnation IDs. Freeze each sweep's upper
+// bound, so even continuous arrival/retirement of newer flows cannot keep
+// the cursor from wrapping. One preferred job leaves three fair slots.
+#[derive(Default)]
+struct FlowSchedule {
+    cursor: u64,
+    ceiling: u64,
+}
+
+impl FlowSchedule {
+    fn batch<T: Copy + PartialEq>(
+        &mut self,
+        ids: &[T],
+        preferred: Option<T>,
+        incarnation: impl Fn(T) -> u64,
+    ) -> Vec<T> {
+        let mut batch = Vec::with_capacity(COOPERATIVE_BATCH);
+        if let Some(id) = preferred.filter(|id| ids.contains(id)) {
+            batch.push(id);
+        }
+        let mut start = ids.partition_point(|id| incarnation(*id) <= self.cursor);
+        let mut end = ids.partition_point(|id| incarnation(*id) <= self.ceiling);
+        if start >= end {
+            self.cursor = 0;
+            self.ceiling = ids.last().copied().map(&incarnation).unwrap_or(0);
+            start = 0;
+            end = ids.len();
+        }
+        for id in ids[start..end].iter().copied() {
+            self.cursor = incarnation(id);
+            if !batch.contains(&id) {
+                batch.push(id);
+            }
+            if batch.len() == COOPERATIVE_BATCH {
+                break;
+            }
+        }
+        batch
+    }
+}
+
 const IDLE: Duration = Duration::from_secs(60);
 const DNS_IDLE: Duration = Duration::from_secs(15);
 
@@ -410,6 +451,15 @@ impl Drop for Job {
 }
 
 impl Job {
+    fn expired(&self) -> bool {
+        let limit = if matches!(&self.kind, Kind::Dns(_)) {
+            DNS_IDLE
+        } else {
+            IDLE
+        };
+        self.last.elapsed() >= limit
+    }
+
     fn live(&self, runtime: &Runtime) -> bool {
         self.cancellation.live()
             && runtime.live()
@@ -537,6 +587,7 @@ struct Actor<'a, R> {
     capture_live: &'a dyn Fn() -> bool,
     capture_checked: Instant,
     jobs: HashMap<FlowId, Job>,
+    flow_schedule: FlowSchedule,
     #[cfg(all(windows, target_arch = "x86_64"))]
     counters: crate::anti_dpi::session::TunCounters,
     path: PathEvidence,
@@ -727,7 +778,7 @@ impl<R: PacketRing> Actor<'_, R> {
             let Some(job) = self.jobs.get(&flow) else {
                 return Err(denied());
             };
-            if !job.live(&self.runtime) {
+            if !job.live(&self.runtime) || job.expired() {
                 self.retire(flow).await?;
                 continue;
             }
@@ -898,23 +949,39 @@ impl<R: PacketRing> Actor<'_, R> {
                 Err(error) => self.path.ingest_rejected(error),
             }
         }
-        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
-        self.stack.poll(ms).map_err(stack_error)?;
-        let mut ids = self.stack.ids();
-        // Ready UDP replies must not wait behind every idle flow. Keep
-        // relative order within both groups and still visit every flow.
-        ids.sort_by_cached_key(|id| {
-            !self.jobs.get(id).is_some_and(|job| match &job.kind {
-                Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
-                _ => false,
+        let ids = self.stack.ids();
+        // An entire sweep over idle jobs can monopolize the current-thread
+        // executor under expensive native readback. Interleave ring ingress
+        // and egress with bounded flow batches. Every actual operation still
+        // runs its original liveness and per-incarnation authorization.
+        let preferred = ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let job = self.jobs.get(&id)?;
+                let ready = match &job.kind {
+                    Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
+                    Kind::Tcp(tcp) => {
+                        !tcp.up.is_empty()
+                            || !tcp.down.is_empty()
+                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished)
+                    }
+                    Kind::Dns(dns) => {
+                        dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                            || dns.reply.as_ref().is_some_and(|reply| dns.written < reply.answer.len())
+                    }
+                };
+                Some((id, ready, job.last))
             })
-        });
+            .max_by_key(|(_, ready, last)| (*ready, *last))
+            .map(|(id, _, _)| id);
+        let batch = self.flow_schedule.batch(&ids, preferred, FlowId::incarnation);
         let mut output_budget = WORK;
-        for (index, id) in ids.into_iter().enumerate() {
+        // Already-authorized output and ACKs need not wait for a flow
+        // sweep. Both drains share the existing exact attempt budget.
+        self.flush_output(&mut output_budget).await?;
+        for (index, id) in batch.into_iter().enumerate() {
             cooperate(index).await;
-            if index != 0 && index.is_multiple_of(COOPERATIVE_BATCH) && output_budget != 0 {
-                self.flush_output(&mut output_budget).await?;
-            }
             let Some(job) = self.jobs.get_mut(&id) else {
                 // A preceding output batch may have revoked and joined
                 // this flow. Retire only if its stack slot still exists.
@@ -923,12 +990,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
                 continue;
             };
-            let limit = if matches!(&job.kind, Kind::Dns(_)) {
-                DNS_IDLE
-            } else {
-                IDLE
-            };
-            let result = if !job.live(&self.runtime) || job.last.elapsed() >= limit {
+            let result = if !job.live(&self.runtime) || job.expired() {
                 Err(denied())
             } else {
                 match &mut job.kind {
@@ -973,6 +1035,9 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
+        // Give relay workers an opportunity to progress after the batch,
+        // before polling the stack and injecting the newly staged output.
+        tokio::task::yield_now().await;
         self.flush_output(&mut output_budget).await?;
         // Normal TCP completion: only free after all stack output/ACKs
         // have drained. Revocation paths explicitly clear pending output.
@@ -1226,6 +1291,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
         capture_live,
         capture_checked: Instant::now(),
         jobs: HashMap::new(),
+        flow_schedule: FlowSchedule::default(),
         #[cfg(all(windows, target_arch = "x86_64"))]
         counters: Default::default(),
         path: Default::default(),
@@ -1291,6 +1357,58 @@ mod cleanup_tests {
         path.slow_ticks = u64::MAX;
         path.record_tick(Duration::from_millis(100));
         assert_eq!(path.slow_ticks, u64::MAX);
+    }
+
+    #[test]
+    fn bounded_schedule_preserves_fairness_with_continuously_preferred_flow() {
+        let ids: Vec<u64> = (1..=31).collect();
+        let mut schedule = FlowSchedule::default();
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..11 {
+            let batch = schedule.batch(&ids, Some(31), |id| id);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
+            assert_eq!(batch.first(), Some(&31));
+            assert_eq!(
+                batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                batch.len()
+            );
+            visited.extend(batch);
+        }
+        assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn bounded_schedule_handles_removed_cursor_and_new_incarnations() {
+        let mut schedule = FlowSchedule { cursor: 4, ceiling: 9 };
+        assert_eq!(
+            schedule.batch(&[1, 3, 5, 6, 9, 10], Some(1), |id| id),
+            vec![1, 5, 6, 9]
+        );
+        assert_eq!(schedule.cursor, 9);
+        assert_eq!(
+            schedule.batch(&[1, 3, 5, 6, 10, 11], Some(9), |id| id),
+            vec![1, 3, 5, 6]
+        );
+        assert_eq!(
+            schedule.batch(&[11], Some(11), |id| id),
+            vec![11]
+        );
+        assert!(schedule.batch::<u64>(&[], None, |id| id).is_empty());
+    }
+
+    #[test]
+    fn arrivals_above_sweep_ceiling_cannot_starve_old_incarnations() {
+        let mut schedule = FlowSchedule::default();
+        let mut visits = 0;
+        for newest in 10..50 {
+            let ids = [1, 2, 3, 4, 5, newest];
+            let batch = schedule.batch(&ids, Some(newest), |id| id);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
+            if batch.contains(&1) {
+                visits += 1;
+            }
+        }
+        assert!(visits >= 10);
     }
 
     #[tokio::test]
