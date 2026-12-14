@@ -1026,7 +1026,10 @@ mod tests {
 
         assert_eq!(env::var("CI").as_deref(), Ok("true"));
         assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
-        assert_eq!(env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+        assert_eq!(
+            env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
         let dir = PathBuf::from(env::var_os("ProgramFiles").unwrap())
             .join("TheiaAntiDpi")
             .join("logs")
@@ -1053,7 +1056,10 @@ mod tests {
         assert!(!text.contains("partial_record"));
         assert!(!text.contains("fixture_alias_must_not_export"));
         assert_eq!(fs::read(&valid).unwrap(), input);
-        assert_eq!(fs::read(&foreign).unwrap(), b"event=fixture_alias_must_not_export\n");
+        assert_eq!(
+            fs::read(&foreign).unwrap(),
+            b"event=fixture_alias_must_not_export\n"
+        );
         drop(exported);
         fs::remove_file(output).unwrap();
         fs::remove_file(valid).unwrap();
@@ -1081,10 +1087,14 @@ mod tests {
         assert!(combined.contains("installed-report.txt"));
         assert!(combined.contains("Журнал установки TUN: доступ запрещён"));
         assert!(combined.contains("администратора"));
-        assert!(machine_export_message("Журнал", Err(io::ErrorKind::NotFound.into()))
-            .contains("записей пока нет"));
-        assert!(machine_export_message("Журнал", Err(io::ErrorKind::InvalidData.into()))
-            .contains("InvalidData"));
+        assert!(
+            machine_export_message("Журнал", Err(io::ErrorKind::NotFound.into()))
+                .contains("записей пока нет")
+        );
+        assert!(
+            machine_export_message("Журнал", Err(io::ErrorKind::InvalidData.into()))
+                .contains("InvalidData")
+        );
     }
 
     #[test]
