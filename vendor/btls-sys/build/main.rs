@@ -629,7 +629,8 @@ fn stage_ci_native_cache(config: &Config) -> io::Result<()> {
             .arg("stage")
             .arg(build)
             .arg(include)
-            .arg(msvc_lib_subdir(config).unwrap_or("")),
+            .arg(msvc_lib_subdir(config).unwrap_or(""))
+            .arg(config.out_dir.join("bindings.rs")),
     )?;
     Ok(())
 }
@@ -810,17 +811,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let started = std::time::Instant::now();
-    if verified_ci_bundle {
-        // The same-attempt native producer generated this file with the
+    if verified_ci_bundle || cache_restored {
+        // The same-attempt native producer or exact trusted dependency
+        // cache generated this file with the
         // exact source, target, resolved features and Rust toolchain.
         // ci-boringssl.py has verified the entire bundle's file inventory
         // and digests before this build starts. No ordinary build can
         // opt into this path with an arbitrary native library.
-        let source = config.env.path.as_ref().unwrap().join("bindings.rs");
+        let source = if cache_restored {
+            config.out_dir.join("theia-ci-native").join("bindings.rs")
+        } else {
+            config.env.path.as_ref().unwrap().join("bindings.rs")
+        };
         println!("cargo:rerun-if-changed={}", source.display());
         let meta = fs::symlink_metadata(&source)?;
         if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
-            return Err("invalid same-run generated bindings".into());
+            return Err("invalid verified generated bindings".into());
         }
         let bindings = fs::read_to_string(&source)?;
         fs::write(config.out_dir.join("bindings.rs"), bindings)?;
@@ -828,7 +834,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         generate_bindings(&config).map_err(|e| format!("could not generate bindings: {e}"))?;
     }
     if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-        println!("cargo:warning=BoringSSL bindings ready in {} ms (verified_bundle={verified_ci_bundle})",
+        println!("cargo:warning=BoringSSL bindings ready in {} ms (verified_bundle={verified_ci_bundle}, cache_restored={cache_restored})",
             started.elapsed().as_millis());
     }
     if cache_enabled && !cache_restored {
