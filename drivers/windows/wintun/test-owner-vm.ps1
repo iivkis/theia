@@ -204,7 +204,7 @@ index = 42
     Write-Host 'Capture identity oracle positive and negative fixtures PASS.'
 }
 
-function Assert-CaptureIdentity {
+function Assert-CaptureIdentity([Guid]$ExpectedGuid = [Guid]::Empty) {
     $bytes = Read-RecoveryRecord
     if ($null -eq $bytes) { throw 'Pending capture journal missing after Connect.' }
     $identity = Read-CaptureIdentity $bytes
@@ -215,8 +215,17 @@ function Assert-CaptureIdentity {
     if ($null -eq $after -or [Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($after)) {
         throw 'Capture journal changed during independent observation.'
     }
-    if ($script:observedCaptureGuids.Contains($identity.Guid)) { throw 'Capture identity reused after release.' }
-    $script:observedCaptureGuids.Add($identity.Guid)
+    if ($ExpectedGuid -eq [Guid]::Empty) {
+        if ($script:observedCaptureGuids.Contains($identity.Guid)) { throw 'Capture identity reused after release.' }
+        $script:observedCaptureGuids.Add($identity.Guid)
+    } else {
+        # A recheck of the same active owner is not a new Connect.
+        if ($identity.Guid -ne $ExpectedGuid -or
+            $script:observedCaptureGuids.Count -eq 0 -or
+            $script:observedCaptureGuids[$script:observedCaptureGuids.Count-1] -ne $ExpectedGuid) {
+            throw 'Capture identity changed during active-owner recheck.'
+        }
+    }
     Write-Host "Capture identity/journal PASS count=1 alias_match=$($adapter.Name -ieq ('Theia-'+$identity.Guid.ToString('D')))"
     $adapter
 }
@@ -444,6 +453,52 @@ if (Pending) { throw 'Enrollment mutated the machine journal.' }
 $preview = Run-Theia @('anti-dpi','connect','--config',$policy)
 if ($preview -notmatch 'Windows TUN:') { throw 'Expected a standalone TUN policy.' }
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',(Policy-Digest $preview)) | Write-Host
+$status = Run-Theia @('anti-dpi','status','--config',$policy)
+if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {
+    throw 'Owner did not report connected admission.'
+}
+$adapter = Assert-CaptureIdentity
+$routes = @(Get-NetRoute -InterfaceIndex $adapter.ifIndex)
+foreach ($prefix in @('0.0.0.0/0','::/0','198.18.0.0/17','fd54:6865:6961::/64')) {
+    if (!($routes | Where-Object { $_.DestinationPrefix -eq $prefix })) { throw "Missing capture route $prefix" }
+}
+$servers = @(Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex | ForEach-Object { $_.ServerAddresses })
+if ($servers -notcontains '198.18.127.2' -or $servers -notcontains 'fd54:6865:6961:0:ffff::2') {
+    throw 'Capture DNS readback mismatch.'
+}
+Test-Matrix 'connected' $false $true
+Test-Matrix 'physical-blocked' $true $false
+$release = Run-Theia @('anti-dpi','tun-disconnect')
+$releasePin = Release-Digest $release 'tun-disconnect'
+Run-Theia @('anti-dpi','tun-disconnect','--confirm',$releasePin) | Write-Host
+if ((Pending) -or @(Capture-Adapters).Count -ne 0) {
+    throw 'Explicit disconnect did not restore the guest.'
+}
+Assert-PhysicalSettings
+Test-Matrix 'disconnected' $true $true
+# Hard-kill the exact SCM owner. No service Stop/Disconnect confirmation.
+Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Host
+$reconnectedAdapter = Assert-CaptureIdentity
+$expectedActiveGuid = [Guid]$reconnectedAdapter.InterfaceGuid
+$beforeStaleRelease = [Convert]::ToBase64String((Read-RecoveryRecord))
+$previous = $ErrorActionPreference
+$staleCode = $null
+try {
+    # Native stderr is expected for a rejected confirmation. On Windows
+    # PowerShell 5.1 it must not terminate before reading the exit code.
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
+    $staleOutput = & $image anti-dpi tun-disconnect --confirm $releasePin 2>&1
+    $staleCode = $LASTEXITCODE
+} finally { $ErrorActionPreference = $previous }
+if ($null -eq $staleCode -or $staleCode -eq 0 -or
+    ($staleOutput -join ' ') -notmatch 'TUN recovery refused or uncertain; inspect recovery status; no unconditional reset performed') {
+    throw 'Stale release did not produce the expected native refusal.'
+}
+if (!(Pending) -or [Convert]::ToBase64String((Read-RecoveryRecord)) -cne $beforeStaleRelease) {
+    throw 'Stale release changed the new owner journal.'
+}
+$null = Assert-CaptureIdentity -ExpectedGuid $expectedActiveGuid
 $status = Run-Theia @('anti-dpi','status','--config',$policy)
 if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {
     throw 'Stale release changed the new owner admission.'
