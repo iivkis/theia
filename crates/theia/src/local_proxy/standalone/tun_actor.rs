@@ -74,6 +74,16 @@ impl FlowSchedule {
     }
 }
 
+// Equal-priority ready work is served oldest-first, not newest-arrival
+// first. Idle flows use the fair sweep; no extra authorization is granted.
+fn preferred_ready<T: Copy>(
+    ready: impl Iterator<Item = (T, u8, Instant)>,
+) -> Option<T> {
+    ready
+        .max_by_key(|(_, priority, last_served)| (*priority, std::cmp::Reverse(*last_served)))
+        .map(|(id, _, _)| id)
+}
+
 const IDLE: Duration = Duration::from_secs(60);
 const DNS_IDLE: Duration = Duration::from_secs(15);
 
@@ -480,6 +490,7 @@ struct Job {
     active: Arc<Active>,
     cancellation: FlowCancellation,
     last: Instant,
+    last_served: Instant,
     kind: Kind,
     diagnostic: Option<Arc<tun_diagnostic::Reservation>>,
 }
@@ -748,6 +759,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 active,
                 cancellation,
                 last: Instant::now(),
+                last_served: Instant::now(),
                 kind,
                 diagnostic,
             },
@@ -1018,26 +1030,31 @@ impl<R: PacketRing> Actor<'_, R> {
                         1
                     }
                     Kind::Udp(udp)
-                        if pending || udp.pending.is_some() || !udp.download.is_empty() =>
+                        if !udp.download.is_empty()
+                            || (udp.pending.is_some() && !udp.staged) =>
                     {
-                        1
+                        2
                     }
                     Kind::Dns(dns)
-                        if pending
-                            || dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                        if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
                             || dns
                                 .reply
                                 .as_ref()
                                 .is_some_and(|reply| dns.written < reply.answer.len()) =>
                     {
+                        2
+                    }
+                    Kind::Udp(_) if pending => 1,
+                    Kind::Dns(dns)
+                        if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
+                    {
                         1
                     }
                     _ => 0,
                 };
-                Some((id, priority, job.last))
-            })
-            .max_by_key(|(_, priority, last)| (*priority, *last))
-            .map(|(id, _, _)| id);
+                (priority != 0).then_some((id, priority, job.last_served))
+            });
+        let preferred = preferred_ready(preferred);
         let batch = self
             .flow_schedule
             .batch(&ids, preferred, FlowId::incarnation);
@@ -1055,6 +1072,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
                 continue;
             };
+            job.last_served = Instant::now();
             let result = if !job.live(&self.runtime) || job.expired() {
                 Err(denied())
             } else {
@@ -1489,6 +1507,21 @@ mod cleanup_tests {
         assert!(!tcp_permit_ready(&ready, true));
         assert_eq!(ready.try_recv(), Ok(7));
         assert!(!tcp_permit_ready(&ready, true));
+    }
+
+    #[test]
+    fn ready_replies_share_priority_without_new_arrival_starvation() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(1);
+        assert_eq!(
+            preferred_ready([(1, 1, now), (2, 2, later), (3, 2, now)].into_iter()),
+            Some(3)
+        );
+        assert_eq!(
+            preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter()),
+            Some(2)
+        );
+        assert_eq!(preferred_ready(std::iter::empty::<(u64, u8, Instant)>()), None);
     }
 
     #[test]
