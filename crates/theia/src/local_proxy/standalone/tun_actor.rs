@@ -35,7 +35,8 @@ async fn cooperate(index: usize) {
 
 // The stack returns ascending incarnation IDs. Freeze each sweep's upper
 // bound, so even continuous arrival/retirement of newer flows cannot keep
-// the cursor from wrapping. One preferred job leaves three fair slots.
+// the cursor from wrapping. One ready reply and one ready input leave
+// at least two fair slots; neither direction can consume the other's slot.
 #[derive(Default)]
 struct FlowSchedule {
     cursor: u64,
@@ -46,12 +47,14 @@ impl FlowSchedule {
     fn batch<T: Copy + PartialEq>(
         &mut self,
         ids: &[T],
-        preferred: Option<T>,
+        preferred: impl IntoIterator<Item = T>,
         incarnation: impl Fn(T) -> u64,
     ) -> Vec<T> {
         let mut batch = Vec::with_capacity(COOPERATIVE_BATCH);
-        if let Some(id) = preferred.filter(|id| ids.contains(id)) {
-            batch.push(id);
+        for id in preferred.into_iter().filter(|id| ids.contains(id)).take(2) {
+            if !batch.contains(&id) {
+                batch.push(id);
+            }
         }
         let mut start = ids.partition_point(|id| incarnation(*id) <= self.cursor);
         let mut end = ids.partition_point(|id| incarnation(*id) <= self.ceiling);
@@ -1025,7 +1028,7 @@ impl<R: PacketRing> Actor<'_, R> {
         // executor under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
-        let preferred = ids.iter().copied().filter_map(|id| {
+        let ready: Vec<_> = ids.iter().copied().filter_map(|id| {
             let job = self.jobs.get(&id)?;
             let pending = self.stack.has_pending_input(id);
             // Admission completion is actionable even when no data
@@ -1046,7 +1049,8 @@ impl<R: PacketRing> Actor<'_, R> {
                     1
                 }
                 Kind::Udp(udp)
-                    if !udp.download.is_empty() || (udp.pending.is_some() && !udp.staged) =>
+                    if (udp.pending.is_none() && !udp.download.is_empty())
+                        || (udp.pending.is_some() && !udp.staged) =>
                 {
                     2
                 }
@@ -1059,7 +1063,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 {
                     2
                 }
-                Kind::Udp(_) if pending => 1,
+                Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
                 Kind::Dns(dns)
                     if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
                 {
@@ -1068,11 +1072,17 @@ impl<R: PacketRing> Actor<'_, R> {
                 _ => 0,
             };
             (priority != 0).then_some((id, priority, job.last_served))
-        });
-        let preferred = preferred_ready(preferred);
+        }).collect();
+        // Keep one slot for fresh input even under a continuous stream of
+        // completed DNS or carrier replies. Unused slots fall back to the
+        // same bounded fair sweep.
+        let preferred = [
+            preferred_ready(ready.iter().copied().filter(|(_, priority, _)| *priority == 2)),
+            preferred_ready(ready.iter().copied().filter(|(_, priority, _)| *priority == 1)),
+        ];
         let batch = self
             .flow_schedule
-            .batch(&ids, preferred, FlowId::incarnation);
+            .batch(&ids, preferred.into_iter().flatten(), FlowId::incarnation);
         let mut output_budget = WORK;
         // Already-authorized output and ACKs need not wait for a flow
         // sweep. Both drains share the existing exact attempt budget.
@@ -1569,6 +1579,26 @@ mod cleanup_tests {
             visited.extend(batch);
         }
         assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn reply_and_input_slots_preserve_bounded_fair_sweep() {
+        let ids: Vec<u64> = (1..=31).collect();
+        let mut schedule = FlowSchedule::default();
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            let batch = schedule.batch(&ids, [31, 30], |id| id);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
+            assert_eq!(&batch[..2], &[31, 30]);
+            assert_eq!(
+                batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                batch.len()
+            );
+            visited.extend(batch);
+        }
+        assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
+        let batch = schedule.batch(&ids, [31, 31], |id| id);
+        assert_eq!(batch.iter().filter(|&&id| id == 31).count(), 1);
     }
 
     #[test]
