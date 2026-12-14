@@ -844,7 +844,12 @@ pub mod flow_stack {
                     .connect(iface.context(), destination, source.port())
                     .unwrap();
                 let handle = sockets.add(socket);
-                Self { iface, link, sockets, handle }
+                Self {
+                    iface,
+                    link,
+                    sockets,
+                    handle,
+                }
             }
 
             pub(crate) fn exchange(
@@ -854,7 +859,9 @@ pub mod flow_stack {
                 mut admit: impl FnMut(FlowId, Tuple),
                 mut authorize: impl FnMut(OutputMeta, &[u8]),
             ) {
-                let _ = self.iface.poll(Instant::from_millis(ms), &mut self.link, &mut self.sockets);
+                let _ =
+                    self.iface
+                        .poll(Instant::from_millis(ms), &mut self.link, &mut self.sockets);
                 while let Some(frame) = self.link.tx.pop_front() {
                     if let Ingress::New(id, tuple) = stack.ingest(&frame, true).unwrap() {
                         admit(id, tuple);
