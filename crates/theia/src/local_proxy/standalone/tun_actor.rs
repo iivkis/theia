@@ -2096,16 +2096,17 @@ mod cleanup_tests {
     #[tokio::test]
     async fn actor_batches_offer_a_cooperative_boundary() {
         use std::future::Future;
+        let (control, _commands) = Control::channel().unwrap();
         for index in 0..WORK {
-            let mut work = Box::pin(cooperate(index));
-            let pending =
-                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx).is_pending())).await;
+            let mut work = Box::pin(cooperate(index, &control));
+            let first = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
             assert_eq!(
-                pending,
+                first.is_pending(),
                 index != 0 && index.is_multiple_of(COOPERATIVE_BATCH)
             );
-            if pending {
-                work.await;
+            match first {
+                Poll::Pending => assert!(work.await),
+                Poll::Ready(may_continue) => assert!(may_continue),
             }
         }
     }
