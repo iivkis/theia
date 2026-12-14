@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 DISTRO = "Ubuntu-24.04"
@@ -38,7 +39,27 @@ def registered_version():
     return versions[0] if versions else None
 
 
-def provision(registration=registered_version, execute=subprocess.run, clock=time.monotonic):
+def run_without_pipes(args, *, stdin, stdout, stderr, timeout, check, run=subprocess.run):
+    # On Windows subprocess.run with PIPE can wait on inherited pipe
+    # writers after killing a timed-out wsl.exe. Use disposable files
+    # instead: process completion never depends on pipe EOF from a child.
+    # Preserve the same timeout and bounded diagnostic output.
+    if stdout != subprocess.PIPE or stderr != subprocess.PIPE:
+        raise ValueError("unexpected WSL capture contract")
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        result = run(args, stdin=stdin, stdout=out, stderr=err,
+                     timeout=timeout, check=check)
+        out.seek(0)
+        err.seek(0)
+        captured_out = out.read(65537)
+        captured_err = err.read(65537)
+        if len(captured_out) > 65536 or len(captured_err) > 65536:
+            raise ValueError("WSL output exceeded diagnostic bound")
+        return subprocess.CompletedProcess(args, result.returncode,
+                                           captured_out, captured_err)
+
+
+def provision(registration=registered_version, execute=run_without_pipes, clock=time.monotonic):
     deadline = clock() + BUDGET
 
     def call(phase, args, limit, allowed=(0,)):

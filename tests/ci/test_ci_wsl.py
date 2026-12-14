@@ -12,6 +12,41 @@ wsl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wsl)
 
 
+class WslCaptureTests(unittest.TestCase):
+    def invoke(self, run):
+        return wsl.run_without_pipes(
+            ["wsl.exe", "--version"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=10, check=False, run=run)
+
+    def test_capture_uses_files_not_inherited_pipes(self):
+        def run(args, **kw):
+            self.assertEqual(kw["timeout"], 10)
+            self.assertIs(kw["stdin"], subprocess.DEVNULL)
+            self.assertNotEqual(kw["stdout"], subprocess.PIPE)
+            self.assertNotEqual(kw["stderr"], subprocess.PIPE)
+            kw["stdout"].write(b"Linux")
+            kw["stderr"].write(b"diagnostic")
+            return subprocess.CompletedProcess(args, 0)
+        result = self.invoke(run)
+        self.assertEqual(result.stdout, b"Linux")
+        self.assertEqual(result.stderr, b"diagnostic")
+        self.assertEqual(result.returncode, 0)
+
+    def test_timeout_remains_terminal(self):
+        run = Mock(side_effect=subprocess.TimeoutExpired("wsl", 10))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.invoke(run)
+        run.assert_called_once()
+
+    def test_oversize_capture_is_rejected(self):
+        def run(args, **kw):
+            kw["stdout"].write(b"x" * 65537)
+            return subprocess.CompletedProcess(args, 0)
+        with self.assertRaisesRegex(ValueError, "diagnostic bound"):
+            self.invoke(run)
+
+
 class WslProvisionTests(unittest.TestCase):
     def execute(self, missing=(), kernel=b"Linux", release=b"6.6-microsoft-standard-WSL2",
                 version=b'ID=ubuntu\nVERSION_ID="24.04"\n'):

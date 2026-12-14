@@ -1,4 +1,5 @@
 """The independent TUN peer oracle must reject incomplete or false-green evidence."""
+import asyncio
 import base64
 import copy
 import hashlib
@@ -106,6 +107,40 @@ def dns_fixture():
         if "nonce" in row:
             row["nonce"] = "f" + row["nonce"][1:]
     return guest, peer, packets
+
+
+class DohShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_close_is_bounded_even_without_tls_close_notify(self):
+        class Writer:
+            def __init__(self):
+                self.closed = False
+                self.aborted = False
+                self.transport = self
+            def close(self):
+                self.closed = True
+            def abort(self):
+                self.aborted = True
+            async def wait_closed(self):
+                await asyncio.Future()
+        writer = Writer()
+        await DOH.close_writer(writer, timeout=.01)
+        self.assertTrue(writer.closed)
+        self.assertTrue(writer.aborted)
+
+    async def test_normal_close_does_not_abort_transport(self):
+        class Writer:
+            def __init__(self):
+                self.closed = False
+                self.transport = self
+            def close(self):
+                self.closed = True
+            def abort(self):
+                raise AssertionError("normal shutdown aborted")
+            async def wait_closed(self):
+                return
+        writer = Writer()
+        await DOH.close_writer(writer)
+        self.assertTrue(writer.closed)
 
 
 class PayloadLifecycleTests(unittest.TestCase):
