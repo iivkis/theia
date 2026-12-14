@@ -29,9 +29,11 @@ class NativeCacheTests(unittest.TestCase):
                          "target": "x86_64-pc-windows-msvc"}
         self.out = self.root / "out"
         self.out.mkdir()
+        self.bindings = self.out / "bindings.rs"
+        self.bindings.write_bytes(b"/* generated FFI fixture */\n")
 
     def stage(self):
-        cache.stage(self.entry, self.identity, self.names, self.build, self.include, "")
+        cache.stage(self.entry, self.identity, self.names, self.build, self.include, "", self.bindings)
 
     def test_exact_native_outputs_round_trip_and_miss(self):
         self.assertEqual(cache.restore(self.entry, self.identity, self.names, self.out), cache.MISS)
@@ -43,6 +45,25 @@ class NativeCacheTests(unittest.TestCase):
         self.assertEqual((restored / "include/openssl/ssl.h").read_bytes(),
                          (self.include / "openssl/ssl.h").read_bytes())
         self.assertFalse((restored / "manifest.json").exists())
+        self.assertEqual((restored / "bindings.rs").read_bytes(), self.bindings.read_bytes())
+
+    def test_bindings_required_and_digest_bound(self):
+        self.bindings.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            self.stage()
+        self.bindings.write_bytes(b"\xff")
+        with self.assertRaises(UnicodeError):
+            self.stage()
+        self.bindings.write_bytes(b"/* valid FFI */")
+        self.stage()
+        stored = self.entry / "bindings.rs"
+        stored.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            cache.restore(self.entry, self.identity, self.names, self.out)
+        stored.unlink()
+        with self.assertRaises(ValueError):
+            cache.restore(self.entry, self.identity, self.names, self.out)
+        self.assertFalse((self.out / "theia-ci-native").exists())
 
     def test_wrong_identity_and_corrupt_archive_never_materialize(self):
         self.stage()
@@ -75,7 +96,9 @@ class NativeCacheTests(unittest.TestCase):
         for name, value in (("DEBUG", "false"), ("OPT_LEVEL", "3"),
                             ("CARGO_FEATURE_PREFIX_SYMBOLS", "1"),
                             ("CARGO_CFG_TARGET_FEATURE", "crt-static"),
-                            ("CMAKE_GENERATOR", "Ninja"), ("CFLAGS", "-O2")):
+                            ("CMAKE_GENERATOR", "Ninja"), ("CFLAGS", "-O2"),
+                            ("LIBCLANG_PATH", "/other/clang"), ("INCLUDE", "/other/sdk"),
+                            ("BINDGEN_EXTRA_CLANG_ARGS", "-DOTHER=1")):
             with self.subTest(name=name):
                 self.assertNotEqual(cache.variant({**base, name: value}), original)
         self.assertEqual(cache.variant({**base, "OUT_DIR": "/another/runner"}), original)
