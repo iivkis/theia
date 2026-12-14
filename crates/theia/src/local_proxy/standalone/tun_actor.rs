@@ -437,6 +437,15 @@ impl Drop for Job {
 }
 
 impl Job {
+    fn expired(&self) -> bool {
+        let limit = if matches!(&self.kind, Kind::Dns(_)) {
+            DNS_IDLE
+        } else {
+            IDLE
+        };
+        self.last.elapsed() >= limit
+    }
+
     fn live(&self, runtime: &Runtime) -> bool {
         self.cancellation.live()
             && runtime.live()
@@ -755,7 +764,7 @@ impl<R: PacketRing> Actor<'_, R> {
             let Some(job) = self.jobs.get(&flow) else {
                 return Err(denied());
             };
-            if !job.live(&self.runtime) {
+            if !job.live(&self.runtime) || job.expired() {
                 self.retire(flow).await?;
                 continue;
             }
@@ -926,8 +935,6 @@ impl<R: PacketRing> Actor<'_, R> {
                 Err(error) => self.path.ingest_rejected(error),
             }
         }
-        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
-        self.stack.poll(ms).map_err(stack_error)?;
         let ids = self.stack.ids();
         // An entire sweep over idle jobs can monopolize the current-thread
         // executor under expensive native readback. Interleave ring ingress
@@ -940,7 +947,15 @@ impl<R: PacketRing> Actor<'_, R> {
                 let job = self.jobs.get(&id)?;
                 let ready = match &job.kind {
                     Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
-                    _ => false,
+                    Kind::Tcp(tcp) => {
+                        !tcp.up.is_empty()
+                            || !tcp.down.is_empty()
+                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished)
+                    }
+                    Kind::Dns(dns) => {
+                        dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                            || dns.reply.as_ref().is_some_and(|reply| dns.written < reply.answer.len())
+                    }
                 };
                 Some((id, ready, job.last))
             })
@@ -961,12 +976,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
                 continue;
             };
-            let limit = if matches!(&job.kind, Kind::Dns(_)) {
-                DNS_IDLE
-            } else {
-                IDLE
-            };
-            let result = if !job.live(&self.runtime) || job.last.elapsed() >= limit {
+            let result = if !job.live(&self.runtime) || job.expired() {
                 Err(denied())
             } else {
                 match &mut job.kind {
