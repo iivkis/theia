@@ -710,12 +710,34 @@ async fn copy_pass_tcp<L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     flow: &FlowLease,
     live: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), ClientError> {
+    copy_pass_tcp_counted(
+        local,
+        origin,
+        flow,
+        live,
+        &runtime.control.uploaded,
+        &runtime.control.downloaded,
+    )
+    .await
+}
+
+// Share the actual guarded relay with the native socket regression.
+// Test fixtures supply isolated loopback sockets and an independent
+// authority; production still supplies its real runtime/flow checks.
+async fn copy_pass_tcp_counted<L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    local: L,
+    origin: TcpStream,
+    flow: &FlowLease,
+    live: &(dyn Fn() -> bool + Sync),
+    uploaded: &AtomicU64,
+    downloaded: &AtomicU64,
+) -> Result<(), ClientError> {
     let mut local = GuardedIo::new(local, live)
         .with_flow(flow, PacketAction::Pass)
-        .counted(&runtime.control.downloaded);
+        .counted(downloaded);
     let mut origin = GuardedIo::new(origin, live)
         .with_flow(flow, PacketAction::Pass)
-        .counted(&runtime.control.uploaded);
+        .counted(uploaded);
     copy_scoped_tcp(&mut local, &mut origin).await
 }
 
