@@ -29,7 +29,7 @@ use crate::{
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::Ordering, Arc, RwLock},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -62,6 +62,8 @@ struct Runtime {
     tun_evidence: dpi::StandaloneEvidence,
     native_tun: bool,
     native_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    // Aggregate successful native Pass carrier receives, not delivery proof.
+    native_udp_pass_rx: AtomicU64,
     control: Arc<Control>,
 }
 
@@ -1645,6 +1647,10 @@ async fn connected_udp_loop(
             }
             received = origin.recv(&mut buffer) => {
                 let count = received.map_err(|_| ClientError::Io)?;
+                if production && runtime.native_tun {
+                    let _ = runtime.native_udp_pass_rx.fetch_update(
+                        Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1)));
+                }
                 if !live() { return Err(denied()); }
                 if !production && count > crate::protocol::MAX_DATAGRAM { continue; }
                 #[cfg(target_arch = "x86_64")]
@@ -2002,6 +2008,7 @@ async fn run_inner(
         tun_evidence: dpi::StandaloneEvidence::new(),
         native_tun: false,
         native_guard: None,
+        native_udp_pass_rx: AtomicU64::new(0),
         control: control.clone(),
     });
     let config = &active.document().anti_dpi.proxy;
