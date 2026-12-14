@@ -821,6 +821,84 @@ pub mod flow_stack {
             }
         }
 
+        // A bounded L3 application fixture for the actual TCP actor pump.
+        // Only the test owns this peer; no operating-system routes or
+        // physical egress permissions are installed.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) struct TcpComponentPeer {
+            iface: Interface,
+            link: Link,
+            sockets: SocketSet<'static>,
+            handle: SocketHandle,
+        }
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        impl TcpComponentPeer {
+            pub(crate) fn new(source: SocketAddr, destination: SocketAddr) -> Self {
+                let (mut iface, link, mut sockets) = peer(source.ip(), destination.ip());
+                let mut socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                    tcp::SocketBuffer::new(vec![0; TCP_BYTES]),
+                );
+                socket
+                    .connect(iface.context(), destination, source.port())
+                    .unwrap();
+                let handle = sockets.add(socket);
+                Self { iface, link, sockets, handle }
+            }
+
+            pub(crate) fn exchange(
+                &mut self,
+                stack: &mut FlowStack,
+                ms: i64,
+                mut admit: impl FnMut(FlowId, Tuple),
+                mut authorize: impl FnMut(OutputMeta, &[u8]),
+            ) {
+                let _ = self.iface.poll(Instant::from_millis(ms), &mut self.link, &mut self.sockets);
+                while let Some(frame) = self.link.tx.pop_front() {
+                    if let Ingress::New(id, tuple) = stack.ingest(&frame, true).unwrap() {
+                        admit(id, tuple);
+                        stack.admit(id).unwrap();
+                    }
+                }
+                stack.poll(ms).unwrap();
+                while let Some((meta, frame)) = stack.peek_output().unwrap() {
+                    authorize(meta, frame);
+                    assert!(self.link.push(frame));
+                    stack.commit_output(meta.ticket).unwrap();
+                    assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
+                }
+                assert!(!self.link.fault);
+            }
+
+            pub(crate) fn send_once(&mut self, data: &[u8]) -> bool {
+                let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+                if !socket.can_send() {
+                    return false;
+                }
+                assert_eq!(socket.send_slice(data).unwrap(), data.len());
+                true
+            }
+
+            pub(crate) fn receive(&mut self, out: &mut [u8]) -> usize {
+                let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+                if socket.can_recv() {
+                    socket.recv_slice(out).unwrap()
+                } else {
+                    0
+                }
+            }
+
+            pub(crate) fn receive_eof(&self) -> bool {
+                let socket = self.sockets.get::<tcp::Socket>(self.handle);
+                !socket.may_recv() && !socket.can_recv()
+            }
+
+            pub(crate) fn close(&mut self) {
+                self.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            }
+        }
+
         /// Deterministic peer -> actual smoltcp L3 stack -> relay payload ->
         /// committed reverse output -> peer. No Wintun driver or carrier
         /// privileges are simulated as native Windows evidence.
