@@ -86,10 +86,20 @@ impl FlowSchedule {
 
 // Equal-priority ready work is served oldest-first, not newest-arrival
 // first. Idle flows use the fair sweep; no extra authorization is granted.
-fn preferred_ready<T: Copy>(ready: impl Iterator<Item = (T, u8, Instant)>) -> Option<T> {
-    ready
-        .max_by_key(|(_, priority, last_served)| (*priority, std::cmp::Reverse(*last_served)))
-        .map(|(id, _, _)| id)
+fn preferred_ready<T: Copy>(ready: impl Iterator<Item = (T, u8, Instant)>) -> [Option<T>; 2] {
+    let mut selected: [Option<(T, Instant)>; 2] = [None, None];
+    for (id, priority, last_served) in ready {
+        let slot = match priority {
+            2 => &mut selected[0],
+            1 => &mut selected[1],
+            _ => continue,
+        };
+        // Match max_by_key's last-on-tie behavior for each priority.
+        if slot.is_none_or(|(_, previous)| last_served <= previous) {
+            *slot = Some((id, last_served));
+        }
+    }
+    selected.map(|slot| slot.map(|(id, _)| id))
 }
 
 const IDLE: Duration = Duration::from_secs(60);
@@ -1030,7 +1040,7 @@ impl<R: PacketRing> Actor<'_, R> {
         // executor under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
-        let ready: Vec<_> = ids
+        let ready = ids
             .iter()
             .copied()
             .filter_map(|id| {
@@ -1084,25 +1094,12 @@ impl<R: PacketRing> Actor<'_, R> {
                     _ => 0,
                 };
                 (priority != 0).then_some((id, priority, job.last_served))
-            })
-            .collect();
+            });
         // Keep one slot for fresh input even under a continuous stream of
         // completed DNS or carrier replies. Unused slots fall back to the
-        // same bounded fair sweep.
-        let preferred = [
-            preferred_ready(
-                ready
-                    .iter()
-                    .copied()
-                    .filter(|(_, priority, _)| *priority == 2),
-            ),
-            preferred_ready(
-                ready
-                    .iter()
-                    .copied()
-                    .filter(|(_, priority, _)| *priority == 1),
-            ),
-        ];
+        // same bounded fair sweep. Select both in one scan without allocating
+        // an intermediate ready vector or changing authorization.
+        let preferred = preferred_ready(ready);
         let batch =
             self.flow_schedule
                 .batch(&ids, preferred.into_iter().flatten(), FlowId::incarnation);
@@ -2003,16 +2000,42 @@ mod cleanup_tests {
         let later = now + Duration::from_millis(1);
         assert_eq!(
             preferred_ready([(1, 1, now), (2, 2, later), (3, 2, now)].into_iter()),
-            Some(3)
+            [Some(3), Some(1)]
         );
         assert_eq!(
             preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter()),
-            Some(2)
+            [Some(2), None]
         );
         assert_eq!(
             preferred_ready(std::iter::empty::<(u64, u8, Instant)>()),
-            None
+            [None, None]
         );
+    }
+
+    #[test]
+    fn single_scan_ready_selection_matches_independent_two_pass_reference() {
+        let now = Instant::now();
+        // All 3^6 priority assignments, including idle, and 2^6 age
+        // assignments, including ties. Keep the prior selection as the oracle.
+        for mut priorities in 0u32..729 {
+            let priority: [u8; 6] = std::array::from_fn(|_| {
+                let p = (priorities % 3) as u8;
+                priorities /= 3;
+                p
+            });
+            for ages in 0u32..64 {
+                let ready: [(usize, u8, Instant); 6] = std::array::from_fn(|i| {
+                    (i, priority[i], now + Duration::from_millis(u64::from((ages >> i) & 1)))
+                });
+                let expected = [2, 1].map(|wanted| {
+                    ready.iter().copied()
+                        .filter(|(_, p, _)| *p == wanted)
+                        .max_by_key(|(_, p, time)| (*p, std::cmp::Reverse(*time)))
+                        .map(|(id, _, _)| id)
+                });
+                assert_eq!(preferred_ready(ready.into_iter()), expected);
+            }
+        }
     }
 
     #[test]
