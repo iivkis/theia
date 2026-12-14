@@ -570,6 +570,20 @@ class SpecContractTests(unittest.TestCase):
         self.assertRegex(standalone, r"flow\s*\.guard\(\s*connected_udp_loop\(")
         self.assertRegex(diagnostic, r"flow\s*\.guard\(\s*connected_udp_loop\(")
 
+    def test_tun_owner_runtime_separates_worker_polling_without_moving_owner(self):
+        service = read("crates/theia/src/routing/windows_guard/service.rs")
+        builder = service[service.index("fn owner_runtime("):service.index("fn wide(")]
+        self.assertIn("Builder::new_multi_thread()", builder)
+        self.assertIn(".worker_threads(2)", builder)
+        self.assertIn("ConnectIssue::Runtime.at(owner_runtime())?", service)
+        owner = service[service.index("runtime.block_on(async {"):]
+        self.assertLess(owner.index("MachineOwner::prepare("), owner.index("run_owned_tun("))
+        self.assertIn("tokio::pin!(work);", owner)
+        self.assertNotIn("tokio::spawn(work)", owner)
+        registrar = read("crates/theia/src/routing/windows_guard/registrar.rs")
+        self.assertIn("state: Mutex<State>", registrar)
+        self.assertIn("owner_thread_progresses_while_scoped_workers_are_in_synchronous_calls", service)
+
     def test_machine_reservation_spans_policy_publication_and_capture_owner(self):
         prefix = "crates/theia/src/routing/windows_guard/"
         owner = read(prefix + "owner.rs")
