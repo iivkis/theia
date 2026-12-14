@@ -112,6 +112,22 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
         io::Error::last_os_error().raw_os_error(),
         Some(ERROR_BUFFER_OVERFLOW as i32)
     );
+    // Call the shared production send operation on the actually saturated
+    // session. The submit callback must not run even once. A successful
+    // unexpected allocation remains unsubmitted and RAII ends the session.
+    let frame = [0u8; MTU];
+    for _ in 0..3 {
+        let sent = unsafe {
+            native_send::try_send_packet(
+                &frame,
+                MTU,
+                |length| allocate(session.0, length),
+                |_| panic!("full ring unexpectedly submitted a packet"),
+            )
+        };
+        assert_eq!(sent.unwrap(), false);
+    }
+    eprintln!("native Wintun production send rejects saturated ring PASS");
     // End cancels outstanding unsubmitted reservations. Never dereference
     // them or call SendPacket; no stale pointer escapes this function.
     drop(session);
@@ -122,6 +138,11 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
         clock.elapsed().as_millis()
     );
 }
+
+// This is the same source used by Ring::try_send, not a second ABI
+// implementation. Only the fixture supplies the saturated session.
+#[path = "../../src/routing/wintun/send.rs"]
+mod native_send;
 
 const DNS: u16 = 53;
 const SYN: u8 = 2;
@@ -921,7 +942,10 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
     }
     assert!(stack.ids().is_empty());
     assert_eq!(controlled_pressure, 0);
-    eprintln!("native Wintun UDP controlled backpressure retry PASS");
+    eprintln!(
+        "native Wintun {} UDP controlled backpressure retry PASS",
+        if local.is_ipv4() { "IPv4" } else { "IPv6" }
+    );
 }
 
 // Run the actual production TCP pump over the verified Wintun ring and

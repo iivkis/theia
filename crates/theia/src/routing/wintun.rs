@@ -4,6 +4,7 @@
 //! installation directory before loading the pinned DLL.
 pub mod capture;
 pub(super) mod device;
+mod send;
 pub use super::windows_carrier::PhysicalInterface;
 
 use super::tun_stack::{PacketRing, MTU};
@@ -22,7 +23,7 @@ use std::{
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{FreeLibrary, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE},
+        Foundation::{FreeLibrary, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE},
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex,
@@ -384,24 +385,17 @@ impl PacketRing for Ring {
         Ok(Some(used))
     }
     fn try_send(&mut self, frame: &[u8]) -> io::Result<bool> {
-        if frame.is_empty() || frame.len() > MTU {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let api = &self.adapter.driver;
-        let packet = unsafe { (api.allocate)(self.session, frame.len() as u32) };
-        if packet.is_null() {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) {
-                Ok(false)
-            } else {
-                Err(error)
-            };
-        }
+        // SAFETY: this live Ring owns the session; the allocation and
+        // submission callbacks refer to that exact pinned native ABI.
         unsafe {
-            ptr::copy_nonoverlapping(frame.as_ptr(), packet, frame.len());
-            (api.send)(self.session, packet);
+            send::try_send_packet(
+                frame,
+                MTU,
+                |length| (api.allocate)(self.session, length),
+                |packet| (api.send)(self.session, packet),
+            )
         }
-        Ok(true)
     }
 }
 
