@@ -295,6 +295,9 @@ impl TcpJob {
             match Pin::new(&mut self.pipe).poll_write(&mut cx, &self.up) {
                 Poll::Ready(Ok(n)) if n != 0 && n <= self.up.len() => {
                     self.up.drain(..n);
+                    if !self.up.is_empty() {
+                        self.pipe_write_ready.wake_by_ref();
+                    }
                     path.tcp_upload_bytes = path.tcp_upload_bytes.saturating_add(n as u64);
                 }
                 Poll::Pending => {}
@@ -1124,8 +1127,7 @@ impl<R: PacketRing> Actor<'_, R> {
                         2
                     }
                     Kind::Tcp(tcp)
-                        if pending
-                            || !tcp.up.is_empty()
+                        if (pending && tcp.up.is_empty())
                             || (!tcp.up.is_empty() && tcp.pipe_write_ready.pending())
                             || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
                     {
