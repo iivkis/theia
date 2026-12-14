@@ -968,14 +968,19 @@ impl<R: PacketRing> Actor<'_, R> {
                     }
                     Kind::Dns(dns) => {
                         dns.task.as_ref().is_some_and(JoinHandle::is_finished)
-                            || dns.reply.as_ref().is_some_and(|reply| dns.written < reply.answer.len())
+                            || dns
+                                .reply
+                                .as_ref()
+                                .is_some_and(|reply| dns.written < reply.answer.len())
                     }
                 };
                 Some((id, ready, job.last))
             })
             .max_by_key(|(_, ready, last)| (*ready, *last))
             .map(|(id, _, _)| id);
-        let batch = self.flow_schedule.batch(&ids, preferred, FlowId::incarnation);
+        let batch = self
+            .flow_schedule
+            .batch(&ids, preferred, FlowId::incarnation);
         let mut output_budget = WORK;
         // Already-authorized output and ACKs need not wait for a flow
         // sweep. Both drains share the existing exact attempt budget.
@@ -1369,7 +1374,10 @@ mod cleanup_tests {
             assert!(batch.len() <= COOPERATIVE_BATCH);
             assert_eq!(batch.first(), Some(&31));
             assert_eq!(
-                batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                batch
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
                 batch.len()
             );
             visited.extend(batch);
@@ -1379,7 +1387,10 @@ mod cleanup_tests {
 
     #[test]
     fn bounded_schedule_handles_removed_cursor_and_new_incarnations() {
-        let mut schedule = FlowSchedule { cursor: 4, ceiling: 9 };
+        let mut schedule = FlowSchedule {
+            cursor: 4,
+            ceiling: 9,
+        };
         assert_eq!(
             schedule.batch(&[1, 3, 5, 6, 9, 10], Some(1), |id| id),
             vec![1, 5, 6, 9]
@@ -1389,10 +1400,7 @@ mod cleanup_tests {
             schedule.batch(&[1, 3, 5, 6, 10, 11], Some(9), |id| id),
             vec![1, 3, 5, 6]
         );
-        assert_eq!(
-            schedule.batch(&[11], Some(11), |id| id),
-            vec![11]
-        );
+        assert_eq!(schedule.batch(&[11], Some(11), |id| id), vec![11]);
         assert!(schedule.batch::<u64>(&[], None, |id| id).is_empty());
     }
 
