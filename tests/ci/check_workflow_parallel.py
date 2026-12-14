@@ -484,9 +484,11 @@ require(workflow.count("windows-cross-sid-ci.ps1") == 1
         and "windows-cross-sid-ci.ps1" not in job("windows-smoke"),
         "run the mandatory real Cross-SID test once in the existing F-14 native lane")
 contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON artifact paths"),
-         "--test access_key_cross_host --test windows_pipe_cross_sid --no-run",
+         "--test access_key_cross_host --test windows_pipe_cross_sid --lib --no-run",
          "$_.target.name -eq 'windows_pipe_cross_sid'", "$sidTests.Count -ne 1",
-         "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)")
+         "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)",
+         "$_.target.kind -contains 'lib'", "$_.profile.test -eq $true",
+         "$actorTests.Count -ne 1", "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)")
 sid_launcher = (ROOT / "scripts/windows-cross-sid-probe.ps1").read_text(encoding="utf-8")
 sid_test = (ROOT / "crates/theia/tests/windows_pipe_cross_sid.rs").read_text(encoding="utf-8")
 contains(sid_launcher, "Start-Process -FilePath $harness -Credential $credential",
@@ -514,7 +516,8 @@ contains(access_build, "name: ${{ matrix.job_name }}", "fail-fast: false",
          "$_.profile.test -eq $false", "$_.target.kind -contains 'bin'",
          "save-if: false", "actions/upload-artifact@v4",
          "Real elevated TUN installer and repair lifecycle (mandatory)\n        if: runner.os == 'Windows' && matrix.lane == 'native'\n        shell: powershell",
-         'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"')
+         'scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe"',
+         '-ActorHarness "$env:THEIA_NATIVE_ACTOR_IMAGE"')
 # Both native role graphs now require the shared BoringSSL engine, while
 # Retired QUIC and TLS engines must be absent from every dependency graph.
 contains(access_build, "cargo tree --locked -p theia -e normal,build,dev --all-features --target all",
