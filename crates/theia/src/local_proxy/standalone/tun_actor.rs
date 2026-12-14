@@ -1647,10 +1647,10 @@ mod cleanup_tests {
         assert!(!cooperate(0, &control).await);
     }
 
-    // Exercise the real Actor tick/flush/retirement sequence under a
-    // controlled PacketRing failure. No native driver, physical egress or
-    // machine-wide policy is involved. The hosted ABI saturation test is
-    // separate; this fixture does not establish full native enforcement.
+    // Exercise the same Actor tick/flush/retirement sequence with either
+    // a controlled refusal or an actually saturated native output ring.
+    // Ingress remains synthetic and all physical carriers are refused;
+    // neither fixture establishes machine-wide native enforcement.
     struct PressureRing<'a> {
         ingress: std::collections::VecDeque<Vec<u8>>,
         native: Option<&'a mut crate::routing::wintun::Ring>,
@@ -1931,6 +1931,14 @@ mod cleanup_tests {
             .expect("bounded native actor pressure fixture");
             eprintln!("native actor IPv{family} saturated ring cancellation PASS count={count}");
         }
+        // Both address families contend in the same actor tick as well.
+        timeout(
+            Duration::from_secs(5),
+            actor_pressure_fixture(true, Some(&mut ring), None),
+        )
+        .await
+        .expect("bounded concurrent dual-stack native actor pressure fixture");
+        eprintln!("native actor dual-stack saturated ring cancellation PASS count={count}");
         // No reservations were submitted. EndSession cancels the exact
         // native session; the installer parent checks adapter removal.
         drop(ring);
