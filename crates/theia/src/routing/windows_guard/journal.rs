@@ -250,8 +250,18 @@ impl Record {
     }
 
     #[cfg(test)]
-    pub(super) fn test_pending() -> Self {
-        Self::new([1; 32]).unwrap()
+    pub(super) fn test_pending(capture: Option<CaptureIdentity>) -> Self {
+        let mut record = Self::new([1; 32]).unwrap();
+        record.capture = capture;
+        record.validate().unwrap();
+        record
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_with_phase(&self, phase: Phase) -> Self {
+        let mut record = self.clone();
+        record.phase = phase;
+        record
     }
 
     pub fn guard(&self) -> &GuardPlan {

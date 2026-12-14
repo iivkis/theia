@@ -741,8 +741,8 @@ mod tests {
 
     #[test]
     fn interrupted_mutation_restarts_from_observed_state_without_old_confirmation() {
-        let record = Record::test_pending();
         let capture = Some(CaptureIdentity { luid: 7, index: 8 });
+        let record = Record::test_pending(capture);
         let initial = Review::CapturePresent { capture, kind: DeviceKind::Installed };
         let old_pin = confirmation(&record, initial).unwrap();
         for (stage, phase, guard) in [
@@ -765,7 +765,10 @@ mod tests {
             if let Some(phase) = phase {
                 let fresh = state.review();
                 assert_eq!(fresh, Review::Ready { guard, phase });
-                let fresh_pin = confirmation(&record, fresh).unwrap();
+                // The durable marker changes the encoded journal as well
+                // as the reviewed observation. Keep both inputs consistent.
+                let current_record = record.test_with_phase(phase);
+                let fresh_pin = confirmation(&current_record, fresh).unwrap();
                 assert!(require_confirmation(old_pin, fresh_pin).is_err());
                 state.fail_after = None;
                 execute(&mut state, fresh).unwrap();
@@ -778,10 +781,11 @@ mod tests {
 
     #[test]
     fn recovery_confirmation_binds_transaction_and_exact_capture_identity() {
-        let record = Record::test_pending();
-        let other = Record::test_pending();
+        let capture = Some(CaptureIdentity { luid: 7, index: 8 });
+        let record = Record::test_pending(capture);
+        let other = Record::test_pending(capture);
         let review = Review::CapturePresent {
-            capture: Some(CaptureIdentity { luid: 7, index: 8 }),
+            capture,
             kind: DeviceKind::Installed,
         };
         let pin = confirmation(&record, review).unwrap();
