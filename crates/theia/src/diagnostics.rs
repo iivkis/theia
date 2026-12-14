@@ -1012,6 +1012,55 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires disposable elevated installer CI with a protected fixture directory"]
+    fn native_protected_export_preserves_acl_and_refuses_aliases() {
+        use crate::routing::windows_guard::service::verify_machine_file;
+
+        assert_eq!(env::var("CI").as_deref(), Ok("true"));
+        assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+        let dir = PathBuf::from(env::var_os("ProgramFiles").unwrap())
+            .join("TheiaAntiDpi")
+            .join("logs")
+            .join("trace-export-fixture");
+        let _pin = crate::routing::windows_guard::service::pin_machine_directory(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let valid = dir.join("theia-1-123.trace.log");
+        let foreign = dir.join("fixture-unrelated");
+        let alias = dir.join("theia-2-456.trace.log");
+        let input = b"event=fixture_valid\npartial_record";
+        new_file(&valid, true).unwrap().write_all(input).unwrap();
+        new_file(&foreign, true)
+            .unwrap()
+            .write_all(b"event=fixture_alias_must_not_export\n")
+            .unwrap();
+        fs::hard_link(&foreign, &alias).unwrap();
+
+        let output = export_from(&dir, true).unwrap();
+        let exported = fs::File::open(&output).unwrap();
+        verify_machine_file(&exported).unwrap();
+        let text = fs::read_to_string(&output).unwrap();
+        assert!(text.contains("event=fixture_valid"));
+        assert!(!text.contains("partial_record"));
+        assert!(!text.contains("fixture_alias_must_not_export"));
+        assert_eq!(fs::read(&valid).unwrap(), input);
+        assert_eq!(fs::read(&foreign).unwrap(), b"event=fixture_alias_must_not_export\n");
+        drop(exported);
+        fs::remove_file(output).unwrap();
+        fs::remove_file(valid).unwrap();
+
+        // Only a named hardlink remains; fail rather than report an empty
+        // successful export. The source and its alias remain untouched.
+        assert!(export_from(&dir, true).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read(&alias).unwrap(), fs::read(&foreign).unwrap());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(foreign).unwrap();
+    }
+
     #[test]
     fn protected_export_reports_success_and_failure_independently() {
         let installed = machine_export_message(
