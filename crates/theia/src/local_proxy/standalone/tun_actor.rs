@@ -33,6 +33,33 @@ async fn cooperate(index: usize) {
     }
 }
 
+// The stack returns ascending incarnation IDs. Reserve at most one slot
+// for ready/recent traffic and advance a persistent round-robin cursor
+// through the remaining slots. Continuous arrivals cannot starve the
+// older flows. Removed IDs do not invalidate the cursor.
+fn scheduled_batch<T: Copy + PartialEq>(
+    ids: &[T],
+    preferred: Option<T>,
+    cursor: &mut u64,
+    incarnation: impl Fn(T) -> u64,
+) -> Vec<T> {
+    let mut batch = Vec::with_capacity(COOPERATIVE_BATCH);
+    if let Some(id) = preferred.filter(|id| ids.contains(id)) {
+        batch.push(id);
+    }
+    let start = ids.partition_point(|id| incarnation(*id) <= *cursor);
+    for id in ids[start..].iter().chain(&ids[..start]).copied() {
+        *cursor = incarnation(id);
+        if !batch.contains(&id) {
+            batch.push(id);
+        }
+        if batch.len() == COOPERATIVE_BATCH {
+            break;
+        }
+    }
+    batch
+}
+
 const IDLE: Duration = Duration::from_secs(60);
 const DNS_IDLE: Duration = Duration::from_secs(15);
 
@@ -537,6 +564,7 @@ struct Actor<'a, R> {
     capture_live: &'a dyn Fn() -> bool,
     capture_checked: Instant,
     jobs: HashMap<FlowId, Job>,
+    flow_cursor: u64,
     #[cfg(all(windows, target_arch = "x86_64"))]
     counters: crate::anti_dpi::session::TunCounters,
     path: PathEvidence,
@@ -900,21 +928,31 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
         self.stack.poll(ms).map_err(stack_error)?;
-        let mut ids = self.stack.ids();
-        // Ready UDP replies must not wait behind every idle flow. Keep
-        // relative order within both groups and still visit every flow.
-        ids.sort_by_cached_key(|id| {
-            !self.jobs.get(id).is_some_and(|job| match &job.kind {
-                Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
-                _ => false,
+        let ids = self.stack.ids();
+        // An entire sweep over idle jobs can monopolize the current-thread
+        // executor under expensive native readback. Interleave ring ingress
+        // and egress with bounded flow batches. Every actual operation still
+        // runs its original liveness and per-incarnation authorization.
+        let preferred = ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let job = self.jobs.get(&id)?;
+                let ready = match &job.kind {
+                    Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
+                    _ => false,
+                };
+                Some((id, ready, job.last))
             })
-        });
+            .max_by_key(|(_, ready, last)| (*ready, *last))
+            .map(|(id, _, _)| id);
+        let batch = scheduled_batch(&ids, preferred, &mut self.flow_cursor, FlowId::incarnation);
         let mut output_budget = WORK;
-        for (index, id) in ids.into_iter().enumerate() {
+        // Already-authorized output and ACKs need not wait for a flow
+        // sweep. Both drains share the existing exact attempt budget.
+        self.flush_output(&mut output_budget).await?;
+        for (index, id) in batch.into_iter().enumerate() {
             cooperate(index).await;
-            if index != 0 && index.is_multiple_of(COOPERATIVE_BATCH) && output_budget != 0 {
-                self.flush_output(&mut output_budget).await?;
-            }
             let Some(job) = self.jobs.get_mut(&id) else {
                 // A preceding output batch may have revoked and joined
                 // this flow. Retire only if its stack slot still exists.
@@ -973,6 +1011,9 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
+        // Give relay workers an opportunity to progress after the batch,
+        // before polling the stack and injecting the newly staged output.
+        tokio::task::yield_now().await;
         self.flush_output(&mut output_budget).await?;
         // Normal TCP completion: only free after all stack output/ACKs
         // have drained. Revocation paths explicitly clear pending output.
@@ -1226,6 +1267,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
         capture_live,
         capture_checked: Instant::now(),
         jobs: HashMap::new(),
+        flow_cursor: 0,
         #[cfg(all(windows, target_arch = "x86_64"))]
         counters: Default::default(),
         path: Default::default(),
@@ -1291,6 +1333,43 @@ mod cleanup_tests {
         path.slow_ticks = u64::MAX;
         path.record_tick(Duration::from_millis(100));
         assert_eq!(path.slow_ticks, u64::MAX);
+    }
+
+    #[test]
+    fn bounded_schedule_preserves_fairness_with_continuously_preferred_flow() {
+        let ids: Vec<u64> = (1..=31).collect();
+        let mut cursor = 0;
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..11 {
+            let batch = scheduled_batch(&ids, Some(31), &mut cursor, |id| id);
+            assert_eq!(batch.len(), COOPERATIVE_BATCH);
+            assert_eq!(batch.first(), Some(&31));
+            assert_eq!(
+                batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                batch.len()
+            );
+            visited.extend(batch);
+        }
+        assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn bounded_schedule_handles_removed_cursor_and_new_incarnations() {
+        let mut cursor = 4;
+        assert_eq!(
+            scheduled_batch(&[1, 3, 5, 6, 9, 10], Some(1), &mut cursor, |id| id),
+            vec![1, 5, 6, 9]
+        );
+        assert_eq!(cursor, 9);
+        assert_eq!(
+            scheduled_batch(&[1, 3, 5, 6, 10, 11], Some(9), &mut cursor, |id| id),
+            vec![10, 11, 1, 3]
+        );
+        assert_eq!(
+            scheduled_batch(&[11], Some(11), &mut cursor, |id| id),
+            vec![11]
+        );
+        assert!(scheduled_batch::<u64>(&[], None, &mut cursor, |id| id).is_empty());
     }
 
     #[tokio::test]
