@@ -492,6 +492,16 @@ pub(super) fn assert_native_carrier_readback(engine: &Engine, plan: &GuardPlan) 
                         assert!(verify(engine, plan, wrong).is_err());
                         Ok(())
                     })?;
+                    let mut wrong_identity = Identity {
+                        app: identity.app.clone(),
+                        user: identity.user.clone(),
+                    };
+                    assert!(!wrong_identity.app.is_empty());
+                    wrong_identity.app[0] ^= 1;
+                    with_filter(plan, &wrong_identity, tuple, key, inbound, |wrong| {
+                        assert!(verify(engine, plan, wrong).is_err());
+                        Ok(())
+                    })?;
                     check(unsafe { FwpmFilterDeleteByKey0(engine.0, &expected.filterKey) })?;
                     Ok(())
                 }).unwrap();
