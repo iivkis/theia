@@ -1813,7 +1813,11 @@ mod cleanup_tests {
                     for selected in schedule.batch(&stack.ids(), preferred, FlowId::incarnation) {
                         assert_eq!(selected, id);
                         check(false);
-                        job.pump_admitted(&mut stack, selected, &mut path).unwrap();
+                        // A final ACK may close the stack after the pump
+                        // has already delivered EOF in both directions.
+                        if !job.upload_eof || !job.download_eof {
+                            job.pump_admitted(&mut stack, selected, &mut path).unwrap();
+                        }
                     }
                 }
                 if release.is_some() && received_rx.try_recv().is_ok() {
@@ -1830,7 +1834,7 @@ mod cleanup_tests {
                     app.close();
                     closed = true;
                 }
-                if closed && job.upload_eof {
+                if closed && job.upload_eof && job.download_eof {
                     assert!(release.is_none());
                     assert_eq!(path.tcp_download_bytes, response.len() as u64);
                     assert_eq!(path.tcp_staged_bytes, response.len() as u64);
