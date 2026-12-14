@@ -390,6 +390,7 @@ struct DnsJob {
     resolver: IpAddr,
     framer: TcpFramer,
     task: Option<Worker<PreparedVirtualDns>>,
+    query_started: Option<Instant>,
     reply: Option<NativeDnsReply>,
     written: usize,
     finished: bool,
@@ -411,9 +412,21 @@ impl DnsJob {
         id: FlowId,
         key: FlowKey,
         cancellation: &FlowCancellation,
+        path: &mut PathEvidence,
     ) -> Result<(), ClientError> {
         if let Some(prepared) = completed(&mut self.task).await? {
+            path.dns_prepared = path.dns_prepared.saturating_add(1);
+            if let Some(started) = self.query_started.take() {
+                path.dns_max_prepare_ms = path.dns_max_prepare_ms.max(
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+            }
+            let started = Instant::now();
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
+            path.dns_published = path.dns_published.saturating_add(1);
+            path.dns_max_publish_ms = path.dns_max_publish_ms.max(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
             self.written = 0;
         }
         if let Some(reply) = &self.reply {
@@ -462,6 +475,8 @@ impl DnsJob {
             Err(error) => return Err(stack_error(error)),
         };
         if let Some(query) = query {
+            self.query_started = Some(Instant::now());
+            path.dns_queries = path.dns_queries.saturating_add(1);
             self.task = Some(spawn_scoped(
                 registrar,
                 cancellation,
@@ -602,6 +617,11 @@ struct PathEvidence {
     udp_reply_dequeued: u64,
     udp_reply_staged: u64,
     udp_reply_injected: u64,
+    dns_queries: u64,
+    dns_prepared: u64,
+    dns_published: u64,
+    dns_max_prepare_ms: u64,
+    dns_max_publish_ms: u64,
     max_tick_ms: u64,
     slow_ticks: u64,
 }
@@ -689,6 +709,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 resolver,
                 framer: TcpFramer::default(),
                 task: None,
+                query_started: None,
                 reply: None,
                 written: 0,
                 finished: false,
@@ -1108,6 +1129,7 @@ impl<R: PacketRing> Actor<'_, R> {
                             id,
                             job.key,
                             &job.cancellation,
+                            &mut self.path,
                         )
                         .await
                     }
@@ -1175,6 +1197,11 @@ impl<R: PacketRing> Actor<'_, R> {
                         crate::diagnostics::Value::Count(self.path.udp_reply_staged),
                     "udp_reply_injected" =
                         crate::diagnostics::Value::Count(self.path.udp_reply_injected),
+                    "dns_queries" = crate::diagnostics::Value::Count(self.path.dns_queries),
+                    "dns_prepared" = crate::diagnostics::Value::Count(self.path.dns_prepared),
+                    "dns_published" = crate::diagnostics::Value::Count(self.path.dns_published),
+                    "dns_max_prepare_ms" = crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
+                    "dns_max_publish_ms" = crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
