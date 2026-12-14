@@ -306,9 +306,15 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     $probeStage = 'bind'
     $socketError = 0
     $probeClock = [Diagnostics.Stopwatch]::StartNew()
+    $sendUnixMs = 0L
+    $sendElapsedMs = 0L
+    # Positive virtual UDP has the specified 5s first-response deadline.
+    # Preserve the old 1.5s threshold as a latency observation, not a
+    # retransmission trigger. Physical and negative controls are unchanged.
+    $positiveTunUdp = $Udp -and !$Dns -and !$Physical -and $Expected
     try {
         $socket.SendTimeout = 1500
-        $socket.ReceiveTimeout = if ($Dns -and !$Physical) { 8000 } else { 1500 }
+        $socket.ReceiveTimeout = if ($Dns -and !$Physical) { 8000 } elseif ($positiveTunUdp) { 5000 } else { 1500 }
         $wildcard = if ($family -eq 4) { [Net.IPAddress]::Any } else { [Net.IPAddress]::IPv6Any }
         $socket.Bind([Net.IPEndPoint]::new($wildcard, $sourcePort))
         if ($socket.LocalEndPoint.Port -ne $sourcePort) { throw 'Fixture source port bind mismatch.' }
@@ -357,6 +363,8 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                         $alias = Assert-DnsReply $query $reply $Physical $family
                         $received = $true
                     } else {
+                        $sendUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                        $sendElapsedMs = $probeClock.ElapsedMilliseconds
                         $sent = $socket.Send($nonce)
                         if ($sent -ne $nonce.Length) { throw 'Partial fixture send.' }
                         $probeStage = 'receive'
@@ -382,6 +390,12 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             $socketError = [int]$cause.NativeErrorCode
         }
     } finally { $socket.Dispose() }
+    if ($positiveTunUdp -and $sendUnixMs -ne 0) {
+        $responseMs = $probeClock.ElapsedMilliseconds - $sendElapsedMs
+        $resultUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Write-Host "UDP first response family=$family phase=$Phase received=$received send_unix_ms=$sendUnixMs result_unix_ms=$resultUnixMs elapsed_ms=$responseMs within_1500ms=$($responseMs -le 1500)"
+        if ($received -and $responseMs -gt 5000) { throw 'Virtual UDP first response exceeded 5s deadline.' }
+    }
     Evidence @{ kind = 'result'; nonce = $hex; received = $received; alias = $alias } $Dns
     if ($received -ne $Expected) {
         Write-Host "Fixture transport failure stage=$probeStage socket_code=$socketError elapsed_ms=$($probeClock.ElapsedMilliseconds)"
