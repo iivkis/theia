@@ -1555,6 +1555,222 @@ mod cleanup_tests {
         assert!(!cooperate(0, &control).await);
     }
 
+    // Exercise the real Actor tick/flush/retirement sequence under a
+    // controlled PacketRing failure. No native driver, physical egress or
+    // machine-wide policy is involved. The hosted ABI saturation test is
+    // separate; this fixture does not establish full native enforcement.
+    struct PressureRing {
+        ingress: std::collections::VecDeque<Vec<u8>>,
+        blocked: bool,
+        refused: Vec<Vec<u8>>,
+        delivered: Vec<Vec<u8>>,
+    }
+
+    impl PacketRing for PressureRing {
+        fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
+            let Some(frame) = self.ingress.pop_front() else {
+                return Ok(None);
+            };
+            assert!(frame.len() <= out.len());
+            out[..frame.len()].copy_from_slice(&frame);
+            Ok(Some(frame.len()))
+        }
+
+        fn try_send(&mut self, frame: &[u8]) -> std::io::Result<bool> {
+            if self.blocked {
+                self.refused.push(frame.to_vec());
+                Ok(false)
+            } else {
+                self.delivered.push(frame.to_vec());
+                Ok(true)
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RefuseCarriers {
+        retired: std::sync::atomic::AtomicBool,
+    }
+
+    impl carrier_socket::Registrar for RefuseCarriers {
+        fn tcp(
+            &self,
+            _: &tokio::net::TcpSocket,
+            _: SocketAddr,
+        ) -> std::io::Result<carrier_socket::Lease> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn udp(
+            &self,
+            _: &UdpSocket,
+            _: SocketAddr,
+        ) -> std::io::Result<carrier_socket::Lease> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn retire(&self) -> std::io::Result<()> {
+            self.retired.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    struct PressureDirectory(std::path::PathBuf);
+
+    impl PressureDirectory {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "theia-actor-pressure-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for PressureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn actor_pressure_fixture(cancel_while_blocked: bool) {
+        use crate::routing::tun_stack::flow_stack::tests::TcpComponentPeer;
+
+        let dir = PressureDirectory::new();
+        let config_path = dir.0.join("anti-dpi.toml");
+        let text = include_str!("../../../../../examples/anti-dpi.toml")
+            .replace("direct_egress = false", "direct_egress = true")
+            .replace("ingress_mode = \"system_proxy\"", "ingress_mode = \"tun\"");
+        std::fs::write(&config_path, text).unwrap();
+        let candidate = Candidate::read(&config_path).unwrap();
+        candidate.enroll(candidate.digest()).unwrap();
+        let active = Arc::new(candidate.activate().unwrap());
+        let mut store = Store::enroll(&dir.0, [3; 32]).unwrap();
+        let capture = Capture {
+            interface: 1,
+            source4: "192.0.2.1".parse().unwrap(),
+            source6: "2001:db8::1".parse().unwrap(),
+            dns4: "203.0.113.17".parse().unwrap(),
+            dns6: "2001:db8:1::17".parse().unwrap(),
+        };
+        let mut apps = [
+            TcpComponentPeer::new(
+                SocketAddr::new(capture.source4, 41001),
+                SocketAddr::new(capture.dns4, 53),
+            ),
+            TcpComponentPeer::new(
+                SocketAddr::new(capture.source6, 41002),
+                SocketAddr::new(capture.dns6, 53),
+            ),
+        ];
+        let ingress = apps.iter_mut().flat_map(|app| app.take_frames(0)).collect();
+        let mut ring = PressureRing {
+            ingress,
+            blocked: true,
+            refused: Vec::new(),
+            delivered: Vec::new(),
+        };
+        assert_eq!(ring.ingress.len(), 2);
+        let (control, _commands) = Control::channel().unwrap();
+        control.set_phase(Phase::Connected);
+        let runtime = Arc::new(Runtime {
+            active: RwLock::new(active),
+            epoch: network_scope::generation().unwrap(),
+            roots: crate::pki::TrustRoots::empty(),
+            resolver_slots: crate::net::probe::PriorityBudget::new(),
+            flows: FlowTable::standalone(),
+            tun_evidence: dpi::StandaloneEvidence::new(),
+            native_tun: true,
+            native_guard: Some(Arc::new(|| true)),
+            native_udp_pass_rx: Default::default(),
+            control: control.clone(),
+        });
+        let registrar = Arc::new(RefuseCarriers::default());
+        let (_diagnostic_tx, diagnostic_rx) = mpsc::channel(1);
+        let mut actor = Actor {
+            runtime,
+            registrar: registrar.clone(),
+            capture,
+            stack: FlowStack::new(Some(capture.source4), Some(capture.source6), 13).unwrap(),
+            ring: &mut ring,
+            store: &mut store,
+            capture_live: &|| true,
+            capture_checked: Instant::now(),
+            jobs: HashMap::new(),
+            flow_schedule: FlowSchedule::default(),
+            counters: Default::default(),
+            path: Default::default(),
+            last_evidence: None,
+            evidence_at: Instant::now(),
+            started: Instant::now(),
+            retired: false,
+            diagnostic_rx,
+            diagnostic_worker: None,
+            diagnostic_registry: Arc::new(tun_diagnostic::Registry::new(capture)),
+        };
+
+        // These are actual DNS TCP handshake/ACK packets, not protected
+        // DNS payloads. The registrar refuses every physical carrier.
+        actor.tick().await.unwrap();
+        assert_eq!(actor.jobs.len(), 2);
+        assert_eq!(actor.path.ring_full, 1);
+        let (held, bytes) = actor.stack.peek_output().unwrap().unwrap();
+        let bytes = bytes.to_vec();
+        for _ in 0..2 {
+            actor.tick().await.unwrap();
+            let (same, packet) = actor.stack.peek_output().unwrap().unwrap();
+            assert_eq!(same, held);
+            assert_eq!(packet, bytes.as_slice());
+        }
+        assert_eq!(actor.path.ring_full, 3);
+        assert_eq!(actor.ring.refused, vec![bytes.clone(); 3]);
+        assert!(actor.ring.delivered.is_empty());
+        actor.ring.blocked = false;
+        if cancel_while_blocked {
+            control.disconnect();
+            actor.run().await.unwrap();
+            assert!(ring.delivered.is_empty(), "cancelled ticket was delivered");
+        } else {
+            actor.tick().await.unwrap();
+            assert_eq!(actor.ring.delivered.len(), 2);
+            assert_eq!(actor.ring.delivered[0], bytes);
+            assert_eq!(actor.stack.commit_output(held.ticket), Err(StackError::Stale));
+            for frame in &actor.ring.delivered {
+                let family = frame[0] >> 4;
+                let index = match family {
+                    4 => 0,
+                    6 => 1,
+                    _ => panic!("unexpected IP version"),
+                };
+                apps[index].accept_frame(frame);
+            }
+            // Independent smoltcp applications accept the SYN/ACK and
+            // produce the corresponding ACK. No new input was needed to
+            // release the retained output on either family.
+            for app in &mut apps {
+                assert_eq!(app.take_frames(10).len(), 1);
+                assert!(app.send_once(b""));
+            }
+            control.disconnect();
+            actor.run().await.unwrap();
+            assert_eq!(ring.delivered.len(), 2);
+        }
+        assert!(registrar.retired.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn full_actor_retains_output_across_pressure_and_cancels_stale_ticket() {
+        timeout(Duration::from_secs(5), async {
+            actor_pressure_fixture(false).await;
+            actor_pressure_fixture(true).await;
+        })
+        .await
+        .expect("bounded full actor pressure fixture");
+    }
+
     // Exercise the same guarded Pass copy loop as production using native
     // loopback TCP and the real FlowLease, without machine-wide TUN/Guard.
     // The test authority is local to this fixture, not OS admission evidence.
