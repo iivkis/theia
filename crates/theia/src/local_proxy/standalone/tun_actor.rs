@@ -30,10 +30,14 @@ fn elapsed_millis(elapsed: Duration) -> u64 {
 // A native Guard readback can be synchronous and expensive. On the
 // current-thread service executor, let ready carrier workers progress
 // between small batches, never between authorization and a ring syscall.
-async fn cooperate(index: usize) {
+// Disconnect can be accepted by the control future during any yield.
+// Return to the ordinary retirement path before another liveness check
+// or ring operation; a genuine Guard/stack/ring error still propagates.
+async fn cooperate(index: usize, control: &Control) -> bool {
     if index != 0 && index.is_multiple_of(COOPERATIVE_BATCH) {
         tokio::task::yield_now().await;
     }
+    !control.stop.load(Ordering::Acquire)
 }
 
 // The stack returns ascending incarnation IDs. Freeze each sweep's upper
@@ -788,6 +792,9 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn flush_output(&mut self, budget: &mut usize) -> Result<(), ClientError> {
+        if self.runtime.control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // Refresh time after each worker batch. All output still uses
         // the original per-frame authorization and exact ticket commit.
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
@@ -795,7 +802,9 @@ impl<R: PacketRing> Actor<'_, R> {
         self.stack.poll(ms).map_err(stack_error)?;
         let mut attempts = 0;
         while *budget != 0 {
-            cooperate(WORK - *budget).await;
+            if !cooperate(WORK - *budget, &self.runtime.control).await {
+                return Ok(());
+            }
             if ring_quantum_exhausted(attempts, slice_started.elapsed()) {
                 break;
             }
@@ -907,6 +916,9 @@ impl<R: PacketRing> Actor<'_, R> {
     }
 
     async fn tick(&mut self) -> Result<(), ClientError> {
+        if self.runtime.control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let tick_started = Instant::now();
         // A silent/idle ring must not mask policy loss or a DNS/route
         // change. WFP is checked separately by Runtime before egress.
@@ -944,7 +956,9 @@ impl<R: PacketRing> Actor<'_, R> {
         let ingress_started = Instant::now();
         let mut frame = [0; MTU];
         for index in 0..WORK {
-            cooperate(index).await;
+            if !cooperate(index, &self.runtime.control).await {
+                return Ok(());
+            }
             if ring_quantum_exhausted(index, ingress_started.elapsed()) {
                 break;
             }
@@ -1008,6 +1022,9 @@ impl<R: PacketRing> Actor<'_, R> {
         // Newly spawned carrier workers must get a turn before readiness
         // is sampled, including when a short ingress drain never yielded.
         tokio::task::yield_now().await;
+        if self.runtime.control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let ids = self.stack.ids();
         // An entire sweep over idle jobs can monopolize the current-thread
         // executor under expensive native readback. Interleave ring ingress
@@ -1095,7 +1112,9 @@ impl<R: PacketRing> Actor<'_, R> {
         self.flush_output(&mut output_budget).await?;
         let jobs_started = Instant::now();
         for (index, id) in batch.into_iter().enumerate() {
-            cooperate(index).await;
+            if !cooperate(index, &self.runtime.control).await {
+                return Ok(());
+            }
             let Some(job) = self.jobs.get_mut(&id) else {
                 // A preceding output batch may have revoked and joined
                 // this flow. Retire only if its stack slot still exists.
@@ -1155,6 +1174,12 @@ impl<R: PacketRing> Actor<'_, R> {
                     }
                 }
             };
+            // A worker future may have yielded while the authenticated
+            // Disconnect was accepted. Global cleanup owns all remaining
+            // slots in that case, rather than treating stop as flow failure.
+            if self.runtime.control.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if result.is_err() {
                 self.path.worker_failed = self.path.worker_failed.saturating_add(1);
                 self.retire(id).await?;
@@ -1168,6 +1193,9 @@ impl<R: PacketRing> Actor<'_, R> {
         // before polling the stack and injecting the newly staged output.
         tokio::task::yield_now().await;
         self.flush_output(&mut output_budget).await?;
+        if self.runtime.control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // Normal TCP completion: only free after all stack output/ACKs
         // have drained. Revocation paths explicitly clear pending output.
         for id in self.stack.ids() {
@@ -1471,6 +1499,20 @@ mod cleanup_tests {
     use crate::routing::tcp_pump::PipeReady;
     use std::{pin::Pin, task::{Context, Poll, Waker}};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    #[tokio::test]
+    async fn cooperative_boundary_observes_disconnect_before_next_operation() {
+        let (control, _commands) = Control::channel().unwrap();
+        assert!(cooperate(0, &control).await);
+        // join! first polls the real actor boundary to Pending, then the
+        // competing control future sets STOP before that boundary resumes.
+        let (may_continue, ()) = tokio::join!(
+            cooperate(COOPERATIVE_BATCH, &control),
+            async { control.disconnect() },
+        );
+        assert!(!may_continue);
+        assert!(!cooperate(0, &control).await);
+    }
 
     // Exercise the same guarded Pass copy loop as production using native
     // loopback TCP and the real FlowLease, without machine-wide TUN/Guard.
