@@ -13,10 +13,7 @@ use std::{io, marker::PhantomData, ptr, rc::Rc};
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED,
-            WAIT_OBJECT_0,
-        },
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex,
