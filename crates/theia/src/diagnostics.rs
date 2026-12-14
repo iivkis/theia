@@ -752,8 +752,13 @@ pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathB
             return Err(io::Error::other("trace inventory exceeds limit"));
         }
     }
-    sources.sort_unstable();
-    sources.reverse();
+    // With a bounded export, the current segment must have priority over
+    // its rotated predecessor. Both have the same session timestamp.
+    sources.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.ends_with(".log.1").cmp(&b.1.ends_with(".log.1")))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1002,10 +1007,11 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::write(dir.join("theia-1-123.trace.log"), b"event=fixture\npartial").unwrap();
+        fs::write(dir.join("theia-1-123.trace.log.1"), b"event=previous\n").unwrap();
         fs::write(dir.join("anti-dpi.toml"), b"not-for-export").unwrap();
         let output = export_from(&dir, false).unwrap();
         let text = fs::read_to_string(output).unwrap();
-        assert!(text.contains("event=fixture"));
+        assert!(text.find("event=fixture").unwrap() < text.find("event=previous").unwrap());
         assert!(!text.contains("partial"));
         assert!(!text.contains("not-for-export"));
         assert!(dir.join("anti-dpi.toml").exists());
