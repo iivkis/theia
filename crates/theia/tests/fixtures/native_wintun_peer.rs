@@ -858,6 +858,8 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delivered = [false; COUNT];
     let mut pending = None;
+    let mut held_frame: Option<Vec<u8>> = None;
+    let mut controlled_pressure = 3;
     while delivered[1..].iter().any(|sent| !sent) {
         let (meta, frame) = stack.peek_output().unwrap().expect("queued UDP output");
         if let Some(ticket) = pending {
@@ -880,13 +882,28 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
             assert_eq!(checksum(&frame[..20]), 0);
         }
         assert_eq!(&udp[8..], lanes[i].3.as_slice());
-        if ring.try_send(frame).unwrap() {
+        if let Some(expected) = &held_frame {
+            assert_eq!(frame, expected.as_slice(), "retry changed queued bytes");
+        }
+        // Controlled failed allocations on the first ticket, followed by
+        // the real native ring. The separate raw ABI fixture exercises
+        // actual driver saturation; this proves exact retry semantics,
+        // not that this particular production session filled naturally.
+        let sent = if controlled_pressure != 0 {
+            controlled_pressure -= 1;
+            false
+        } else {
+            ring.try_send(frame).unwrap()
+        };
+        if sent {
             stack.commit_output(meta.ticket).unwrap();
             assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
             pending = None;
+            held_frame = None;
             delivered[i] = true;
         } else {
             pending = Some(meta.ticket);
+            held_frame = Some(frame.to_vec());
             thread::sleep(Duration::from_millis(1));
         }
         assert!(Instant::now() < deadline, "native stack output deadline");
@@ -903,6 +920,8 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
         assert!(matches!(app.recv(&mut bytes), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
     assert!(stack.ids().is_empty());
+    assert_eq!(controlled_pressure, 0);
+    eprintln!("native Wintun UDP controlled backpressure retry PASS");
 }
 
 // Run the actual production TCP pump over the verified Wintun ring and

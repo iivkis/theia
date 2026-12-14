@@ -48,6 +48,7 @@ async fn cooperate(index: usize, control: &Control) -> bool {
 struct FlowSchedule {
     cursor: u64,
     ceiling: u64,
+    dns_reply_turn: bool,
 }
 
 impl FlowSchedule {
@@ -86,12 +87,16 @@ impl FlowSchedule {
 
 // Equal-priority ready work is served oldest-first, not newest-arrival
 // first. Idle flows use the fair sweep; no extra authorization is granted.
-fn preferred_ready<T: Copy>(ready: impl Iterator<Item = (T, u8, Instant)>) -> [Option<T>; 2] {
-    let mut selected: [Option<(T, Instant)>; 2] = [None, None];
+fn preferred_ready<T: Copy>(
+    ready: impl Iterator<Item = (T, u8, Instant)>,
+    dns_reply_turn: &mut bool,
+) -> [Option<T>; 2] {
+    let mut selected: [Option<(T, Instant)>; 3] = [None, None, None];
     for (id, priority, last_served) in ready {
         let slot = match priority {
             2 => &mut selected[0],
             1 => &mut selected[1],
+            3 => &mut selected[2],
             _ => continue,
         };
         // Match max_by_key's last-on-tie behavior for each priority.
@@ -99,7 +104,18 @@ fn preferred_ready<T: Copy>(ready: impl Iterator<Item = (T, u8, Instant)>) -> [O
             *slot = Some((id, last_served));
         }
     }
-    selected.map(|slot| slot.map(|(id, _)| id))
+    let [data, input, dns] = selected.map(|slot| slot.map(|(id, _)| id));
+    // DNS and user replies share one reserved slot, alternating only
+    // when both classes have work. Preserve one input and two fair slots.
+    let reply = match (data, dns) {
+        (Some(data), Some(dns)) => {
+            let chosen = if *dns_reply_turn { dns } else { data };
+            *dns_reply_turn = !*dns_reply_turn;
+            Some(chosen)
+        }
+        (data, dns) => data.or(dns),
+    };
+    [reply, input]
 }
 
 const IDLE: Duration = Duration::from_secs(60);
@@ -590,6 +606,8 @@ struct PathEvidence {
     dns_max_prepare_ms: u64,
     dns_max_publish_ms: u64,
     max_ingress_ms: u64,
+    max_capture_check_ms: u64,
+    max_ready_selection_ms: u64,
     max_jobs_ms: u64,
     max_output_ms: u64,
     tcp_admitted: u64,
@@ -811,6 +829,7 @@ impl<R: PacketRing> Actor<'_, R> {
         let slice_started = Instant::now();
         self.stack.poll(ms).map_err(stack_error)?;
         let mut attempts = 0;
+        let mut packet_buffer = [0; MTU];
         while *budget != 0 {
             if !cooperate(WORK - *budget, &self.runtime.control).await {
                 return Ok(());
@@ -826,7 +845,9 @@ impl<R: PacketRing> Actor<'_, R> {
             attempts += 1;
             // Copy at most one MTU so the actor can safely revoke/commit
             // the stack ticket after consulting the worker and native ring.
-            let packet = packet.to_vec();
+            let packet_buffer = packet_buffer.get_mut(..packet.len()).ok_or_else(denied)?;
+            packet_buffer.copy_from_slice(packet);
+            let packet: &[u8] = packet_buffer;
             if !self.runtime.live() {
                 return Err(denied());
             }
@@ -840,7 +861,7 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             let mut sent = false;
             let mut ring_failed = false;
-            let result = job.deliver(flow, &packet, |bytes| match self.ring.try_send(bytes) {
+            let result = job.deliver(flow, packet, |bytes| match self.ring.try_send(bytes) {
                 Ok(value) => {
                     sent = value;
                     Ok(())
@@ -877,7 +898,7 @@ impl<R: PacketRing> Actor<'_, R> {
             self.stack.commit_output(ticket).map_err(stack_error)?;
             let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
             if let Some(lease) = &job.diagnostic {
-                let actual = native_reply_meta(job.key, &packet)?;
+                let actual = native_reply_meta(job.key, packet)?;
                 if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err()
                 {
                     self.retire(flow).await?;
@@ -885,7 +906,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 }
             }
             if matches!(&job.kind, Kind::Tcp(_)) {
-                let actual = native_reply_meta(job.key, &packet)?;
+                let actual = native_reply_meta(job.key, packet)?;
                 self.path.tcp_injected_bytes = self
                     .path
                     .tcp_injected_bytes
@@ -951,7 +972,13 @@ impl<R: PacketRing> Actor<'_, R> {
             return Err(denied());
         }
         if self.capture_checked.elapsed() >= Duration::from_millis(250) {
-            if !(self.capture_live)() {
+            let check_started = Instant::now();
+            let live = (self.capture_live)();
+            self.path.max_capture_check_ms = self
+                .path
+                .max_capture_check_ms
+                .max(elapsed_millis(check_started.elapsed()));
+            if !live {
                 crate::diag!(
                     Error,
                     "tun_runtime",
@@ -1035,6 +1062,16 @@ impl<R: PacketRing> Actor<'_, R> {
         if self.runtime.control.stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        let mut output_budget = WORK;
+        // Already-authorized output and ACKs need not wait for a flow
+        // sweep. Both drains share the existing exact attempt budget.
+        // Sample worker readiness after this drain, not before a possible
+        // cooperative yield or synchronous native check.
+        self.flush_output(&mut output_budget).await?;
+        if self.runtime.control.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let selection_started = Instant::now();
         let ids = self.stack.ids();
         // An entire sweep over idle jobs can monopolize the current-thread
         // executor under expensive native readback. Interleave ring ingress
@@ -1080,7 +1117,7 @@ impl<R: PacketRing> Actor<'_, R> {
                                 .as_ref()
                                 .is_some_and(|reply| dns.written < reply.answer.len()) =>
                     {
-                        2
+                        3
                     }
                     Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
                     Kind::Dns(dns)
@@ -1099,17 +1136,22 @@ impl<R: PacketRing> Actor<'_, R> {
         // completed DNS or carrier replies. Unused slots fall back to the
         // same bounded fair sweep. Select both in one scan without allocating
         // an intermediate ready vector or changing authorization.
-        let preferred = preferred_ready(ready);
+        let preferred = preferred_ready(ready, &mut self.flow_schedule.dns_reply_turn);
         let batch =
             self.flow_schedule
                 .batch(&ids, preferred.into_iter().flatten(), FlowId::incarnation);
-        let mut output_budget = WORK;
-        // Already-authorized output and ACKs need not wait for a flow
-        // sweep. Both drains share the existing exact attempt budget.
-        self.flush_output(&mut output_budget).await?;
+        self.path.max_ready_selection_ms = self
+            .path
+            .max_ready_selection_ms
+            .max(elapsed_millis(selection_started.elapsed()));
         let jobs_started = Instant::now();
         for (index, id) in batch.into_iter().enumerate() {
-            if !cooperate(index, &self.runtime.control).await {
+            // A single flow may perform several synchronous checks.
+            // Yield between jobs, never inside an authorization/syscall.
+            if index != 0 {
+                tokio::task::yield_now().await;
+            }
+            if self.runtime.control.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
             let Some(job) = self.jobs.get_mut(&id) else {
@@ -1256,6 +1298,10 @@ impl<R: PacketRing> Actor<'_, R> {
                     "dns_max_publish_ms" =
                         crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
                     "max_ingress_ms" = crate::diagnostics::Value::Count(self.path.max_ingress_ms),
+                    "max_capture_check_ms" =
+                        crate::diagnostics::Value::Count(self.path.max_capture_check_ms),
+                    "max_ready_selection_ms" =
+                        crate::diagnostics::Value::Count(self.path.max_ready_selection_ms),
                     "max_jobs_ms" = crate::diagnostics::Value::Count(self.path.max_jobs_ms),
                     "max_output_ms" = crate::diagnostics::Value::Count(self.path.max_output_ms),
                     "tcp_admitted" = crate::diagnostics::Value::Count(self.path.tcp_admitted),
@@ -1999,15 +2045,15 @@ mod cleanup_tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(1);
         assert_eq!(
-            preferred_ready([(1, 1, now), (2, 2, later), (3, 2, now)].into_iter()),
+            preferred_ready([(1, 1, now), (2, 2, later), (3, 2, now)].into_iter(), &mut false),
             [Some(3), Some(1)]
         );
         assert_eq!(
-            preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter()),
+            preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter(), &mut false),
             [Some(2), None]
         );
         assert_eq!(
-            preferred_ready(std::iter::empty::<(u64, u8, Instant)>()),
+            preferred_ready(std::iter::empty::<(u64, u8, Instant)>(), &mut false),
             [None, None]
         );
     }
@@ -2033,9 +2079,37 @@ mod cleanup_tests {
                         .max_by_key(|(_, p, time)| (*p, std::cmp::Reverse(*time)))
                         .map(|(id, _, _)| id)
                 });
-                assert_eq!(preferred_ready(ready.into_iter()), expected);
+                assert_eq!(preferred_ready(ready.into_iter(), &mut false), expected);
             }
         }
+    }
+
+    #[test]
+    fn dns_completion_burst_cannot_monopolize_reserved_reply_slot() {
+        let now = Instant::now();
+        let older = now - Duration::from_millis(1);
+        let mut schedule = FlowSchedule::default();
+        let ids: Vec<u64> = (1..=31).collect();
+        let mut visited = std::collections::BTreeSet::new();
+        // Twenty-nine older DNS replies cannot consume the data-reply
+        // turn; neither may continuously ready data starve DNS.
+        for tick in 0..16 {
+            let ready = (1..=29)
+                .map(|id| (id, 3, older))
+                .chain([(30, 2, now), (31, 1, now)]);
+            let preferred = preferred_ready(ready, &mut schedule.dns_reply_turn);
+            assert_eq!(preferred, [Some(if tick % 2 == 0 { 30 } else { 29 }), Some(31)]);
+            let batch = schedule.batch(&ids, preferred.into_iter().flatten(), |id| id);
+            assert_eq!(&batch[..2], &[preferred[0].unwrap(), 31]);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
+            visited.extend(batch);
+        }
+        assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
+        let mut turn = true;
+        assert_eq!(preferred_ready([(30, 2, now)].into_iter(), &mut turn), [Some(30), None]);
+        assert!(turn);
+        assert_eq!(preferred_ready([(29, 3, now)].into_iter(), &mut turn), [Some(29), None]);
+        assert!(turn);
     }
 
     #[test]
@@ -2087,6 +2161,7 @@ mod cleanup_tests {
         let mut schedule = FlowSchedule {
             cursor: 4,
             ceiling: 9,
+            dns_reply_turn: false,
         };
         assert_eq!(
             schedule.batch(&[1, 3, 5, 6, 9, 10], Some(1), |id| id),
