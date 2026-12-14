@@ -954,7 +954,10 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             job.sent();
         }
-        self.path.max_output_ms = self.path.max_output_ms.max(elapsed_millis(slice_started.elapsed()));
+        self.path.max_output_ms = self
+            .path
+            .max_output_ms
+            .max(elapsed_millis(slice_started.elapsed()));
         Ok(())
     }
 
@@ -1053,7 +1056,10 @@ impl<R: PacketRing> Actor<'_, R> {
                 Err(error) => self.path.ingest_rejected(error),
             }
         }
-        self.path.max_ingress_ms = self.path.max_ingress_ms.max(elapsed_millis(ingress_started.elapsed()));
+        self.path.max_ingress_ms = self
+            .path
+            .max_ingress_ms
+            .max(elapsed_millis(ingress_started.elapsed()));
         // Newly spawned carrier workers must get a turn before readiness
         // is sampled, including when a short ingress drain never yielded.
         tokio::task::yield_now().await;
@@ -1174,7 +1180,10 @@ impl<R: PacketRing> Actor<'_, R> {
                         };
                         if !was_admitted && tcp.permit.is_some() && result.is_ok() {
                             self.path.tcp_admitted = self.path.tcp_admitted.saturating_add(1);
-                            self.path.tcp_max_admit_ms = self.path.tcp_max_admit_ms.max(elapsed_millis(tcp.created_at.elapsed()));
+                            self.path.tcp_max_admit_ms = self
+                                .path
+                                .tcp_max_admit_ms
+                                .max(elapsed_millis(tcp.created_at.elapsed()));
                         }
                         result
                     }
@@ -1202,7 +1211,10 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
-        self.path.max_jobs_ms = self.path.max_jobs_ms.max(elapsed_millis(jobs_started.elapsed()));
+        self.path.max_jobs_ms = self
+            .path
+            .max_jobs_ms
+            .max(elapsed_millis(jobs_started.elapsed()));
         // Give relay workers an opportunity to progress after the batch,
         // before polling the stack and injecting the newly staged output.
         tokio::task::yield_now().await;
@@ -1271,7 +1283,8 @@ impl<R: PacketRing> Actor<'_, R> {
                     "max_jobs_ms" = crate::diagnostics::Value::Count(self.path.max_jobs_ms),
                     "max_output_ms" = crate::diagnostics::Value::Count(self.path.max_output_ms),
                     "tcp_admitted" = crate::diagnostics::Value::Count(self.path.tcp_admitted),
-                    "tcp_max_admit_ms" = crate::diagnostics::Value::Count(self.path.tcp_max_admit_ms),
+                    "tcp_max_admit_ms" =
+                        crate::diagnostics::Value::Count(self.path.tcp_max_admit_ms),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
@@ -1526,7 +1539,10 @@ mod cleanup_tests {
     #[test]
     fn ring_quantum_always_allows_first_attempt_and_bounds_followups() {
         assert!(!ring_quantum_exhausted(0, Duration::from_secs(1)));
-        assert!(!ring_quantum_exhausted(1, RING_QUANTUM - Duration::from_millis(1)));
+        assert!(!ring_quantum_exhausted(
+            1,
+            RING_QUANTUM - Duration::from_millis(1)
+        ));
         assert!(ring_quantum_exhausted(1, RING_QUANTUM));
         assert!(ring_quantum_exhausted(3, Duration::from_secs(1)));
     }
