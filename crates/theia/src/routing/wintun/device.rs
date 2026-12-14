@@ -366,7 +366,15 @@ pub(in crate::routing) fn remove_owned(
     {
         return Err(io::Error::last_os_error());
     }
-    if reboot != 0 || !guard() {
+    if reboot != 0 {
+        crate::diag!(
+            Warn,
+            "tun_recovery",
+            "device_removal_reboot_required"
+        );
+        return Err(denied());
+    }
+    if !guard() {
         return Err(denied());
     }
     Ok(())
