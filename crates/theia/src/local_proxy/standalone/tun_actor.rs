@@ -966,11 +966,16 @@ impl<R: PacketRing> Actor<'_, R> {
                     "worker_failed" = crate::diagnostics::Value::Count(self.path.worker_failed),
                     "output_denied" = crate::diagnostics::Value::Count(self.path.output_denied),
                     "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full),
-                    "udp_upload_queued" = crate::diagnostics::Value::Count(self.path.udp_upload_queued),
-                    "udp_pass_carrier_rx" = crate::diagnostics::Value::Count(self.path.udp_pass_carrier_rx),
-                    "udp_reply_dequeued" = crate::diagnostics::Value::Count(self.path.udp_reply_dequeued),
-                    "udp_reply_staged" = crate::diagnostics::Value::Count(self.path.udp_reply_staged),
-                    "udp_reply_injected" = crate::diagnostics::Value::Count(self.path.udp_reply_injected),
+                    "udp_upload_queued" =
+                        crate::diagnostics::Value::Count(self.path.udp_upload_queued),
+                    "udp_pass_carrier_rx" =
+                        crate::diagnostics::Value::Count(self.path.udp_pass_carrier_rx),
+                    "udp_reply_dequeued" =
+                        crate::diagnostics::Value::Count(self.path.udp_reply_dequeued),
+                    "udp_reply_staged" =
+                        crate::diagnostics::Value::Count(self.path.udp_reply_staged),
+                    "udp_reply_injected" =
+                        crate::diagnostics::Value::Count(self.path.udp_reply_injected),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
@@ -1242,10 +1247,12 @@ mod cleanup_tests {
         use std::future::Future;
         for index in 0..WORK {
             let mut work = Box::pin(cooperate(index));
-            let pending = std::future::poll_fn(|cx| {
-                Poll::Ready(work.as_mut().poll(cx).is_pending())
-            }).await;
-            assert_eq!(pending, index != 0 && index.is_multiple_of(COOPERATIVE_BATCH));
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx).is_pending())).await;
+            assert_eq!(
+                pending,
+                index != 0 && index.is_multiple_of(COOPERATIVE_BATCH)
+            );
             if pending {
                 work.await;
             }
