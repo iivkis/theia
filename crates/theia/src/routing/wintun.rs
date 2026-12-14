@@ -356,6 +356,39 @@ impl Ring {
         self.adapter.luid()
     }
 }
+// Only the unit-test binary can reserve driver buffers without submitting
+// them. The real Ring still owns the session; dropping it cancels all
+// outstanding reservations. Never expose a raw pointer or a runtime hook.
+#[cfg(test)]
+impl Ring {
+    pub(crate) fn exhaust_unsubmitted_for_test(&mut self) -> usize {
+        use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        let mut count = 0;
+        // First fill with MTU packets, then consume the remaining space
+        // down to the minimum IPv4 header size. A SYN/ACK cannot fit once
+        // a 20-byte allocation has failed.
+        for size in [MTU as u32, 20] {
+            let mut exhausted = false;
+            for _ in 0..4096 {
+                let packet = unsafe { (self.adapter.driver.allocate)(self.session, size) };
+                if packet.is_null() {
+                    assert_eq!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(ERROR_BUFFER_OVERFLOW as i32)
+                    );
+                    exhausted = true;
+                    break;
+                }
+                // Do not dereference or submit: no filler reaches the host.
+                count += 1;
+            }
+            assert!(exhausted, "native ring did not saturate within capacity");
+        }
+        assert!(count > 0);
+        count
+    }
+}
+
 impl PacketRing for Ring {
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
         let mut size = 0u32;
