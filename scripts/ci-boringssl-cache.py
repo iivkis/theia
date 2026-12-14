@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact native dependency cache; no Rust artifacts, CMake tools or test evidence."""
+"""Exact native archives, headers and generated FFI source; no compiled Rust or test evidence."""
 import hashlib
 import json
 import os
@@ -68,7 +68,7 @@ def plan(profile):
     require(not command("git", "status", "--porcelain", "--untracked-files=all", "--", VENDOR),
             "vendored BoringSSL checkout is not clean")
     identity = key({
-        "schema": 1, "profile": profile, "image": image,
+        "schema": 2, "profile": profile, "image": image,
         "tree": command("git", "rev-parse", "HEAD:" + VENDOR),
         "lock": digest(ROOT / "Cargo.lock"), "script": digest(Path(__file__)),
         "rustc": command("rustc", "-vV"), "cmake": command("cmake", "--version"),
@@ -76,7 +76,7 @@ def plan(profile):
     directory = Path(os.environ["RUNNER_TEMP"]) / "theia-boringssl-native-cache"
     require(not directory.exists(), "native cache destination already exists")
     with output.open("a", encoding="utf-8") as stream:
-        stream.write(f"enabled=true\nkey=boringssl-native-v1-{identity}\npath={directory}\n")
+        stream.write(f"enabled=true\nkey=boringssl-native-v2-{identity}\npath={directory}\n")
     with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
         stream.write(f"THEIA_CI_NATIVE_CACHE_DIR={directory}\nTHEIA_CI_NATIVE_CACHE_KEY={identity}\n")
 
@@ -87,9 +87,11 @@ def variant(env):
     exact = {"HOST", "TARGET", "DEBUG", "OPT_LEVEL", "PROFILE", "CC", "CXX",
              "CFLAGS", "CXXFLAGS", "CPPFLAGS", "AR", "RANLIB", "CL", "_CL_",
              "LINK", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "CARGO_CFG_TARGET_FEATURE",
-             "VCToolsVersion", "WindowsSDKVersion", "WindowsSdkDir", "VCINSTALLDIR"}
+             "VCToolsVersion", "WindowsSDKVersion", "WindowsSdkDir", "VCINSTALLDIR",
+             "LIBCLANG_PATH", "CLANG_PATH", "INCLUDE", "CPATH", "C_INCLUDE_PATH",
+             "CPLUS_INCLUDE_PATH", "SDKROOT", "BINDGEN_EXTRA_CLANG_ARGS", "RUSTFMT"}
     prefixes = ("CARGO_FEATURE_", "CMAKE_", "HOST_", "TARGET_", "CC_", "CXX_",
-                "CFLAGS_", "CXXFLAGS_", "BORING_BSSL_")
+                "CFLAGS_", "CXXFLAGS_", "BORING_BSSL_", "BINDGEN_EXTRA_CLANG_ARGS_")
     return key({name: value for name, value in env.items()
                 if name in exact or name.startswith(prefixes)})
 
@@ -111,6 +113,13 @@ def location():
     return directory / unit, {"key": identity, "variant": unit, "target": target}, names
 
 
+def validate_bindings(path):
+    require(path.is_file() and not linked(path)
+            and 0 < path.stat().st_size <= 16 * 1024 * 1024,
+            "missing or invalid generated FFI source")
+    path.read_text(encoding="utf-8", errors="strict")
+
+
 def verify(entry, identity, names):
     observed = files(entry)
     manifest_path = entry / "manifest.json"
@@ -122,7 +131,8 @@ def verify(entry, identity, names):
             "unexpected native archive inventory")
     require("include/openssl/ssl.h" in observed and "include/openssl/x509v3.h" in observed,
             "missing patched headers")
-    require(all(p == "manifest.json" or p.startswith("lib/")
+    validate_bindings(entry / "bindings.rs")
+    require(all(p in {"manifest.json", "bindings.rs"} or p.startswith("lib/")
                 or (p.startswith("include/") and Path(p).suffix in {".h", ".inc"})
                 for p in observed),
             "unexpected native cache payload")
@@ -144,12 +154,13 @@ def restore(entry, identity, names, out):
     return 0
 
 
-def stage(entry, identity, names, build, include, subdir):
+def stage(entry, identity, names, build, include, subdir, bindings):
     if entry.exists():
         verify(entry, identity, names)
         return
     require((include / "openssl" / "ssl.h").is_file(), "missing source-built headers")
     files(include)
+    validate_bindings(bindings)
     search = []
     for path in (build / "lib", build / "crypto", build / "ssl", build):
         candidate = path / subdir if subdir else path
@@ -165,6 +176,7 @@ def stage(entry, identity, names, build, include, subdir):
             source = candidates.pop()
             require(source.is_relative_to(build.resolve()), "foreign native archive")
             shutil.copyfile(source, staging / "lib" / name)
+        shutil.copyfile(bindings, staging / "bindings.rs")
         # Only header inputs, never documentation, executables or counters.
         def ignore_non_headers(directory, names):
             return [name for name in names if (Path(directory) / name).is_file()
@@ -215,8 +227,8 @@ def main():
     entry, identity, names = location()
     if len(args) == 2 and args[0] == "restore":
         return restore(entry, identity, names, Path(args[1]))
-    if len(args) == 4 and args[0] == "stage":
-        stage(entry, identity, names, Path(args[1]), Path(args[2]), args[3])
+    if len(args) == 5 and args[0] == "stage":
+        stage(entry, identity, names, Path(args[1]), Path(args[2]), args[3], Path(args[4]))
         return 0
     raise ValueError("invalid native cache operation")
 
