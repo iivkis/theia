@@ -28,8 +28,8 @@ fn elapsed_millis(elapsed: Duration) -> u64 {
 }
 
 // A native Guard readback can be synchronous and expensive. On the
-// current-thread service executor, let ready carrier workers progress
-// between small batches, never between authorization and a ring syscall.
+// service owner thread, let control and ready work progress between
+// small batches, never between authorization and a ring syscall.
 // Disconnect can be accepted by the control future during any yield.
 // Return to the ordinary retirement path before another liveness check
 // or ring operation; a genuine Guard/stack/ring error still propagates.
@@ -1073,8 +1073,8 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         let selection_started = Instant::now();
         let ids = self.stack.ids();
-        // An entire sweep over idle jobs can monopolize the current-thread
-        // executor under expensive native readback. Interleave ring ingress
+        // An entire sweep over idle jobs can monopolize the service
+        // owner under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
         let ready = ids.iter().copied().filter_map(|id| {
@@ -1157,6 +1157,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 continue;
             };
             job.last_served = Instant::now();
+            let mut newly_admitted = false;
             let result = if !job.live(&self.runtime) || job.expired() {
                 Err(denied())
             } else {
@@ -1180,6 +1181,7 @@ impl<R: PacketRing> Actor<'_, R> {
                             Err(error) => Err(error),
                         };
                         if !was_admitted && tcp.permit.is_some() && result.is_ok() {
+                            newly_admitted = true;
                             self.path.tcp_admitted = self.path.tcp_admitted.saturating_add(1);
                             self.path.tcp_max_admit_ms = self
                                 .path
@@ -1216,6 +1218,13 @@ impl<R: PacketRing> Actor<'_, R> {
             if result.is_err() {
                 self.path.worker_failed = self.path.worker_failed.saturating_add(1);
                 self.retire(id).await?;
+            } else if newly_admitted && output_budget != 0 {
+                // A TCP SYN/ACK must not wait behind unrelated DNS work
+                // after the exact carrier permit has already been accepted.
+                // This uses the same authorization, ticket and shared
+                // attempt budget as the two ordinary drains; a full ring
+                // still ends output attempts for this tick.
+                self.flush_output(&mut output_budget).await?;
             }
         }
         self.path.max_jobs_ms = self

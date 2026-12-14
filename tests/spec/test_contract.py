@@ -582,7 +582,20 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("tokio::spawn(work)", owner)
         registrar = read("crates/theia/src/routing/windows_guard/registrar.rs")
         self.assertIn("state: Mutex<State>", registrar)
-        self.assertIn("owner_thread_progresses_while_scoped_workers_are_in_synchronous_calls", service)
+        self.assertIn("owner_thread_progresses_while_workers_are_in_synchronous_calls", service)
+
+    def test_tcp_admission_drains_output_without_resetting_ring_budget(self):
+        actor = read("crates/theia/src/local_proxy/standalone/tun_actor.rs")
+        tick = actor[actor.index("async fn tick(&mut self"):actor.index("async fn run(mut self")]
+        self.assertEqual(tick.count("let mut output_budget = WORK;"), 1)
+        self.assertEqual(tick.count("self.flush_output(&mut output_budget).await?;"), 3)
+        admitted = tick[tick.index("if !was_admitted && tcp.permit.is_some() && result.is_ok()"):]
+        self.assertIn("newly_admitted = true;", admitted)
+        self.assertIn("else if newly_admitted && output_budget != 0", admitted)
+        flush = actor[actor.index("async fn flush_output("):actor.index("async fn tick(&mut self")]
+        self.assertIn("*budget -= 1;", flush)
+        self.assertIn("*budget = 0;", flush)
+        self.assertLess(flush.index("job.deliver("), flush.index("self.stack.commit_output(ticket)"))
 
     def test_machine_reservation_spans_policy_publication_and_capture_owner(self):
         prefix = "crates/theia/src/routing/windows_guard/"

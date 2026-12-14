@@ -1025,7 +1025,7 @@ pub async fn status() -> io::Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn owner_thread_progresses_while_scoped_workers_are_in_synchronous_calls() {
+    fn owner_thread_progresses_while_workers_are_in_synchronous_calls() {
         let runtime = owner_runtime().unwrap();
         let owner = std::thread::current().id();
         runtime.block_on(async {
