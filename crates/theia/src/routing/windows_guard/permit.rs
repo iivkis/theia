@@ -294,15 +294,17 @@ fn equal_condition(a: &FWPM_FILTER_CONDITION0, b: &FWPM_FILTER_CONDITION0) -> bo
     }
 }
 
-// BFE may index inbound ALE filters during serialization (observed on
-// native Windows for both address families and TCP/UDP). This bit changes
-// lookup indexing, not the action or the scope. Admit only this documented
-// representation on the exact inbound soft permit layers; never mask
-// disabled, clear-action-right, provider-context, persistent or other bits.
+// BFE may index ALE filters during serialization. Native capture readback
+// observes inbound indexing; native carrier readback also observes indexed
+// outbound TCP with all eight conditions intact. This is a lookup property,
+// not an action or scope change. Accept it only on our four ALE permit
+// layers; never mask disabled, clear-action-right, persistent or other bits.
 fn exact_permit_flags(layer: GUID, flags: u32) -> bool {
     flags == 0
         || (flags == FWPM_FILTER_FLAG_INDEXED
-            && (same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
+            && (same(layer, FWPM_LAYER_ALE_AUTH_CONNECT_V4)
+                || same(layer, FWPM_LAYER_ALE_AUTH_CONNECT_V6)
+                || same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
                 || same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6)))
 }
 
@@ -473,6 +475,19 @@ pub(super) fn assert_native_carrier_readback(engine: &Engine, plan: &GuardPlan) 
                         }
                     }
                     verify(engine, plan, expected)?;
+                    // Indexing must not hide a changed endpoint, protocol,
+                    // identity, or interface; verify each against the same
+                    // native filter, rather than a synthetic comparison.
+                    let changed_peer = SocketAddr::new(tuple.peer.ip(), tuple.peer.port() + 1);
+                    for wrong_tuple in [
+                        Tuple { peer: changed_peer, ..tuple },
+                        Tuple { protocol: if protocol == 6 { 17 } else { 6 }, ..tuple },
+                    ] {
+                        with_filter(plan, &identity, wrong_tuple, key, inbound, |wrong| {
+                            assert!(verify(engine, plan, wrong).is_err());
+                            Ok(())
+                        })?;
+                    }
                     with_filter(plan, &identity, Tuple { luid: 43, ..tuple }, key, inbound, |wrong| {
                         assert!(verify(engine, plan, wrong).is_err());
                         Ok(())
@@ -490,17 +505,15 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     #[test]
-    fn only_inbound_ale_indexing_is_an_equivalent_soft_permit_representation() {
+    fn only_exact_ale_indexing_is_an_equivalent_soft_permit_representation() {
         for layer in [
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
             FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
         ] {
-            let inbound = same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4)
-                || same(layer, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
             assert!(exact_permit_flags(layer, 0));
-            assert_eq!(exact_permit_flags(layer, FWPM_FILTER_FLAG_INDEXED), inbound);
+            assert!(exact_permit_flags(layer, FWPM_FILTER_FLAG_INDEXED));
             // Reject every other individual bit, including unknown bits,
             // even when combined with the otherwise allowed indexing bit.
             for bit in 0..32 {
