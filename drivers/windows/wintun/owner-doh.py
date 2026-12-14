@@ -85,6 +85,19 @@ def reply(headers, resolver, domain, addresses, *, allow_background=False):
     raise ValueError("unexpected fixture DNS name or type")
 
 
+# Keep the original admission bound. A completed request must not retain
+# a slot indefinitely because its peer omits the TLS close notification.
+async def close_writer(writer, timeout=1.0):
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout)
+    except (TimeoutError, ConnectionError, ssl.SSLError):
+        writer.transport.abort()
+    except asyncio.CancelledError:
+        writer.transport.abort()
+        raise
+
+
 async def serve(args):
     import h2.config
     import h2.connection
@@ -127,9 +140,17 @@ async def serve(args):
                 session.initiate_connection()
                 writer.write(session.data_to_send())
                 await writer.drain()
+                loop = asyncio.get_running_loop()
+                idle_deadline = loop.time() + 5.0
+                served = False
                 while not args.stop_file.exists():
+                    remaining = idle_deadline - loop.time()
+                    if remaining <= 0:
+                        if not served:
+                            raise ValueError("DoH fixture idle before request")
+                        break
                     try:
-                        data = await asyncio.wait_for(reader.read(65536), .5)
+                        data = await asyncio.wait_for(reader.read(65536), min(.5, remaining))
                     except TimeoutError:
                         continue
                     if not data:
@@ -156,10 +177,16 @@ async def serve(args):
                             ])
                             session.send_data(event.stream_id, body, end_stream=True)
                             record(kind="background_nxdomain" if negative else "query", qtype=kind)
+                            served = True
                         elif isinstance(event, h2.events.DataReceived):
                             raise ValueError("unexpected DoH request body")
                     writer.write(session.data_to_send())
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), 5.0)
+                    if served:
+                        # Product uses a separate H2 connection per query.
+                        # Allow a brief reuse window; reclaim idle slots,
+                        # even when a peer never sends TLS close_notify.
+                        idle_deadline = loop.time() + 1.0
             except (ConnectionError, ssl.SSLError):
                 pass
             except Exception as error:
@@ -167,6 +194,7 @@ async def serve(args):
                 # without exporting hostnames, raw requests or credentials.
                 reason = str(error) if type(error) is ValueError and str(error) in {
                     "DoH fixture connection cap", "incorrect TLS/ALPN",
+                    "DoH fixture idle before request",
                     "GET must end the request stream", "unexpected DoH request headers",
                     "invalid DoH query", "noncanonical DoH query",
                     "unexpected fixture DNS name or type", "invalid fixture hostname",
@@ -177,16 +205,14 @@ async def serve(args):
                 errors.append(reason)
                 record(kind="rejected", reason=reason)
             finally:
-                writer.close()
                 try:
-                    await writer.wait_closed()
-                except (ConnectionError, ssl.SSLError):
-                    pass
+                    await close_writer(writer)
                 finally:
                     active.discard(task)
 
         listener = await asyncio.start_server(handler, str(bind), 443, ssl=context,
-                                              ssl_handshake_timeout=5)
+                                              ssl_handshake_timeout=5,
+                                              ssl_shutdown_timeout=1.0)
         try:
             record(kind="ready", resolver=args.resolver, domain=args.domain, bind=str(bind),
                    answer4=str(addresses[1]) if addresses[1] is not None else None,
