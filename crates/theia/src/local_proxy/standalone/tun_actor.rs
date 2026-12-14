@@ -788,11 +788,15 @@ impl<R: PacketRing> Actor<'_, R> {
                             Info,
                             "tun_runtime",
                             "udp_first_reply_injected",
-                            "address_family" = crate::diagnostics::Value::Count(
-                                if job.key.source.is_ipv4() { 4 } else { 6 }
-                            ),
+                            "address_family" =
+                                crate::diagnostics::Value::Count(if job.key.source.is_ipv4() {
+                                    4
+                                } else {
+                                    6
+                                }),
                             "duration_ms" = crate::diagnostics::Value::Count(
-                                u64::try_from(udp.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+                                u64::try_from(udp.created_at.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX)
                             )
                         );
                     }
