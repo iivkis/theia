@@ -576,6 +576,33 @@ try {
     }
 
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
+    Write-Host 'Native installer E2E: protected diagnostic export'
+    $exportFixture = Join-Path (Join-Path $root 'logs') 'trace-export-fixture'
+    if (Test-Path -LiteralPath $exportFixture) { throw 'Unexpected export fixture directory.' }
+    $exportAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $exportAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($exportFixture,$exportAcl)
+    $exportTest = 'diagnostics::tests::native_protected_export_preserves_acl_and_refuses_aliases'
+    $exportStart = [Diagnostics.ProcessStartInfo]::new()
+    $exportStart.FileName = $ActorHarness
+    $exportStart.Arguments = "--ignored --exact $exportTest"
+    $exportStart.UseShellExecute = $false
+    $exportStart.CreateNoWindow = $true
+    $exportStart.RedirectStandardOutput = $true
+    $exportProc = [Diagnostics.Process]::Start($exportStart)
+    try {
+        $exportOutput = $exportProc.StandardOutput.ReadToEndAsync()
+        if (!$exportProc.WaitForExit(15000) -or !$exportOutput.Wait(5000)) { throw 'Protected export fixture timeout.' }
+        Write-Host $exportOutput.Result
+        if ($exportProc.ExitCode -ne 0 -or [regex]::Matches($exportOutput.Result,[regex]::Escape("test $exportTest ... ok")).Count -ne 1) {
+            throw 'Protected export test failed or did not run.'
+        }
+        [IO.Directory]::Delete($exportFixture,$false)
+    } finally {
+        if (!$exportProc.HasExited) { $exportProc.Kill(); $exportProc.WaitForExit() }
+        $exportProc.Dispose()
+    }
+    Write-Host 'Native protected diagnostic export PASS'
     Write-Host 'Native installer E2E: verify actual Wintun ABI'
     # Reuse the exact-SHA compiled test executable; no extra Cargo build.
     $abi = @(& $Harness --ignored --exact installed_wintun_loads_native_abi_and_rejects_wrong_digest --nocapture)
