@@ -982,6 +982,7 @@ pub mod flow_stack {
                         let mut data = [0; 32];
                         match stack.read(id, &mut data) {
                             Ok(Read::Data(n)) => {
+                                assert!(stack.has_pending_output_capacity(id));
                                 assert_eq!(stack.write(id, &data[..n]).unwrap(), n);
                             }
                             Ok(Read::Eof) => stack.finish_tx(id).unwrap(),
