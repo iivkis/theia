@@ -429,7 +429,9 @@ pub mod flow_stack {
         /// Read-only scheduling hint, not an admission or send grant.
         pub fn has_pending_output_capacity(&self, id: FlowId) -> bool {
             self.slots.get(&id).is_some_and(|slot| {
-                if !slot.admitted || slot.closing || slot.revoked
+                if !slot.admitted
+                    || slot.closing
+                    || slot.revoked
                     || slot.tuple.transport != Transport::Tcp
                 {
                     return false;

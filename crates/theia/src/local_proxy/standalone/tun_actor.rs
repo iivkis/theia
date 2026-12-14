@@ -322,7 +322,9 @@ impl TcpJob {
                 Poll::Ready(Ok(())) if read.filled().is_empty() => self.download_eof = true,
                 Poll::Ready(Ok(())) => {
                     self.down.extend_from_slice(read.filled());
-                    path.tcp_download_bytes = path.tcp_download_bytes.saturating_add(read.filled().len() as u64);
+                    path.tcp_download_bytes = path
+                        .tcp_download_bytes
+                        .saturating_add(read.filled().len() as u64);
                     // A successful bounded read may leave more bytes.
                     // Poll again after the staged chunk has been consumed.
                     self.pipe_read_ready.wake_by_ref();
@@ -963,7 +965,10 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             if matches!(&job.kind, Kind::Tcp(_)) {
                 let actual = native_reply_meta(job.key, &packet)?;
-                self.path.tcp_injected_bytes = self.path.tcp_injected_bytes.saturating_add(actual.payload_len as u64);
+                self.path.tcp_injected_bytes = self
+                    .path
+                    .tcp_injected_bytes
+                    .saturating_add(actual.payload_len as u64);
             }
             if let Kind::Udp(udp) = &mut job.kind {
                 self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
@@ -1327,10 +1332,14 @@ impl<R: PacketRing> Actor<'_, R> {
                     "tcp_admitted" = crate::diagnostics::Value::Count(self.path.tcp_admitted),
                     "tcp_max_admit_ms" =
                         crate::diagnostics::Value::Count(self.path.tcp_max_admit_ms),
-                    "tcp_upload_bytes" = crate::diagnostics::Value::Count(self.path.tcp_upload_bytes),
-                    "tcp_download_bytes" = crate::diagnostics::Value::Count(self.path.tcp_download_bytes),
-                    "tcp_staged_bytes" = crate::diagnostics::Value::Count(self.path.tcp_staged_bytes),
-                    "tcp_injected_bytes" = crate::diagnostics::Value::Count(self.path.tcp_injected_bytes),
+                    "tcp_upload_bytes" =
+                        crate::diagnostics::Value::Count(self.path.tcp_upload_bytes),
+                    "tcp_download_bytes" =
+                        crate::diagnostics::Value::Count(self.path.tcp_download_bytes),
+                    "tcp_staged_bytes" =
+                        crate::diagnostics::Value::Count(self.path.tcp_staged_bytes),
+                    "tcp_injected_bytes" =
+                        crate::diagnostics::Value::Count(self.path.tcp_injected_bytes),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
