@@ -911,9 +911,9 @@ fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr,
 // the guarded relay and NativeTcpPermit remain covered by separate fixtures.
 fn production_pump_tcp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use theia::routing::tun_stack::{
-        flow_stack::{Error, FlowId, FlowStack, Ingress, Transport},
+    use theia::routing::{
         tcp_pump::{TcpPump, TCP_PIPE_BYTES},
+        tun_stack::flow_stack::{Error, FlowId, FlowStack, Ingress, Transport},
     };
     use tokio::{
         io::DuplexStream,

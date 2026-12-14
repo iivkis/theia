@@ -2,7 +2,7 @@
 //! the native ring fixture. It owns no OS socket, WFP permission or adapter.
 //! The caller remains responsible for authorization before each pump step
 //! and before publishing every stack output ticket.
-use super::{
+use super::tun_stack::{
     flow_stack::{Error as StackError, FlowId, FlowStack, Read},
     MTU,
 };

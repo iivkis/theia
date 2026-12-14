@@ -3,10 +3,10 @@
 //! ordinary shared relay and scoped carrier registrar, never SOCKS hops.
 use super::*;
 use crate::routing::{
+    tcp_pump::{PumpError, TcpPump, TCP_PIPE_BYTES as PIPE},
     tun_ledger::{dns::TcpFramer, store::Store},
     tun_stack::{
         flow_stack::{Error as StackError, FlowId, FlowStack, Ingress, OutputMeta, Read, Tuple},
-        tcp_pump::{PumpError, TcpPump, TCP_PIPE_BYTES as PIPE},
         PacketRing, MTU,
     },
 };
@@ -1468,7 +1468,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
-    use crate::routing::tun_stack::tcp_pump::PipeReady;
+    use crate::routing::tcp_pump::PipeReady;
     use std::{pin::Pin, task::{Context, Poll, Waker}};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
