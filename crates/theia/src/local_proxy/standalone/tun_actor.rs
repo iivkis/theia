@@ -276,6 +276,18 @@ impl TcpJob {
         }
         let permit = self.permit.as_ref().ok_or_else(denied)?;
         permit.admit(key, id.incarnation())?;
+        self.pump_admitted(stack, id, path)
+    }
+
+    // Private data-plane step. Production reaches it only after the
+    // exact NativeTcpPermit check above; tests exercise the same code
+    // with an isolated fixture FlowLease and explicit packet oracle.
+    fn pump_admitted(
+        &mut self,
+        stack: &mut FlowStack,
+        id: FlowId,
+        path: &mut PathEvidence,
+    ) -> Result<(), ClientError> {
         // Each direction has one bounded staging chunk and a bounded duplex
         // buffer. Poll once per actor tick; never wait on a worker while
         // holding the native ring or smoltcp socket.
@@ -1708,6 +1720,145 @@ mod cleanup_tests {
     async fn native_guarded_relay_refuses_reverse_bytes_after_flow_retirement() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             native_tcp_reverse_fixture(bind, 16, true).await;
+        }
+    }
+
+    async fn native_tcp_actor_pump_fixture(bind: &str, response_len: usize) {
+        use crate::routing::tun_stack::flow_stack::tests::TcpComponentPeer;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind(bind).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (origin, accepted) = timeout(Duration::from_secs(2), async {
+            tokio::join!(TcpStream::connect(address), listener.accept())
+        }).await.expect("bounded native connect");
+        let origin = origin.unwrap();
+        let (mut remote, _) = accepted.unwrap();
+        let (src, dst): (IpAddr, IpAddr) = if address.is_ipv4() {
+            ("192.0.2.1".parse().unwrap(), "203.0.113.17".parse().unwrap())
+        } else {
+            ("2001:db8::1".parse().unwrap(), "2001:db8:1::17".parse().unwrap())
+        };
+        let key = FlowKey {
+            source: SocketAddr::new(src, 41000),
+            destination: SocketAddr::new(dst, address.port()),
+            transport: Transport::Tcp,
+            interface: 1,
+        };
+        let target = match address.ip() {
+            IpAddr::V4(ip) => Address::V4(ip.octets()),
+            IpAddr::V6(ip) => Address::V6(ip.octets()),
+        };
+        let authority = PolicyState::standalone([8; 32], Arc::new(|| true), false);
+        authority.set_enabled(false);
+        let table = FlowTable::standalone();
+        let flow = table.begin_native_target_pinned(
+            authority.pin([8; 32]).unwrap(), key, target, PacketAction::Pass,
+        ).unwrap();
+        let check = |payload| flow.check_native_io(key, [8; 32], PacketAction::Pass, payload).unwrap();
+        let live = || flow.check_live(PacketAction::Pass).is_ok();
+        let uploaded = AtomicU64::new(0);
+        let downloaded = AtomicU64::new(0);
+        let request = *b"theia-fixture-02";
+        let response: Vec<u8> = (0..response_len).map(|i| (i % 251) as u8).collect();
+        let (pipe, relay) = tokio::io::duplex(PIPE);
+        let (_unused_sender, ready) = oneshot::channel();
+        let mut job = TcpJob {
+            task: None, ready, permit: None, pipe,
+            pipe_read_ready: Arc::default(), pipe_write_ready: Arc::default(),
+            created_at: Instant::now(), up: Vec::new(), down: Vec::new(),
+            upload_eof: false, download_eof: false, finished: None,
+        };
+        let (received_tx, mut received_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let peer = async {
+            let mut observed = [0; 16];
+            remote.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, request);
+            received_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            remote.write_all(&response).await.unwrap();
+            remote.shutdown().await.unwrap();
+            let mut extra = [0; 1];
+            assert_eq!(remote.read(&mut extra).await.unwrap(), 0);
+        };
+        let application = async {
+            let mut stack = FlowStack::new(src.is_ipv4().then_some(src), src.is_ipv6().then_some(src), 13).unwrap();
+            let mut app = TcpComponentPeer::new(key.source, key.destination);
+            let mut path = PathEvidence::default();
+            let mut id = None;
+            let mut sent = false;
+            let mut closed = false;
+            let mut actual = Vec::new();
+            let mut release = Some(release_tx);
+            let mut schedule = FlowSchedule::default();
+            let mut ms = 0i64;
+            loop {
+                // Scripted packet clock; OS socket readiness remains real.
+                app.exchange(&mut stack, ms, |new_id, tuple| {
+                    assert!(id.replace(new_id).is_none());
+                    assert_eq!(tuple.source, key.source);
+                    assert_eq!(tuple.destination, key.destination);
+                    check(false);
+                }, |_, frame| {
+                    let actual = native_reply_meta(key, frame).unwrap();
+                    check(actual.payload_len != 0);
+                });
+                if !sent {
+                    sent = app.send_once(&request);
+                }
+                if let Some(id) = id {
+                    let preferred = tcp_reply_ready(job.pipe_read_ready.pending(), job.down.is_empty(),
+                        job.download_eof, stack.has_pending_output_capacity(id)).then_some(id);
+                    for selected in schedule.batch(&stack.ids(), preferred, FlowId::incarnation) {
+                        assert_eq!(selected, id);
+                        check(false);
+                        // A final ACK may close the stack after the pump
+                        // has already delivered EOF in both directions.
+                        if !job.upload_eof || !job.download_eof || !job.up.is_empty() || !job.down.is_empty() {
+                            job.pump_admitted(&mut stack, selected, &mut path).unwrap();
+                        }
+                    }
+                }
+                if release.is_some() && received_rx.try_recv().is_ok() {
+                    assert_eq!(path.tcp_upload_bytes, 16);
+                    assert_eq!(path.tcp_download_bytes, 0);
+                    release.take().unwrap().send(()).unwrap();
+                }
+                let mut chunk = [0; MTU];
+                let n = app.receive(&mut chunk);
+                actual.extend_from_slice(&chunk[..n]);
+                assert!(actual.len() <= response.len(), "duplicate return bytes");
+                if !closed && sent && app.receive_eof() {
+                    assert_eq!(actual, response);
+                    app.close();
+                    closed = true;
+                }
+                if closed && job.upload_eof && job.download_eof {
+                    assert!(release.is_none());
+                    assert_eq!(path.tcp_download_bytes, response.len() as u64);
+                    assert_eq!(path.tcp_staged_bytes, response.len() as u64);
+                    assert_eq!(actual, response);
+                    break;
+                }
+                ms += 20;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let forwarding = flow.guard(copy_pass_tcp_counted(relay, origin, &flow, &live, &uploaded, &downloaded));
+        let (result, (), ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(forwarding, peer, application)
+        }).await.expect("bounded native TCP + production actor pump");
+        result.unwrap();
+        assert_eq!(uploaded.load(Ordering::Relaxed), 16);
+        assert_eq!(downloaded.load(Ordering::Relaxed), response.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn native_guarded_relay_through_production_tcp_actor_pump_and_l3_stack() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            native_tcp_actor_pump_fixture(bind, 16).await;
+            native_tcp_actor_pump_fixture(bind, PIPE * 2 + 17).await;
         }
     }
 
