@@ -167,6 +167,20 @@ async def h3_request(port, cert):
         return response
 
 
+def prepublication_bind_conflict(error, platform):
+    # asyncio.start_server may wrap Winsock errors in a new OSError,
+    # retaining errno but dropping winerror (observed WSAEACCES/10013).
+    # Only the ephemeral loopback TCP bind can use this classification.
+    # Never retry TLS, request, assertion, or post-publication failures.
+    return isinstance(error, OSError) and (
+        error.errno == errno.EADDRINUSE
+        or (platform == "win32" and (
+            error.errno == errno.EACCES
+            or getattr(error, "winerror", None) in (10013, 10048)
+        ))
+    )
+
+
 async def main(directory, relay_port):
     cert, key = directory / "cert.pem", directory / "key.pem"
     seen = []
@@ -193,9 +207,7 @@ async def main(directory, relay_port):
                 lambda r, w: h2_server(r, w, seen), "127.0.0.1", port, ssl=ctx)
         except BaseException as error:
             h3_listener.close()
-            if (attempt == 31 or not isinstance(error, OSError)
-                    or (error.errno != errno.EADDRINUSE
-                        and getattr(error, "winerror", None) not in (10013, 10048))):
+            if attempt == 31 or not prepublication_bind_conflict(error, sys.platform):
                 raise
             # Give the event loop a turn to release the closed endpoint.
             await asyncio.sleep(0)
