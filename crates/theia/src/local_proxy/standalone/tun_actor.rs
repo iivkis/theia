@@ -1610,11 +1610,7 @@ mod cleanup_tests {
             Err(std::io::ErrorKind::PermissionDenied.into())
         }
 
-        fn udp(
-            &self,
-            _: &UdpSocket,
-            _: SocketAddr,
-        ) -> std::io::Result<carrier_socket::Lease> {
+        fn udp(&self, _: &UdpSocket, _: SocketAddr) -> std::io::Result<carrier_socket::Lease> {
             Err(std::io::ErrorKind::PermissionDenied.into())
         }
 
@@ -1746,7 +1742,10 @@ mod cleanup_tests {
             actor.tick().await.unwrap();
             assert_eq!(actor.ring.delivered.len(), 2);
             assert_eq!(actor.ring.delivered[0], bytes);
-            assert_eq!(actor.stack.commit_output(held.ticket), Err(StackError::Stale));
+            assert_eq!(
+                actor.stack.commit_output(held.ticket),
+                Err(StackError::Stale)
+            );
             for frame in &actor.ring.delivered {
                 let family = frame[0] >> 4;
                 let index = match family {

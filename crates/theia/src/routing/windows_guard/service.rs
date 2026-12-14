@@ -1044,10 +1044,9 @@ mod tests {
                 started_b.send(std::thread::current().id()).unwrap();
                 wait_b.recv_timeout(Duration::from_secs(2)).unwrap();
             });
-            let (a_thread, b_thread) = tokio::time::timeout(
-                Duration::from_secs(2),
-                async { tokio::join!(ready_a, ready_b) },
-            )
+            let (a_thread, b_thread) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(ready_a, ready_b)
+            })
             .await
             .expect("both worker entries while the owner remains runnable");
             let a_thread = a_thread.unwrap();
