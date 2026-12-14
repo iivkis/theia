@@ -586,8 +586,31 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("preflight_retirement_cancels_pending_work_and_rejects_late_success",
                       read("crates/theia/src/routing/flow.rs"))
         release = owner[owner.index("fn release(mut self"):]
-        self.assertIn("!cancelled()", release)
-        self.assertIn("Some(&authorized)", release)
+        self.assertIn("!cancelled() && super::continuity::live()", release)
+        self.assertIn("Some(&self.record)", release)
+        self.assertIn("finalize_disconnect(&self.reservation.journal, &self.record, &guard)", release)
+        self.assertLess(release.index("self.registrar.revoke()"), release.index("self.capture.cleanup("))
+        self.assertLess(release.index("drop(self.ring.take())"), release.index("finalize_disconnect("))
+        recovery = read(prefix + "recovery.rs")
+        live = recovery[recovery.index("fn finalize_disconnect("):recovery.index("impl RecoverySteps for NativeRecovery")]
+        self.assertIn("record.phase() != Phase::Pending", live)
+        self.assertIn("live_permit: Some(permit)", live)
+        self.assertIn("finalize_release(", live)
+        finalization = recovery[recovery.index("fn finalize_release("):recovery.index("struct NativeRecovery")]
+        self.assertEqual(re.findall(r"steps\.(\w+)\(\)", finalization),
+                         ["confirm_absent", "authorize", "confirm_absent", "release", "finish"])
+        native = recovery[recovery.index("impl RecoverySteps for NativeRecovery"):]
+        absent = native[native.index("fn confirm_absent("):native.index("fn authorize(")]
+        self.assertIn("self.record.capture_absent()?", absent)
+        self.assertIn("self.journal.read()?.as_ref() != Some(&self.record)", absent)
+        self.assertIn("self.check_live_permit()", absent)
+        authorize = native[native.index("fn authorize("):native.index("fn release(")]
+        self.assertIn("self.record = self.journal.authorize_release(&self.record)?", authorize)
+        release_native = native[native.index("fn release("):native.index("fn finish(")]
+        self.assertIn("self.record.phase() != Phase::ReleaseAuthorized", release_native)
+        self.assertLess(release_native.index("self.check_live_permit()?"),
+                        release_native.index("release(self.record.guard())"))
+        self.assertIn("shared_disconnect_finalization_stops_at_each_failed_boundary", recovery)
         actor = read("crates/theia/src/local_proxy/standalone/tun_actor.rs")
         self.assertIn("cancelled_cleanup_retains_worker_handle_until_join", actor)
         self.assertIn("panicked_worker_is_not_successful_cleanup", actor)
