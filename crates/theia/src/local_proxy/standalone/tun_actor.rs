@@ -1651,14 +1651,15 @@ mod cleanup_tests {
     // controlled PacketRing failure. No native driver, physical egress or
     // machine-wide policy is involved. The hosted ABI saturation test is
     // separate; this fixture does not establish full native enforcement.
-    struct PressureRing {
+    struct PressureRing<'a> {
         ingress: std::collections::VecDeque<Vec<u8>>,
+        native: Option<&'a mut crate::routing::wintun::Ring>,
         blocked: bool,
         refused: Vec<Vec<u8>>,
         delivered: Vec<Vec<u8>>,
     }
 
-    impl PacketRing for PressureRing {
+    impl PacketRing for PressureRing<'_> {
         fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
             let Some(frame) = self.ingress.pop_front() else {
                 return Ok(None);
@@ -1669,13 +1670,16 @@ mod cleanup_tests {
         }
 
         fn try_send(&mut self, frame: &[u8]) -> std::io::Result<bool> {
-            if self.blocked {
-                self.refused.push(frame.to_vec());
-                Ok(false)
-            } else {
+            let sent = match &mut self.native {
+                Some(ring) => ring.try_send(frame)?,
+                None => !self.blocked,
+            };
+            if sent {
                 self.delivered.push(frame.to_vec());
-                Ok(true)
+            } else {
+                self.refused.push(frame.to_vec());
             }
+            Ok(sent)
         }
     }
 
@@ -1724,7 +1728,11 @@ mod cleanup_tests {
         }
     }
 
-    async fn actor_pressure_fixture(cancel_while_blocked: bool) {
+    async fn actor_pressure_fixture(
+        cancel_while_blocked: bool,
+        native: Option<&mut crate::routing::wintun::Ring>,
+        family: Option<u8>,
+    ) {
         use crate::routing::tun_stack::flow_stack::tests::TcpComponentPeer;
 
         let dir = PressureDirectory::new();
@@ -1738,12 +1746,14 @@ mod cleanup_tests {
         let active = Arc::new(candidate.activate().unwrap());
         let mut store = Store::enroll(&dir.0, [3; 32]).unwrap();
         let capture = Capture {
-            interface: 1,
+            interface: native.as_ref().map_or(1, |ring| ring.interface_index().unwrap()),
             source4: "192.0.2.1".parse().unwrap(),
             source6: "2001:db8::1".parse().unwrap(),
             dns4: "203.0.113.17".parse().unwrap(),
             dns6: "2001:db8:1::17".parse().unwrap(),
         };
+        let native_pressure = native.is_some();
+        assert!(!native_pressure || cancel_while_blocked);
         let mut apps = [
             TcpComponentPeer::new(
                 SocketAddr::new(capture.source4, 41001),
@@ -1754,14 +1764,20 @@ mod cleanup_tests {
                 SocketAddr::new(capture.dns6, 53),
             ),
         ];
-        let ingress = apps.iter_mut().flat_map(|app| app.take_frames(0)).collect();
+        let ingress = apps
+            .iter_mut()
+            .flat_map(|app| app.take_frames(0))
+            .filter(|frame| family.is_none_or(|version| frame[0] >> 4 == version))
+            .collect();
         let mut ring = PressureRing {
             ingress,
+            native,
             blocked: true,
             refused: Vec::new(),
             delivered: Vec::new(),
         };
-        assert_eq!(ring.ingress.len(), 2);
+        let expected_jobs = if family.is_some() { 1 } else { 2 };
+        assert_eq!(ring.ingress.len(), expected_jobs);
         let (control, _commands) = Control::channel().unwrap();
         control.set_phase(Phase::Connected);
         let runtime = Arc::new(Runtime {
@@ -1803,10 +1819,13 @@ mod cleanup_tests {
         // These are actual DNS TCP handshake/ACK packets, not protected
         // DNS payloads. The registrar refuses every physical carrier.
         actor.tick().await.unwrap();
-        assert_eq!(actor.jobs.len(), 2);
+        assert_eq!(actor.jobs.len(), expected_jobs);
         assert_eq!(actor.path.ring_full, 1);
         let (held, bytes) = actor.stack.peek_output().unwrap().unwrap();
         let bytes = bytes.to_vec();
+        if let Some(version) = family {
+            assert_eq!(bytes[0] >> 4, version);
+        }
         for _ in 0..2 {
             actor.tick().await.unwrap();
             let (same, packet) = actor.stack.peek_output().unwrap().unwrap();
@@ -1821,6 +1840,7 @@ mod cleanup_tests {
             control.disconnect();
             actor.run().await.unwrap();
             assert!(ring.delivered.is_empty(), "cancelled ticket was delivered");
+            assert_eq!(ring.refused.len(), 3, "attempt after cancellation");
         } else {
             actor.tick().await.unwrap();
             assert_eq!(actor.ring.delivered.len(), 2);
@@ -1855,11 +1875,65 @@ mod cleanup_tests {
     #[tokio::test]
     async fn full_actor_retains_output_across_pressure_and_cancels_stale_ticket() {
         timeout(Duration::from_secs(5), async {
-            actor_pressure_fixture(false).await;
-            actor_pressure_fixture(true).await;
+            actor_pressure_fixture(false, None, None).await;
+            actor_pressure_fixture(true, None, None).await;
         })
         .await
         .expect("bounded full actor pressure fixture");
+    }
+
+    // This ignored test is run only by the existing elevated installer
+    // harness after verifying the installed official DLL. It combines
+    // synthetic TCP ingress with the actual production Ring output, on
+    // the same native session that is deterministically saturated.
+    // No OS capture, address, route, WFP or carrier is created by the actor.
+    #[tokio::test]
+    #[ignore = "requires verified installed Wintun on the disposable installer CI runner"]
+    async fn native_full_actor_saturated_ring_cancellation() {
+        use crate::routing::wintun::Driver;
+        use windows_sys::{core::GUID, Win32::System::Com::CoCreateGuid};
+
+        assert_eq!(std::env::var("CI").as_deref(), Ok("true"));
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        let root = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+            .join("TheiaAntiDpi");
+        assert!(!root.join("setup-pending").exists());
+        let manifest = std::fs::read_to_string(root.join("install.toml")).unwrap();
+        let pin = manifest
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("dll_sha256 = \"")
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .unwrap();
+        assert_eq!(pin.len(), 64);
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        // SAFETY: the mandatory installer harness verified the official
+        // package and protected installation ACLs before invocation.
+        let driver = unsafe { Driver::load_verified(&root.join("wintun.dll"), digest) }.unwrap();
+        let mut guid = GUID::default();
+        assert_eq!(unsafe { CoCreateGuid(&mut guid) }, 0);
+        let mut ring = driver.create_adapter(guid).unwrap().start().unwrap();
+        let count = ring.exhaust_unsubmitted_for_test();
+        for family in [4, 6] {
+            timeout(
+                Duration::from_secs(5),
+                actor_pressure_fixture(true, Some(&mut ring), Some(family)),
+            )
+            .await
+            .expect("bounded native actor pressure fixture");
+            eprintln!("native actor IPv{family} saturated ring cancellation PASS count={count}");
+        }
+        // No reservations were submitted. EndSession cancels the exact
+        // native session; the installer parent checks adapter removal.
+        drop(ring);
     }
 
     // Exercise the same guarded Pass copy loop as production using native
