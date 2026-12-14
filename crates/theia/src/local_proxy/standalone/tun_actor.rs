@@ -1028,61 +1028,78 @@ impl<R: PacketRing> Actor<'_, R> {
         // executor under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
-        let ready: Vec<_> = ids.iter().copied().filter_map(|id| {
-            let job = self.jobs.get(&id)?;
-            let pending = self.stack.has_pending_input(id);
-            // Admission completion is actionable even when no data
-            // has been staged yet. A running relay is not a finished task.
-            let priority = match &job.kind {
-                Kind::Tcp(tcp)
-                    if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
-                        || tcp.pipe_ready.pending() =>
-                {
-                    2
-                }
-                Kind::Tcp(tcp)
-                    if pending
-                        || !tcp.up.is_empty()
-                        || !tcp.down.is_empty()
-                        || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
-                {
-                    1
-                }
-                Kind::Udp(udp)
-                    if (udp.pending.is_none() && !udp.download.is_empty())
-                        || (udp.pending.is_some() && !udp.staged) =>
-                {
-                    2
-                }
-                Kind::Dns(dns)
-                    if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
-                        || dns
-                            .reply
-                            .as_ref()
-                            .is_some_and(|reply| dns.written < reply.answer.len()) =>
-                {
-                    2
-                }
-                Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
-                Kind::Dns(dns)
-                    if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
-                {
-                    1
-                }
-                _ => 0,
-            };
-            (priority != 0).then_some((id, priority, job.last_served))
-        }).collect();
+        let ready: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let job = self.jobs.get(&id)?;
+                let pending = self.stack.has_pending_input(id);
+                // Admission completion is actionable even when no data
+                // has been staged yet. A running relay is not a finished task.
+                let priority = match &job.kind {
+                    Kind::Tcp(tcp)
+                        if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
+                            || tcp.pipe_ready.pending() =>
+                    {
+                        2
+                    }
+                    Kind::Tcp(tcp)
+                        if pending
+                            || !tcp.up.is_empty()
+                            || !tcp.down.is_empty()
+                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
+                    {
+                        1
+                    }
+                    Kind::Udp(udp)
+                        if (udp.pending.is_none() && !udp.download.is_empty())
+                            || (udp.pending.is_some() && !udp.staged) =>
+                    {
+                        2
+                    }
+                    Kind::Dns(dns)
+                        if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                            || dns
+                                .reply
+                                .as_ref()
+                                .is_some_and(|reply| dns.written < reply.answer.len()) =>
+                    {
+                        2
+                    }
+                    Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
+                    Kind::Dns(dns)
+                        if pending
+                            && dns.task.is_none()
+                            && dns.reply.is_none()
+                            && !dns.finished =>
+                    {
+                        1
+                    }
+                    _ => 0,
+                };
+                (priority != 0).then_some((id, priority, job.last_served))
+            })
+            .collect();
         // Keep one slot for fresh input even under a continuous stream of
         // completed DNS or carrier replies. Unused slots fall back to the
         // same bounded fair sweep.
         let preferred = [
-            preferred_ready(ready.iter().copied().filter(|(_, priority, _)| *priority == 2)),
-            preferred_ready(ready.iter().copied().filter(|(_, priority, _)| *priority == 1)),
+            preferred_ready(
+                ready
+                    .iter()
+                    .copied()
+                    .filter(|(_, priority, _)| *priority == 2),
+            ),
+            preferred_ready(
+                ready
+                    .iter()
+                    .copied()
+                    .filter(|(_, priority, _)| *priority == 1),
+            ),
         ];
-        let batch = self
-            .flow_schedule
-            .batch(&ids, preferred.into_iter().flatten(), FlowId::incarnation);
+        let batch =
+            self.flow_schedule
+                .batch(&ids, preferred.into_iter().flatten(), FlowId::incarnation);
         let mut output_budget = WORK;
         // Already-authorized output and ACKs need not wait for a flow
         // sweep. Both drains share the existing exact attempt budget.
@@ -1591,7 +1608,10 @@ mod cleanup_tests {
             assert!(batch.len() <= COOPERATIVE_BATCH);
             assert_eq!(&batch[..2], &[31, 30]);
             assert_eq!(
-                batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                batch
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
                 batch.len()
             );
             visited.extend(batch);
