@@ -411,11 +411,17 @@ pub mod flow_stack {
         /// the exact carrier permit is available.
         pub fn has_pending_input(&self, id: FlowId) -> bool {
             self.slots.get(&id).is_some_and(|slot| {
-                slot.admitted && !slot.closing && !slot.revoked
+                slot.admitted
+                    && !slot.closing
+                    && !slot.revoked
                     && (!slot.link.rx.is_empty()
                         || match slot.tuple.transport {
-                            Transport::Tcp => slot.sockets.get::<tcp::Socket>(slot.handle).can_recv(),
-                            Transport::Udp => slot.sockets.get::<udp::Socket>(slot.handle).can_recv(),
+                            Transport::Tcp => {
+                                slot.sockets.get::<tcp::Socket>(slot.handle).can_recv()
+                            }
+                            Transport::Udp => {
+                                slot.sockets.get::<udp::Socket>(slot.handle).can_recv()
+                            }
                         })
             })
         }

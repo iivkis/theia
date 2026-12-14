@@ -968,14 +968,29 @@ impl<R: PacketRing> Actor<'_, R> {
                 // has been staged yet. A running relay is not a finished task.
                 let priority = match &job.kind {
                     Kind::Tcp(tcp) if tcp_permit_ready(&tcp.ready, tcp.permit.is_some()) => 2,
-                    Kind::Tcp(tcp) if pending
-                        || !tcp.up.is_empty()
-                        || !tcp.down.is_empty()
-                        || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) => 1,
-                    Kind::Udp(udp) if pending || udp.pending.is_some() || !udp.download.is_empty() => 1,
-                    Kind::Dns(dns) if pending
-                        || dns.task.as_ref().is_some_and(JoinHandle::is_finished)
-                        || dns.reply.as_ref().is_some_and(|reply| dns.written < reply.answer.len()) => 1,
+                    Kind::Tcp(tcp)
+                        if pending
+                            || !tcp.up.is_empty()
+                            || !tcp.down.is_empty()
+                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
+                    {
+                        1
+                    }
+                    Kind::Udp(udp)
+                        if pending || udp.pending.is_some() || !udp.download.is_empty() =>
+                    {
+                        1
+                    }
+                    Kind::Dns(dns)
+                        if pending
+                            || dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                            || dns
+                                .reply
+                                .as_ref()
+                                .is_some_and(|reply| dns.written < reply.answer.len()) =>
+                    {
+                        1
+                    }
                     _ => 0,
                 };
                 Some((id, priority, job.last))
