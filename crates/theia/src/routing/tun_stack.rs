@@ -426,6 +426,19 @@ pub mod flow_stack {
             })
         }
 
+        /// Read-only scheduling hint, not an admission or send grant.
+        pub fn has_pending_output_capacity(&self, id: FlowId) -> bool {
+            self.slots.get(&id).is_some_and(|slot| {
+                if !slot.admitted || slot.closing || slot.revoked
+                    || slot.tuple.transport != Transport::Tcp
+                {
+                    return false;
+                }
+                let socket = slot.sockets.get::<tcp::Socket>(slot.handle);
+                socket.can_send() && socket.send_queue() < socket.send_capacity()
+            })
+        }
+
         /// The caller can stop admission before any new socket is allocated.
         /// No SYN/ACK is emitted here; poll() is a distinct step after bounded
         /// reservation and notification of the native owner.
@@ -969,6 +982,7 @@ pub mod flow_stack {
                         let mut data = [0; 32];
                         match stack.read(id, &mut data) {
                             Ok(Read::Data(n)) => {
+                                assert!(stack.has_pending_output_capacity(id));
                                 assert_eq!(stack.write(id, &data[..n]).unwrap(), n);
                             }
                             Ok(Read::Eof) => stack.finish_tx(id).unwrap(),

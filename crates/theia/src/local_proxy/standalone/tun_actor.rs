@@ -224,7 +224,8 @@ struct TcpJob {
     ready: oneshot::Receiver<NativeTcpPermit>,
     permit: Option<NativeTcpPermit>,
     pipe: DuplexStream,
-    pipe_ready: Arc<PipeReady>,
+    pipe_read_ready: Arc<PipeReady>,
+    pipe_write_ready: Arc<PipeReady>,
     created_at: Instant,
     up: Vec<u8>,
     down: Vec<u8>,
@@ -240,12 +241,28 @@ impl Drop for TcpJob {
         abort(&self.task);
     }
 }
+// A pending return chunk belongs to the reply slot, not the input
+// slot. Only promote it when the admitted socket can accept bytes.
+fn tcp_reply_ready(read_wake: bool, down_empty: bool, eof: bool, capacity: bool) -> bool {
+    if down_empty {
+        read_wake && !eof
+    } else {
+        capacity
+    }
+}
+
 fn tcp_permit_ready<T>(ready: &oneshot::Receiver<T>, admitted: bool) -> bool {
     !admitted && !ready.is_empty()
 }
 
 impl TcpJob {
-    fn step(&mut self, stack: &mut FlowStack, id: FlowId, key: FlowKey) -> Result<(), ClientError> {
+    fn step(
+        &mut self,
+        stack: &mut FlowStack,
+        id: FlowId,
+        key: FlowKey,
+        path: &mut PathEvidence,
+    ) -> Result<(), ClientError> {
         if self.permit.is_none() {
             match self.ready.try_recv() {
                 Ok(permit) => {
@@ -262,9 +279,6 @@ impl TcpJob {
         // Each direction has one bounded staging chunk and a bounded duplex
         // buffer. Poll once per actor tick; never wait on a worker while
         // holding the native ring or smoltcp socket.
-        self.pipe_ready.begin_poll();
-        let wake = Waker::from(self.pipe_ready.clone());
-        let mut cx = Context::from_waker(&wake);
         if self.up.is_empty() && !self.upload_eof {
             let mut buf = [0; MTU];
             match stack.read(id, &mut buf) {
@@ -275,29 +289,43 @@ impl TcpJob {
             }
         }
         if !self.up.is_empty() {
+            self.pipe_write_ready.begin_poll();
+            let wake = Waker::from(self.pipe_write_ready.clone());
+            let mut cx = Context::from_waker(&wake);
             match Pin::new(&mut self.pipe).poll_write(&mut cx, &self.up) {
                 Poll::Ready(Ok(n)) if n != 0 && n <= self.up.len() => {
                     self.up.drain(..n);
+                    if !self.up.is_empty() {
+                        self.pipe_write_ready.wake_by_ref();
+                    }
+                    path.tcp_upload_bytes = path.tcp_upload_bytes.saturating_add(n as u64);
                 }
                 Poll::Pending => {}
                 _ => return Err(ClientError::Io),
             }
         }
         if self.upload_eof && self.up.is_empty() {
+            self.pipe_write_ready.begin_poll();
+            let wake = Waker::from(self.pipe_write_ready.clone());
+            let mut cx = Context::from_waker(&wake);
             if let Poll::Ready(Err(_)) = Pin::new(&mut self.pipe).poll_shutdown(&mut cx) {
                 return Err(ClientError::Io);
             }
         }
         if self.down.is_empty() && !self.download_eof {
+            self.pipe_read_ready.begin_poll();
+            let wake = Waker::from(self.pipe_read_ready.clone());
+            let mut cx = Context::from_waker(&wake);
             let mut buf = [0; MTU];
             let mut read = ReadBuf::new(&mut buf);
             match Pin::new(&mut self.pipe).poll_read(&mut cx, &mut read) {
                 Poll::Ready(Ok(())) if read.filled().is_empty() => self.download_eof = true,
                 Poll::Ready(Ok(())) => {
                     self.down.extend_from_slice(read.filled());
+                    path.tcp_download_bytes = path.tcp_download_bytes.saturating_add(read.filled().len() as u64);
                     // A successful bounded read may leave more bytes.
                     // Poll again after the staged chunk has been consumed.
-                    self.pipe_ready.wake_by_ref();
+                    self.pipe_read_ready.wake_by_ref();
                 }
                 Poll::Pending => {}
                 Poll::Ready(Err(_)) => return Err(ClientError::Io),
@@ -307,6 +335,7 @@ impl TcpJob {
             match stack.write(id, &self.down) {
                 Ok(n) if n != 0 && n <= self.down.len() => {
                     self.down.drain(..n);
+                    path.tcp_staged_bytes = path.tcp_staged_bytes.saturating_add(n as u64);
                 }
                 Ok(_) | Err(StackError::Backpressure) => {}
                 Err(error) => return Err(stack_error(error)),
@@ -641,6 +670,10 @@ struct PathEvidence {
     max_output_ms: u64,
     tcp_admitted: u64,
     tcp_max_admit_ms: u64,
+    tcp_upload_bytes: u64,
+    tcp_download_bytes: u64,
+    tcp_staged_bytes: u64,
+    tcp_injected_bytes: u64,
     max_tick_ms: u64,
     slow_ticks: u64,
 }
@@ -763,7 +796,8 @@ impl<R: PacketRing> Actor<'_, R> {
                         ready,
                         permit: None,
                         pipe,
-                        pipe_ready: Arc::default(),
+                        pipe_read_ready: Arc::default(),
+                        pipe_write_ready: Arc::default(),
                         created_at: Instant::now(),
                         up: Vec::new(),
                         down: Vec::new(),
@@ -927,6 +961,10 @@ impl<R: PacketRing> Actor<'_, R> {
                     continue;
                 }
             }
+            if matches!(&job.kind, Kind::Tcp(_)) {
+                let actual = native_reply_meta(job.key, &packet)?;
+                self.path.tcp_injected_bytes = self.path.tcp_injected_bytes.saturating_add(actual.payload_len as u64);
+            }
             if let Kind::Udp(udp) = &mut job.kind {
                 self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
                 if !udp.first_reply_observed {
@@ -1079,14 +1117,18 @@ impl<R: PacketRing> Actor<'_, R> {
                 let priority = match &job.kind {
                     Kind::Tcp(tcp)
                         if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
-                            || tcp.pipe_ready.pending() =>
+                            || tcp_reply_ready(
+                                tcp.pipe_read_ready.pending(),
+                                tcp.down.is_empty(),
+                                tcp.download_eof,
+                                self.stack.has_pending_output_capacity(id),
+                            ) =>
                     {
                         2
                     }
                     Kind::Tcp(tcp)
-                        if pending
-                            || !tcp.up.is_empty()
-                            || !tcp.down.is_empty()
+                        if (pending && tcp.up.is_empty())
+                            || (!tcp.up.is_empty() && tcp.pipe_write_ready.pending())
                             || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
                     {
                         1
@@ -1166,7 +1208,7 @@ impl<R: PacketRing> Actor<'_, R> {
                         let result = match result {
                             Ok(Some(())) => {
                                 tcp.finished = Some(Instant::now());
-                                tcp.step(&mut self.stack, id, job.key)
+                                tcp.step(&mut self.stack, id, job.key, &mut self.path)
                             }
                             Ok(None)
                                 if tcp
@@ -1175,7 +1217,7 @@ impl<R: PacketRing> Actor<'_, R> {
                             {
                                 Err(denied())
                             }
-                            Ok(None) => tcp.step(&mut self.stack, id, job.key),
+                            Ok(None) => tcp.step(&mut self.stack, id, job.key, &mut self.path),
                             Err(error) => Err(error),
                         };
                         if !was_admitted && tcp.permit.is_some() && result.is_ok() {
@@ -1285,6 +1327,10 @@ impl<R: PacketRing> Actor<'_, R> {
                     "tcp_admitted" = crate::diagnostics::Value::Count(self.path.tcp_admitted),
                     "tcp_max_admit_ms" =
                         crate::diagnostics::Value::Count(self.path.tcp_max_admit_ms),
+                    "tcp_upload_bytes" = crate::diagnostics::Value::Count(self.path.tcp_upload_bytes),
+                    "tcp_download_bytes" = crate::diagnostics::Value::Count(self.path.tcp_download_bytes),
+                    "tcp_staged_bytes" = crate::diagnostics::Value::Count(self.path.tcp_staged_bytes),
+                    "tcp_injected_bytes" = crate::diagnostics::Value::Count(self.path.tcp_injected_bytes),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
@@ -1617,6 +1663,15 @@ mod cleanup_tests {
             Poll::Ready(Ok(1))
         ));
         assert_eq!(relay.read_u8().await.unwrap(), b'x');
+    }
+
+    #[test]
+    fn tcp_reply_priority_tracks_read_wake_and_staged_capacity() {
+        assert!(tcp_reply_ready(true, true, false, false));
+        assert!(!tcp_reply_ready(true, true, true, true));
+        assert!(tcp_reply_ready(false, false, false, true));
+        assert!(!tcp_reply_ready(true, false, false, false));
+        assert!(!tcp_reply_ready(false, true, false, true));
     }
 
     #[test]
