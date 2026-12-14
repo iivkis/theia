@@ -5,7 +5,7 @@ use super::{
     journal::{MachineJournal, Record},
     observe,
     registrar::WindowsRegistrar,
-    release, Observation,
+    Observation,
 };
 use crate::diagnostics::io_stage;
 use crate::routing::wintun::{
@@ -234,10 +234,9 @@ impl MachineOwner {
         if self.reservation.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
+        let permit = || !cancelled() && super::continuity::live();
         let guard = || {
-            !cancelled()
-                && super::continuity::live()
-                && matches!(observe(self.record.guard()), Ok(Observation::Exact))
+            permit() && matches!(observe(self.record.guard()), Ok(Observation::Exact)) && permit()
         };
         if !guard() {
             return Err(denied());
@@ -264,6 +263,7 @@ impl MachineOwner {
                         &self.record,
                         self.record.observed_capture()?,
                         crate::routing::wintun::device::DeviceKind::Installed,
+                        permit,
                     )?;
                     break;
                 }
@@ -274,24 +274,7 @@ impl MachineOwner {
             }
             Ok(())
         })?;
-        let authorized = io_stage("tun_owner", "authorize_release", || {
-            self.reservation.journal.authorize_release(&self.record)
-        })?;
-        if !guard() {
-            return Err(denied());
-        }
-        // The release marker is durable, not permission to ignore a later
-        // STOP. Recheck exact absence and cancellation before the WFP call.
-        if !self.record.capture_absent()?
-            || self.reservation.journal.read()?.as_ref() != Some(&authorized)
-            || !guard()
-        {
-            return Err(denied());
-        }
-        io_stage("tun_owner", "wfp_release", || release(authorized.guard()))?;
-        io_stage("tun_owner", "journal_finish", || {
-            self.reservation.journal.finish(&authorized)
-        })
+        super::recovery::finalize_disconnect(&self.reservation.journal, &self.record, &guard)
     }
 }
 impl Drop for MachineOwner {

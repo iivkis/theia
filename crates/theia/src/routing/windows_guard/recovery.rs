@@ -167,10 +167,13 @@ pub(super) fn cleanup_capture(
     record: &Record,
     capture: Option<CaptureIdentity>,
     kind: DeviceKind,
+    permit: impl Fn() -> bool,
 ) -> io::Result<()> {
     let guard = || {
-        matches!(journal.read(), Ok(Some(ref current)) if current == record)
+        permit()
+            && matches!(journal.read(), Ok(Some(ref current)) if current == record)
             && matches!(observe(record.guard()), Ok(Observation::Exact))
+            && permit()
     };
     let guid = record.adapter_guid();
     io_stage("tun_recovery", "cleanup_recheck_guard_interface", || {
@@ -259,20 +262,54 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
             steps.cleanup(capture, kind)
         })?;
     }
-    io_stage("tun_recovery", "confirm_capture_absent", || {
-        steps.confirm_absent()
-    })?;
-    io_stage("tun_recovery", "authorize_release", || steps.authorize())?;
-    io_stage("tun_recovery", "confirm_capture_absent", || {
-        steps.confirm_absent()
-    })?;
-    io_stage("tun_recovery", "release_wfp", || steps.release())?;
-    io_stage("tun_recovery", "finish_journal", || steps.finish())
+    finalize_release(steps, "tun_recovery")
+}
+
+// One finalization order for normal Disconnect and offline recovery.
+// The live owner supplies its additional cancellation/continuity fence;
+// an offline caller has instead acquired the exclusive machine lease and
+// matched the explicitly reviewed digest before reaching this sequence.
+fn finalize_release(steps: &mut impl RecoverySteps, component: &'static str) -> io::Result<()> {
+    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "authorize_release", || steps.authorize())?;
+    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "release_wfp", || steps.release())?;
+    io_stage(component, "finish_journal", || steps.finish())
 }
 
 struct NativeRecovery<'a> {
     journal: &'a MachineJournal,
     record: Record,
+    live_permit: Option<&'a dyn Fn() -> bool>,
+}
+
+impl NativeRecovery<'_> {
+    fn check_live_permit(&self) -> io::Result<()> {
+        if self.live_permit.is_some_and(|permit| !permit()) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+/// The live owner has already revoked carriers, drained its actor and
+/// removed the capture. Never accept a previously authorized record here.
+pub(super) fn finalize_disconnect(
+    journal: &MachineJournal,
+    record: &Record,
+    permit: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    if record.phase() != Phase::Pending {
+        return Err(denied());
+    }
+    finalize_release(
+        &mut NativeRecovery {
+            journal,
+            record: record.clone(),
+            live_permit: Some(permit),
+        },
+        "tun_owner",
+    )
 }
 
 impl RecoverySteps for NativeRecovery<'_> {
@@ -285,17 +322,20 @@ impl RecoverySteps for NativeRecovery<'_> {
     }
 
     fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
-        cleanup_capture(self.journal, &self.record, capture, kind)
+        cleanup_capture(self.journal, &self.record, capture, kind, || {
+            self.check_live_permit().is_ok()
+        })
     }
 
     fn confirm_absent(&mut self) -> io::Result<()> {
         if !self.record.capture_absent()? || self.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
-        Ok(())
+        self.check_live_permit()
     }
 
     fn authorize(&mut self) -> io::Result<()> {
+        self.check_live_permit()?;
         if self.record.phase() == Phase::Pending {
             self.record = self.journal.authorize_release(&self.record)?;
         }
@@ -306,6 +346,7 @@ impl RecoverySteps for NativeRecovery<'_> {
         if self.record.phase() != Phase::ReleaseAuthorized {
             return Err(denied());
         }
+        self.check_live_permit()?;
         release(self.record.guard())
     }
 
@@ -362,6 +403,7 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         &mut NativeRecovery {
             journal: &journal,
             record,
+            live_permit: None,
         },
         review,
     )?;
@@ -603,6 +645,22 @@ mod tests {
             execute(&mut steps, review).unwrap();
             assert_eq!(steps.calls, expected);
         }
+    }
+
+    #[test]
+    fn shared_disconnect_finalization_stops_at_each_failed_boundary() {
+        let expected = ["absence", "durable_release", "absence", "release", "finish"];
+        for i in 0..expected.len() {
+            let mut steps = Faults {
+                fail: Some(i),
+                ..Default::default()
+            };
+            assert!(finalize_release(&mut steps, "tun_owner").is_err());
+            assert_eq!(steps.calls, expected[..=i]);
+        }
+        let mut steps = Faults::default();
+        finalize_release(&mut steps, "tun_owner").unwrap();
+        assert_eq!(steps.calls, expected);
     }
 
     #[test]
