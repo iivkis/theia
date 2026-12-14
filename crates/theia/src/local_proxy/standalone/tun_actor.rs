@@ -1723,7 +1723,12 @@ mod cleanup_tests {
         }
     }
 
-    async fn native_tcp_actor_pump_fixture(bind: &str, response_len: usize) {
+    async fn native_tcp_actor_pump_fixture(
+        bind: &str,
+        response_len: usize,
+        lane: u8,
+        all_uploaded: Option<&tokio::sync::Barrier>,
+    ) {
         use crate::routing::tun_stack::flow_stack::tests::TcpComponentPeer;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind(bind).await.unwrap();
@@ -1774,8 +1779,11 @@ mod cleanup_tests {
         let live = || flow.check_live(PacketAction::Pass).is_ok();
         let uploaded = AtomicU64::new(0);
         let downloaded = AtomicU64::new(0);
-        let request = *b"theia-fixture-02";
-        let response: Vec<u8> = (0..response_len).map(|i| (i % 251) as u8).collect();
+        let mut request = *b"theia-fixture-02";
+        request[15] = lane;
+        let response: Vec<u8> = (0..response_len)
+            .map(|i| ((i + usize::from(lane - b'2')) % 251) as u8)
+            .collect();
         let (pipe, relay) = tokio::io::duplex(PIPE);
         let (_unused_sender, ready) = oneshot::channel();
         let mut job = TcpJob {
@@ -1799,6 +1807,11 @@ mod cleanup_tests {
             let mut observed = [0; 16];
             remote.read_exact(&mut observed).await.unwrap();
             assert_eq!(observed, request);
+            // No lane can release its response until every independent
+            // native peer has observed its complete request.
+            if let Some(barrier) = all_uploaded {
+                barrier.wait().await;
+            }
             received_tx.send(()).unwrap();
             release_rx.await.unwrap();
             remote.write_all(&response).await.unwrap();
@@ -1909,9 +1922,23 @@ mod cleanup_tests {
     #[tokio::test]
     async fn native_guarded_relay_through_production_tcp_actor_pump_and_l3_stack() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
-            native_tcp_actor_pump_fixture(bind, 16).await;
-            native_tcp_actor_pump_fixture(bind, PIPE * 2 + 17).await;
+            native_tcp_actor_pump_fixture(bind, 16, b'2', None).await;
+            native_tcp_actor_pump_fixture(bind, PIPE * 2 + 17, b'2', None).await;
         }
+    }
+
+    #[tokio::test]
+    async fn native_tcp_actor_pumps_release_concurrent_dual_stack_replies() {
+        let uploaded = tokio::sync::Barrier::new(4);
+        // Keep the original single-lane cases; additionally overlap four
+        // actual carrier/duplex/stack paths with lane-specific exact bytes.
+        // This is component concurrency, not one shared privileged actor.
+        tokio::join!(
+            native_tcp_actor_pump_fixture("127.0.0.1:0", 16, b'3', Some(&uploaded)),
+            native_tcp_actor_pump_fixture("[::1]:0", PIPE * 2 + 17, b'4', Some(&uploaded)),
+            native_tcp_actor_pump_fixture("127.0.0.1:0", PIPE * 2 + 29, b'5', Some(&uploaded)),
+            native_tcp_actor_pump_fixture("[::1]:0", 31, b'6', Some(&uploaded)),
+        );
     }
 
     #[test]

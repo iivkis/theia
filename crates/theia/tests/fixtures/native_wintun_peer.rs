@@ -715,6 +715,196 @@ fn tcp_reset(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
     });
 }
 
+// Real hosted Wintun -> production FlowStack -> native loopback UDP
+// carriers -> production FlowStack -> Wintun -> original OS sockets.
+// A test-owned bridge connects only loopback sockets. This proves native
+// L3 transport composition, not the privileged actor/Guard or relay policy.
+fn production_stack_udp_concurrent(ring: &mut Ring, local: IpAddr, peer: IpAddr, index: u32) {
+    use theia::routing::tun_stack::flow_stack::{
+        Error, FlowId, FlowStack, Ingress, OutputKind, Read, Transport,
+    };
+
+    const COUNT: usize = 4;
+    const PORT: u16 = 49126;
+    let loopback: IpAddr = if local.is_ipv4() {
+        "127.0.0.1".parse().unwrap()
+    } else {
+        "::1".parse().unwrap()
+    };
+    let origin = UdpSocket::bind(SocketAddr::new(loopback, 0)).unwrap();
+    origin
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let lanes: Vec<_> = (0..COUNT)
+        .map(|i| {
+            let app = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
+            pin(&app, local, index);
+            app.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            app.connect(SocketAddr::new(peer, PORT)).unwrap();
+            let carrier = UdpSocket::bind(SocketAddr::new(loopback, 0)).unwrap();
+            carrier.connect(origin.local_addr().unwrap()).unwrap();
+            carrier
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let request = vec![0x31 + i as u8; 16 + i];
+            let response = vec![0x91 + i as u8; MTU / 2 + i];
+            (app, carrier, request, response)
+        })
+        .collect();
+    let mut stack = FlowStack::new(
+        local.is_ipv4().then_some(local),
+        local.is_ipv6().then_some(local),
+        0x7468656961,
+    )
+    .unwrap();
+    // All four OS applications submit before any flow is admitted.
+    for (app, _, request, _) in &lanes {
+        assert_eq!(app.send(request).unwrap(), request.len());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ids: [Option<FlowId>; COUNT] = [None; COUNT];
+    let mut packet = [0; MTU];
+    while ids.iter().any(Option::is_none) {
+        if let Some(n) = ring.receive(&mut packet).unwrap() {
+            if let Some(udp) = segment(&packet[..n], local, peer, 17)
+                .filter(|udp| udp.len() >= 8 && u16::from_be_bytes([udp[2], udp[3]]) == PORT)
+            {
+                let port = u16::from_be_bytes([udp[0], udp[1]]);
+                let i = lanes
+                    .iter()
+                    .position(|lane| lane.0.local_addr().unwrap().port() == port)
+                    .unwrap();
+                assert!(ids[i].is_none(), "duplicate native ingress");
+                assert_eq!(&udp[8..], lanes[i].2.as_slice());
+                let Ingress::New(id, tuple) = stack.ingest(&packet[..n], true).unwrap() else {
+                    panic!("expected unique native flow");
+                };
+                assert_eq!(tuple.source, lanes[i].0.local_addr().unwrap());
+                assert_eq!(tuple.destination, SocketAddr::new(peer, PORT));
+                assert_eq!(tuple.transport, Transport::Udp);
+                ids[i] = Some(id);
+            }
+        }
+        assert!(Instant::now() < deadline, "native stack ingress deadline");
+        if ids.iter().any(Option::is_none) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let ids = ids.map(Option::unwrap);
+    stack.poll(0).unwrap();
+    assert!(stack.peek_output().unwrap().is_none());
+    let mut bytes = [0; MTU];
+    for id in ids {
+        assert_eq!(stack.read(id, &mut bytes), Err(Error::Backpressure));
+        stack.admit(id).unwrap();
+    }
+    stack.poll(1).unwrap();
+    for (i, id) in ids.into_iter().enumerate() {
+        let request = &lanes[i].2;
+        assert_eq!(stack.read(id, &mut bytes), Ok(Read::Data(request.len())));
+        assert_eq!(&bytes[..request.len()], request.as_slice());
+        assert_eq!(
+            lanes[i].1.send(&bytes[..request.len()]).unwrap(),
+            request.len()
+        );
+        assert_eq!(stack.read(id, &mut bytes), Ok(Read::Pending));
+    }
+    // The independent native origin records each actual carrier request
+    // and replies in reverse lane order, not in OS arrival order.
+    let mut observed = [None; COUNT];
+    for _ in 0..COUNT {
+        let (n, from) = origin.recv_from(&mut bytes).unwrap();
+        let i = lanes
+            .iter()
+            .position(|lane| lane.1.local_addr().unwrap() == from)
+            .unwrap();
+        assert!(observed[i].replace(from).is_none());
+        assert_eq!(&bytes[..n], lanes[i].2.as_slice());
+    }
+    for i in (0..COUNT).rev() {
+        assert_eq!(
+            origin.send_to(&lanes[i].3, observed[i].unwrap()).unwrap(),
+            lanes[i].3.len()
+        );
+    }
+    let replies: Vec<_> = lanes
+        .iter()
+        .map(|(_, carrier, _, expected)| {
+            let n = carrier.recv(&mut bytes).unwrap();
+            assert_eq!(&bytes[..n], expected.as_slice());
+            bytes[..n].to_vec()
+        })
+        .collect();
+
+    // Hold a real stack output ticket without injecting it. Revoke the
+    // exact lane before publication; a stale ticket may never be committed.
+    assert_eq!(stack.write(ids[0], &replies[0]).unwrap(), replies[0].len());
+    stack.poll(2).unwrap();
+    let held = {
+        let (meta, _) = stack.peek_output().unwrap().expect("held UDP output");
+        assert_eq!(meta.flow, ids[0]);
+        meta.ticket
+    };
+    stack.revoke(ids[0]).unwrap();
+    assert_eq!(stack.commit_output(held), Err(Error::Stale));
+    assert_eq!(stack.write(ids[0], &replies[0]), Err(Error::Closed));
+    assert!(stack.peek_output().unwrap().is_none());
+    stack.reap(ids[0]).unwrap();
+
+    for i in (1..COUNT).rev() {
+        assert_eq!(stack.write(ids[i], &replies[i]).unwrap(), replies[i].len());
+    }
+    stack.poll(3).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delivered = [false; COUNT];
+    let mut pending = None;
+    while delivered[1..].iter().any(|sent| !sent) {
+        let (meta, frame) = stack.peek_output().unwrap().expect("queued UDP output");
+        if let Some(ticket) = pending {
+            assert_eq!(meta.ticket, ticket);
+        }
+        let i = ids.iter().position(|id| *id == meta.flow).unwrap();
+        assert!(i != 0 && !delivered[i]);
+        assert_eq!(meta.kind, OutputKind::Payload);
+        assert_eq!(meta.tuple.source, lanes[i].0.local_addr().unwrap());
+        assert_eq!(meta.tuple.destination, SocketAddr::new(peer, PORT));
+        let udp = segment(frame, peer, local, 17).unwrap();
+        assert_eq!(u16::from_be_bytes([udp[0], udp[1]]), PORT);
+        assert_eq!(
+            u16::from_be_bytes([udp[2], udp[3]]),
+            lanes[i].0.local_addr().unwrap().port()
+        );
+        assert_eq!(usize::from(u16::from_be_bytes([udp[4], udp[5]])), udp.len());
+        assert_eq!(transport_checksum(peer, local, 17, udp), 0);
+        if local.is_ipv4() {
+            assert_eq!(checksum(&frame[..20]), 0);
+        }
+        assert_eq!(&udp[8..], lanes[i].3.as_slice());
+        if ring.try_send(frame).unwrap() {
+            stack.commit_output(meta.ticket).unwrap();
+            assert_eq!(stack.commit_output(meta.ticket), Err(Error::Stale));
+            pending = None;
+            delivered[i] = true;
+        } else {
+            pending = Some(meta.ticket);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(Instant::now() < deadline, "native stack output deadline");
+    }
+    assert!(stack.peek_output().unwrap().is_none());
+    for (i, (app, _, _, response)) in lanes.iter().enumerate() {
+        if i != 0 {
+            let n = app.recv(&mut bytes).unwrap();
+            assert_eq!(&bytes[..n], response.as_slice());
+            stack.revoke(ids[i]).unwrap();
+            stack.reap(ids[i]).unwrap();
+        }
+        app.set_nonblocking(true).unwrap();
+        assert!(matches!(app.recv(&mut bytes), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+    assert!(stack.ids().is_empty());
+}
+
 pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
     let index = ring.interface_index().unwrap();
     let family = if local.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -727,6 +917,7 @@ pub(super) fn exercise(ring: &mut Ring, local: IpAddr, peer: IpAddr) {
         ("DNS UDP cancellation recovery", cancel_udp),
         ("DNS TCP retransmission half-close", dns_tcp),
         ("TCP refused reset", tcp_reset),
+        ("production stack UDP concurrent carrier", production_stack_udp_concurrent),
     ] {
         let clock = Instant::now();
         check(ring, local, peer, index);
