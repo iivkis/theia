@@ -317,6 +317,9 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
     $probeClock = [Diagnostics.Stopwatch]::StartNew()
     $sendUnixMs = 0L
     $sendElapsedMs = 0L
+    $connectStartedMs = $null
+    $connectDurationMs = $null
+    $responseDurationMs = $null
     # Positive virtual UDP has the specified 5s first-response deadline.
     # Preserve the old 1.5s threshold as a latency observation, not a
     # retransmission trigger. Physical and negative controls are unchanged.
@@ -342,12 +345,14 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
         try {
             $endpoint = [Net.IPEndPoint]::new($destination, $port)
             $probeStage = 'connect_begin'
+            $connectStartedMs = $probeClock.ElapsedMilliseconds
             $pending = $socket.BeginConnect($endpoint, $null, $null)
             try {
                 $probeStage = 'connect_wait'
                 if ($pending.AsyncWaitHandle.WaitOne(1500)) {
                     $probeStage = 'connect_end'
                     $socket.EndConnect($pending)
+                    $connectDurationMs = $probeClock.ElapsedMilliseconds - $connectStartedMs
                     $probeStage = 'source_verify'
                     if ($Phase -in @('connected','reconnected') -and !$Physical) {
                         $wanted = if ($family -eq 4) { [Net.IPAddress]::Parse('198.18.127.1') } else { [Net.IPAddress]::Parse('fd54:6865:6961:0:ffff::1') }
@@ -356,6 +361,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                     $probeStage = 'send'
                     if ($Dns) {
                         $wire = if ($Udp) { $query } else { [byte[]](@([byte]($query.Length -shr 8),[byte]($query.Length -band 255)) + $query) }
+                        $sendElapsedMs = $probeClock.ElapsedMilliseconds
                         if ($socket.Send([byte[]]$wire) -ne $wire.Length) { throw 'Partial DNS send.' }
                         $probeStage = 'receive'
                         if ($Udp) {
@@ -370,6 +376,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                             $reply = Read-Exact $socket $size
                         }
                         $alias = Assert-DnsReply $query $reply $Physical $family
+                        $responseDurationMs = $probeClock.ElapsedMilliseconds - $sendElapsedMs
                         $received = $true
                     } else {
                         $sendUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -388,6 +395,7 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
                             if ($count -ne 16 -or [BitConverter]::ToString($reply,0,$count).Replace('-','').ToLowerInvariant() -cne $hex) {
                                 throw 'Fixture echo differs from transmitted bytes.'
                             }
+                            $responseDurationMs = $probeClock.ElapsedMilliseconds - $sendElapsedMs
                             $received = $true
                         }
                     }
@@ -399,6 +407,10 @@ function Test-Echo([Net.IPAddress]$Peer, [bool]$Udp, [bool]$Physical, [string]$P
             $socketError = [int]$cause.NativeErrorCode
         }
     } finally { $socket.Dispose() }
+    # Monotonic per-probe observations; missing successful stages remain
+    # null rather than zero. No changes to the independent receipt oracle.
+    $timing = [ordered]@{ phase=$Phase; family=$family; protocol=$kind; dns=$Dns; physical=$Physical; expected=$Expected; received=$received; connect_ms=$connectDurationMs; response_ms=$responseDurationMs; elapsed_ms=$probeClock.ElapsedMilliseconds; stage=$probeStage; socket_code=$socketError }
+    Write-Host ('Fixture timing: ' + (ConvertTo-Json -InputObject $timing -Compress))
     if ($positiveTunUdp -and $sendUnixMs -ne 0) {
         $responseMs = $probeClock.ElapsedMilliseconds - $sendElapsedMs
         $resultUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
