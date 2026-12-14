@@ -369,10 +369,20 @@ impl UdpJob {
     }
 }
 
+// Separate worker execution from enqueue/observation delay without changing
+// DNS authorization, scheduling, deadlines or the published response.
+async fn timed_dns_prepare<T>(
+    operation: impl std::future::Future<Output = Result<T, ClientError>>,
+) -> Result<(T, Instant, Instant), ClientError> {
+    let started = Instant::now();
+    let prepared = operation.await?;
+    Ok((prepared, started, Instant::now()))
+}
+
 struct DnsJob {
     resolver: IpAddr,
     framer: TcpFramer,
-    task: Option<Worker<PreparedVirtualDns>>,
+    task: Option<Worker<(PreparedVirtualDns, Instant, Instant)>>,
     query_started: Option<Instant>,
     reply: Option<NativeDnsReply>,
     written: usize,
@@ -397,12 +407,10 @@ impl DnsJob {
         cancellation: &FlowCancellation,
         path: &mut PathEvidence,
     ) -> Result<(), ClientError> {
-        if let Some(prepared) = completed(&mut self.task).await? {
+        if let Some((prepared, worker_started, worker_finished)) = completed(&mut self.task).await? {
             path.dns_prepared = path.dns_prepared.saturating_add(1);
             if let Some(started) = self.query_started.take() {
-                path.dns_max_prepare_ms = path
-                    .dns_max_prepare_ms
-                    .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                path.record_dns_prepare(started, worker_started, worker_finished, Instant::now());
             }
             let started = Instant::now();
             self.reply = Some(prepared.publish(store).ok_or_else(denied)?);
@@ -463,7 +471,7 @@ impl DnsJob {
             self.task = Some(spawn_scoped(
                 registrar,
                 cancellation,
-                prepare_virtual_dns(
+                timed_dns_prepare(prepare_virtual_dns(
                     runtime.clone(),
                     key,
                     id.incarnation(),
@@ -471,7 +479,7 @@ impl DnsJob {
                     query,
                     cancellation.clone(),
                     self.diagnostic.clone(),
-                ),
+                )),
             ));
         }
         Ok(())
@@ -585,6 +593,17 @@ impl Job {
     }
 }
 
+// The legacy worker_failed total also includes lifecycle-driven retirement.
+// Classify its causes without changing which jobs are retired.
+#[derive(Clone, Copy)]
+enum JobFailure {
+    NotLive,
+    Expired,
+    TcpStep,
+    UdpStep,
+    DnsStep,
+}
+
 // Bounded aggregate evidence, separate from application delivery counters.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PathEvidence {
@@ -593,6 +612,11 @@ struct PathEvidence {
     pressure: u64,
     closed: u64,
     worker_failed: u64,
+    job_not_live: u64,
+    job_expired: u64,
+    tcp_step_failed: u64,
+    udp_step_failed: u64,
+    dns_step_failed: u64,
     output_denied: u64,
     ring_full: u64,
     udp_upload_queued: u64,
@@ -604,6 +628,9 @@ struct PathEvidence {
     dns_prepared: u64,
     dns_published: u64,
     dns_max_prepare_ms: u64,
+    dns_max_queue_ms: u64,
+    dns_max_worker_ms: u64,
+    dns_max_observe_ms: u64,
     dns_max_publish_ms: u64,
     max_ingress_ms: u64,
     max_capture_check_ms: u64,
@@ -621,6 +648,39 @@ struct PathEvidence {
 }
 
 impl PathEvidence {
+    fn record_job_failure(&mut self, reason: JobFailure) {
+        self.worker_failed = self.worker_failed.saturating_add(1);
+        let count = match reason {
+            JobFailure::NotLive => &mut self.job_not_live,
+            JobFailure::Expired => &mut self.job_expired,
+            JobFailure::TcpStep => &mut self.tcp_step_failed,
+            JobFailure::UdpStep => &mut self.udp_step_failed,
+            JobFailure::DnsStep => &mut self.dns_step_failed,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn record_dns_prepare(
+        &mut self,
+        queued: Instant,
+        worker_started: Instant,
+        worker_finished: Instant,
+        observed: Instant,
+    ) {
+        self.dns_max_prepare_ms = self
+            .dns_max_prepare_ms
+            .max(elapsed_millis(observed.saturating_duration_since(queued)));
+        self.dns_max_queue_ms = self
+            .dns_max_queue_ms
+            .max(elapsed_millis(worker_started.saturating_duration_since(queued)));
+        self.dns_max_worker_ms = self
+            .dns_max_worker_ms
+            .max(elapsed_millis(worker_finished.saturating_duration_since(worker_started)));
+        self.dns_max_observe_ms = self
+            .dns_max_observe_ms
+            .max(elapsed_millis(observed.saturating_duration_since(worker_finished)));
+    }
+
     fn record_tick(&mut self, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         self.max_tick_ms = self.max_tick_ms.max(millis);
@@ -1158,7 +1218,14 @@ impl<R: PacketRing> Actor<'_, R> {
             };
             job.last_served = Instant::now();
             let mut newly_admitted = false;
-            let result = if !job.live(&self.runtime) || job.expired() {
+            let lifecycle_failure = if !job.live(&self.runtime) {
+                Some(JobFailure::NotLive)
+            } else if job.expired() {
+                Some(JobFailure::Expired)
+            } else {
+                None
+            };
+            let result = if lifecycle_failure.is_some() {
                 Err(denied())
             } else {
                 match &mut job.kind {
@@ -1216,7 +1283,12 @@ impl<R: PacketRing> Actor<'_, R> {
                 return Ok(());
             }
             if result.is_err() {
-                self.path.worker_failed = self.path.worker_failed.saturating_add(1);
+                let reason = lifecycle_failure.unwrap_or(match &job.kind {
+                    Kind::Tcp(_) => JobFailure::TcpStep,
+                    Kind::Udp(_) => JobFailure::UdpStep,
+                    Kind::Dns(_) => JobFailure::DnsStep,
+                });
+                self.path.record_job_failure(reason);
                 self.retire(id).await?;
             } else if newly_admitted && output_budget != 0 {
                 // A TCP SYN/ACK must not wait behind unrelated DNS work
@@ -1281,6 +1353,11 @@ impl<R: PacketRing> Actor<'_, R> {
                     "pressure_frames" = crate::diagnostics::Value::Count(self.path.pressure),
                     "closed_frames" = crate::diagnostics::Value::Count(self.path.closed),
                     "worker_failed" = crate::diagnostics::Value::Count(self.path.worker_failed),
+                    "job_not_live" = crate::diagnostics::Value::Count(self.path.job_not_live),
+                    "job_expired" = crate::diagnostics::Value::Count(self.path.job_expired),
+                    "tcp_step_failed" = crate::diagnostics::Value::Count(self.path.tcp_step_failed),
+                    "udp_step_failed" = crate::diagnostics::Value::Count(self.path.udp_step_failed),
+                    "dns_step_failed" = crate::diagnostics::Value::Count(self.path.dns_step_failed),
                     "output_denied" = crate::diagnostics::Value::Count(self.path.output_denied),
                     "ring_full" = crate::diagnostics::Value::Count(self.path.ring_full),
                     "udp_upload_queued" =
@@ -1300,6 +1377,12 @@ impl<R: PacketRing> Actor<'_, R> {
                         crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
                     "dns_max_publish_ms" =
                         crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
+                    "dns_max_queue_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_queue_ms),
+                    "dns_max_worker_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_worker_ms),
+                    "dns_max_observe_ms" =
+                        crate::diagnostics::Value::Count(self.path.dns_max_observe_ms),
                     "max_ingress_ms" = crate::diagnostics::Value::Count(self.path.max_ingress_ms),
                     "max_capture_check_ms" =
                         crate::diagnostics::Value::Count(self.path.max_capture_check_ms),
@@ -2153,6 +2236,58 @@ mod cleanup_tests {
         assert_eq!(path.pressure, 2);
         assert_eq!(path.closed, 1);
         assert_eq!(path.worker_failed, 0);
+    }
+
+    #[test]
+    fn job_failure_evidence_preserves_aggregate_and_distinguishes_retirement() {
+        let mut path = PathEvidence::default();
+        for reason in [
+            JobFailure::NotLive,
+            JobFailure::Expired,
+            JobFailure::TcpStep,
+            JobFailure::UdpStep,
+            JobFailure::DnsStep,
+            JobFailure::DnsStep,
+        ] {
+            path.record_job_failure(reason);
+        }
+        assert_eq!(path.worker_failed, 6);
+        assert_eq!(path.job_not_live, 1);
+        assert_eq!(path.job_expired, 1);
+        assert_eq!(path.tcp_step_failed, 1);
+        assert_eq!(path.udp_step_failed, 1);
+        assert_eq!(path.dns_step_failed, 2);
+        path.worker_failed = u64::MAX;
+        path.dns_step_failed = u64::MAX;
+        path.record_job_failure(JobFailure::DnsStep);
+        assert_eq!(path.worker_failed, u64::MAX);
+        assert_eq!(path.dns_step_failed, u64::MAX);
+    }
+
+    #[test]
+    fn dns_prepare_evidence_separates_worker_from_scheduling() {
+        let mut path = PathEvidence::default();
+        let start = Instant::now();
+        path.record_dns_prepare(
+            start,
+            start + Duration::from_millis(10),
+            start + Duration::from_millis(30),
+            start + Duration::from_millis(60),
+        );
+        assert_eq!(path.dns_max_prepare_ms, 60);
+        assert_eq!(path.dns_max_queue_ms, 10);
+        assert_eq!(path.dns_max_worker_ms, 20);
+        assert_eq!(path.dns_max_observe_ms, 30);
+        path.record_dns_prepare(
+            start,
+            start + Duration::from_millis(2),
+            start + Duration::from_millis(42),
+            start + Duration::from_millis(43),
+        );
+        assert_eq!(path.dns_max_prepare_ms, 60);
+        assert_eq!(path.dns_max_queue_ms, 10);
+        assert_eq!(path.dns_max_worker_ms, 40);
+        assert_eq!(path.dns_max_observe_ms, 30);
     }
 
     #[test]
