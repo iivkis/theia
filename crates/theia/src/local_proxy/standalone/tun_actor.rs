@@ -23,6 +23,18 @@ const PIPE: usize = 16 * 1024;
 const TICK: Duration = Duration::from_millis(5);
 const WORK: usize = 32;
 const COOPERATIVE_BATCH: usize = 4;
+// Native calls are synchronous and can individually exceed this quantum.
+// Do not start another ring operation in the same drain after it expires.
+// Unconsumed input stays in Wintun; output retains its exact stack ticket.
+const RING_QUANTUM: Duration = Duration::from_millis(25);
+
+fn ring_quantum_exhausted(attempts: usize, elapsed: Duration) -> bool {
+    attempts != 0 && elapsed >= RING_QUANTUM
+}
+
+fn elapsed_millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
 
 // A native Guard readback can be synchronous and expensive. On the
 // current-thread service executor, let ready carrier workers progress
@@ -213,6 +225,7 @@ struct TcpJob {
     permit: Option<NativeTcpPermit>,
     pipe: DuplexStream,
     pipe_ready: Arc<PipeReady>,
+    created_at: Instant,
     up: Vec<u8>,
     down: Vec<u8>,
     upload_eof: bool,
@@ -623,6 +636,11 @@ struct PathEvidence {
     dns_published: u64,
     dns_max_prepare_ms: u64,
     dns_max_publish_ms: u64,
+    max_ingress_ms: u64,
+    max_jobs_ms: u64,
+    max_output_ms: u64,
+    tcp_admitted: u64,
+    tcp_max_admit_ms: u64,
     max_tick_ms: u64,
     slow_ticks: u64,
 }
@@ -746,6 +764,7 @@ impl<R: PacketRing> Actor<'_, R> {
                         permit: None,
                         pipe,
                         pipe_ready: Arc::default(),
+                        created_at: Instant::now(),
                         up: Vec::new(),
                         down: Vec::new(),
                         upload_eof: false,
@@ -834,14 +853,20 @@ impl<R: PacketRing> Actor<'_, R> {
         // Refresh time after each worker batch. All output still uses
         // the original per-frame authorization and exact ticket commit.
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
+        let slice_started = Instant::now();
         self.stack.poll(ms).map_err(stack_error)?;
+        let mut attempts = 0;
         while *budget != 0 {
             cooperate(WORK - *budget).await;
+            if ring_quantum_exhausted(attempts, slice_started.elapsed()) {
+                break;
+            }
             let Some((meta, packet)) = self.stack.peek_output().map_err(stack_error)? else {
                 break;
             };
             // One shared attempt budget for the entire actor tick.
             *budget -= 1;
+            attempts += 1;
             // Copy at most one MTU so the actor can safely revoke/commit
             // the stack ticket after consulting the worker and native ring.
             let packet = packet.to_vec();
@@ -929,6 +954,7 @@ impl<R: PacketRing> Actor<'_, R> {
             }
             job.sent();
         }
+        self.path.max_output_ms = self.path.max_output_ms.max(elapsed_millis(slice_started.elapsed()));
         Ok(())
     }
 
@@ -967,9 +993,13 @@ impl<R: PacketRing> Actor<'_, R> {
             self.capture_checked = Instant::now();
         }
         self.diagnostics();
+        let ingress_started = Instant::now();
         let mut frame = [0; MTU];
         for index in 0..WORK {
             cooperate(index).await;
+            if ring_quantum_exhausted(index, ingress_started.elapsed()) {
+                break;
+            }
             if !self.runtime.live() {
                 return Err(denied());
             }
@@ -1023,6 +1053,10 @@ impl<R: PacketRing> Actor<'_, R> {
                 Err(error) => self.path.ingest_rejected(error),
             }
         }
+        self.path.max_ingress_ms = self.path.max_ingress_ms.max(elapsed_millis(ingress_started.elapsed()));
+        // Newly spawned carrier workers must get a turn before readiness
+        // is sampled, including when a short ingress drain never yielded.
+        tokio::task::yield_now().await;
         let ids = self.stack.ids();
         // An entire sweep over idle jobs can monopolize the current-thread
         // executor under expensive native readback. Interleave ring ingress
@@ -1104,6 +1138,7 @@ impl<R: PacketRing> Actor<'_, R> {
         // Already-authorized output and ACKs need not wait for a flow
         // sweep. Both drains share the existing exact attempt budget.
         self.flush_output(&mut output_budget).await?;
+        let jobs_started = Instant::now();
         for (index, id) in batch.into_iter().enumerate() {
             cooperate(index).await;
             let Some(job) = self.jobs.get_mut(&id) else {
@@ -1120,8 +1155,9 @@ impl<R: PacketRing> Actor<'_, R> {
             } else {
                 match &mut job.kind {
                     Kind::Tcp(tcp) => {
+                        let was_admitted = tcp.permit.is_some();
                         let result = completed(&mut tcp.task).await;
-                        match result {
+                        let result = match result {
                             Ok(Some(())) => {
                                 tcp.finished = Some(Instant::now());
                                 tcp.step(&mut self.stack, id, job.key)
@@ -1135,7 +1171,12 @@ impl<R: PacketRing> Actor<'_, R> {
                             }
                             Ok(None) => tcp.step(&mut self.stack, id, job.key),
                             Err(error) => Err(error),
+                        };
+                        if !was_admitted && tcp.permit.is_some() && result.is_ok() {
+                            self.path.tcp_admitted = self.path.tcp_admitted.saturating_add(1);
+                            self.path.tcp_max_admit_ms = self.path.tcp_max_admit_ms.max(elapsed_millis(tcp.created_at.elapsed()));
                         }
+                        result
                     }
                     Kind::Udp(udp) => match completed(&mut udp.task).await {
                         Ok(None) => udp.step(&mut self.stack, id, job.key, &mut self.path),
@@ -1161,6 +1202,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
+        self.path.max_jobs_ms = self.path.max_jobs_ms.max(elapsed_millis(jobs_started.elapsed()));
         // Give relay workers an opportunity to progress after the batch,
         // before polling the stack and injecting the newly staged output.
         tokio::task::yield_now().await;
@@ -1225,6 +1267,11 @@ impl<R: PacketRing> Actor<'_, R> {
                         crate::diagnostics::Value::Count(self.path.dns_max_prepare_ms),
                     "dns_max_publish_ms" =
                         crate::diagnostics::Value::Count(self.path.dns_max_publish_ms),
+                    "max_ingress_ms" = crate::diagnostics::Value::Count(self.path.max_ingress_ms),
+                    "max_jobs_ms" = crate::diagnostics::Value::Count(self.path.max_jobs_ms),
+                    "max_output_ms" = crate::diagnostics::Value::Count(self.path.max_output_ms),
+                    "tcp_admitted" = crate::diagnostics::Value::Count(self.path.tcp_admitted),
+                    "tcp_max_admit_ms" = crate::diagnostics::Value::Count(self.path.tcp_max_admit_ms),
                     "max_tick_ms" = crate::diagnostics::Value::Count(self.path.max_tick_ms),
                     "slow_ticks" = crate::diagnostics::Value::Count(self.path.slow_ticks)
                 );
@@ -1474,6 +1521,14 @@ mod cleanup_tests {
         assert_eq!(path.pressure, 2);
         assert_eq!(path.closed, 1);
         assert_eq!(path.worker_failed, 0);
+    }
+
+    #[test]
+    fn ring_quantum_always_allows_first_attempt_and_bounds_followups() {
+        assert!(!ring_quantum_exhausted(0, Duration::from_secs(1)));
+        assert!(!ring_quantum_exhausted(1, RING_QUANTUM - Duration::from_millis(1)));
+        assert!(ring_quantum_exhausted(1, RING_QUANTUM));
+        assert!(ring_quantum_exhausted(3, Duration::from_secs(1)));
     }
 
     #[test]
