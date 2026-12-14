@@ -1094,32 +1094,43 @@ impl OwnedCapture {
         })?;
         // Check all known objects before changing any of them. Missing
         // objects are expected after interrupted prepare/stop.
-        for row in &self.routes {
-            self.owner.verify()?;
-            let mut observed = *row;
-            let result = unsafe { GetIpForwardEntry2(&mut observed) };
-            if result != ERROR_NOT_FOUND {
-                status(result)?;
-                if !same_route(row, &observed) {
-                    return Err(denied());
+        verify_stage("cleanup_route_preflight", || {
+            for row in &self.routes {
+                self.owner.verify()?;
+                let mut observed = *row;
+                let result = unsafe { GetIpForwardEntry2(&mut observed) };
+                if result != ERROR_NOT_FOUND {
+                    status(result)?;
+                    if !same_route(row, &observed) {
+                        return Err(denied());
+                    }
                 }
             }
-        }
-        for row in &self.addresses {
-            self.owner.verify()?;
-            let mut observed = *row;
-            let result = unsafe { GetUnicastIpAddressEntry(&mut observed) };
-            if result != ERROR_NOT_FOUND {
-                status(result)?;
-                if !same_address(row, &observed) {
-                    return Err(denied());
+            Ok(())
+        })?;
+        verify_stage("cleanup_address_preflight", || {
+            for row in &self.addresses {
+                self.owner.verify()?;
+                let mut observed = *row;
+                let result = unsafe { GetUnicastIpAddressEntry(&mut observed) };
+                if result != ERROR_NOT_FOUND {
+                    status(result)?;
+                    if !same_address(row, &observed) {
+                        return Err(denied());
+                    }
                 }
             }
-        }
-        check_inventory(self.owner, &self.addresses, &self.routes)?;
-        if !guard() || effective_dns(self.owner)? != servers {
-            return Err(denied());
-        }
+            Ok(())
+        })?;
+        verify_stage("cleanup_inventory_recheck", || {
+            check_inventory(self.owner, &self.addresses, &self.routes)
+        })?;
+        verify_stage("cleanup_dns_guard_recheck", || {
+            if !guard() || effective_dns(self.owner)? != servers {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
         if servers.contains(&OWN_DNS6) {
             verify_stage("cleanup_dns6_reset", || self.dns.set(self.owner, true, ""))?;
         }
@@ -1130,25 +1141,27 @@ impl OwnedCapture {
             verify_stage("cleanup_dns4_reset", || self.dns.set(self.owner, false, ""))?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            self.owner.verify()?;
-            if !guard() {
-                return Err(denied());
+        verify_stage("cleanup_dns_convergence", || {
+            loop {
+                self.owner.verify()?;
+                if !guard() {
+                    return Err(denied());
+                }
+                let remaining = effective_dns(self.owner)?;
+                if default_dns_only(&remaining) {
+                    return Ok(());
+                }
+                if !cleanup_dns_inventory(&remaining)
+                    || remaining.iter().any(|server| {
+                        (*server == OWN_DNS4 || *server == OWN_DNS6) && !servers.contains(server)
+                    })
+                    || Instant::now() >= deadline
+                {
+                    return Err(denied());
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            let remaining = effective_dns(self.owner)?;
-            if default_dns_only(&remaining) {
-                break;
-            }
-            if !cleanup_dns_inventory(&remaining)
-                || remaining.iter().any(|server| {
-                    (*server == OWN_DNS4 || *server == OWN_DNS6) && !servers.contains(server)
-                })
-                || Instant::now() >= deadline
-            {
-                return Err(denied());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        })?;
         for row in self.routes.iter().rev() {
             self.owner.verify()?;
             if !guard() {
