@@ -620,10 +620,15 @@ try {
             $err -notmatch 'native Wintun UDP roundtrip PASS' -or
             $err -notmatch 'native Wintun host-prefix inventory PASS' -or
             $err -notmatch 'native Wintun IPv6 UDP roundtrip PASS' -or
-            $err -notmatch 'native Wintun allocation exhaustion and session cancellation PASS count=[1-9][0-9]* ms=[0-9]+') {
+            $err -notmatch 'native Wintun allocation exhaustion and session cancellation PASS count=[1-9][0-9]* ms=[0-9]+' -or
+            $err -notmatch 'native Wintun production send rejects saturated ring PASS') {
             throw 'Native Wintun adapter/ring smoke failed or did not run.'
         }
         foreach ($family in @('IPv4','IPv6')) {
+            $pressure = [regex]::Escape("native Wintun $family UDP controlled backpressure retry PASS")
+            if ([regex]::Matches($err,$pressure).Count -ne 1) {
+                throw 'Native UDP controlled backpressure evidence missing or duplicated.'
+            }
             foreach ($scenario in @('DNS UDP concurrent flows','DNS UDP bounded burst','DNS UDP cancellation recovery','DNS TCP retransmission half-close','TCP refused reset','production stack UDP concurrent carrier','production pump TCP concurrent carrier')) {
                 $marker = [regex]::Escape("native peer $family $scenario PASS ms=") + '\d+'
                 if ([regex]::Matches($err,$marker).Count -ne 1) {

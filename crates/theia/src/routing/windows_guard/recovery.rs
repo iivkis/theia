@@ -167,10 +167,13 @@ pub(super) fn cleanup_capture(
     record: &Record,
     capture: Option<CaptureIdentity>,
     kind: DeviceKind,
+    permit: impl Fn() -> bool,
 ) -> io::Result<()> {
     let guard = || {
-        matches!(journal.read(), Ok(Some(ref current)) if current == record)
+        permit()
+            && matches!(journal.read(), Ok(Some(ref current)) if current == record)
             && matches!(observe(record.guard()), Ok(Observation::Exact))
+            && permit()
     };
     let guid = record.adapter_guid();
     io_stage("tun_recovery", "cleanup_recheck_guard_interface", || {
@@ -259,20 +262,54 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
             steps.cleanup(capture, kind)
         })?;
     }
-    io_stage("tun_recovery", "confirm_capture_absent", || {
-        steps.confirm_absent()
-    })?;
-    io_stage("tun_recovery", "authorize_release", || steps.authorize())?;
-    io_stage("tun_recovery", "confirm_capture_absent", || {
-        steps.confirm_absent()
-    })?;
-    io_stage("tun_recovery", "release_wfp", || steps.release())?;
-    io_stage("tun_recovery", "finish_journal", || steps.finish())
+    finalize_release(steps, "tun_recovery")
+}
+
+// One finalization order for normal Disconnect and offline recovery.
+// The live owner supplies its additional cancellation/continuity fence;
+// an offline caller has instead acquired the exclusive machine lease and
+// matched the explicitly reviewed digest before reaching this sequence.
+fn finalize_release(steps: &mut impl RecoverySteps, component: &'static str) -> io::Result<()> {
+    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "authorize_release", || steps.authorize())?;
+    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "release_wfp", || steps.release())?;
+    io_stage(component, "finish_journal", || steps.finish())
 }
 
 struct NativeRecovery<'a> {
     journal: &'a MachineJournal,
     record: Record,
+    live_permit: Option<&'a dyn Fn() -> bool>,
+}
+
+impl NativeRecovery<'_> {
+    fn check_live_permit(&self) -> io::Result<()> {
+        if self.live_permit.is_some_and(|permit| !permit()) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+/// The live owner has already revoked carriers, drained its actor and
+/// removed the capture. Never accept a previously authorized record here.
+pub(super) fn finalize_disconnect(
+    journal: &MachineJournal,
+    record: &Record,
+    permit: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    if record.phase() != Phase::Pending {
+        return Err(denied());
+    }
+    finalize_release(
+        &mut NativeRecovery {
+            journal,
+            record: record.clone(),
+            live_permit: Some(permit),
+        },
+        "tun_owner",
+    )
 }
 
 impl RecoverySteps for NativeRecovery<'_> {
@@ -285,17 +322,20 @@ impl RecoverySteps for NativeRecovery<'_> {
     }
 
     fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
-        cleanup_capture(self.journal, &self.record, capture, kind)
+        cleanup_capture(self.journal, &self.record, capture, kind, || {
+            self.check_live_permit().is_ok()
+        })
     }
 
     fn confirm_absent(&mut self) -> io::Result<()> {
         if !self.record.capture_absent()? || self.journal.read()?.as_ref() != Some(&self.record) {
             return Err(denied());
         }
-        Ok(())
+        self.check_live_permit()
     }
 
     fn authorize(&mut self) -> io::Result<()> {
+        self.check_live_permit()?;
         if self.record.phase() == Phase::Pending {
             self.record = self.journal.authorize_release(&self.record)?;
         }
@@ -306,6 +346,7 @@ impl RecoverySteps for NativeRecovery<'_> {
         if self.record.phase() != Phase::ReleaseAuthorized {
             return Err(denied());
         }
+        self.check_live_permit()?;
         release(self.record.guard())
     }
 
@@ -362,6 +403,7 @@ pub fn review_or_release(confirm: Option<[u8; 32]>) -> io::Result<String> {
         &mut NativeRecovery {
             journal: &journal,
             record,
+            live_permit: None,
         },
         review,
     )?;
@@ -603,6 +645,177 @@ mod tests {
             execute(&mut steps, review).unwrap();
             assert_eq!(steps.calls, expected);
         }
+    }
+
+    #[test]
+    fn shared_disconnect_finalization_stops_at_each_failed_boundary() {
+        let expected = ["absence", "durable_release", "absence", "release", "finish"];
+        for i in 0..expected.len() {
+            let mut steps = Faults {
+                fail: Some(i),
+                ..Default::default()
+            };
+            assert!(finalize_release(&mut steps, "tun_owner").is_err());
+            assert_eq!(steps.calls, expected[..=i]);
+        }
+        let mut steps = Faults::default();
+        finalize_release(&mut steps, "tun_owner").unwrap();
+        assert_eq!(steps.calls, expected);
+    }
+
+    // A restartable durable-state model, not an OS/WFP test. Unlike the
+    // call-order fixture, mutate before faulting to represent a crash
+    // between an operation and its successful readback.
+    struct InterruptedRelease {
+        journal: Option<Phase>,
+        guard: Observation,
+        capture: Option<CaptureIdentity>,
+        fail_after: Option<&'static str>,
+    }
+
+    impl InterruptedRelease {
+        fn review(&self) -> Review {
+            classify(
+                self.guard,
+                self.capture,
+                self.capture.map(|_| DeviceKind::Installed),
+                self.journal.expect("pending transaction"),
+            )
+        }
+
+        fn after(&self, step: &'static str) -> io::Result<()> {
+            if self.fail_after == Some(step) {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RecoverySteps for InterruptedRelease {
+        fn verify(&mut self, review: Review) -> io::Result<()> {
+            if self.review() != review {
+                return Err(denied());
+            }
+            Ok(())
+        }
+
+        fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
+            assert_eq!(self.guard, Observation::Exact);
+            assert_eq!(self.journal, Some(Phase::Pending));
+            assert_eq!(self.capture, capture);
+            assert_eq!(kind, DeviceKind::Installed);
+            self.capture = None;
+            self.after("cleanup")
+        }
+
+        fn confirm_absent(&mut self) -> io::Result<()> {
+            assert!(self.capture.is_none());
+            assert!(self.journal.is_some());
+            Ok(())
+        }
+
+        fn authorize(&mut self) -> io::Result<()> {
+            assert!(self.capture.is_none());
+            assert!(self.journal.is_some());
+            self.journal = Some(Phase::ReleaseAuthorized);
+            self.after("authorize")
+        }
+
+        fn release(&mut self) -> io::Result<()> {
+            assert_eq!(self.journal, Some(Phase::ReleaseAuthorized));
+            assert!(self.capture.is_none());
+            assert_ne!(self.guard, Observation::Conflict);
+            self.guard = Observation::Absent;
+            self.after("release")
+        }
+
+        fn finish(&mut self) -> io::Result<()> {
+            assert_eq!(self.journal, Some(Phase::ReleaseAuthorized));
+            assert!(self.capture.is_none());
+            assert_eq!(self.guard, Observation::Absent);
+            self.journal = None;
+            self.after("finish")
+        }
+    }
+
+    #[test]
+    fn interrupted_mutation_restarts_from_observed_state_without_old_confirmation() {
+        let capture = Some(CaptureIdentity { luid: 7, index: 8 });
+        let record = Record::test_pending(capture);
+        let initial = Review::CapturePresent { capture, kind: DeviceKind::Installed };
+        let old_pin = confirmation(&record, initial).unwrap();
+        for (stage, phase, guard) in [
+            ("cleanup", Some(Phase::Pending), Observation::Exact),
+            ("authorize", Some(Phase::ReleaseAuthorized), Observation::Exact),
+            ("release", Some(Phase::ReleaseAuthorized), Observation::Absent),
+            ("finish", None, Observation::Absent),
+        ] {
+            let mut state = InterruptedRelease {
+                journal: Some(Phase::Pending),
+                guard: Observation::Exact,
+                capture,
+                fail_after: Some(stage),
+            };
+            assert_eq!(execute(&mut state, initial).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(state.capture, None, "{stage}");
+            assert_eq!(state.journal, phase, "{stage}");
+            assert_eq!(state.guard, guard, "{stage}");
+            // Completion after a failed acknowledgment is already final.
+            if let Some(phase) = phase {
+                let fresh = state.review();
+                assert_eq!(fresh, Review::Ready { guard, phase });
+                // The durable marker changes the encoded journal as well
+                // as the reviewed observation. Keep both inputs consistent.
+                let current_record = record.test_with_phase(phase);
+                let fresh_pin = confirmation(&current_record, fresh).unwrap();
+                assert!(require_confirmation(old_pin, fresh_pin).is_err());
+                state.fail_after = None;
+                execute(&mut state, fresh).unwrap();
+            }
+            assert_eq!(state.journal, None);
+            assert_eq!(state.guard, Observation::Absent);
+            assert_eq!(state.capture, None);
+        }
+    }
+
+    #[test]
+    fn recovery_confirmation_binds_transaction_and_exact_capture_identity() {
+        let capture = Some(CaptureIdentity { luid: 7, index: 8 });
+        let record = Record::test_pending(capture);
+        let other = Record::test_pending(capture);
+        let review = Review::CapturePresent {
+            capture,
+            kind: DeviceKind::Installed,
+        };
+        let pin = confirmation(&record, review).unwrap();
+        assert_eq!(confirmation(&record, review).unwrap(), pin);
+        assert!(require_confirmation(pin, confirmation(&other, review).unwrap()).is_err());
+        for changed in [
+            Review::CapturePresent {
+                capture: Some(CaptureIdentity { luid: 9, index: 8 }),
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: Some(CaptureIdentity { luid: 7, index: 9 }),
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: None,
+                kind: DeviceKind::Installed,
+            },
+            Review::CapturePresent {
+                capture: None,
+                kind: DeviceKind::Stub,
+            },
+            Review::Ready {
+                guard: Observation::Exact,
+                phase: Phase::Pending,
+            },
+        ] {
+            assert!(require_confirmation(pin, confirmation(&record, changed).unwrap()).is_err());
+        }
+        assert!(confirmation(&record, Review::Conflict).is_err());
     }
 
     #[test]
