@@ -690,33 +690,41 @@ pub(crate) fn export_message() -> String {
     #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
     let result = {
         let machine = match crate::routing::windows_guard::service::export_machine_trace() {
-            Ok(paths) => {
-                let display = paths
-                    .iter()
-                    .map(|path| {
-                        path.to_string_lossy()
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("Системные журналы TUN сохранены:\n{display}")
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                "Системных журналов TUN пока нет.".into()
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                "Для экспорта системных журналов TUN откройте Theia от имени администратора.".into()
-            }
-            Err(error) => format!(
-                "Экспорт системного журнала не выполнен ({:?}).",
-                error.kind()
+            Ok([installed, bootstrap]) => format!(
+                "{}\n{}",
+                machine_export_message("Журнал службы TUN", installed),
+                machine_export_message("Журнал установки TUN", bootstrap)
             ),
+            Err(error) => machine_export_message("Системные журналы TUN", Err(error)),
         };
         format!("{result}\n\n{machine}")
     };
     format!("{result}\n\nПеред отправкой проверьте содержимое. Автоматической отправки нет.")
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64", feature = "client-runtime")))]
+fn machine_export_message(label: &str, outcome: io::Result<PathBuf>) -> String {
+    match outcome {
+        Ok(path) => {
+            let display: String = path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            format!("{label}: сохранён локально.\n{display}")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            format!("{label}: записей пока нет.")
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            format!("{label}: доступ запрещён (код ОС: {:?}). Для экспорта откройте Theia от имени администратора.", error.raw_os_error())
+        }
+        Err(error) => format!(
+            "{label}: экспорт не выполнен ({:?}, код ОС: {:?}).",
+            error.kind(),
+            error.raw_os_error()
+        ),
+    }
 }
 
 pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathBuf> {
@@ -744,8 +752,13 @@ pub(crate) fn export_from(directory: &Path, protected: bool) -> io::Result<PathB
             return Err(io::Error::other("trace inventory exceeds limit"));
         }
     }
-    sources.sort_unstable();
-    sources.reverse();
+    // With a bounded export, the current segment must have priority over
+    // its rotated predecessor. Both have the same session timestamp.
+    sources.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.ends_with(".log.1").cmp(&b.1.ends_with(".log.1")))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -994,14 +1007,84 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::write(dir.join("theia-1-123.trace.log"), b"event=fixture\npartial").unwrap();
+        fs::write(dir.join("theia-1-123.trace.log.1"), b"event=previous\n").unwrap();
         fs::write(dir.join("anti-dpi.toml"), b"not-for-export").unwrap();
         let output = export_from(&dir, false).unwrap();
         let text = fs::read_to_string(output).unwrap();
-        assert!(text.contains("event=fixture"));
+        assert!(text.find("event=fixture").unwrap() < text.find("event=previous").unwrap());
         assert!(!text.contains("partial"));
         assert!(!text.contains("not-for-export"));
         assert!(dir.join("anti-dpi.toml").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires disposable elevated installer CI with a protected fixture directory"]
+    fn native_protected_export_preserves_acl_and_refuses_aliases() {
+        use crate::routing::windows_guard::service::verify_machine_file;
+
+        assert_eq!(env::var("CI").as_deref(), Ok("true"));
+        assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+        let dir = PathBuf::from(env::var_os("ProgramFiles").unwrap())
+            .join("TheiaAntiDpi")
+            .join("logs")
+            .join("trace-export-fixture");
+        let _pin = crate::routing::windows_guard::service::pin_machine_directory(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let valid = dir.join("theia-1-123.trace.log");
+        let foreign = dir.join("fixture-unrelated");
+        let alias = dir.join("theia-2-456.trace.log");
+        let input = b"event=fixture_valid\npartial_record";
+        new_file(&valid, true).unwrap().write_all(input).unwrap();
+        new_file(&foreign, true)
+            .unwrap()
+            .write_all(b"event=fixture_alias_must_not_export\n")
+            .unwrap();
+        fs::hard_link(&foreign, &alias).unwrap();
+
+        let output = export_from(&dir, true).unwrap();
+        let exported = fs::File::open(&output).unwrap();
+        verify_machine_file(&exported).unwrap();
+        let text = fs::read_to_string(&output).unwrap();
+        assert!(text.contains("event=fixture_valid"));
+        assert!(!text.contains("partial_record"));
+        assert!(!text.contains("fixture_alias_must_not_export"));
+        assert_eq!(fs::read(&valid).unwrap(), input);
+        assert_eq!(fs::read(&foreign).unwrap(), b"event=fixture_alias_must_not_export\n");
+        drop(exported);
+        fs::remove_file(output).unwrap();
+        fs::remove_file(valid).unwrap();
+
+        // Only a named hardlink remains; fail rather than report an empty
+        // successful export. The source and its alias remain untouched.
+        assert!(export_from(&dir, true).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read(&alias).unwrap(), fs::read(&foreign).unwrap());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(foreign).unwrap();
+    }
+
+    #[test]
+    fn protected_export_reports_success_and_failure_independently() {
+        let installed = machine_export_message(
+            "Журнал службы TUN",
+            Ok(PathBuf::from("installed-report.txt")),
+        );
+        let bootstrap = machine_export_message(
+            "Журнал установки TUN",
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
+        let combined = format!("{installed}\n{bootstrap}");
+        assert!(combined.contains("installed-report.txt"));
+        assert!(combined.contains("Журнал установки TUN: доступ запрещён"));
+        assert!(combined.contains("администратора"));
+        assert!(machine_export_message("Журнал", Err(io::ErrorKind::NotFound.into()))
+            .contains("записей пока нет"));
+        assert!(machine_export_message("Журнал", Err(io::ErrorKind::InvalidData.into()))
+            .contains("InvalidData"));
     }
 
     #[test]

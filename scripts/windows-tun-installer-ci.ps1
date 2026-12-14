@@ -576,6 +576,33 @@ try {
     }
 
     Assert-ProtectedTraceFiles (Join-Path $root 'logs')
+    Write-Host 'Native installer E2E: protected diagnostic export'
+    $exportFixture = Join-Path (Join-Path $root 'logs') 'trace-export-fixture'
+    if (Test-Path -LiteralPath $exportFixture) { throw 'Unexpected export fixture directory.' }
+    $exportAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $exportAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    [void][IO.Directory]::CreateDirectory($exportFixture,$exportAcl)
+    $exportTest = 'diagnostics::tests::native_protected_export_preserves_acl_and_refuses_aliases'
+    $exportStart = [Diagnostics.ProcessStartInfo]::new()
+    $exportStart.FileName = $ActorHarness
+    $exportStart.Arguments = "--ignored --exact $exportTest"
+    $exportStart.UseShellExecute = $false
+    $exportStart.CreateNoWindow = $true
+    $exportStart.RedirectStandardOutput = $true
+    $exportProc = [Diagnostics.Process]::Start($exportStart)
+    try {
+        $exportOutput = $exportProc.StandardOutput.ReadToEndAsync()
+        if (!$exportProc.WaitForExit(15000) -or !$exportOutput.Wait(5000)) { throw 'Protected export fixture timeout.' }
+        Write-Host $exportOutput.Result
+        if ($exportProc.ExitCode -ne 0 -or [regex]::Matches($exportOutput.Result,[regex]::Escape("test $exportTest ... ok")).Count -ne 1) {
+            throw 'Protected export test failed or did not run.'
+        }
+        [IO.Directory]::Delete($exportFixture,$false)
+    } finally {
+        if (!$exportProc.HasExited) { $exportProc.Kill(); $exportProc.WaitForExit() }
+        $exportProc.Dispose()
+    }
+    Write-Host 'Native protected diagnostic export PASS'
     Write-Host 'Native installer E2E: verify actual Wintun ABI'
     # Reuse the exact-SHA compiled test executable; no extra Cargo build.
     $abi = @(& $Harness --ignored --exact installed_wintun_loads_native_abi_and_rejects_wrong_digest --nocapture)
@@ -799,9 +826,18 @@ try {
     }
     $wrongOperation = Invoke-Maintenance $old 'uninstall' $updatePin
     if ($wrongOperation.Code -ne 10) { throw 'Update approval authorized unregistration.' }
-    $result = Invoke-Maintenance $old 'update' $updatePin
-    if ($result.Code -ne 0 -or (Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
-        throw "Native enrolled update failed: $($result.Code)"
+    # Exercise the reviewed TUI IPC route for Update as well as the
+    # existing Uninstall/Reinstall paths. Preview alone must not mutate
+    # the installed image, protected state, or maintenance markers.
+    Invoke-MaintenanceSession $old 'update' $updatePin
+    if ((Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $Image) -or
+        (Test-Path -LiteralPath (Join-Path $root 'update-pending'))) {
+        throw 'Declined update IPC mutated installed state.'
+    }
+    Assert-MachineStateSnapshot $maintenanceState 'Declined update'
+    Invoke-MaintenanceSession $old 'update' $updatePin -Commit
+    if ((Hash (Join-Path $root 'theia-client.exe')) -ne (Hash $old)) {
+        throw 'Native enrolled update IPC did not install the reviewed image.'
     }
     foreach ($name in @('update-pending','update-new.exe','update-previous.exe')) {
         if (Test-Path -LiteralPath (Join-Path $root $name)) { throw "Unfinalized update artifact: $name" }

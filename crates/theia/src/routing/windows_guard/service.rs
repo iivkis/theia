@@ -335,28 +335,19 @@ pub(crate) fn machine_file(path: &std::path::Path, lock: bool) -> io::Result<std
 
 /// Read only the fixed, verified machine trace directory. Export never
 /// requests elevation, creates an installation, or uses caller paths.
-pub(crate) fn export_machine_trace() -> io::Result<Vec<PathBuf>> {
+pub(crate) fn export_machine_trace() -> io::Result<[io::Result<PathBuf>; 2]> {
     let root = installation::root()?;
     let bootstrap = root
         .parent()
         .ok_or_else(denied)?
         .join(crate::windows_paths::MACHINE_LOG_DIR);
-    let mut exports = Vec::new();
-    let mut last_error = None;
-    for directory in [root.join("logs"), bootstrap] {
+    // Keep the installed and bootstrap outcomes separate. An exported
+    // file in one scope must not hide a failure in the other.
+    Ok([root.join("logs"), bootstrap].map(|directory| {
         // Retain the verified directory handle for the duration of the export.
-        match installation::protected(&directory, true)
+        installation::protected(&directory, true)
             .and_then(|_pin| diagnostics::export_from(&directory, true))
-        {
-            Ok(path) => exports.push(path),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => last_error = Some(error),
-        }
-    }
-    if exports.is_empty() {
-        return Err(last_error.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
-    }
-    Ok(exports)
+    }))
 }
 
 pub fn init_diagnostics() {
