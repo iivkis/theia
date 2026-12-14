@@ -109,7 +109,7 @@ function Open-TheiaGuestSession($Vm, $Credential) {
 function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
     $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
         param($Name)
-        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr')) {
+        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json')) {
             throw 'Unexpected evidence filename.'
         }
         $path = Join-Path 'C:\theia-fixture' $Name
@@ -303,12 +303,18 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
             $global:theiaFixtureProcesses = @()
             foreach ($port in @(49003,53)) {
                 $log = if ($port -eq 53) { 'dns-peer.jsonl' } else { 'echo-peer.jsonl' }
-                $global:theiaFixtureProcesses += Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-peer.py','serve','--isolated-fixture','--ipv4','11.77.1.2','--ipv6','2001:4860:77:2::2','--port',"$port",'--log',$log,'--seconds','900','--stop-file','stop') -PassThru -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+                $process = Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-peer.py','serve','--isolated-fixture','--ipv4','11.77.1.2','--ipv6','2001:4860:77:2::2','--port',"$port",'--log',$log,'--seconds','900','--stop-file','stop') -PassThru -RedirectStandardOutput "$log.stdout" -RedirectStandardError "$log.stderr"
+                # Open and retain the original process handle while it is
+                # running. A PID or complete marker cannot prove exit zero.
+                $null = $process.Handle
+                $global:theiaFixtureProcesses += @{ name=$log; process=$process }
             }
-            $global:theiaFixtureProcesses += Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-doh.py','--isolated-fixture','--allow-background-nxdomain','--bind','11.77.1.2','--resolver','resolver.theia-fixture.com','--domain','origin.theia-fixture.com','--answer4','11.77.1.2','--answer6','2001:4860:77:2::2','--cert','leaf.pem','--key','leaf.key','--log','doh.jsonl','--stop-file','stop','--seconds','900') -PassThru -RedirectStandardOutput 'doh.stdout' -RedirectStandardError 'doh.stderr'
+            $process = Start-Process -FilePath $python -WorkingDirectory 'C:\theia-fixture' -ArgumentList @('owner-doh.py','--isolated-fixture','--allow-background-nxdomain','--bind','11.77.1.2','--resolver','resolver.theia-fixture.com','--domain','origin.theia-fixture.com','--answer4','11.77.1.2','--answer6','2001:4860:77:2::2','--cert','leaf.pem','--key','leaf.key','--log','doh.jsonl','--stop-file','stop','--seconds','900') -PassThru -RedirectStandardOutput 'doh.stdout' -RedirectStandardError 'doh.stderr'
+            $null = $process.Handle
+            $global:theiaFixtureProcesses += @{ name='doh.jsonl'; process=$process }
             $clock = [Diagnostics.Stopwatch]::StartNew()
             do {
-                if (@($global:theiaFixtureProcesses | Where-Object HasExited).Count -ne 0) { throw 'Peer process exited before readiness.' }
+                if (@($global:theiaFixtureProcesses | Where-Object { $_.process.HasExited }).Count -ne 0) { throw 'Peer process exited before readiness.' }
                 $ready = @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl') | Where-Object {
                     (Test-Path -LiteralPath $_) -and (Get-Content -LiteralPath $_ -TotalCount 1) -match '"kind"\s*:\s*"ready"'
                 }
@@ -449,8 +455,28 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
             $ErrorActionPreference = 'Stop'
             Set-Location C:\theia-fixture
             [IO.File]::WriteAllText('C:\theia-fixture\stop','stop')
-            foreach ($process in $global:theiaFixtureProcesses) {
-                if (!$process.WaitForExit(20000) -or $process.ExitCode -ne 0) { throw 'Independent peer did not complete successfully.' }
+            $statuses = @()
+            foreach ($entry in $global:theiaFixtureProcesses) {
+                $process = $entry.process
+                $status = [ordered]@{ name=$entry.name; exited=$false; exit_code=$null; hresult=$null }
+                try {
+                    $status.exited = $process.WaitForExit(20000)
+                    if ($status.exited) { $status.exit_code = $process.ExitCode }
+                } catch {
+                    $status.hresult = [int]$_.Exception.GetBaseException().HResult
+                } finally {
+                    $process.Dispose()
+                }
+                $statuses += [pscustomobject]$status
+            }
+            [IO.File]::WriteAllText('C:\theia-fixture\peer-exit.json', (ConvertTo-Json -InputObject $statuses -Depth 3), [Text.UTF8Encoding]::new($false))
+            foreach ($status in $statuses) {
+                Write-Host "Independent peer exit: name=$($status.name) exited=$($status.exited) exit=$($status.exit_code) hresult=$($status.hresult)"
+            }
+            if ($statuses.Count -ne 3 -or @($statuses | Where-Object {
+                !$_.exited -or $null -eq $_.exit_code -or $_.exit_code -ne 0 -or $null -ne $_.hresult
+            }).Count -ne 0) {
+                throw 'Independent peer did not complete successfully.'
             }
         }
         foreach ($file in @('startup.json','guest-setup.json','echo-guest.jsonl','dns-guest.jsonl')) {
@@ -464,7 +490,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         if ($setup.result -cne 'passed' -or !$setup.elevated -or !$setup.script_verified -or !$setup.ca_verified -or $setup.sha256 -cne $ImageSha -or $setup.exit_code -ne 0) {
             throw 'Guest setup evidence rejected.'
         }
-        foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl')) {
+        foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','peer-exit.json')) {
             Receive-TheiaFixtureEvidence $peer $file $Evidence
         }
         & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --sha256 $ImageSha
@@ -476,7 +502,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json') })) {
             if ($null -ne $entry.session) {
                 Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
                 $collection = $null

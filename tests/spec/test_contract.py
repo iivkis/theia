@@ -89,6 +89,22 @@ class SpecContractTests(unittest.TestCase):
         self.assertEqual(fixture.count("Stop-Process -Id $owner.ProcessId -Force"), 1)
         self.assertEqual(fixture.count("Guest lifecycle completed;"), 1)
 
+    def test_hyperv_peer_exit_is_pinned_and_remains_mandatory(self):
+        harness = read("scripts/windows-tun-hyperv-lifecycle.ps1")
+        self.assertEqual(harness.count("$null = $process.Handle"), 3)
+        self.assertEqual(harness.count("$global:theiaFixtureProcesses += @{ name="), 2)
+        stop = harness[harness.index("[IO.File]::WriteAllText('C:\\theia-fixture\\stop'"):]
+        self.assertIn("$process.WaitForExit(20000)", stop)
+        self.assertIn("$null -eq $_.exit_code -or $_.exit_code -ne 0", stop)
+        self.assertIn("Independent peer did not complete successfully.", stop)
+        self.assertLess(stop.index("Independent peer did not complete successfully."),
+                        stop.index("verify-payload-lifecycle"))
+        self.assertIn("peer-exit.json", stop)
+        fixture = read("drivers/windows/wintun/test-owner-vm.ps1")
+        self.assertIn("connect_ms=$connectDurationMs; response_ms=$responseDurationMs", fixture)
+        self.assertIn("Fixture timing: ", fixture)
+        self.assertIn("$received -ne $Expected", fixture)
+
     def test_hyperv_evidence_keeps_recovery_boundaries_without_raw_records(self):
         script = read("scripts/windows-tun-hyperv-lifecycle.ps1")
         collector = script.split("function Save-TheiaServiceEvidence(", 1)[1].split(
