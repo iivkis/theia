@@ -291,7 +291,7 @@ jobs:
           # Suppress only workspace-package debug tables on this E2E build.
           # Dependency profiles, exact source and native test execution stay intact.
           $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
-          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --test windows_pipe_cross_sid --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --test windows_pipe_cross_sid --lib --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
             Tee-Object -FilePath $eventFile |
             ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
@@ -306,6 +306,14 @@ jobs:
           if ($sidTests.Count -ne 1 -or !(Test-Path -LiteralPath $sidTests[0].executable -PathType Leaf)) {
             throw 'Expected exactly one compiled native Cross-SID harness'
           }
+          $actorTests = @($testEvents | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia' -and
+              $_.target.kind -contains 'lib' -and $_.profile.test -eq $true -and $_.executable
+          })
+          if ($actorTests.Count -ne 1 -or !(Test-Path -LiteralPath $actorTests[0].executable -PathType Leaf)) {
+            throw 'Expected exactly one compiled native actor unit harness'
+          }
+          "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           # Retain the actual workspace path so the disposable user can
           # execute the same binary without an extra build or copied image.
           "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -354,7 +362,7 @@ jobs:
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: powershell
-        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe"
+        run: ./scripts/windows-tun-installer-ci.ps1 -Image "$env:RUNNER_TEMP/theia-client.exe" -Harness "$env:RUNNER_TEMP/access_key_cross_host.exe" -ActorHarness "$env:THEIA_NATIVE_ACTOR_IMAGE"
       - name: Cross-logon Windows pipe kernel-denial E2E (mandatory)
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
