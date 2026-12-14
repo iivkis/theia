@@ -406,6 +406,20 @@ pub mod flow_stack {
             self.slots.get(&id).map(|s| s.tuple)
         }
 
+        /// Read-only scheduling hint. It cannot admit or consume a packet.
+        /// A queued SYN must not masquerade as runnable payload before
+        /// the exact carrier permit is available.
+        pub fn has_pending_input(&self, id: FlowId) -> bool {
+            self.slots.get(&id).is_some_and(|slot| {
+                slot.admitted && !slot.closing && !slot.revoked
+                    && (!slot.link.rx.is_empty()
+                        || match slot.tuple.transport {
+                            Transport::Tcp => slot.sockets.get::<tcp::Socket>(slot.handle).can_recv(),
+                            Transport::Udp => slot.sockets.get::<udp::Socket>(slot.handle).can_recv(),
+                        })
+            })
+        }
+
         /// The caller can stop admission before any new socket is allocated.
         /// No SYN/ACK is emitted here; poll() is a distinct step after bounded
         /// reservation and notification of the native owner.
@@ -993,11 +1007,14 @@ pub mod flow_stack {
             }
             assert_eq!(stack.ingest(&frame, true), Err(Error::Backpressure));
             stack.poll(1).unwrap();
+            assert!(!stack.has_pending_input(id));
             assert_eq!(stack.read(id, &mut []), Err(Error::Backpressure));
             assert!(stack.peek_output().unwrap().is_none());
             assert_eq!(stack.write(id, &[]), Err(Error::Backpressure));
             stack.admit(id).unwrap();
+            assert!(stack.has_pending_input(id));
             stack.poll(1).unwrap();
+            assert!(stack.has_pending_input(id));
             assert_eq!(stack.read(id, &mut []).unwrap(), Read::Data(0));
             assert_eq!(stack.write(id, &[]).unwrap(), 0);
             stack.poll(2).unwrap();
@@ -1040,6 +1057,7 @@ pub mod flow_stack {
             let pending = stack.peek_output().unwrap().unwrap().0;
             assert_eq!(pending.flow, next);
             stack.revoke(next).unwrap();
+            assert!(!stack.has_pending_input(next));
             assert_eq!(stack.commit_output(pending.ticket), Err(Error::Stale));
             assert_eq!(stack.admit(next), Err(Error::Closed));
             assert_eq!(stack.ingest(&frame, true), Err(Error::Closed));

@@ -66,7 +66,7 @@ def identity(sha):
     require("fips" not in features and "fips-link-precompiled" not in features,
             "unsupported FIPS bundle; require a normal source build")
     return {
-        "schema": 2, "sha": sha, "target": TARGET, "rustc": compiler,
+        "schema": 3, "sha": sha, "target": TARGET, "rustc": compiler,
         "lock_sha256": digest(lock_path),
         "package": f"btls-sys@{package['version']}",
         "source_revision": revision, "features": features,
@@ -127,10 +127,19 @@ def stage(events, directory, expected, package_id):
     header = next((p for p in includes if (p / "openssl" / "x509v3.h").is_file()), None)
     require(header is not None, "patched BoringSSL headers missing")
     regular_files(header)
+    # Reuse the generated Rust source from the very same locked native build.
+    # This is not a cache across revisions or an independently supplied ABI.
+    bindings = out / "bindings.rs"
+    require(bindings.is_file() and not bindings.is_symlink()
+            and not getattr(bindings, "is_junction", lambda: False)()
+            and 0 < bindings.stat().st_size <= 16 * 1024 * 1024,
+            "missing or invalid generated bindings")
+    bindings.read_text(encoding="utf-8", errors="strict")
     (directory / "lib").mkdir(parents=True)
     for name, source in sources.items():
         shutil.copyfile(source, directory / "lib" / name)
     shutil.copytree(header, directory / "include")
+    shutil.copyfile(bindings, directory / "bindings.rs")
     files = regular_files(directory)
     (directory / "manifest.json").write_text(
         json.dumps({**expected, "files": files}, sort_keys=True) + "\n", encoding="utf-8")
@@ -147,12 +156,16 @@ def verify(directory, expected):
     require(set(p for p in files if p.startswith("lib/")) == {"lib/crypto.lib", "lib/ssl.lib"},
             "unexpected native libraries")
     require("include/openssl/x509v3.h" in files
-            and all(p.startswith(("lib/", "include/")) for p in files),
+            and "bindings.rs" in files
+            and all(p == "bindings.rs" or p.startswith(("lib/", "include/")) for p in files),
             "unexpected bundle contents")
+    bindings = directory / "bindings.rs"
+    require(0 < bindings.stat().st_size <= 16 * 1024 * 1024, "invalid bindings size")
+    bindings.read_text(encoding="utf-8", errors="strict")
     for name in ("crypto.lib", "ssl.lib"):
         with (directory / "lib" / name).open("rb") as stream:
             require(stream.read(8) == b"!<arch>\n", "invalid COFF archive")
-    print("Verified same-run BoringSSL archive, compiler, lockfile, features and headers")
+    print("Verified same-run BoringSSL archive, compiler, lockfile, features, headers and generated bindings")
 
 
 def main():
