@@ -1,5 +1,9 @@
 # Mandatory disposable native installer E2E; never run on a developer PC.
-param([Parameter(Mandatory=$true)][string]$Image, [Parameter(Mandatory=$true)][string]$Harness)
+param(
+    [Parameter(Mandatory=$true)][string]$Image,
+    [Parameter(Mandatory=$true)][string]$Harness,
+    [Parameter(Mandatory=$true)][string]$ActorHarness
+)
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires disposable hosted CI runner.' }
@@ -636,6 +640,37 @@ try {
                 }
             }
         }
+    } finally { $proc.Dispose() }
+    # The exact library unit harness owns the production Actor and the
+    # genuinely saturated native Ring. No runtime test hook is exposed.
+    $actorClock = [Diagnostics.Stopwatch]::StartNew()
+    $start.FileName = $ActorHarness
+    $actorTest = 'local_proxy::standalone::tun_actor::cleanup_tests::native_full_actor_saturated_ring_cancellation'
+    $start.Arguments = "--ignored --exact $actorTest --nocapture"
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit(60000)) {
+            $proc.Kill()
+            $proc.WaitForExit()
+            throw 'Native actor pressure fixture timed out.'
+        }
+        $out = $stdout.GetAwaiter().GetResult()
+        $err = $stderr.GetAwaiter().GetResult()
+        Write-Host $out
+        if ($err) { Write-Host $err }
+        $testMarker = [regex]::Escape("test $actorTest ... ok")
+        if ($proc.ExitCode -ne 0 -or [regex]::Matches($out,$testMarker).Count -ne 1) {
+            throw 'Native actor pressure fixture failed or did not run.'
+        }
+        foreach ($family in @('IPv4','IPv6')) {
+            $marker = [regex]::Escape("native actor $family saturated ring cancellation PASS count=") + '[1-9][0-9]*'
+            if ([regex]::Matches($err,$marker).Count -ne 1) {
+                throw 'Native actor pressure evidence missing or duplicated.'
+            }
+        }
+        Write-Host "Native actor pressure PASS: seconds=$($actorClock.Elapsed.TotalSeconds)"
     } finally { $proc.Dispose() }
     # Device removal can settle asynchronously. Never remove an unknown
     # interface or alter host routing to make this check pass.
