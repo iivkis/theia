@@ -701,6 +701,86 @@ impl<R: PacketRing> Actor<'_, R> {
         }
     }
 
+    async fn flush_output(&mut self, budget: &mut usize) -> Result<(), ClientError> {
+        // Refresh time after each worker batch. All output still uses
+        // the original per-frame authorization and exact ticket commit.
+        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
+        self.stack.poll(ms).map_err(stack_error)?;
+        while *budget != 0 {
+            cooperate(WORK - *budget).await;
+            let Some((meta, packet)) = self.stack.peek_output().map_err(stack_error)? else {
+                break;
+            };
+            // One shared attempt budget for the entire actor tick.
+            *budget -= 1;
+            // Copy at most one MTU so the actor can safely revoke/commit
+            // the stack ticket after consulting the worker and native ring.
+            let packet = packet.to_vec();
+            if !self.runtime.live() {
+                return Err(denied());
+            }
+            let OutputMeta { flow, ticket, .. } = meta;
+            let Some(job) = self.jobs.get(&flow) else {
+                return Err(denied());
+            };
+            if !job.live(&self.runtime) {
+                self.retire(flow).await?;
+                continue;
+            }
+            let mut sent = false;
+            let mut ring_failed = false;
+            let result = job.deliver(flow, &packet, |bytes| match self.ring.try_send(bytes) {
+                Ok(value) => {
+                    sent = value;
+                    Ok(())
+                }
+                Err(error) => {
+                    crate::diag!(
+                        Error,
+                        "tun_runtime",
+                        "stage_failed",
+                        "stage" = crate::diagnostics::Value::Label("ring_send"),
+                        "os_code" = crate::diagnostics::Value::Count(u64::from(
+                            error.raw_os_error().unwrap_or(0) as u32
+                        ))
+                    );
+                    ring_failed = true;
+                    Err(ClientError::Io)
+                }
+            });
+            if ring_failed {
+                return Err(ClientError::Io);
+            }
+            if result.is_err() {
+                self.path.output_denied = self.path.output_denied.saturating_add(1);
+                self.retire(flow).await?;
+                continue;
+            }
+            if !sent {
+                self.path.ring_full = self.path.ring_full.saturating_add(1);
+                *budget = 0;
+                break;
+            } // exact ticket and UDP receipt retained; retry next tick
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            self.counters.inject_packet(packet.len());
+            self.stack.commit_output(ticket).map_err(stack_error)?;
+            let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
+            if let Some(lease) = &job.diagnostic {
+                let actual = native_reply_meta(job.key, &packet)?;
+                if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err()
+                {
+                    self.retire(flow).await?;
+                    continue;
+                }
+            }
+            if matches!(&job.kind, Kind::Udp(_)) {
+                self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
+            }
+            job.sent();
+        }
+        Ok(())
+    }
+
     async fn tick(&mut self) -> Result<(), ClientError> {
         let tick_started = Instant::now();
         // A silent/idle ring must not mask policy loss or a DNS/route
@@ -794,10 +874,27 @@ impl<R: PacketRing> Actor<'_, R> {
         }
         let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
         self.stack.poll(ms).map_err(stack_error)?;
-        for (index, id) in self.stack.ids().into_iter().enumerate() {
+        let mut ids = self.stack.ids();
+        // Ready UDP replies must not wait behind every idle flow. Keep
+        // relative order within both groups and still visit every flow.
+        ids.sort_by_cached_key(|id| {
+            !self.jobs.get(id).is_some_and(|job| match &job.kind {
+                Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
+                _ => false,
+            })
+        });
+        let mut output_budget = WORK;
+        for (index, id) in ids.into_iter().enumerate() {
             cooperate(index).await;
+            if index != 0 && index.is_multiple_of(COOPERATIVE_BATCH) && output_budget != 0 {
+                self.flush_output(&mut output_budget).await?;
+            }
             let Some(job) = self.jobs.get_mut(&id) else {
-                self.retire(id).await?;
+                // A preceding output batch may have revoked and joined
+                // this flow. Retire only if its stack slot still exists.
+                if self.stack.tuple(id).is_some() {
+                    self.retire(id).await?;
+                }
                 continue;
             };
             let limit = if matches!(&job.kind, Kind::Dns(_)) {
@@ -850,79 +947,7 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.retire(id).await?;
             }
         }
-        // Worker polling can take time after a cooperative boundary.
-        // Do not feed stale time into the second stack poll.
-        let ms = i64::try_from(self.started.elapsed().as_millis()).map_err(|_| denied())?;
-        self.stack.poll(ms).map_err(stack_error)?;
-        for index in 0..WORK {
-            cooperate(index).await;
-            let Some((meta, packet)) = self.stack.peek_output().map_err(stack_error)? else {
-                break;
-            };
-            // Copy at most one MTU so the actor can safely revoke/commit
-            // the stack ticket after consulting the worker and native ring.
-            let packet = packet.to_vec();
-            if !self.runtime.live() {
-                return Err(denied());
-            }
-            let OutputMeta { flow, ticket, .. } = meta;
-            let Some(job) = self.jobs.get(&flow) else {
-                return Err(denied());
-            };
-            if !job.live(&self.runtime) {
-                self.retire(flow).await?;
-                continue;
-            }
-            let mut sent = false;
-            let mut ring_failed = false;
-            let result = job.deliver(flow, &packet, |bytes| match self.ring.try_send(bytes) {
-                Ok(value) => {
-                    sent = value;
-                    Ok(())
-                }
-                Err(error) => {
-                    crate::diag!(
-                        Error,
-                        "tun_runtime",
-                        "stage_failed",
-                        "stage" = crate::diagnostics::Value::Label("ring_send"),
-                        "os_code" = crate::diagnostics::Value::Count(u64::from(
-                            error.raw_os_error().unwrap_or(0) as u32
-                        ))
-                    );
-                    ring_failed = true;
-                    Err(ClientError::Io)
-                }
-            });
-            if ring_failed {
-                return Err(ClientError::Io);
-            }
-            if result.is_err() {
-                self.path.output_denied = self.path.output_denied.saturating_add(1);
-                self.retire(flow).await?;
-                continue;
-            }
-            if !sent {
-                self.path.ring_full = self.path.ring_full.saturating_add(1);
-                break;
-            } // exact ticket and UDP receipt retained
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            self.counters.inject_packet(packet.len());
-            self.stack.commit_output(ticket).map_err(stack_error)?;
-            let job = self.jobs.get_mut(&flow).ok_or_else(denied)?;
-            if let Some(lease) = &job.diagnostic {
-                let actual = native_reply_meta(job.key, &packet)?;
-                if actual.payload_len != 0 && lease.delivered(job.key, flow.incarnation()).is_err()
-                {
-                    self.retire(flow).await?;
-                    continue;
-                }
-            }
-            if matches!(&job.kind, Kind::Udp(_)) {
-                self.path.udp_reply_injected = self.path.udp_reply_injected.saturating_add(1);
-            }
-            job.sent();
-        }
+        self.flush_output(&mut output_budget).await?;
         // Normal TCP completion: only free after all stack output/ACKs
         // have drained. Revocation paths explicitly clear pending output.
         for id in self.stack.ids() {
