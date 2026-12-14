@@ -407,7 +407,8 @@ impl DnsJob {
         cancellation: &FlowCancellation,
         path: &mut PathEvidence,
     ) -> Result<(), ClientError> {
-        if let Some((prepared, worker_started, worker_finished)) = completed(&mut self.task).await? {
+        if let Some((prepared, worker_started, worker_finished)) = completed(&mut self.task).await?
+        {
             path.dns_prepared = path.dns_prepared.saturating_add(1);
             if let Some(started) = self.query_started.take() {
                 path.record_dns_prepare(started, worker_started, worker_finished, Instant::now());
@@ -670,15 +671,15 @@ impl PathEvidence {
         self.dns_max_prepare_ms = self
             .dns_max_prepare_ms
             .max(elapsed_millis(observed.saturating_duration_since(queued)));
-        self.dns_max_queue_ms = self
-            .dns_max_queue_ms
-            .max(elapsed_millis(worker_started.saturating_duration_since(queued)));
-        self.dns_max_worker_ms = self
-            .dns_max_worker_ms
-            .max(elapsed_millis(worker_finished.saturating_duration_since(worker_started)));
-        self.dns_max_observe_ms = self
-            .dns_max_observe_ms
-            .max(elapsed_millis(observed.saturating_duration_since(worker_finished)));
+        self.dns_max_queue_ms = self.dns_max_queue_ms.max(elapsed_millis(
+            worker_started.saturating_duration_since(queued),
+        ));
+        self.dns_max_worker_ms = self.dns_max_worker_ms.max(elapsed_millis(
+            worker_finished.saturating_duration_since(worker_started),
+        ));
+        self.dns_max_observe_ms = self.dns_max_observe_ms.max(elapsed_millis(
+            observed.saturating_duration_since(worker_finished),
+        ));
     }
 
     fn record_tick(&mut self, elapsed: Duration) {
@@ -1753,7 +1754,9 @@ mod cleanup_tests {
         let active = Arc::new(candidate.activate().unwrap());
         let mut store = Store::enroll(&dir.0, [3; 32]).unwrap();
         let capture = Capture {
-            interface: native.as_ref().map_or(1, |ring| ring.interface_index().unwrap()),
+            interface: native
+                .as_ref()
+                .map_or(1, |ring| ring.interface_index().unwrap()),
             source4: "192.0.2.1".parse().unwrap(),
             source6: "2001:db8::1".parse().unwrap(),
             dns4: "203.0.113.17".parse().unwrap(),
@@ -1863,7 +1866,10 @@ mod cleanup_tests {
             actor.tick().await.unwrap();
             assert!(actor.jobs.is_empty());
             assert!(actor.stack.peek_output().unwrap().is_none());
-            assert_eq!(actor.stack.commit_output(held.ticket), Err(StackError::Stale));
+            assert_eq!(
+                actor.stack.commit_output(held.ticket),
+                Err(StackError::Stale)
+            );
             assert!(actor.ring.delivered.is_empty());
             assert_eq!(actor.ring.refused.len(), 3, "revoked ticket retried");
             control.disconnect();
@@ -1887,7 +1893,10 @@ mod cleanup_tests {
                     assert_eq!(same, held);
                     assert_eq!(packet, bytes.as_slice());
                 }
-                assert!(started.elapsed() < Duration::from_secs(2), "native retry did not drain");
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "native retry did not drain"
+                );
                 tokio::time::sleep(TICK).await;
             }
             assert_eq!(actor.ring.delivered.len(), 2);

@@ -807,7 +807,10 @@ mod tests {
 
     #[test]
     fn capture_reappearance_after_durable_release_never_removes_guard() {
-        let foreign = CaptureIdentity { luid: 19, index: 23 };
+        let foreign = CaptureIdentity {
+            luid: 19,
+            index: 23,
+        };
         let mut state = InterruptedRelease {
             journal: Some(Phase::Pending),
             guard: Observation::Exact,
