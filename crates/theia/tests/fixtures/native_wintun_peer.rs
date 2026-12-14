@@ -125,7 +125,7 @@ pub(super) fn exhaust_unsubmitted(adapter: &theia::routing::wintun::Adapter) {
                 |_| panic!("full ring unexpectedly submitted a packet"),
             )
         };
-        assert_eq!(sent.unwrap(), false);
+        assert!(!sent.unwrap());
     }
     eprintln!("native Wintun production send rejects saturated ring PASS");
     // End cancels outstanding unsubmitted reservations. Never dereference
