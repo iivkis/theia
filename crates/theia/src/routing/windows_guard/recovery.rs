@@ -675,6 +675,7 @@ mod tests {
         guard: Observation,
         capture: Option<CaptureIdentity>,
         fail_after: Option<&'static str>,
+        capture_after_authorize: Option<CaptureIdentity>,
     }
 
     impl InterruptedRelease {
@@ -718,8 +719,9 @@ mod tests {
         }
 
         fn confirm_absent(&mut self) -> io::Result<()> {
-            assert!(self.capture.is_none());
-            assert!(self.journal.is_some());
+            if self.capture.is_some() || self.journal.is_none() {
+                return Err(denied());
+            }
             Ok(())
         }
 
@@ -727,6 +729,7 @@ mod tests {
             assert!(self.capture.is_none());
             assert!(self.journal.is_some());
             self.journal = Some(Phase::ReleaseAuthorized);
+            self.capture = self.capture_after_authorize.take();
             self.after("authorize")
         }
 
@@ -775,6 +778,7 @@ mod tests {
                 guard: Observation::Exact,
                 capture,
                 fail_after: Some(stage),
+                capture_after_authorize: None,
             };
             assert_eq!(
                 execute(&mut state, initial).unwrap_err().kind(),
@@ -799,6 +803,35 @@ mod tests {
             assert_eq!(state.guard, Observation::Absent);
             assert_eq!(state.capture, None);
         }
+    }
+
+    #[test]
+    fn capture_reappearance_after_durable_release_never_removes_guard() {
+        let foreign = CaptureIdentity { luid: 19, index: 23 };
+        let mut state = InterruptedRelease {
+            journal: Some(Phase::Pending),
+            guard: Observation::Exact,
+            capture: None,
+            fail_after: None,
+            capture_after_authorize: Some(foreign),
+        };
+        let review = state.review();
+        assert_eq!(
+            execute(&mut state, review).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(state.capture, Some(foreign));
+        assert_eq!(state.journal, Some(Phase::ReleaseAuthorized));
+        assert_eq!(state.guard, Observation::Exact);
+
+        // A restart must also refuse the newly observed conflict. The
+        // earlier authorization is not permission to remove this device.
+        let review = state.review();
+        assert_eq!(review, Review::Conflict);
+        assert!(execute(&mut state, review).is_err());
+        assert_eq!(state.capture, Some(foreign));
+        assert_eq!(state.guard, Observation::Exact);
+        assert_eq!(state.journal, Some(Phase::ReleaseAuthorized));
     }
 
     #[test]
