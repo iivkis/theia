@@ -270,9 +270,13 @@ fn execute(steps: &mut impl RecoverySteps, review: Review) -> io::Result<()> {
 // an offline caller has instead acquired the exclusive machine lease and
 // matched the explicitly reviewed digest before reaching this sequence.
 fn finalize_release(steps: &mut impl RecoverySteps, component: &'static str) -> io::Result<()> {
-    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
     io_stage(component, "authorize_release", || steps.authorize())?;
-    io_stage(component, "confirm_capture_absent", || steps.confirm_absent())?;
+    io_stage(component, "confirm_capture_absent", || {
+        steps.confirm_absent()
+    })?;
     io_stage(component, "release_wfp", || steps.release())?;
     io_stage(component, "finish_journal", || steps.finish())
 }
@@ -700,7 +704,11 @@ mod tests {
             Ok(())
         }
 
-        fn cleanup(&mut self, capture: Option<CaptureIdentity>, kind: DeviceKind) -> io::Result<()> {
+        fn cleanup(
+            &mut self,
+            capture: Option<CaptureIdentity>,
+            kind: DeviceKind,
+        ) -> io::Result<()> {
             assert_eq!(self.guard, Observation::Exact);
             assert_eq!(self.journal, Some(Phase::Pending));
             assert_eq!(self.capture, capture);
@@ -743,12 +751,23 @@ mod tests {
     fn interrupted_mutation_restarts_from_observed_state_without_old_confirmation() {
         let capture = Some(CaptureIdentity { luid: 7, index: 8 });
         let record = Record::test_pending(capture);
-        let initial = Review::CapturePresent { capture, kind: DeviceKind::Installed };
+        let initial = Review::CapturePresent {
+            capture,
+            kind: DeviceKind::Installed,
+        };
         let old_pin = confirmation(&record, initial).unwrap();
         for (stage, phase, guard) in [
             ("cleanup", Some(Phase::Pending), Observation::Exact),
-            ("authorize", Some(Phase::ReleaseAuthorized), Observation::Exact),
-            ("release", Some(Phase::ReleaseAuthorized), Observation::Absent),
+            (
+                "authorize",
+                Some(Phase::ReleaseAuthorized),
+                Observation::Exact,
+            ),
+            (
+                "release",
+                Some(Phase::ReleaseAuthorized),
+                Observation::Absent,
+            ),
             ("finish", None, Observation::Absent),
         ] {
             let mut state = InterruptedRelease {
@@ -757,7 +776,10 @@ mod tests {
                 capture,
                 fail_after: Some(stage),
             };
-            assert_eq!(execute(&mut state, initial).unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(
+                execute(&mut state, initial).unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
             assert_eq!(state.capture, None, "{stage}");
             assert_eq!(state.journal, phase, "{stage}");
             assert_eq!(state.guard, guard, "{stage}");

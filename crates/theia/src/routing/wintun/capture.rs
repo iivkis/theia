@@ -736,8 +736,7 @@ fn dns_from_buffer(buffer: &[usize], expected_luid: u64) -> io::Result<Vec<Obser
                 }
                 let node = unsafe { &*dns };
                 let address = node.Address.lpSockaddr.cast::<u8>();
-                let length =
-                    usize::try_from(node.Address.iSockaddrLength).map_err(|_| denied())?;
+                let length = usize::try_from(node.Address.iSockaddrLength).map_err(|_| denied())?;
                 if !matches!(length, 16 | 28) || address.is_null() {
                     return Err(denied());
                 }
@@ -760,10 +759,7 @@ fn dns_from_buffer(buffer: &[usize], expected_luid: u64) -> io::Result<Vec<Obser
                 }
                 values.push(decode_dns_address(&addr, length).ok_or_else(|| {
                     let raw = unsafe {
-                        std::slice::from_raw_parts(
-                            (&addr as *const SOCKADDR_INET).cast::<u8>(),
-                            28,
-                        )
+                        std::slice::from_raw_parts((&addr as *const SOCKADDR_INET).cast::<u8>(), 28)
                     };
                     crate::diag!(
                         Warn,
@@ -1114,7 +1110,9 @@ impl OwnedCapture {
         verify_stage("cleanup_inventory", || {
             check_inventory(self.owner, &self.addresses, &self.routes)
         })?;
-        let servers = verify_stage("cleanup_dns_read", || effective_dns(self.owner, DnsRead::Cleanup))?;
+        let servers = verify_stage("cleanup_dns_read", || {
+            effective_dns(self.owner, DnsRead::Cleanup)
+        })?;
         verify_stage("cleanup_dns_inventory", || {
             if !cleanup_dns_inventory(&servers) {
                 return Err(denied());
@@ -1394,7 +1392,10 @@ mod tests {
         let base = buffer.as_mut_ptr();
         let first = base.cast::<IP_ADAPTER_ADDRESSES_LH>();
         let owned = unsafe { base.add(words).cast::<IP_ADAPTER_ADDRESSES_LH>() };
-        let node = unsafe { base.add(words * 2).cast::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>() };
+        let node = unsafe {
+            base.add(words * 2)
+                .cast::<IP_ADAPTER_DNS_SERVER_ADDRESS_XP>()
+        };
         let address = unsafe { base.add(words * 2 + dns_words).cast::<SOCKADDR_INET>() };
         unsafe {
             (*first).Luid.Value = 7;

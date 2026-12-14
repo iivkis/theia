@@ -1077,61 +1077,55 @@ impl<R: PacketRing> Actor<'_, R> {
         // executor under expensive native readback. Interleave ring ingress
         // and egress with bounded flow batches. Every actual operation still
         // runs its original liveness and per-incarnation authorization.
-        let ready = ids
-            .iter()
-            .copied()
-            .filter_map(|id| {
-                let job = self.jobs.get(&id)?;
-                let pending = self.stack.has_pending_input(id);
-                // Admission completion is actionable even when no data
-                // has been staged yet. A running relay is not a finished task.
-                let priority = match &job.kind {
-                    Kind::Tcp(tcp)
-                        if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
-                            || tcp_reply_ready(
-                                tcp.pump.pipe_read_ready.pending(),
-                                tcp.pump.down.is_empty(),
-                                tcp.pump.download_eof,
-                                self.stack.has_pending_output_capacity(id),
-                            ) =>
-                    {
-                        2
-                    }
-                    Kind::Tcp(tcp)
-                        if (pending && tcp.pump.up.is_empty())
-                            || (!tcp.pump.up.is_empty() && tcp.pump.pipe_write_ready.pending())
-                            || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
-                    {
-                        1
-                    }
-                    Kind::Udp(udp)
-                        if (udp.pending.is_none() && !udp.download.is_empty())
-                            || (udp.pending.is_some() && !udp.staged) =>
-                    {
-                        2
-                    }
-                    Kind::Dns(dns)
-                        if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
-                            || dns
-                                .reply
-                                .as_ref()
-                                .is_some_and(|reply| dns.written < reply.answer.len()) =>
-                    {
-                        3
-                    }
-                    Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
-                    Kind::Dns(dns)
-                        if pending
-                            && dns.task.is_none()
-                            && dns.reply.is_none()
-                            && !dns.finished =>
-                    {
-                        1
-                    }
-                    _ => 0,
-                };
-                (priority != 0).then_some((id, priority, job.last_served))
-            });
+        let ready = ids.iter().copied().filter_map(|id| {
+            let job = self.jobs.get(&id)?;
+            let pending = self.stack.has_pending_input(id);
+            // Admission completion is actionable even when no data
+            // has been staged yet. A running relay is not a finished task.
+            let priority = match &job.kind {
+                Kind::Tcp(tcp)
+                    if tcp_permit_ready(&tcp.ready, tcp.permit.is_some())
+                        || tcp_reply_ready(
+                            tcp.pump.pipe_read_ready.pending(),
+                            tcp.pump.down.is_empty(),
+                            tcp.pump.download_eof,
+                            self.stack.has_pending_output_capacity(id),
+                        ) =>
+                {
+                    2
+                }
+                Kind::Tcp(tcp)
+                    if (pending && tcp.pump.up.is_empty())
+                        || (!tcp.pump.up.is_empty() && tcp.pump.pipe_write_ready.pending())
+                        || tcp.task.as_ref().is_some_and(JoinHandle::is_finished) =>
+                {
+                    1
+                }
+                Kind::Udp(udp)
+                    if (udp.pending.is_none() && !udp.download.is_empty())
+                        || (udp.pending.is_some() && !udp.staged) =>
+                {
+                    2
+                }
+                Kind::Dns(dns)
+                    if dns.task.as_ref().is_some_and(JoinHandle::is_finished)
+                        || dns
+                            .reply
+                            .as_ref()
+                            .is_some_and(|reply| dns.written < reply.answer.len()) =>
+                {
+                    3
+                }
+                Kind::Udp(udp) if pending && udp.upload.capacity() != 0 => 1,
+                Kind::Dns(dns)
+                    if pending && dns.task.is_none() && dns.reply.is_none() && !dns.finished =>
+                {
+                    1
+                }
+                _ => 0,
+            };
+            (priority != 0).then_some((id, priority, job.last_served))
+        });
         // Keep one slot for fresh input even under a continuous stream of
         // completed DNS or carrier replies. Unused slots fall back to the
         // same bounded fair sweep. Select both in one scan without allocating
@@ -2045,11 +2039,17 @@ mod cleanup_tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(1);
         assert_eq!(
-            preferred_ready([(1, 1, now), (2, 2, later), (3, 2, now)].into_iter(), &mut false),
+            preferred_ready(
+                [(1, 1, now), (2, 2, later), (3, 2, now)].into_iter(),
+                &mut false
+            ),
             [Some(3), Some(1)]
         );
         assert_eq!(
-            preferred_ready([(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter(), &mut false),
+            preferred_ready(
+                [(2, 2, later), (3, 2, later + Duration::from_millis(1))].into_iter(),
+                &mut false
+            ),
             [Some(2), None]
         );
         assert_eq!(
@@ -2071,10 +2071,16 @@ mod cleanup_tests {
             });
             for ages in 0u32..64 {
                 let ready: [(usize, u8, Instant); 6] = std::array::from_fn(|i| {
-                    (i, priority[i], now + Duration::from_millis(u64::from((ages >> i) & 1)))
+                    (
+                        i,
+                        priority[i],
+                        now + Duration::from_millis(u64::from((ages >> i) & 1)),
+                    )
                 });
                 let expected = [2, 1].map(|wanted| {
-                    ready.iter().copied()
+                    ready
+                        .iter()
+                        .copied()
                         .filter(|(_, p, _)| *p == wanted)
                         .max_by_key(|(_, p, time)| (*p, std::cmp::Reverse(*time)))
                         .map(|(id, _, _)| id)
@@ -2098,7 +2104,10 @@ mod cleanup_tests {
                 .map(|id| (id, 3, older))
                 .chain([(30, 2, now), (31, 1, now)]);
             let preferred = preferred_ready(ready, &mut schedule.dns_reply_turn);
-            assert_eq!(preferred, [Some(if tick % 2 == 0 { 30 } else { 29 }), Some(31)]);
+            assert_eq!(
+                preferred,
+                [Some(if tick % 2 == 0 { 30 } else { 29 }), Some(31)]
+            );
             let batch = schedule.batch(&ids, preferred.into_iter().flatten(), |id| id);
             assert_eq!(&batch[..2], &[preferred[0].unwrap(), 31]);
             assert!(batch.len() <= COOPERATIVE_BATCH);
@@ -2106,9 +2115,15 @@ mod cleanup_tests {
         }
         assert_eq!(visited.into_iter().collect::<Vec<_>>(), ids);
         let mut turn = true;
-        assert_eq!(preferred_ready([(30, 2, now)].into_iter(), &mut turn), [Some(30), None]);
+        assert_eq!(
+            preferred_ready([(30, 2, now)].into_iter(), &mut turn),
+            [Some(30), None]
+        );
         assert!(turn);
-        assert_eq!(preferred_ready([(29, 3, now)].into_iter(), &mut turn), [Some(29), None]);
+        assert_eq!(
+            preferred_ready([(29, 3, now)].into_iter(), &mut turn),
+            [Some(29), None]
+        );
         assert!(turn);
     }
 
