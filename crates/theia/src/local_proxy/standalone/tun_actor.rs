@@ -877,7 +877,7 @@ impl<R: PacketRing> Actor<'_, R> {
         let mut ids = self.stack.ids();
         // Ready UDP replies must not wait behind every idle flow. Keep
         // relative order within both groups and still visit every flow.
-        ids.sort_by_key(|id| {
+        ids.sort_by_cached_key(|id| {
             !self.jobs.get(id).is_some_and(|job| match &job.kind {
                 Kind::Udp(udp) => udp.pending.is_some() || !udp.download.is_empty(),
                 _ => false,
@@ -890,7 +890,11 @@ impl<R: PacketRing> Actor<'_, R> {
                 self.flush_output(&mut output_budget).await?;
             }
             let Some(job) = self.jobs.get_mut(&id) else {
-                self.retire(id).await?;
+                // A preceding output batch may have revoked and joined
+                // this flow. Retire only if its stack slot still exists.
+                if self.stack.tuple(id).is_some() {
+                    self.retire(id).await?;
+                }
                 continue;
             };
             let limit = if matches!(&job.kind, Kind::Dns(_)) {
