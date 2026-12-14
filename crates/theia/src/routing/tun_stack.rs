@@ -878,6 +878,20 @@ pub mod flow_stack {
                 assert!(!self.link.fault);
             }
 
+            // The actor fixture drives the same application endpoint
+            // through PacketRing instead of directly touching FlowStack.
+            pub(crate) fn take_frames(&mut self, ms: i64) -> Vec<Vec<u8>> {
+                let _ =
+                    self.iface
+                        .poll(Instant::from_millis(ms), &mut self.link, &mut self.sockets);
+                assert!(!self.link.fault);
+                self.link.tx.drain(..).collect()
+            }
+
+            pub(crate) fn accept_frame(&mut self, frame: &[u8]) {
+                assert!(self.link.push(frame));
+            }
+
             pub(crate) fn send_once(&mut self, data: &[u8]) -> bool {
                 let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
                 if !socket.can_send() {

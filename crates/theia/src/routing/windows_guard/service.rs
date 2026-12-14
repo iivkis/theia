@@ -43,6 +43,19 @@ use windows_sys::Win32::{
 static STOP: AtomicBool = AtomicBool::new(false);
 static SERVICE_FAILED: AtomicBool = AtomicBool::new(false);
 
+// Keep the machine owner, ring, ledger and control futures in block_on
+// on the service thread. Only the already-spawned Send worker futures
+// execute on this bounded pool. Synchronous WFP/file observations in a
+// DNS worker must not occupy the sole actor executor. The registrar
+// still serializes its native session/transactions under its State mutex.
+fn owner_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("theia-tun-worker")
+        .enable_all()
+        .build()
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -498,9 +511,7 @@ fn run_operation(
         Driver::load_verified(&installed.dll, installed.dll_sha256)
     })?;
     let (control, commands) = Control::channel().map_err(|_| ConnectIssue::Runtime.error())?;
-    let runtime = ConnectIssue::Runtime.at(tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build())?;
+    let runtime = ConnectIssue::Runtime.at(owner_runtime())?;
     runtime.block_on(async {
         let server = connect_stage(ConnectIssue::ControlPipe, "bind_control_pipe", || pipe::Server::bind(control.clone()))?;
         let diagnostics = connect_stage(ConnectIssue::ControlPipe, "bind_diagnostic_pipe", || diagnostic_pipe::Server::bind(control.clone(), installation::root()?.join("anti-dpi.toml")))?;
@@ -1013,6 +1024,45 @@ pub async fn status() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_thread_progresses_while_workers_are_in_synchronous_calls() {
+        let runtime = owner_runtime().unwrap();
+        let owner = std::thread::current().id();
+        runtime.block_on(async {
+            let (started_a, ready_a) = tokio::sync::oneshot::channel();
+            let (started_b, ready_b) = tokio::sync::oneshot::channel();
+            let (release_a, wait_a) = std::sync::mpsc::channel();
+            let (release_b, wait_b) = std::sync::mpsc::channel();
+            // The synchronous wait deliberately stands in for a native
+            // readback. On a current-thread runtime this cannot complete
+            // while the owner future is waiting for both worker entries.
+            let a = tokio::spawn(async move {
+                started_a.send(std::thread::current().id()).unwrap();
+                wait_a.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            let b = tokio::spawn(async move {
+                started_b.send(std::thread::current().id()).unwrap();
+                wait_b.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            let (a_thread, b_thread) = tokio::time::timeout(
+                Duration::from_secs(2),
+                async { tokio::join!(ready_a, ready_b) },
+            )
+            .await
+            .expect("both worker entries while the owner remains runnable");
+            let a_thread = a_thread.unwrap();
+            let b_thread = b_thread.unwrap();
+            assert_eq!(std::thread::current().id(), owner);
+            assert_ne!(a_thread, owner);
+            assert_ne!(b_thread, owner);
+            assert_ne!(a_thread, b_thread);
+            release_a.send(()).unwrap();
+            release_b.send(()).unwrap();
+            a.await.unwrap();
+            b.await.unwrap();
+        });
+    }
+
     #[test]
     fn connect_issues_round_trip_only_known_service_specific_codes() {
         for code in 44..=54 {
