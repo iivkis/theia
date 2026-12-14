@@ -33,31 +33,45 @@ async fn cooperate(index: usize) {
     }
 }
 
-// The stack returns ascending incarnation IDs. Reserve at most one slot
-// for ready/recent traffic and advance a persistent round-robin cursor
-// through the remaining slots. Continuous arrivals cannot starve the
-// older flows. Removed IDs do not invalidate the cursor.
-fn scheduled_batch<T: Copy + PartialEq>(
-    ids: &[T],
-    preferred: Option<T>,
-    cursor: &mut u64,
-    incarnation: impl Fn(T) -> u64,
-) -> Vec<T> {
-    let mut batch = Vec::with_capacity(COOPERATIVE_BATCH);
-    if let Some(id) = preferred.filter(|id| ids.contains(id)) {
-        batch.push(id);
-    }
-    let start = ids.partition_point(|id| incarnation(*id) <= *cursor);
-    for id in ids[start..].iter().chain(&ids[..start]).copied() {
-        *cursor = incarnation(id);
-        if !batch.contains(&id) {
+// The stack returns ascending incarnation IDs. Freeze each sweep's upper
+// bound, so even continuous arrival/retirement of newer flows cannot keep
+// the cursor from wrapping. One preferred job leaves three fair slots.
+#[derive(Default)]
+struct FlowSchedule {
+    cursor: u64,
+    ceiling: u64,
+}
+
+impl FlowSchedule {
+    fn batch<T: Copy + PartialEq>(
+        &mut self,
+        ids: &[T],
+        preferred: Option<T>,
+        incarnation: impl Fn(T) -> u64,
+    ) -> Vec<T> {
+        let mut batch = Vec::with_capacity(COOPERATIVE_BATCH);
+        if let Some(id) = preferred.filter(|id| ids.contains(id)) {
             batch.push(id);
         }
-        if batch.len() == COOPERATIVE_BATCH {
-            break;
+        let mut start = ids.partition_point(|id| incarnation(*id) <= self.cursor);
+        let mut end = ids.partition_point(|id| incarnation(*id) <= self.ceiling);
+        if start >= end {
+            self.cursor = 0;
+            self.ceiling = ids.last().copied().map(&incarnation).unwrap_or(0);
+            start = 0;
+            end = ids.len();
         }
+        for id in ids[start..end].iter().copied() {
+            self.cursor = incarnation(id);
+            if !batch.contains(&id) {
+                batch.push(id);
+            }
+            if batch.len() == COOPERATIVE_BATCH {
+                break;
+            }
+        }
+        batch
     }
-    batch
 }
 
 const IDLE: Duration = Duration::from_secs(60);
@@ -573,7 +587,7 @@ struct Actor<'a, R> {
     capture_live: &'a dyn Fn() -> bool,
     capture_checked: Instant,
     jobs: HashMap<FlowId, Job>,
-    flow_cursor: u64,
+    flow_schedule: FlowSchedule,
     #[cfg(all(windows, target_arch = "x86_64"))]
     counters: crate::anti_dpi::session::TunCounters,
     path: PathEvidence,
@@ -961,7 +975,7 @@ impl<R: PacketRing> Actor<'_, R> {
             })
             .max_by_key(|(_, ready, last)| (*ready, *last))
             .map(|(id, _, _)| id);
-        let batch = scheduled_batch(&ids, preferred, &mut self.flow_cursor, FlowId::incarnation);
+        let batch = self.flow_schedule.batch(&ids, preferred, FlowId::incarnation);
         let mut output_budget = WORK;
         // Already-authorized output and ACKs need not wait for a flow
         // sweep. Both drains share the existing exact attempt budget.
@@ -1277,7 +1291,7 @@ pub(super) async fn serve_owned<R: PacketRing>(
         capture_live,
         capture_checked: Instant::now(),
         jobs: HashMap::new(),
-        flow_cursor: 0,
+        flow_schedule: FlowSchedule::default(),
         #[cfg(all(windows, target_arch = "x86_64"))]
         counters: Default::default(),
         path: Default::default(),
@@ -1348,11 +1362,11 @@ mod cleanup_tests {
     #[test]
     fn bounded_schedule_preserves_fairness_with_continuously_preferred_flow() {
         let ids: Vec<u64> = (1..=31).collect();
-        let mut cursor = 0;
+        let mut schedule = FlowSchedule::default();
         let mut visited = std::collections::BTreeSet::new();
         for _ in 0..11 {
-            let batch = scheduled_batch(&ids, Some(31), &mut cursor, |id| id);
-            assert_eq!(batch.len(), COOPERATIVE_BATCH);
+            let batch = schedule.batch(&ids, Some(31), |id| id);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
             assert_eq!(batch.first(), Some(&31));
             assert_eq!(
                 batch.iter().collect::<std::collections::BTreeSet<_>>().len(),
@@ -1365,21 +1379,36 @@ mod cleanup_tests {
 
     #[test]
     fn bounded_schedule_handles_removed_cursor_and_new_incarnations() {
-        let mut cursor = 4;
+        let mut schedule = FlowSchedule { cursor: 4, ceiling: 9 };
         assert_eq!(
-            scheduled_batch(&[1, 3, 5, 6, 9, 10], Some(1), &mut cursor, |id| id),
+            schedule.batch(&[1, 3, 5, 6, 9, 10], Some(1), |id| id),
             vec![1, 5, 6, 9]
         );
-        assert_eq!(cursor, 9);
+        assert_eq!(schedule.cursor, 9);
         assert_eq!(
-            scheduled_batch(&[1, 3, 5, 6, 10, 11], Some(9), &mut cursor, |id| id),
-            vec![10, 11, 1, 3]
+            schedule.batch(&[1, 3, 5, 6, 10, 11], Some(9), |id| id),
+            vec![1, 3, 5, 6]
         );
         assert_eq!(
-            scheduled_batch(&[11], Some(11), &mut cursor, |id| id),
+            schedule.batch(&[11], Some(11), |id| id),
             vec![11]
         );
-        assert!(scheduled_batch::<u64>(&[], None, &mut cursor, |id| id).is_empty());
+        assert!(schedule.batch::<u64>(&[], None, |id| id).is_empty());
+    }
+
+    #[test]
+    fn arrivals_above_sweep_ceiling_cannot_starve_old_incarnations() {
+        let mut schedule = FlowSchedule::default();
+        let mut visits = 0;
+        for newest in 10..50 {
+            let ids = [1, 2, 3, 4, 5, newest];
+            let batch = schedule.batch(&ids, Some(newest), |id| id);
+            assert!(batch.len() <= COOPERATIVE_BATCH);
+            if batch.contains(&1) {
+                visits += 1;
+            }
+        }
+        assert!(visits >= 10);
     }
 
     #[tokio::test]
