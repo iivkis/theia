@@ -1448,6 +1448,32 @@ mod cleanup_tests {
         assert!(hint.pending());
     }
 
+    #[tokio::test]
+    async fn duplex_backpressure_wake_survives_until_next_actor_poll() {
+        use tokio::io::AsyncReadExt;
+        let (mut actor, mut relay) = tokio::io::duplex(4);
+        let hint = Arc::new(PipeReady::default());
+        let wake = Waker::from(hint.clone());
+        let mut cx = Context::from_waker(&wake);
+        assert!(matches!(
+            Pin::new(&mut actor).poll_write(&mut cx, b"full"),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(Pin::new(&mut actor).poll_write(&mut cx, b"x").is_pending());
+        assert!(!hint.pending());
+        let mut bytes = [0; 4];
+        relay.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"full");
+        assert!(hint.pending());
+        hint.begin_poll();
+        assert!(!hint.pending());
+        assert!(matches!(
+            Pin::new(&mut actor).poll_write(&mut cx, b"x"),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(relay.read_u8().await.unwrap(), b'x');
+    }
+
     #[test]
     fn pending_tcp_permit_is_ready_before_relay_completion() {
         let (sender, mut ready) = oneshot::channel();
