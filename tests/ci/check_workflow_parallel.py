@@ -224,8 +224,25 @@ contains(owner_fixture, "RegistryView]::Registry64", "RegistryValueKind]::Binary
          "Read-CaptureIdentity $bytes", "Select-CaptureAdapter $identity $rows",
          "$row.NetLuid", "$row.ifIndex", "$script:observedCaptureGuids.Contains",
          "@(Capture-Adapters).Count", "Capture journal changed during independent observation.")
-require(owner_fixture.count(" = Assert-CaptureIdentity") == 2,
-        "verify exact journal and capture identity at both Connect and Reconnect")
+identity_calls = [line.strip() for line in owner_fixture.splitlines()
+                  if " = Assert-CaptureIdentity" in line]
+require(identity_calls == [
+    "$adapter = Assert-CaptureIdentity",
+    "$reconnectedAdapter = Assert-CaptureIdentity",
+    "$null = Assert-CaptureIdentity -ExpectedGuid $expectedActiveGuid",
+], "verify fresh ownership twice and exact same-owner identity after stale refusal")
+require([line.strip() for line in owner_fixture.splitlines() if line.startswith("Test-Matrix '")] == [
+    "Test-Matrix 'baseline' $true $true",
+    "Test-Matrix 'connected' $false $true",
+    "Test-Matrix 'physical-blocked' $true $false",
+    "Test-Matrix 'disconnected' $true $true",
+    "Test-Matrix 'reconnected' $false $true",
+    "Test-Matrix 'killed' $true $false",
+    "Test-Matrix 'recovered' $true $true",
+], "preserve all seven isolated lifecycle phases in exact order")
+require(owner_fixture.count("Stop-Process -Id $owner.ProcessId -Force") == 1
+        and owner_fixture.count("Guest lifecycle completed;") == 1,
+        "one exact hard-kill and one completion marker")
 contains(required_step(guest, "Boot verified Windows 11 on exact main source"),
          "RUN_TUN_LIFECYCLE: ${{ github.event_name == 'push' || inputs.tun_hyperv_lifecycle }}",
          "GH_TOKEN:", "$parameters.LifecycleEvidence",

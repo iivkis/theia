@@ -204,7 +204,7 @@ index = 42
     Write-Host 'Capture identity oracle positive and negative fixtures PASS.'
 }
 
-function Assert-CaptureIdentity {
+function Assert-CaptureIdentity([Guid]$ExpectedGuid = [Guid]::Empty) {
     $bytes = Read-RecoveryRecord
     if ($null -eq $bytes) { throw 'Pending capture journal missing after Connect.' }
     $identity = Read-CaptureIdentity $bytes
@@ -215,8 +215,17 @@ function Assert-CaptureIdentity {
     if ($null -eq $after -or [Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($after)) {
         throw 'Capture journal changed during independent observation.'
     }
-    if ($script:observedCaptureGuids.Contains($identity.Guid)) { throw 'Capture identity reused after release.' }
-    $script:observedCaptureGuids.Add($identity.Guid)
+    if ($ExpectedGuid -eq [Guid]::Empty) {
+        if ($script:observedCaptureGuids.Contains($identity.Guid)) { throw 'Capture identity reused after release.' }
+        $script:observedCaptureGuids.Add($identity.Guid)
+    } else {
+        # A recheck of the same active owner is not a new Connect.
+        if ($identity.Guid -ne $ExpectedGuid -or
+            $script:observedCaptureGuids.Count -eq 0 -or
+            $script:observedCaptureGuids[$script:observedCaptureGuids.Count-1] -ne $ExpectedGuid) {
+            throw 'Capture identity changed during active-owner recheck.'
+        }
+    }
     Write-Host "Capture identity/journal PASS count=1 alias_match=$($adapter.Name -ieq ('Theia-'+$identity.Guid.ToString('D')))"
     $adapter
 }
@@ -469,7 +478,8 @@ Assert-PhysicalSettings
 Test-Matrix 'disconnected' $true $true
 # Hard-kill the exact SCM owner. No service Stop/Disconnect confirmation.
 Run-Theia @('anti-dpi','connect','--config',$policy,'--confirm',$pin) | Write-Host
-$null = Assert-CaptureIdentity
+$reconnectedAdapter = Assert-CaptureIdentity
+$expectedActiveGuid = [Guid]$reconnectedAdapter.InterfaceGuid
 $beforeStaleRelease = [Convert]::ToBase64String((Read-RecoveryRecord))
 $previous = $ErrorActionPreference
 $staleCode = $null
@@ -488,31 +498,9 @@ if ($null -eq $staleCode -or $staleCode -eq 0 -or
 if (!(Pending) -or [Convert]::ToBase64String((Read-RecoveryRecord)) -cne $beforeStaleRelease) {
     throw 'Stale release changed the new owner journal.'
 }
-$null = Assert-CaptureIdentity
+$null = Assert-CaptureIdentity -ExpectedGuid $expectedActiveGuid
 $status = Run-Theia @('anti-dpi','status','--config',$policy)
-if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1
-$owner = Get-CimInstance Win32_Service -Filter "Name='TheiaAntiDpiOwner'"
-if ($owner.ProcessId -eq 0 -or $owner.State -ne 'Running') { throw 'Missing owner process.' }
-Stop-Process -Id $owner.ProcessId -Force
-$deadline = [DateTime]::UtcNow.AddSeconds(15)
-while ((Get-Service TheiaAntiDpiOwner).Status -ne 'Stopped' -and [DateTime]::UtcNow -lt $deadline) {
-    Start-Sleep -Milliseconds 100
-}
-if ((Get-Service TheiaAntiDpiOwner).Status -ne 'Stopped' -or !(Pending)) {
-    throw 'Unexpected owner death did not retain protective failure state.'
-}
-Test-Matrix 'killed' $true $false
-$recovery = Run-Theia @('anti-dpi','tun-recover')
-Run-Theia @('anti-dpi','tun-recover','--confirm',(Release-Digest $recovery 'tun-recover')) | Write-Host
-if ((Pending) -or @(Capture-Adapters).Count -ne 0) {
-    throw 'Offline recovery did not restore the guest.'
-}
-Assert-PhysicalSettings
-Test-Matrix 'recovered' $true $true
-Evidence @{ kind = 'complete' }
-Evidence @{ kind = 'complete' } $true
-Write-Host 'Guest lifecycle completed; verify guest, peer and independent packet logs. Run separate peer observers on echo port and port 53. Evidence covers only fixture endpoints, not arbitrary egress, all six strategies or boot-time handoff.'
-) {
+if ($status -notmatch '^theia-anti-dpi-machine-v1 status [0-9a-f]{64} [1-9][0-9]* [0-9a-f]{64} connected 1$') {
     throw 'Stale release changed the new owner admission.'
 }
 Write-Host "Stale release refusal PASS exit=$staleCode journal_unchanged=True"
