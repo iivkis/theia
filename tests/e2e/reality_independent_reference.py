@@ -5,6 +5,7 @@ Only the fixture's final DNS address is mapped to loopback by cfg(test).
 import asyncio
 import errno
 import pathlib
+import socket
 import ssl
 import sys
 
@@ -167,6 +168,20 @@ async def h3_request(port, cert):
         return response
 
 
+def prepublication_bind_conflict(error, platform):
+    # asyncio.start_server may wrap Winsock errors in a new OSError,
+    # retaining errno but dropping winerror (observed WSAEACCES/10013).
+    # Only the ephemeral loopback TCP bind can use this classification.
+    # Never retry TLS, request, assertion, or post-publication failures.
+    return isinstance(error, OSError) and (
+        error.errno == errno.EADDRINUSE
+        or (platform == "win32" and (
+            error.errno == errno.EACCES
+            or getattr(error, "winerror", None) in (10013, 10048)
+        ))
+    )
+
+
 async def main(directory, relay_port):
     cert, key = directory / "cert.pem", directory / "key.pem"
     seen = []
@@ -188,19 +203,26 @@ async def main(directory, relay_port):
                 create_protocol=lambda *a, **kw: ReferenceH3(*a, seen=seen, **kw)),
             local_addr=("127.0.0.1", 0))
         port = transport.get_extra_info("sockname")[1]
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # Keep the actual bound TCP socket. In particular, do not
+            # classify errors from TLS setup as ephemeral bind conflicts.
+            tcp.bind(("127.0.0.1", port))
+        except BaseException as error:
+            tcp.close()
+            h3_listener.close()
+            if attempt == 31 or not prepublication_bind_conflict(error, sys.platform):
+                raise
+            await asyncio.sleep(0)
+            continue
         try:
             h2_listener = await asyncio.start_server(
-                lambda r, w: h2_server(r, w, seen), "127.0.0.1", port, ssl=ctx)
-        except BaseException as error:
+                lambda r, w: h2_server(r, w, seen), sock=tcp, ssl=ctx)
+        except BaseException:
+            tcp.close()
             h3_listener.close()
-            if (attempt == 31 or not isinstance(error, OSError)
-                    or (error.errno != errno.EADDRINUSE
-                        and getattr(error, "winerror", None) not in (10013, 10048))):
-                raise
-            # Give the event loop a turn to release the closed endpoint.
-            await asyncio.sleep(0)
-        else:
-            break
+            raise
+        break
     try:
         tmp = directory / "reference-port.tmp"
         tmp.write_text(str(port), encoding="ascii")
@@ -222,6 +244,13 @@ async def main(directory, relay_port):
 
 
 if __name__ == "__main__":
+    # Regression: Python can preserve errno=EACCES without winerror.
+    wrapped = PermissionError(errno.EACCES, "fixture bind conflict")
+    assert prepublication_bind_conflict(wrapped, "win32")
+    assert not prepublication_bind_conflict(wrapped, "linux")
+    assert prepublication_bind_conflict(OSError(errno.EADDRINUSE, "busy"), "linux")
+    assert not prepublication_bind_conflict(OSError(errno.EINVAL, "invalid"), "win32")
+    assert not prepublication_bind_conflict(RuntimeError("fixture failed"), "win32")
     scratch = pathlib.Path(sys.argv[1])
     relay_host, relay_port = sys.argv[2].rsplit(":", 1)
     assert relay_host == "127.0.0.1"
