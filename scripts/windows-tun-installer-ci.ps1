@@ -664,7 +664,7 @@ try {
         if ($proc.ExitCode -ne 0 -or [regex]::Matches($out,$testMarker).Count -ne 1) {
             throw 'Native actor pressure fixture failed or did not run.'
         }
-        foreach ($family in @('IPv4','IPv6')) {
+        foreach ($family in @('IPv4','IPv6','dual-stack')) {
             $marker = [regex]::Escape("native actor $family saturated ring cancellation PASS count=") + '[1-9][0-9]*'
             if ([regex]::Matches($err,$marker).Count -ne 1) {
                 throw 'Native actor pressure evidence missing or duplicated.'
