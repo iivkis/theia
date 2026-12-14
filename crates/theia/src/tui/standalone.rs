@@ -1565,6 +1565,10 @@ impl Panel {
         if self.tun_task.is_none() {
             self.tun_task = tun_worker(task);
             self.notice = if self.tun_task.is_some() {
+                // A read started before this operation cannot attest its
+                // result. Dropping the receiver fences the old observation.
+                self.tun_status_task = None;
+                self.tun_checked = None;
                 "Выполняется операция TUN…".into()
             } else {
                 "Не удалось запустить управление TUN.".into()
@@ -1601,6 +1605,13 @@ impl Panel {
             }
             if changed {
                 self.mark_stale();
+            }
+            if (finished || view.state != TunState::Connected)
+                && self.diagnostic_path == DiagnosticPath::TunIngress
+            {
+                if let Some(worker) = &self.worker {
+                    worker.cancel();
+                }
             }
             if finished {
                 if matches!(self.review, Some(Review::TunMaintenance(_, _))) {
@@ -1660,12 +1671,18 @@ impl Panel {
                 Err(mpsc::TryRecvError::Empty) => None,
             });
         if let Some(status) = status {
-            if self.tun_state == TunState::Connected && status != TunState::Connected {
+            if self.tun_state != status {
                 self.mark_stale();
-                if self.diagnostic_path == DiagnosticPath::TunIngress {
-                    if let Some(worker) = &self.worker {
-                        worker.cancel();
-                    }
+            }
+            // An ordinary observation has no revision/owner binding.
+            // A live broker or local proxy session can attest its own
+            // revision, but an unbound SCM observation cannot.
+            if self.session.is_none() {
+                self.applied_revision = None;
+            }
+            if status != TunState::Connected && self.diagnostic_path == DiagnosticPath::TunIngress {
+                if let Some(worker) = &self.worker {
+                    worker.cancel();
                 }
             }
             self.tun_state = status;
@@ -3273,7 +3290,9 @@ impl Panel {
                                         self.broker = Some(broker);
                                         self.broker_generation = 0;
                                         self.tun_state = TunState::Preparing;
+                                        self.applied_revision = None;
                                         self.tun_status_task = None;
+                                        self.mark_stale();
                                         self.notice = if managing {
                                             "Проверка владельца TUN · подтвердите запрос Windows. Esc отменяет проверку.".into()
                                         } else {
@@ -5719,6 +5738,40 @@ mod tests {
         assert_eq!(ConnectionView::Recovery.primary().unwrap().key, 'v');
         assert_eq!(ConnectionView::Maintenance.primary().unwrap().key, 'u');
         assert_eq!(ConnectionView::Retired.primary().unwrap().key, 'k');
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn tun_management_fences_older_status_and_unbound_revision() {
+        let path = std::env::temp_dir()
+            .join(format!("theia-tun-status-fence-{}", std::process::id()))
+            .join("anti-dpi.toml");
+        let mut panel = Panel::new(path).unwrap();
+        let (old_tx, old_rx) = mpsc::channel();
+        panel.tun_status_task = Some(old_rx);
+        let (release, wait) = mpsc::channel();
+        panel.start_tun(move || {
+            let _ = wait.recv();
+            TunResult::Action(Ok("fixture completed".into()), None)
+        });
+        assert!(panel.tun_task.is_some());
+        assert!(old_tx.send(TunState::Connected).is_err());
+        assert_eq!(panel.connection_view(None), ConnectionView::Preparing);
+        // No real SCM operations or asynchronous observation are needed
+        // to exercise the exact stale-result branch.
+        release.send(()).unwrap();
+        panel.tun_task = None;
+        let (tx, rx) = mpsc::channel();
+        tx.send(TunState::Recovery).unwrap();
+        panel.tun_status_task = Some(rx);
+        panel.tun_checked = Some(Instant::now());
+        panel.tun_state = TunState::Connected;
+        panel.applied_revision = Some(77);
+        panel.poll_tun();
+        assert_eq!(panel.tun_state, TunState::Recovery);
+        assert!(panel.applied_revision.is_none());
+        assert!(panel.confirmed_active_revision().is_none());
+        assert_eq!(panel.connection_view(None), ConnectionView::Recovery);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
