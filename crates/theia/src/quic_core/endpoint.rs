@@ -1619,6 +1619,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_rebind_commit_closes_session() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
+        let mut session = LabSession::connect(
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
+        let stream = session.open_uni().unwrap();
+        session.queue(stream, b"pending", false).unwrap();
+        {
+            let commit = RebindCommit {
+                session: &mut session,
+                committed: false,
+            };
+            // Model a future dropped after the replacement has been
+            // installed but before its first send has completed.
+            commit.session.socket = SessionIo::direct(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                super::super::scope::NetworkScope::loopback(),
+            );
+        }
+        assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
+        assert!(session.protection.is_none());
+        assert!(matches!(session.open_uni(), Err(Error::Closed)));
+        assert!(matches!(session.queue(stream, b"retry", false), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
     async fn pinned_socket_rebind_rejection_preserves_live_transport() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             let socket = UdpSocket::bind(bind).await.unwrap();
