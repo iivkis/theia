@@ -443,12 +443,26 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
         {
             // The test command runs on the sole session owner, never while
             // the frontend state mutex is held across asynchronous UDP I/O.
-            let request = weak
-                .upgrade()
-                .and_then(|shared| shared.lock().expect("bridge mutex").rebind.take());
-            if let Some((socket, reply)) = request {
-                let result = session.rebind(socket, Instant::now()).await;
-                let _ = reply.send(result);
+            let request = weak.upgrade().and_then(|shared| {
+                let mut state = shared.lock().expect("bridge mutex");
+                let request = state.rebind.take()?;
+                if state.error.is_some() || state.close.is_some() || request.1.is_closed() {
+                    let _ = request.1.send(Err(NativeError::Scope));
+                    None
+                } else {
+                    Some(request)
+                }
+            });
+            if let Some((socket, mut reply)) = request {
+                // A cancelled command is not permission to change a live
+                // path. After commit begins, dropping rebind is terminal.
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => {}
+                    result = session.rebind(socket, Instant::now()) => {
+                        let _ = reply.send(result);
+                    }
+                }
             }
         }
         let mut wakes = Vec::new();
