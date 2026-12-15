@@ -109,7 +109,7 @@ function Open-TheiaGuestSession($Vm, $Credential) {
 function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
     $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
         param($Name)
-        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json')) {
+        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json')) {
             throw 'Unexpected evidence filename.'
         }
         $path = Join-Path 'C:\theia-fixture' $Name
@@ -426,7 +426,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 # MachinePolicy/UserPolicy still take precedence. No global
                 # policy, UAC, driver integrity or ACL change.
                 $powershell = Join-Path $PSHOME 'powershell.exe'
-                $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File','C:\theia-fixture\test-owner-vm.ps1','-IsolatedVm','-TheiaExe','C:\theia-fixture\theia-client.exe','-TheiaSha256',$ExpectedSha,'-WintunArchive','C:\theia-fixture\wintun.zip','-Config','C:\theia-fixture\config.toml','-TestPeer','11.77.1.2','-TestPeerV6','2001:4860:77:2::2','-TestPort','49003','-PhysicalInterfaceIndex',"$Index",'-EvidencePath','C:\theia-fixture\echo-guest.jsonl','-DnsEvidencePath','C:\theia-fixture\dns-guest.jsonl','-DnsFixtureDomain','origin.theia-fixture.com')
+                $arguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File','C:\theia-fixture\test-owner-vm.ps1','-IsolatedVm','-TheiaExe','C:\theia-fixture\theia-client.exe','-TheiaSha256',$ExpectedSha,'-WintunArchive','C:\theia-fixture\wintun.zip','-Config','C:\theia-fixture\config.toml','-TestPeer','11.77.1.2','-TestPeerV6','2001:4860:77:2::2','-TestPort','49003','-PhysicalInterfaceIndex',"$Index",'-EvidencePath','C:\theia-fixture\echo-guest.jsonl','-DnsEvidencePath','C:\theia-fixture\dns-guest.jsonl','-DnsFixtureDomain','origin.theia-fixture.com','-StandaloneEvidencePath','C:\theia-fixture\standalone-guest.jsonl')
                 $worker = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory 'C:\theia-fixture' -NoNewWindow -PassThru -RedirectStandardOutput 'C:\theia-fixture\guest-lifecycle.stdout' -RedirectStandardError 'C:\theia-fixture\guest-lifecycle.stderr'
                 $null = $worker.Handle
                 if (!$worker.WaitForExit(600000)) {
@@ -479,7 +479,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 throw 'Independent peer did not complete successfully.'
             }
         }
-        foreach ($file in @('startup.json','guest-setup.json','echo-guest.jsonl','dns-guest.jsonl')) {
+        foreach ($file in @('startup.json','guest-setup.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl')) {
             Receive-TheiaFixtureEvidence $client $file $Evidence
         }
         $startup = Get-Content -LiteralPath (Join-Path $Evidence 'startup.json') -Raw | ConvertFrom-Json
@@ -493,7 +493,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         foreach ($file in @('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','peer-exit.json')) {
             Receive-TheiaFixtureEvidence $peer $file $Evidence
         }
-        & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --sha256 $ImageSha
+        & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --standalone-guest (Join-Path $Evidence 'standalone-guest.jsonl') --sha256 $ImageSha
         if ($LASTEXITCODE -ne 0) { throw 'Independent lifecycle payload evidence rejected.' }
     } finally {
         if ($null -ne $job) {
@@ -502,7 +502,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json') })) {
             if ($null -ne $entry.session) {
                 Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
                 $collection = $null
