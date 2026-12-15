@@ -54,13 +54,16 @@ pub(crate) trait Registrar: Send + Sync {
     fn udp_reply(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
         self.udp(socket, peer)
     }
-    /// Explicit opt-in for migration preparation. Verify the currently
-    /// owned UDP tuple(s) and the same live authority/physical epoch.
-    fn check_udp_migration(
+    /// Explicit opt-in for migration preparation and eventual handoff.
+    /// The registrar must verify both owned tuples and authority, then
+    /// invoke the synchronous callback while revocation is excluded.
+    /// The callback must not re-enter the registrar or drop either lease.
+    fn with_udp_migration(
         &self,
         _old: SocketAddr,
         _candidate: Option<SocketAddr>,
         _peer: SocketAddr,
+        _verified: &mut dyn FnMut(),
     ) -> io::Result<()> {
         Err(io::ErrorKind::PermissionDenied.into())
     }
@@ -369,7 +372,7 @@ impl Lease {
         old_socket: &UdpSocket,
     ) -> io::Result<PreparedUdp> {
         let (old, owner) = self.scoped_udp_owner(old_socket)?;
-        owner.check_udp_migration(old.local, None, old.peer)?;
+        owner.with_udp_migration(old.local, None, old.peer, &mut || {})?;
         let mut bind = owner.source(old.peer)?;
         bind.set_port(0);
         let mut expected = old.local;
@@ -393,6 +396,17 @@ impl Lease {
 #[allow(dead_code)] // The commit stage must call this again after validation.
 impl PreparedUdp {
     pub(crate) fn recheck(&self, old_lease: &Lease, old_socket: &UdpSocket) -> io::Result<()> {
+        self.with_verified_pair(old_lease, old_socket, &mut || {})
+    }
+
+    /// Registrar-side commit fence only. This does not establish QUIC
+    /// path validation and deliberately cannot expose or install the socket.
+    fn with_verified_pair(
+        &self,
+        old_lease: &Lease,
+        old_socket: &UdpSocket,
+        verified: &mut dyn FnMut(),
+    ) -> io::Result<()> {
         let (old, owner) = old_lease.scoped_udp_owner(old_socket)?;
         let (new, new_owner) = self.lease.scoped_udp_owner(&self.socket)?;
         if !Arc::ptr_eq(&owner, &new_owner)
@@ -402,7 +416,7 @@ impl PreparedUdp {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        owner.check_udp_migration(old.local, Some(new.local), old.peer)
+        owner.with_udp_migration(old.local, Some(new.local), old.peer, verified)
     }
 }
 
@@ -648,11 +662,12 @@ mod tests {
                 }
                 Ok(SocketAddr::new(peer.ip(), 0))
             }
-            fn check_udp_migration(
+            fn with_udp_migration(
                 &self,
                 old: SocketAddr,
                 candidate: Option<SocketAddr>,
                 peer: SocketAddr,
+                verified: &mut dyn FnMut(),
             ) -> io::Result<()> {
                 let tuples = self.tuples.lock().unwrap();
                 if self.retired.load(Ordering::Acquire)
@@ -661,9 +676,11 @@ mod tests {
                 {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
+                verified();
                 Ok(())
             }
             fn retire(&self) -> io::Result<()> {
+                let _tuples = self.tuples.lock().unwrap();
                 self.retired.store(true, Ordering::Release);
                 Ok(())
             }
@@ -699,8 +716,13 @@ mod tests {
             .is_err());
             scope(Some(owner.clone()), async {
                 candidate.recheck(&lease, &socket).unwrap();
+                let mut commits = 0;
+                candidate.with_verified_pair(&lease, &socket, &mut || commits += 1).unwrap();
+                assert_eq!(commits, 1);
                 owner.retire().unwrap();
                 assert!(candidate.recheck(&lease, &socket).is_err());
+                assert!(candidate.with_verified_pair(&lease, &socket, &mut || commits += 1).is_err());
+                assert_eq!(commits, 1);
                 assert!(lease.prepare_udp_replacement(&socket).await.is_err());
             }).await;
             drop(candidate);
