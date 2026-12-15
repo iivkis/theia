@@ -584,11 +584,15 @@ impl LabSession {
         };
         match result {
             Ok((n, _)) if n == packet.len() => {
-                self.scheduler
-                    .record_path(number, n, now)
-                    .map_err(Error::Schedule)?;
                 if peer == self.paths.active() {
+                    self.scheduler
+                        .record_path(number, n, now)
+                        .map_err(Error::Schedule)?;
                     self.idle.sent(now);
+                } else {
+                    self.scheduler
+                        .record_candidate_path(number, now)
+                        .map_err(Error::Schedule)?;
                 }
                 Ok(())
             }
