@@ -273,12 +273,43 @@ jobs:
           done
       - name: Build genuine Linux server for Windows cross-OS access-key E2E
         if: runner.os == 'Linux'
-        run: cargo build --workspace --locked --bin theia-server
+        run: |
+          set -euo pipefail
+          # Integration-test builds already produce the real role binaries.
+          # Reuse Cargo's exact executable paths rather than building the
+          # shared native core again or guessing a deps filename.
+          cargo test --workspace --locked --test access_key_reality_fixture --no-run --message-format=json > "$RUNNER_TEMP/access-key-linux-events.jsonl"
+          python3 - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"])
+          events = [json.loads(line) for line in (base / "access-key-linux-events.jsonl").read_text().splitlines()]
+          dest = base / "access-key-linux"
+          dest.mkdir()
+          for name, kind, is_test in (
+              ("theia-server", "bin", False),
+              ("access_key_reality_fixture", "test", True),
+          ):
+              images = [
+                  Path(event["executable"])
+                  for event in events
+                  if event.get("reason") == "compiler-artifact"
+                  and event.get("target", {}).get("name") == name
+                  and kind in event["target"]["kind"]
+                  and event.get("profile", {}).get("test") is is_test
+                  and event.get("executable")
+              ]
+              if len(images) != 1 or not images[0].is_file():
+                  raise SystemExit("Missing or ambiguous native Linux executable: " + name)
+              shutil.copy2(images[0], dest / name)
+          PY
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: access-key-linux-server-a${{ github.run_attempt }}
-          path: target/debug/theia-server
+          path: |
+            ${{ runner.temp }}/access-key-linux/theia-server
+            ${{ runner.temp }}/access-key-linux/access_key_reality_fixture
           if-no-files-found: error
           retention-days: 1
       - name: Stage Windows E2E binaries from Cargo JSON artifact paths
@@ -909,7 +940,7 @@ jobs:
       - name: Run native Windows import and real Linux H2/H3 end-to-end
         shell: pwsh
         run: |
-          python scripts/access-key-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --windows-test "$env:RUNNER_TEMP/theia-windows/access_key_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia-client.exe"
+          python scripts/access-key-cross-os-ci.py --linux-binary "$env:RUNNER_TEMP/theia-linux/theia-server" --linux-fixture "$env:RUNNER_TEMP/theia-linux/access_key_reality_fixture" --windows-test "$env:RUNNER_TEMP/theia-windows/access_key_cross_host.exe" --windows-client "$env:RUNNER_TEMP/theia-windows/theia-client.exe"
           if ($LASTEXITCODE -ne 0) { throw 'access-key Linux/Windows cross-OS E2E failed' }
       - name: Upload sanitized trace logs on CI failure
         if: failure()
