@@ -1254,8 +1254,16 @@ mod tests {
                     drop(upload);
                     let (download, mut down) = mpsc::channel(1);
                     let result = relay_udp(
-                        kind, 1, &state, &mut writer, &mut reader, None, rx,
-                        download, None, |_| panic!("unexpected payload"),
+                        kind,
+                        1,
+                        &state,
+                        &mut writer,
+                        &mut reader,
+                        None,
+                        rx,
+                        download,
+                        None,
+                        |_| panic!("unexpected payload"),
                     )
                     .await;
                     assert!(down.recv().await.is_none());
@@ -1284,8 +1292,14 @@ mod tests {
                     let (local, mut app) = tokio::io::duplex(64);
                     app.shutdown().await.unwrap();
                     relay_tcp(
-                        kind, 1, &mut state, &mut writer, &mut reader, local,
-                        None, |_| panic!("unexpected payload"),
+                        kind,
+                        1,
+                        &mut state,
+                        &mut writer,
+                        &mut reader,
+                        local,
+                        None,
+                        |_| panic!("unexpected payload"),
                     )
                     .await
                 };

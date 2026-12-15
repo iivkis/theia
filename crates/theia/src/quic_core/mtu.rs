@@ -117,9 +117,11 @@ impl Discovery {
                     self.large_losses = self.large_losses.saturating_add(1);
                 }
             }
-            if outcome.acknowledged.iter().any(|p| {
-                p.number >= self.first_packet && p.bytes as usize > BASE
-            }) {
+            if outcome
+                .acknowledged
+                .iter()
+                .any(|p| p.number >= self.first_packet && p.bytes as usize > BASE)
+            {
                 self.large_losses = 0;
             } else if self.large_losses >= 3
                 && outcome

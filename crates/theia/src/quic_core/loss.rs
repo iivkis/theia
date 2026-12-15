@@ -713,7 +713,10 @@ mod tests {
         assert_eq!(late.late_acknowledged.len(), 1);
         assert_eq!(ledger.reordering.threshold(), 4);
         for n in [1, 3] {
-            assert_eq!(ledger.acknowledge(&ack(n), now, delay).unwrap_err(), Error::Ack);
+            assert_eq!(
+                ledger.acknowledge(&ack(n), now, delay).unwrap_err(),
+                Error::Ack
+            );
         }
     }
 
@@ -827,7 +830,14 @@ mod tests {
             late_acknowledged: vec![packet(0, start)],
             ..Outcome::default()
         };
-        model.observe(100, start + base * 20, base, &sample, &BTreeSet::new(), &BTreeSet::new());
+        model.observe(
+            100,
+            start + base * 20,
+            base,
+            &sample,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD);
         assert_eq!(model.delay(base), base + base / 4);
         let clean = Outcome {
@@ -836,7 +846,14 @@ mod tests {
             ..Outcome::default()
         };
         for _ in 0..CLEAN_ACKS_PER_DECAY {
-            model.observe(100, start + base * 20, base, &clean, &BTreeSet::new(), &BTreeSet::new());
+            model.observe(
+                100,
+                start + base * 20,
+                base,
+                &clean,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            );
         }
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD - 1);
         assert_eq!(model.delay(base), base + base / 8);

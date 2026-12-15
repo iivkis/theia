@@ -1703,7 +1703,8 @@ mod tests {
             let next = s.mtu_probe(at).unwrap();
             assert!(next < rejected);
             s.record_mtu_probe(5, next, at).unwrap();
-            s.acknowledge(&ack(5), at + Duration::from_millis(10)).unwrap();
+            s.acknowledge(&ack(5), at + Duration::from_millis(10))
+                .unwrap();
             assert_eq!(s.current_mtu(), next);
             assert!(!s.should_mark_ecn());
             assert_eq!(s.ledger.bytes_in_flight(), 0);
