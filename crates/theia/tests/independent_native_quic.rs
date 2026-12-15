@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use theia::pki::TrustRoots;
 use theia::quic_core::{
@@ -147,6 +147,68 @@ async fn native_request(
     assert_endpoint_released(local).await;
 }
 
+async fn raw_reply(
+    session: &mut theia::quic_core::endpoint::LabSession,
+    stream: u64,
+    expected: &[u8],
+) {
+    let mut body = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            while session.flush(Instant::now()).await.unwrap() {}
+            let mut chunk = [0; 1024];
+            let n = session.read(stream, &mut chunk).unwrap();
+            body.extend_from_slice(&chunk[..n]);
+            assert!(expected.starts_with(&body));
+            if session.finished(stream) && session.pending() == 0 {
+                break;
+            }
+            let wait = session
+                .deadline()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(5))
+                .min(Duration::from_millis(5));
+            session.recv(wait).await.unwrap();
+        }
+    })
+    .await
+    .expect("raw independent QUIC reply deadline");
+    assert_eq!(body, expected);
+}
+
+// Raw stream fixture (not H3): queue complete reliable descriptors before
+// flushing so actual UDP coalescing cannot depend on H3 task scheduling.
+async fn native_blackhole(
+    (mut session, local): (theia::quic_core::endpoint::LabSession, SocketAddr),
+) {
+    assert_endpoint_owned(local).await;
+    let barrier = session.open_bidi().unwrap();
+    assert_eq!(barrier, 0);
+    session.queue(barrier, b"arm size loss", true).unwrap();
+    // The independent peer sends this only after a successful 1326-byte
+    // probe and the next larger probe arrives. The larger probe is dropped.
+    raw_reply(&mut session, barrier, b"size loss armed").await;
+
+    let stream = session.open_bidi().unwrap();
+    assert_eq!(stream, 4);
+    for index in 0..9 {
+        let size = if index < 6 { 630 } else { 900 };
+        let payload = vec![0x21 + index as u8; size];
+        session.queue(stream, &payload, index == 8).unwrap();
+    }
+    raw_reply(&mut session, stream, b"blackhole recovered").await;
+
+    let reuse = session.open_bidi().unwrap();
+    assert_eq!(reuse, 8);
+    session.queue(reuse, &[0x71; 630], false).unwrap();
+    session.queue(reuse, &[0x72; 630], true).unwrap();
+    raw_reply(&mut session, reuse, b"base reuse").await;
+    session.close(0, Instant::now()).unwrap();
+    session.flush(Instant::now()).await.unwrap();
+    drop(session);
+    assert_endpoint_released(local).await;
+}
+
 async fn native_response(session: theia::quic_core::endpoint::LabSession) {
     let (connection, _) = NativeConnection::start(session).unwrap();
     let mut server = h3::server::builder()
@@ -223,7 +285,8 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(ports.len(), if cfg!(target_os = "linux") { 4 } else { 2 });
+        let blackhole_offset = if cfg!(target_os = "linux") { 4 } else { 2 };
+        assert_eq!(ports.len(), blackhole_offset + 2);
         let paths = [
             "https://localhost/interop",
             #[cfg(target_os = "linux")]
@@ -266,6 +329,18 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
                     "https://localhost/ecn-positive/fallback",
                     "https://localhost/ecn-positive/reuse",
                 ],
+            )
+            .await;
+
+            native_blackhole(
+                native_client(
+                    SocketAddr::from(([127, 0, 0, 1], ports[blackhole_offset + i])),
+                    version,
+                    trusted.clone(),
+                    "localhost",
+                )
+                .await
+                .unwrap(),
             )
             .await;
 
