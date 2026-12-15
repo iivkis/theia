@@ -642,6 +642,9 @@ language = "ru"
     assert path.read_bytes() == initial and wininet_effective_snapshot() == before
     assert_closed()
     assert invoke("connect", "--confirm", "00" * 32).returncode != 0
+    assert invoke("connect", "--confirm", digest).returncode != 0, "unenrolled policy activated"
+    proxy_status(binary, "NoJournal")
+    assert_closed()
     assert invoke("enroll", "--confirm", digest).returncode == 0
     assert path.read_bytes() == initial and wininet_effective_snapshot() == before
     proxy_status(binary, "NoJournal")
@@ -652,6 +655,7 @@ language = "ru"
             [*base, "connect", "--config", str(path), "--confirm", digest],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        complete = False
         try:
             deadline = time.monotonic() + 10
             binding = None
@@ -680,9 +684,14 @@ language = "ru"
             assert invoke("disconnect", "--instance", stale, "--revision", "1",
                           "--policy", policy).returncode != 0
             assert process.poll() is None
-            with socket.create_connection(("127.0.0.1", http_port), timeout=3) as sock:
-                sock.sendall(b"CONNECT fixture.invalid:443 HTTP/1.1\r\nHost: fixture.invalid:443\r\n\r\n")
-                assert read_exact(sock, 24) == b"HTTP/1.1 403 Forbidden\r\n"
+            # The first name is conclusively blocked before resolution.
+            # The second reaches resolver policy, which denies its bootstrap.
+            for host in ("fixture.invalid", "resolver-denied.invalid"):
+                with socket.create_connection(("127.0.0.1", http_port), timeout=3) as sock:
+                    sock.sendall(
+                        f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii")
+                    )
+                    assert read_exact(sock, 24) == b"HTTP/1.1 403 Forbidden\r\n"
             with socket.create_connection(("127.0.0.1", socks_port), timeout=3) as sock:
                 sock.sendall(b"\x05\x01\x00")
                 assert read_exact(sock, 2) == b"\x05\x00"
@@ -697,17 +706,32 @@ language = "ru"
             assert path.read_bytes() == initial
             assert_closed()
             prior = instance
+            complete = True
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-                # Existing CAS recovery may restore only its own pending
-                # journal; never forcibly overwrite a foreign WinINet state.
-                recovered = subprocess.run(
-                    [binary, "client", "proxy", "--recover", "--confirm"],
-                    capture_output=True, timeout=7, check=False,
-                )
-                assert recovered.returncode == 0, "standalone fixture recovery failed"
+            if not complete:
+                # The host is disposable and this fixture started with no
+                # pending journal. A nonzero child exit may still leave one.
+                # Preserve the primary error and never restore a foreign
+                # or ambiguous snapshot.
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    status = subprocess.run(
+                        [binary, "client", "proxy", "--status"],
+                        capture_output=True, text=True, timeout=7, check=False,
+                    )
+                    if status.returncode == 0 and "PendingOwned" in status.stdout:
+                        recovered = subprocess.run(
+                            [binary, "client", "proxy", "--recover", "--confirm"],
+                            capture_output=True, timeout=7, check=False,
+                        )
+                        if recovered.returncode != 0:
+                            raise RuntimeError("standalone fixture recovery refused")
+                    elif status.returncode != 0 or "NoJournal" not in status.stdout:
+                        raise RuntimeError("standalone fixture ownership uncertain")
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    print("Standalone fixture cleanup failed: " + type(error).__name__, file=sys.stderr)
     print("STANDALONE_PROXY_NATIVE_LIFECYCLE_OK", flush=True)
 
 
