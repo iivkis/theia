@@ -540,7 +540,9 @@ impl LabSession {
             || !self.confirmed
             || !self.active()
             || !self.socket.native_pinned()
-            || !matches!(self.protection, Some(Protection::Rotating { .. }))
+            || self.handshake_tail.is_some()
+            || !self.early_application.is_empty()
+            || !matches!(&self.protection, Some(Protection::Rotating { .. }))
             || !self.peer_ids.has_spare()
             || !self.scheduler.can_queue()
             || !self.scheduler.can_send_candidate()
@@ -597,6 +599,7 @@ impl LabSession {
         let mut next_retry = Instant::now();
         let mut attempts = 0;
         let mut responses = Vec::new();
+        let mut last_peer_challenge: Option<[u8; 8]> = None;
         let mut answered = false;
         let mut remote_validated = false;
         let mut buffer = [0; super::mtu::MAX_UDP_PAYLOAD + 1];
@@ -611,12 +614,21 @@ impl LabSession {
             if now >= deadline {
                 return Err(Error::Closed);
             }
-            if !answered && attempts < 3 && now >= next_retry {
+            if attempts < 3 && now >= next_retry {
+                // A repeated challenge also replenishes the peer's
+                // amplification budget if its own challenge was lost.
                 session.send_native_probe(&candidate, &own_challenge, gate, deadline).await?;
+                if !remote_validated && responses.len() < 6 {
+                    if let Some(value) = last_peer_challenge {
+                        let mut response = vec![0x1b];
+                        response.extend_from_slice(&value);
+                        responses.push(session.send_native_probe(&candidate, &response, gate, deadline).await?);
+                    }
+                }
                 attempts += 1;
                 next_retry = Instant::now().checked_add(pto).ok_or(Error::Protocol)?;
             }
-            let wake_at = if !answered && attempts < 3 {
+            let wake_at = if attempts < 3 {
                 deadline.min(next_retry)
             } else {
                 deadline
@@ -624,8 +636,8 @@ impl LabSession {
             let received = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => continue,
-                _ = gate.ready().notified() => continue,
                 result = candidate.recv_probe(&mut buffer) => result.map_err(Error::Io)?,
+                _ = gate.ready().notified() => continue,
             };
             let now = Instant::now();
             let Some(opened) = session.open_native_probe(&buffer[..received], now)? else {
@@ -654,6 +666,7 @@ impl LabSession {
                 }
             }
             if let Some(value) = peer_challenge {
+                last_peer_challenge = Some(value);
                 // A fixed response budget limits authenticated peer work.
                 if responses.len() >= 6 {
                     return Err(Error::Protocol);
