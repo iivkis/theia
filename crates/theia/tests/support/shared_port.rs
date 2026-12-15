@@ -22,7 +22,8 @@ pub fn reserve_shared_port_with<T>(
     let mut last_error = None;
     for _ in 0..64 {
         match bind_udp(ephemeral) {
-            Ok(udp) => match TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address")) {
+            Ok(udp) => match TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address"))
+            {
                 Ok(tcp) => return (tcp, udp),
                 Err(error) => {
                     last_error = Some(error);
