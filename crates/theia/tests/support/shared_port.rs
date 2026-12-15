@@ -19,28 +19,18 @@ pub fn reserve_shared_port_with<T>(
     let ephemeral: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut rejected_udp = Vec::new();
     let mut rejected_tcp = Vec::new();
-    let mut last_error = None;
     for _ in 0..64 {
-        match bind_udp(ephemeral) {
-            Ok(udp) => match TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address"))
-            {
-                Ok(tcp) => return (tcp, udp),
-                Err(error) => {
-                    last_error = Some(error);
-                    rejected_udp.push(udp);
-                }
-            },
-            Err(error) => last_error = Some(error),
+        if let Ok(udp) = bind_udp(ephemeral) {
+            if let Ok(tcp) = TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address")) {
+                return (tcp, udp);
+            }
+            rejected_udp.push(udp);
         }
-        match TcpListener::bind(ephemeral) {
-            Ok(tcp) => match bind_udp(tcp.local_addr().unwrap()) {
-                Ok(udp) => return (tcp, udp),
-                Err(error) => {
-                    last_error = Some(error);
-                    rejected_tcp.push(tcp);
-                }
-            },
-            Err(error) => last_error = Some(error),
+        if let Ok(tcp) = TcpListener::bind(ephemeral) {
+            if let Ok(udp) = bind_udp(tcp.local_addr().unwrap()) {
+                return (tcp, udp);
+            }
+            rejected_tcp.push(tcp);
         }
     }
     drop(rejected_tcp);
@@ -54,6 +44,8 @@ pub fn reserve_shared_port_with<T>(
         .expect("randomize shared port search");
     let start = u16::from_ne_bytes([random[0], random[1]]) & 0x3fff;
     let stride = (u16::from_ne_bytes([random[2], random[3]]) & 0x3fff) | 1;
+    // Only the exhaustive search determines the terminal diagnostic.
+    let mut last_error = None;
     for step in 0u16..16384 {
         let port = 49152 + (start.wrapping_add(step.wrapping_mul(stride)) & 0x3fff);
         let address = SocketAddr::from(([127, 0, 0, 1], port));
