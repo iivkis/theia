@@ -710,11 +710,12 @@ impl Registrar for WindowsRegistrar {
         self.inner.lock()?.check_continuity()?;
         self.inner.physical.source(peer)
     }
-    fn check_udp_migration(
+    fn with_udp_migration(
         &self,
         old: SocketAddr,
         candidate: Option<SocketAddr>,
         peer: SocketAddr,
+        verified: &mut dyn FnMut(),
     ) -> io::Result<()> {
         let mut state = self.inner.lock()?;
         state.check_continuity()?;
@@ -754,8 +755,13 @@ impl Registrar for WindowsRegistrar {
             }
         }
         tx.commit()?;
+        self.inner.physical.verify()?;
         state.check_continuity()?;
-        self.inner.physical.verify()
+        // Keep the registrar state lock until the synchronous handoff
+        // fence completes. Lease destruction must happen outside this lock.
+        verified();
+        drop(state);
+        Ok(())
     }
     fn retire(&self) -> io::Result<()> {
         self.revoke()
