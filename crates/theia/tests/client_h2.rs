@@ -22,30 +22,23 @@ mod shared_port;
 
 const TOKEN: [u8; 32] = [0x42; 32];
 
-// QUIC owns its actual UDP socket from the start. Keep each rejected endpoint
-// alive until selection completes so an unavailable TCP port cannot recur.
-async fn shared_quic_listener(
+// Keep the actual production UDP endpoint reserved. Use the same
+// dual-allocator and randomized common-port search as the other fixtures.
+fn shared_quic_listener(
     der: rustls_pki_types::CertificateDer<'static>,
     key: rustls_pki_types::PrivateKeyDer<'static>,
 ) -> (TcpListener, theia::h3_server::OwnTlsEndpoint) {
-    let mut rejected = Vec::new();
-    let mut last_error = None;
-    for _ in 0..64 {
-        let udp = theia::quic_transport::server_endpoint(
-            "127.0.0.1:0".parse().unwrap(),
-            vec![der.clone()],
-            key.clone_key(),
-        )
-        .expect("create native QUIC endpoint on an ephemeral UDP port");
-        match TcpListener::bind(udp.local_addr().unwrap()).await {
-            Ok(tcp) => return (tcp, udp),
-            Err(error) => {
-                last_error = Some(error);
-                rejected.push(udp);
-            }
-        }
-    }
-    panic!("reserve common native TCP/QUIC loopback port: {last_error:?}");
+    use theia::quic_transport::{server_endpoint, QuicError};
+    let (tcp, udp) = shared_port::reserve_shared_port_with(
+        |address| match server_endpoint(address, vec![der.clone()], key.clone_key()) {
+            Ok(endpoint) => Ok(endpoint),
+            Err(QuicError::Bind) => Err(std::io::Error::other("native UDP bind failed")),
+            Err(error) => panic!("configure native QUIC fixture: {error}"),
+        },
+        theia::h3_server::OwnTlsEndpoint::local_addr,
+    );
+    tcp.set_nonblocking(true).unwrap();
+    (TcpListener::from_std(tcp).unwrap(), udp)
 }
 
 fn shared_async_listeners() -> (tokio::net::UdpSocket, TcpListener) {
@@ -1319,7 +1312,7 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
         // Random Windows TCP ephemeral ports are not necessarily available
         // for UDP/QUIC (WSAEACCES/10013). Keep both real sockets reserved
         // before starting either transport, retrying only local port choice.
-        let (listener, udp) = shared_quic_listener(der, key.into()).await;
+        let (listener, udp) = shared_quic_listener(der, key.into());
         let remote = listener.local_addr().unwrap();
         let mut inbound = Inbound {
             id: "h2-test".into(),
@@ -1372,6 +1365,39 @@ async fn auto_denied_h3_bearer_never_retries_working_h2() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn shared_port_search_survives_ephemeral_allocator_denial() {
+    // Force both initial allocation strategies to fail, then require a
+    // real TCP/UDP pair from the randomized common-port search.
+    let mut refused = 0;
+    let (tcp, udp) = shared_port::reserve_shared_port_with(
+        |address| {
+            if refused < 128 {
+                refused += 1;
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            assert_ne!(address.port(), 0);
+            std::net::UdpSocket::bind(address)
+        },
+        std::net::UdpSocket::local_addr,
+    );
+    assert_eq!(refused, 128);
+    assert_eq!(tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+    // Both live reservations are retained until the caller drops them.
+    let address = tcp.local_addr().unwrap();
+    assert!(std::net::TcpListener::bind(address).is_err());
+    // Windows default UDP sharing semantics vary; verify actual traffic
+    // instead of assuming an unconfigured bind has exclusive semantics.
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    peer.send_to(b"port", address).unwrap();
+    let mut bytes = [0; 4];
+    let (count, source) = udp.recv_from(&mut bytes).unwrap();
+    assert_eq!(count, bytes.len());
+    assert_eq!(&bytes, b"port");
+    assert_eq!(source, peer.local_addr().unwrap());
 }
 
 #[test]
