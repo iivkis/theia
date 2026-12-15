@@ -59,8 +59,9 @@ async fn native_client(
     version: Version,
     roots: TrustRoots,
     name: &str,
-) -> Result<theia::quic_core::endpoint::LabSession, handshake_udp::Error> {
+) -> Result<(theia::quic_core::endpoint::LabSession, SocketAddr), handshake_udp::Error> {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
     handshake_udp::connect(
         socket,
         addr,
@@ -68,24 +69,21 @@ async fn native_client(
         handshake_udp::Config::client(name, roots)?,
     )
     .await
+    .map(|session| (session, local))
 }
 
-async fn native_request(session: theia::quic_core::endpoint::LabSession) {
+async fn native_request(
+    (session, local): (theia::quic_core::endpoint::LabSession, SocketAddr),
+    paths: &[&str],
+) {
     let (connection, _) = NativeConnection::start(session).unwrap();
     let (mut driver, mut sender) = h3::client::new(connection).await.unwrap();
     let driver = tokio::spawn(async move {
         let _ = poll_fn(|cx| driver.poll_close(cx)).await;
     });
-    let paths = [
-        "https://localhost/interop",
-        #[cfg(target_os = "linux")]
-        "https://localhost/ecn-confirmed",
-        #[cfg(target_os = "linux")]
-        "https://localhost/ecn-fallback",
-    ];
     // Each next request is opened only after the previous H3 response
-    // and FIN. This exercises the same carrier after ECN fallback.
-    for path in paths {
+    // and FIN. This exercises the same carrier through ECN transitions.
+    for &path in paths {
         let mut request = sender
             .send_request(
                 http::Request::builder()
@@ -111,6 +109,29 @@ async fn native_request(session: theia::quic_core::endpoint::LabSession) {
     drop(sender);
     driver.abort();
     let _ = driver.await;
+
+    // The H3 task is only a frontend. The detached native driver owns
+    // the UDP socket until its shutdown timer expires. Prove that the
+    // exact local endpoint is released, rather than only testing Drop.
+    #[cfg(target_os = "linux")]
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match UdpSocket::bind(local).await {
+                Ok(rebound) => {
+                    assert_eq!(rebound.local_addr().unwrap(), local);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("unexpected UDP rebind error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("native client UDP socket retained after shutdown");
+    #[cfg(not(target_os = "linux"))]
+    let _ = local;
 }
 
 async fn native_response(session: theia::quic_core::endpoint::LabSession) {
@@ -191,7 +212,14 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(ports.len(), 2);
+        assert_eq!(ports.len(), if cfg!(target_os = "linux") { 4 } else { 2 });
+        let paths = [
+            "https://localhost/interop",
+            #[cfg(target_os = "linux")]
+            "https://localhost/ecn-confirmed",
+            #[cfg(target_os = "linux")]
+            "https://localhost/ecn-fallback",
+        ];
         for (i, version) in [Version::V1, Version::V2].into_iter().enumerate() {
             let addr = SocketAddr::from(([127, 0, 0, 1], ports[i]));
             assert!(native_client(addr, version, wrong.clone(), "localhost")
@@ -206,6 +234,27 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
                 native_client(addr, version, trusted.clone(), "localhost")
                     .await
                     .unwrap(),
+                &paths,
+            )
+            .await;
+
+            #[cfg(target_os = "linux")]
+            native_request(
+                native_client(
+                    SocketAddr::from(([127, 0, 0, 1], ports[i + 2])),
+                    version,
+                    trusted.clone(),
+                    "localhost",
+                )
+                .await
+                .unwrap(),
+                &[
+                    "https://localhost/ecn-positive/clean",
+                    "https://localhost/ecn-positive/ce",
+                    "https://localhost/ecn-positive/invalid",
+                    "https://localhost/ecn-positive/fallback",
+                    "https://localhost/ecn-positive/reuse",
+                ],
             )
             .await;
 
