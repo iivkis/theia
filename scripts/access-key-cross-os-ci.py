@@ -24,6 +24,7 @@ import time
 
 DISTRO = "Ubuntu-24.04"
 MAX_TRANSFER_BYTES = 256 * 1024 * 1024
+WINDOWS_FIXTURE = "linux_server_windows_client_access_key_h2_h3_open_ok"
 
 
 def wsl_command(*args: str) -> list[str]:
@@ -117,6 +118,55 @@ def copy_public_from_guest(source: str, destination: Path) -> None:
     destination.write_bytes(result.stdout)
 
 
+def run_windows_fixture(windows_test: Path, env: dict[str, str]) -> None:
+    result = subprocess.run(
+        [
+            str(windows_test.resolve()), "--ignored", "--exact",
+            WINDOWS_FIXTURE, "--nocapture",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=300,
+    )
+    # A libtest executable can exit successfully after selecting zero
+    # tests. Require the exact fixture and exactly one successful test.
+    # Do not publish arbitrary subprocess output, config or credentials.
+    lines = result.stdout.decode("utf-8", "replace").splitlines()
+    marker = f"test {WINDOWS_FIXTURE} ... ok"
+    summaries = [line for line in lines if line.startswith("test result:")]
+    if (
+        result.returncode != 0
+        or lines.count(marker) != 1
+        or len(summaries) != 1
+        or not summaries[0].startswith("test result: ok. 1 passed; 0 failed;")
+    ):
+        raise RuntimeError(
+            f"Native Windows fixture failed or did not run (exit={result.returncode})"
+        )
+
+
+def stop_guest(server: subprocess.Popen, guest_dir: str) -> None:
+    # A passing Windows test alone is insufficient if the real guest
+    # server/origins failed or could not complete their shutdown.
+    try:
+        if server.poll() is not None:
+            raise RuntimeError("Linux guest exited before requested shutdown")
+        subprocess.run(
+            wsl_command("touch", guest_dir + "/stop"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=15, check=True,
+        )
+        status = server.wait(timeout=12)
+        if status != 0:
+            raise RuntimeError(f"Linux guest shutdown failed (exit={status})")
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=5)
+
+
 def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
     if os.name != "nt":
         raise RuntimeError("native Windows runner is mandatory")
@@ -168,6 +218,7 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            accepted = False
             try:
                 assert server.stdin is not None
                 server.stdin.write(digest.encode("ascii") + b"\n")
@@ -197,27 +248,17 @@ def main(binary: Path, windows_test: Path, windows_client: Path) -> None:
                     THEIA_ACCESS_KEY_XHOST_TOKEN=token_b64,
                     THEIA_ACCESS_KEY_CLIENT_BIN=str(windows_client.resolve()),
                 )
-                subprocess.run(
-                    [
-                        str(windows_test.resolve()), "--ignored", "--exact",
-                        "linux_server_windows_client_access_key_h2_h3_open_ok", "--nocapture",
-                    ],
-                    env=env,
-                    check=True,
-                    timeout=300,
-                )
-                print("Access-key: real H2/H3 OPEN_OK, explicit XHTTP modes and PKI/auth/route negatives passed (external REALITY not tested)")
+                run_windows_fixture(windows_test, env)
+                accepted = True
             finally:
-                subprocess.run(
-                    wsl_command("touch", guest_dir + "/stop"),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, timeout=15, check=False,
-                )
                 try:
-                    server.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait(timeout=5)
+                    stop_guest(server, guest_dir)
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    if accepted:
+                        raise
+                    # Preserve the primary test/startup error.
+                    print("Access-key: guest shutdown also failed", file=sys.stderr)
+            print("Access-key: real H2/H3 OPEN_OK, explicit XHTTP modes, independent TCP/UDP application replies, PKI/auth/route negatives and guest shutdown passed (external REALITY not tested)")
     finally:
         subprocess.run(
             wsl_command("rm", "-rf", guest_dir),
