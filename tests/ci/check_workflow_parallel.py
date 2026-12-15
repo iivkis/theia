@@ -571,9 +571,15 @@ for name in ("Verify full native graph has no retired QUIC or TLS engines",
     contains(required_step(access_build, name), "if: matrix.lane == 'native'")
 require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
         "do not serialize isolated server compilation after integration tests")
+contains(required_step(access_build, "Build genuine Linux server for Windows cross-OS access-key E2E"),
+         "--test access_key_reality_fixture --no-run --message-format=json",
+         '("theia-server", "bin", False)', '("access_key_reality_fixture", "test", True)',
+         'len(images) != 1')
+contains(access_build, "access-key-linux/theia-server", "access-key-linux/access_key_reality_fixture")
 contains(cross, "runs-on: windows-2025", "scripts/ci-wsl.py",
          "name: access-key-linux-server", "name: access-key-windows-compiled",
          "scripts/access-key-cross-os-ci.py", "--windows-client", "--windows-test",
+         "--linux-fixture",
          "Provision exact Ubuntu guest and prove separate Linux VM kernel")
 wsl = (ROOT / "scripts/ci-wsl.py").read_text(encoding="utf-8")
 contains(wsl, 'DISTRO = "Ubuntu-24.04"', '"--web-download"', '"--no-launch"',

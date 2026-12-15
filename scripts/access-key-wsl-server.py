@@ -2,20 +2,23 @@
 """CI-only Linux process inside a separate WSL2 VM.
 
 Runs the *Linux* Theia executable (not a Windows process, mock server or
-localhost client fixture). Only sanitized config and public trust anchors are
-shared with the Windows test runner. The bearer itself never crosses to this
-process: it receives only a SHA-256 digest on stdin.
+localhost client fixture). Own-TLS receives only a bearer digest.
+The separate REALITY fixture issues its key locally; only the confidential
+invitation and public fingerprint cross to the test client through private
+pipes. No private identity or raw subprocess output is exported.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -56,22 +59,29 @@ def relay(socket_to_echo: socket.socket) -> None:
             data.extend(chunk)
             if len(data) > 2 * 1024 * 1024:
                 return
-        socket_to_echo.sendall(data)
+        socket_to_echo.sendall(b"linux-tcp-origin:" + data)
         socket_to_echo.shutdown(socket.SHUT_WR)
 
 
-def origin_listener(port: int, stop: threading.Event) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as origin:
-        origin.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        origin.bind(("127.0.0.1", port))
-        origin.listen(32)
-        origin.settimeout(0.5)
-        while not stop.is_set():
-            try:
-                connection, _ = origin.accept()
-            except socket.timeout:
-                continue
-            threading.Thread(target=relay, args=(connection,), daemon=True).start()
+def origin_listener(origin: socket.socket, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            connection, _ = origin.accept()
+        except socket.timeout:
+            continue
+        threading.Thread(target=relay, args=(connection,), daemon=True).start()
+
+
+def udp_origin_listener(origin: socket.socket, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            data, peer = origin.recvfrom(65535)
+        except socket.timeout:
+            continue
+        # The independent application produces a different response,
+        # including for an empty request. A local echo cannot pass.
+        if len(data) <= 1024:
+            origin.sendto(b"linux-udp-origin:" + data, peer)
 
 
 def require_guest_ipv4(raw: str) -> None:
@@ -83,10 +93,81 @@ def require_guest_ipv4(raw: str) -> None:
         raise RuntimeError("Linux server must bind to a valid non-loopback guest IPv4")
 
 
+# The same non-live metadata as the existing terminal fixture is used
+# solely for authenticated F-14 transport. Never contact that public
+# address, and never describe this as an independent external reference.
+REFERENCE_PREFIX = "93.184.216.2/32"
+LINUX_FIXTURE = "prepare_authenticated_reality_cross_host"
+
+
+@contextmanager
+def isolated_reference():
+    def route(*args):
+        return subprocess.run(
+            ["ip", "-4", *args], stdin=subprocess.DEVNULL,
+            capture_output=True, check=True, timeout=5,
+        )
+
+    def exact_routes():
+        return json.loads(route("-j", "route", "show", "exact", REFERENCE_PREFIX).stdout)
+
+    if exact_routes():
+        raise RuntimeError("Fixture reference route already exists")
+    route("route", "add", "prohibit", REFERENCE_PREFIX)
+    expected = None
+    failed = False
+    try:
+        expected = exact_routes()
+        if len(expected) != 1 or expected[0].get("type") != "prohibit":
+            raise RuntimeError("Fixture reference isolation not confirmed")
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            if expected is None or exact_routes() != expected or len(expected) != 1:
+                raise RuntimeError("Fixture reference route ownership lost")
+            route("route", "del", "prohibit", REFERENCE_PREFIX)
+            if exact_routes():
+                raise RuntimeError("Fixture reference route cleanup not confirmed")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if not failed:
+                raise
+            print("Fixture reference cleanup also failed", file=sys.stderr)
+
+
+def prepare_reality(args: argparse.Namespace, shared: Path, configuration: str) -> Path:
+    runtime = shared / "server-runtime.toml"
+    runtime.write_text(configuration, encoding="utf-8")
+    env = dict(os.environ, THEIA_REALITY_XHOST_RUN="yes",
+               THEIA_REALITY_XHOST_DIRECTORY=str(shared),
+               THEIA_REALITY_XHOST_ENDPOINT=f"{args.ip}:{args.reality_port}")
+    result = subprocess.run(
+        [args.fixture, "--ignored", "--exact", LINUX_FIXTURE],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        check=False, timeout=20,
+    )
+    lines = result.stdout.decode("utf-8", "replace").splitlines()
+    summaries = [line for line in lines if line.startswith("test result:")]
+    if (
+        result.returncode != 0
+        or lines.count(f"test {LINUX_FIXTURE} ... ok") != 1
+        or len(summaries) != 1
+        or not summaries[0].startswith("test result: ok. 1 passed; 0 failed;")
+    ):
+        raise RuntimeError(f"Linux registered invitation fixture failed (exit={result.returncode})")
+    return runtime
+
+
 def serve(args: argparse.Namespace) -> None:
     if os.name != "posix" or os.uname().sysname != "Linux":
         raise RuntimeError("Cross-OS server must run inside real Linux")
     require_guest_ipv4(args.ip)
+    if os.geteuid() != 0:
+        raise RuntimeError("Disposable Linux guest root required")
+    if len({args.port, args.origin_port, args.reality_port}) != 3:
+        raise RuntimeError("Fixture endpoints must be distinct")
     digest = input().strip()
     if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
         raise RuntimeError("invalid 32-byte bearer SHA-256 digest")
@@ -95,7 +176,19 @@ def serve(args: argparse.Namespace) -> None:
     shared.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
 
-    with tempfile.TemporaryDirectory(prefix="theia-access-key-linux-") as raw:
+    with (
+        isolated_reference(),
+        tempfile.TemporaryDirectory(prefix="theia-access-key-linux-") as raw,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_origin,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_origin,
+    ):
+        # Bind both application endpoints before publishing readiness.
+        # A failed background bind must never look like a ready fixture.
+        tcp_origin.bind(("127.0.0.1", args.origin_port))
+        tcp_origin.listen(32)
+        tcp_origin.settimeout(0.5)
+        udp_origin.bind(("127.0.0.1", args.origin_port))
+        udp_origin.settimeout(0.5)
         private = Path(raw)
         trusted, key = certificate(private, "server")
         untrusted, _ = certificate(private, "untrusted")
@@ -152,14 +245,24 @@ language = "ru"
 """
         server_toml = shared / "server.toml"
         server_toml.write_text(configuration, encoding="utf-8")
-        echo = threading.Thread(
-            target=origin_listener, args=(args.origin_port, stop), daemon=True
-        )
-        echo.start()
+        runtime_toml = prepare_reality(args, shared, configuration)
+        origins = [
+            threading.Thread(target=handler, args=(sock, stop), daemon=True)
+            for handler, sock in (
+                (origin_listener, tcp_origin),
+                (udp_origin_listener, udp_origin),
+            )
+        ]
+        for thread in origins:
+            thread.start()
         logs = private / "server.log"
+        # Use the same real management-readiness boundary as the accepted
+        # dual-mode terminal fixture before starting the replay barrier.
+        server_env = dict(os.environ, THEIA_CONTROL_DIR=str(private))
         with logs.open("wb") as stderr:
             process = subprocess.Popen(
-                [str(binary), "server", "run", "--config", str(server_toml)],
+                [str(binary), "server", "run", "--config", str(runtime_toml)],
+                env=server_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
@@ -170,26 +273,34 @@ language = "ru"
                 deadline = time.monotonic() + 25
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
-                        # Bound the controlled fixture's diagnostics; never
-                        # include the bearer digest or the config document.
-                        with logs.open("rb") as diagnostic:
-                            diagnostic.seek(0, 2)
-                            diagnostic.seek(max(0, diagnostic.tell() - 2048))
-                            detail = diagnostic.read(2048).decode("utf-8", errors="replace")
-                        detail = detail.replace(digest, "[redacted]")
-                        raise RuntimeError(f"Linux Theia server exited before readiness (exit={process.returncode}): {detail}")
-                    try:
-                        with socket.create_connection(("127.0.0.1", args.port), timeout=0.25):
-                            break
-                    except OSError:
-                        time.sleep(0.1)
+                        raise RuntimeError(f"Linux Theia server exited before readiness (exit={process.returncode})")
+                    status = subprocess.run(
+                        [str(binary), "server", "status"], env=server_env,
+                        stdin=subprocess.DEVNULL, capture_output=True,
+                        timeout=3, check=False,
+                    )
+                    if status.returncode == 0 and b"authorization revision=1" in status.stdout:
+                        try:
+                            # Probe only Own-TLS, never the isolated reference
+                            # or the REALITY listener without authentication.
+                            with socket.create_connection(("127.0.0.1", args.port), timeout=0.25):
+                                break
+                        except OSError:
+                            pass
+                    time.sleep(0.1)
                 else:
                     raise RuntimeError("Linux Theia server failed to bind")
                 (shared / "ready").write_text("LINUX_SERVER_READY\n", encoding="ascii")
                 while not (shared / "stop").exists():
                     if process.poll() is not None:
                         raise RuntimeError("Linux Theia server exited during cross-OS test")
+                    if not all(thread.is_alive() for thread in origins):
+                        raise RuntimeError("Linux application origin exited during cross-OS test")
                     time.sleep(0.25)
+                # The stop file cannot turn an already dead application
+                # or server into a successful shutdown.
+                if process.poll() is not None or not all(thread.is_alive() for thread in origins):
+                    raise RuntimeError("Linux fixture lost a process before shutdown")
             finally:
                 stop.set()
                 process.terminate()
@@ -198,12 +309,18 @@ language = "ru"
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+                for thread in origins:
+                    thread.join(timeout=2)
+                if any(thread.is_alive() for thread in origins):
+                    raise RuntimeError("Linux application origin did not stop")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--shared", required=True)
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--fixture", required=True)
+    parser.add_argument("--reality-port", type=int, required=True)
     parser.add_argument("--ip", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--origin-port", type=int, required=True)

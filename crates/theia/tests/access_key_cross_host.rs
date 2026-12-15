@@ -890,8 +890,9 @@ async fn http_connect(proxy: SocketAddr, origin: u16, successful: bool) {
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
     assert_eq!(
-        echoed, payload,
-        "cross-OS HTTP CONNECT relay corrupted data"
+        echoed,
+        [b"linux-tcp-origin:".as_slice(), payload.as_slice()].concat(),
+        "cross-OS HTTP CONNECT response did not come from the Linux application"
     );
 }
 
@@ -916,7 +917,51 @@ async fn socks5_connect(proxy: SocketAddr, origin: u16, successful: bool) {
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
-    assert_eq!(echoed, payload, "cross-OS SOCKS5 relay corrupted data");
+    assert_eq!(
+        echoed,
+        [b"linux-tcp-origin:".as_slice(), payload.as_slice()].concat(),
+        "cross-OS SOCKS5 response did not come from the Linux application"
+    );
+}
+
+// Exercise the real Windows SOCKS5 UDP ingress and the independent Linux
+// application using the already authenticated XHTTP profile. The TCP control
+// stream owns this association; do not bypass the production UDP relay.
+async fn socks5_udp(proxy: SocketAddr, origin: u16) {
+    let mut control = TcpStream::connect(proxy).await.unwrap();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    control.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut associate = vec![5, 3, 0, 1, 127, 0, 0, 1];
+    associate.extend_from_slice(&socket.local_addr().unwrap().port().to_be_bytes());
+    control.write_all(&associate).await.unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+    let port = u16::from_be_bytes([reply[8], reply[9]]);
+    assert_ne!(port, 0);
+    let relay = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut header = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    header.extend_from_slice(&origin.to_be_bytes());
+    for payload in [
+        b"native-cross-host-udp-first".as_slice(),
+        b"".as_slice(),
+        b"native-cross-host-udp-last".as_slice(),
+    ] {
+        let request = [header.as_slice(), payload].concat();
+        assert_eq!(socket.send_to(&request, relay).await.unwrap(), request.len());
+        let mut response = [0; 2048];
+        let (size, source) = timeout(Duration::from_secs(8), socket.recv_from(&mut response))
+            .await
+            .expect("cross-OS UDP reply deadline")
+            .unwrap();
+        assert_eq!(source, relay);
+        let expected = [header.as_slice(), b"linux-udp-origin:".as_slice(), payload].concat();
+        assert_eq!(&response[..size], expected.as_slice());
+    }
+    control.shutdown().await.unwrap();
 }
 
 struct CrossOsFixture<'a> {
@@ -1130,6 +1175,106 @@ async fn explicit_xhttp_client_scenario(
     run_client(&config_path, imported, fixture.origin, false).await;
 }
 
+async fn reality_client_scenario(
+    uri: &str,
+    fingerprint: [u8; 32],
+    transport: Transport,
+    origin: u16,
+) {
+    use theia::{
+        descriptor::ClientPolicy,
+        reality_bootstrap::{self, EnrollmentMaterial, ImportApproval},
+        reality_config::{self, ClientRequest, Request},
+        security_profile::SecurityMode,
+    };
+    let now = theia::reference_health::unix_now().unwrap();
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "theia-authenticated-reality-cross-os-{}-{transport:?}",
+        std::process::id()
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let config_path = dir.0.join("client.toml");
+    let enrollment = dir.0.join("enrollment.toml");
+    let trust = dir.0.join("trust.toml");
+    let absent_admission = dir.0.join("not-supplied");
+    let original = include_str!("../../../examples/client.toml");
+    fs::write(&config_path, original).unwrap();
+
+    let invitation = reality_bootstrap::Invitation::decode(uri, now).unwrap();
+    assert!(invitation.has_token());
+    assert_eq!(invitation.fingerprint(), fingerprint);
+    let approval = ImportApproval {
+        document_sha256: reality_bootstrap::digest(uri),
+        identity_sha256: fingerprint,
+    };
+    let material = EnrollmentMaterial {
+        admission_path: &absent_admission,
+        expected_admission: None,
+        external_token: None,
+    };
+    let policy = ClientPolicy {
+        transport,
+        xhttp_mode: config::XhttpMode::Auto,
+    };
+    for bad in [
+        ImportApproval {
+            identity_sha256: [0; 32],
+            ..approval
+        },
+        ImportApproval {
+            document_sha256: [0; 32],
+            ..approval
+        },
+    ] {
+        assert!(reality_bootstrap::import(uri, bad, &enrollment, &trust, material, policy, now)
+            .is_err());
+        assert!(!enrollment.exists() && !trust.exists());
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    }
+    reality_bootstrap::import(uri, approval, &enrollment, &trust, material, policy, now)
+        .unwrap();
+    assert!(!absent_admission.exists(), "self-contained key required external material");
+    let request = Request::Client(ClientRequest {
+        enrollment,
+        identity_sha256: fingerprint,
+        id: "cross-reality".into(),
+    });
+    let review = reality_config::prepare(&config_path, &request, now).unwrap();
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    assert!(reality_config::apply(&config_path, &request, [0; 32], now).is_err());
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    reality_config::apply(&config_path, &request, review.approval_sha256(), now).unwrap();
+
+    let Config::Client(mut doc) = config::read_file(&config_path).unwrap() else {
+        panic!("registered client");
+    };
+    assert_eq!(doc.client.active_profile, "home");
+    let imported = &doc.client.profiles[1];
+    assert_eq!(imported.id, "cross-reality");
+    assert_eq!(imported.security_mode, SecurityMode::SmartReality);
+    assert_eq!(imported.transport, transport);
+    assert!(imported.tls_ca.is_none() && imported.reality_profile.is_some());
+    assert!(imported.auth_token.starts_with("file:"));
+    assert!(reality_config::validate_client(imported, now).is_ok());
+    let mut invalid = imported.clone();
+    invalid.transport = if transport == Transport::H2 { Transport::H3 } else { Transport::H2 };
+    assert!(reality_config::validate_client(&invalid, now).is_err());
+    let credential = PathBuf::from(imported.auth_token.strip_prefix("file:").unwrap());
+    assert!(!fs::read_to_string(&config_path).unwrap().contains(uri));
+
+    // Registration is local only. Start the actual selected native client
+    // explicitly, and use the independent Linux TCP/UDP application oracle.
+    doc.client.active_profile = "cross-reality".into();
+    run_client(&config_path, doc.clone(), origin, true).await;
+    if transport == Transport::H2 {
+        // A separate refusal on the disposable imported credential must
+        // not expose a successful local listener after changing the bearer.
+        fs::write(credential, URL_SAFE_NO_PAD.encode([0x99; 32])).unwrap();
+        run_client(&config_path, doc, origin, false).await;
+    }
+    eprintln!("REALITY_CROSS_HOST_{transport:?}_PASS");
+}
+
 async fn run_client(
     config_path: &Path,
     mut client_doc: ClientDocument,
@@ -1187,6 +1332,7 @@ async fn run_client(
     await_client(socks, &mut process).await;
     http_connect(http, origin, successful).await;
     socks5_connect(socks, origin, successful).await;
+    socks5_udp(socks, origin).await;
     // The identical domain rule selects the native Windows listener rather
     // than the Linux VM origin. The distinctive reply proves the local dial.
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1233,6 +1379,27 @@ async fn run_client(
 async fn linux_server_windows_client_access_key_h2_h3_open_ok() {
     timeout(Duration::from_secs(240), async {
         assert_eq!(std::env::var("THEIA_ACCESS_KEY_XHOST_RUN").unwrap(), "yes");
+        // The guest issued this confidential key through its registered
+        // production command. stdin is a private bounded pipe, not argv,
+        // an artifact, a log, or a separately supplied credential file.
+        use std::io::Read as _;
+        let mut secret = zeroize::Zeroizing::new(Vec::new());
+        std::io::stdin()
+            .take((theia::reality_bootstrap::MAX_URI + 1) as u64)
+            .read_to_end(&mut secret)
+            .unwrap();
+        assert!(!secret.is_empty() && secret.len() <= theia::reality_bootstrap::MAX_URI);
+        let reality_uri = std::str::from_utf8(&secret).unwrap();
+        let fingerprint_hex = std::env::var("THEIA_REALITY_XHOST_IDENTITY").unwrap();
+        assert_eq!(fingerprint_hex.len(), 64);
+        assert!(fingerprint_hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut fingerprint = [0; 32];
+        for (i, byte) in fingerprint.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&fingerprint_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        // Start after the host observed actual Linux server readiness.
+        // Overlap Own-TLS work with the real 121s replay barrier.
+        let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(121);
         let endpoint = std::env::var("THEIA_ACCESS_KEY_XHOST_ENDPOINT").unwrap();
         let target = endpoint.parse::<SocketAddr>().unwrap();
         assert!(!target.ip().is_loopback() && !target.ip().is_unspecified());
@@ -1285,6 +1452,12 @@ async fn linux_server_windows_client_access_key_h2_h3_open_ok() {
             lane(&fixture, Transport::H2),
             lane(&fixture, Transport::H3),
             lane(&fixture, Transport::Auto)
+        );
+        tokio::time::sleep_until(replay_deadline).await;
+        tokio::join!(
+            reality_client_scenario(reality_uri, fingerprint, Transport::H2, origin),
+            reality_client_scenario(reality_uri, fingerprint, Transport::H3, origin),
+            reality_client_scenario(reality_uri, fingerprint, Transport::Auto, origin)
         );
     })
     .await
