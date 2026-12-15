@@ -144,6 +144,62 @@ class DohShutdownTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PayloadLifecycleTests(unittest.TestCase):
+    def test_standalone_payload_requires_independent_dual_stack_receipts_and_release(self):
+        echo, peer, _ = packet_fixture()
+        dns, dns_peer, _ = dns_fixture()
+        run = echo[0]["run"]
+        peer[0].update(ipv4="11.77.1.2", ipv6="2001:4860:77:2::2")
+        doh = [
+            {"kind": "ready", "resolver": "resolver.theia-fixture.com",
+             "domain": "origin.theia-fixture.com", "bind": "11.77.1.2",
+             "answer4": "11.77.1.2", "answer6": "2001:4860:77:2::2"},
+            {"kind": "query", "qtype": 1}, {"kind": "query", "qtype": 28},
+            {"kind": "complete", "a": 1, "aaaa": 1},
+        ]
+        standalone = [dict(kind="start", run=run, sha256="b"*64,
+                           instance="c"*64, policy_sha256="d"*64)]
+        for family in (4, 6):
+            for mode in ("http", "socks-tcp", "socks-udp"):
+                nonce = f"{10000+len(standalone):032x}"
+                standalone += [dict(kind="probe", run=run, family=family, mode=mode, nonce=nonce),
+                               dict(kind="result", run=run, nonce=nonce, received=True)]
+                peer.insert(-1, dict(kind="receipt", family=family, nonce=nonce,
+                                    protocol="udp" if mode == "socks-udp" else "tcp",
+                                    source_ip="11.77.0.10" if family == 4 else "2001:4860:77:1::10",
+                                    source_port=35000+len(standalone)))
+        standalone.append(dict(kind="complete", run=run, owner_released=True, instance="c"*64))
+        self.assertEqual(PEER.verify_payload_lifecycle(echo, peer, dns, dns_peer, doh, "b"*64, standalone), 56)
+        for mutation in ("wrong-image", "wrong-run", "stale-owner", "no-release", "no-receipt",
+                         "duplicate-receipt", "wrong-source", "wrong-protocol", "wrong-result",
+                         "missing-probe", "reused-nonce", "extra-receipt"):
+            a, p = copy.deepcopy(standalone), copy.deepcopy(peer)
+            if mutation == "wrong-image":
+                a[0]["sha256"] = "a"*64
+            elif mutation == "wrong-run":
+                a[1]["run"] = "e"*32
+            elif mutation == "stale-owner":
+                a[-1]["instance"] = "e"*64
+            elif mutation == "no-release":
+                a[-1]["owner_released"] = False
+            elif mutation == "no-receipt":
+                p.pop(-2)
+            elif mutation == "duplicate-receipt":
+                p.insert(-1, dict(p[-2]))
+            elif mutation == "wrong-source":
+                p[-2]["source_ip"] = "::1"
+            elif mutation == "wrong-protocol":
+                p[-2]["protocol"] = "tcp"
+            elif mutation == "wrong-result":
+                a[2]["received"] = False
+            elif mutation == "missing-probe":
+                del a[1:3]
+            elif mutation == "reused-nonce":
+                a[1]["nonce"] = a[2]["nonce"] = next(row["nonce"] for row in echo if row["kind"] == "probe")
+            else:
+                p.insert(-1, dict(p[-2], nonce="f"*32))
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                PEER.verify_payload_lifecycle(echo, p, dns, dns_peer, doh, "b"*64, a)
+
     def test_native_payload_matrix_requires_same_image_and_real_doh(self):
         echo, echo_peer, _ = packet_fixture()
         dns, dns_peer, _ = dns_fixture()
@@ -954,6 +1010,31 @@ class OwnerPeerTests(unittest.TestCase):
                             c[1]["source_ip"]="127.0.0.1" if family==4 else "::1"
                         with self.subTest(strategy=strategy,family=family,phase=phase,mutation=mutation), self.assertRaises(ValueError):
                             NATIVE.verify(a,p,c,d,"b"*64)
+
+    def test_native_application_receipt_requires_ordered_unique_origin_evidence(self):
+        for strategy in NATIVE.STRATEGIES:
+            for ingress in ("proxy", "tun"):
+                rows = native_case(ingress=ingress, strategy=strategy)
+                for mutation in ("receipt-before-flight", "unbound-handshake", "duplicate-accepted-flight"):
+                    a, p, c, d = copy.deepcopy(rows)
+                    if mutation == "receipt-before-flight":
+                        p.insert(1, p.pop(-2))
+                    elif mutation == "unbound-handshake":
+                        p.insert(-2, dict(kind="handshake", transcript="0"*64))
+                    else:
+                        p.insert(2, dict(p[1]))
+                    with self.subTest(ingress=ingress, strategy=strategy, mutation=mutation), self.assertRaises(ValueError):
+                        NATIVE.verify(a,p,c,d,"b"*64)
+                if strategy != "stun_fingerprint":
+                    a,p,c,d = copy.deepcopy(rows)
+                    handshake = next(i for i,row in enumerate(p) if row["kind"] == "handshake")
+                    p.insert(handshake, dict(p[handshake]))
+                    with self.assertRaises(ValueError):
+                        NATIVE.verify(a,p,c,d,"b"*64)
+                    a,p,c,d = copy.deepcopy(rows)
+                    p.insert(1, p.pop(handshake))
+                    with self.assertRaises(ValueError):
+                        NATIVE.verify(a,p,c,d,"b"*64)
 
     def test_native_matrix_plan_and_guest_handoff(self):
         from argparse import Namespace
