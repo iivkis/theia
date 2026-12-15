@@ -551,9 +551,14 @@ impl LabSession {
         }
         let now = Instant::now();
         let pto = self.scheduler.base_pto().max(Duration::from_millis(1));
-        let limit = pto.saturating_mul(3).clamp(Duration::from_secs(3), Duration::from_secs(30));
+        let limit = pto
+            .saturating_mul(3)
+            .clamp(Duration::from_secs(3), Duration::from_secs(30));
         let deadline = now.checked_add(limit).ok_or(Error::Protocol)?;
-        let deadline = self.idle.deadline(pto).map_or(deadline, |idle| deadline.min(idle));
+        let deadline = self
+            .idle
+            .deadline(pto)
+            .map_or(deadline, |idle| deadline.min(idle));
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.migrate_native_inner(gate, cancelled, pto, deadline),
@@ -580,18 +585,29 @@ impl LabSession {
             })
         };
         check()?;
-        let mut candidate = self.socket.prepare_native_replacement().await.map_err(Error::Io)?;
+        let mut candidate = self
+            .socket
+            .prepare_native_replacement()
+            .await
+            .map_err(Error::Io)?;
         let peer = self.paths.active();
         let next = candidate.local_addr().map_err(Error::Io)?;
         if !self.socket.scope().permits(next, peer) {
             return Err(Error::Scope);
         }
-        self.socket.check_native_replacement(&candidate).map_err(Error::Io)?;
+        self.socket
+            .check_native_replacement(&candidate)
+            .map_err(Error::Io)?;
         let mut challenge = [0; 8];
-        SystemRandom::new().fill(&mut challenge).map_err(|_| Error::Protocol)?;
+        SystemRandom::new()
+            .fill(&mut challenge)
+            .map_err(|_| Error::Protocol)?;
         check()?;
 
-        let mut commit = RebindCommit { session: self, committed: false };
+        let mut commit = RebindCommit {
+            session: self,
+            committed: false,
+        };
         let session = &mut *commit.session;
         let retired = session.peer_ids.rotate().ok_or(Error::Protocol)?;
         let mut own_challenge = vec![0x1a];
@@ -615,11 +631,17 @@ impl LabSession {
             if attempts < 3 && now >= next_retry {
                 // A repeated challenge also replenishes the peer's
                 // amplification budget if its own challenge was lost.
-                session.send_native_probe(&candidate, &own_challenge, gate, deadline).await?;
-                if let Some(value) = last_peer_challenge.filter(|_| !proof.peer_confirmed() && proof.can_respond()) {
+                session
+                    .send_native_probe(&candidate, &own_challenge, gate, deadline)
+                    .await?;
+                if let Some(value) =
+                    last_peer_challenge.filter(|_| !proof.peer_confirmed() && proof.can_respond())
+                {
                     let mut response = vec![0x1b];
                     response.extend_from_slice(&value);
-                    let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                    let number = session
+                        .send_native_probe(&candidate, &response, gate, deadline)
+                        .await?;
                     proof.sent_response(number).map_err(|_| Error::Protocol)?;
                 }
                 attempts += 1;
@@ -640,19 +662,25 @@ impl LabSession {
             let Some(opened) = session.open_native_probe(&buffer[..received], now)? else {
                 continue;
             };
-            let frames = frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
+            let frames =
+                frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
             // Reject forged/future/burned ACK evidence before processing
             // any proof or issuing another packet number.
             for frame in &frames {
                 if let Frame::Ack(ack) = frame {
-                    session.scheduler.validate_ack(ack, now).map_err(Error::Schedule)?;
+                    session
+                        .scheduler
+                        .validate_ack(ack, now)
+                        .map_err(Error::Schedule)?;
                 }
             }
             let mut peer_challenge = None;
             for frame in frames {
                 match frame {
                     Frame::PathResponse(value) => proof.response(value),
-                    Frame::PathChallenge(value) if peer_challenge.is_none() => peer_challenge = Some(value),
+                    Frame::PathChallenge(value) if peer_challenge.is_none() => {
+                        peer_challenge = Some(value)
+                    }
                     Frame::Ack(ack) => proof.acknowledge(&ack),
                     Frame::Close { .. } => return Err(Error::Closed),
                     // Do not deliver or acknowledge unrelated application
@@ -668,7 +696,9 @@ impl LabSession {
                 }
                 let mut response = vec![0x1b];
                 response.extend_from_slice(&value);
-                let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                let number = session
+                    .send_native_probe(&candidate, &response, gate, deadline)
+                    .await?;
                 proof.sent_response(number).map_err(|_| Error::Protocol)?;
             }
         }
@@ -682,7 +712,10 @@ impl LabSession {
                 return Err(Error::Closed);
             }
             session.queue_retire_cid(retired)?;
-            session.socket.install_native_replacement(&mut candidate).map_err(Error::Io)?;
+            session
+                .socket
+                .install_native_replacement(&mut candidate)
+                .map_err(Error::Io)?;
             let now = Instant::now();
             session.scheduler.restart_path(now);
             if !session.socket.options().df {
@@ -706,9 +739,13 @@ impl LabSession {
         if !self.scheduler.can_send_candidate() {
             return Err(Error::Scope);
         }
-        self.socket.check_native_replacement(candidate).map_err(Error::Io)?;
+        self.socket
+            .check_native_replacement(candidate)
+            .map_err(Error::Io)?;
         let cid_len = self.peer_ids.current().ok_or(Error::Protocol)?.len();
-        let capacity = MTU.checked_sub(1 + cid_len + 4 + 16).ok_or(Error::Protocol)?;
+        let capacity = MTU
+            .checked_sub(1 + cid_len + 4 + 16)
+            .ok_or(Error::Protocol)?;
         if frame.len() > capacity {
             return Err(Error::Protocol);
         }
@@ -717,14 +754,22 @@ impl LabSession {
         let (number, packet) = self.seal(&payload)?;
         let result = Self::send_before_idle(
             Some(deadline),
-            async { candidate.send_probe(&packet).await.map(|n| (n, super::ecn::Mark::NotEct)) },
+            async {
+                candidate
+                    .send_probe(&packet)
+                    .await
+                    .map(|n| (n, super::ecn::Mark::NotEct))
+            },
             Some(gate),
             false,
-        ).await?;
+        )
+        .await?;
         let now = Instant::now();
         match result {
             Some(Ok((n, _))) if n == packet.len() => {
-                self.scheduler.record_candidate_path(number, now).map_err(Error::Schedule)?;
+                self.scheduler
+                    .record_candidate_path(number, now)
+                    .map_err(Error::Schedule)?;
                 Ok(number)
             }
             Some(Err(error)) => Err(Error::Io(error)),
@@ -732,20 +777,29 @@ impl LabSession {
         }
     }
 
-    fn open_native_probe(&mut self, packet: &[u8], now: Instant) -> Result<Option<packet::Opened>, Error> {
+    fn open_native_probe(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<Option<packet::Opened>, Error> {
         if !(1 + CID_LEN + 4 + 16..=super::mtu::MAX_UDP_PAYLOAD).contains(&packet.len())
             || packet[0] & 0xc0 != 0x40
         {
             return Ok(None);
         }
-        let cid = self.local_ids.values().find(|cid| packet[1..1 + CID_LEN] == **cid).copied();
+        let cid = self
+            .local_ids
+            .values()
+            .find(|cid| packet[1..1 + CID_LEN] == **cid)
+            .copied();
         let Some(cid) = cid else {
             if self.peer_ids.matches_reset(packet) {
                 return Err(Error::Closed);
             }
             return Ok(None);
         };
-        let old_key_deadline = now.checked_add(self.scheduler.base_pto().saturating_mul(3))
+        let old_key_deadline = now
+            .checked_add(self.scheduler.base_pto().saturating_mul(3))
             .ok_or(Error::Protocol)?;
         let Some(Protection::Rotating { reader, writer }) = self.protection.as_mut() else {
             return Err(Error::Scope);
@@ -756,7 +810,11 @@ impl LabSession {
                 Ok(Some(opened))
             }
             Err(packet::Error::Reserved | packet::Error::Limit) => Err(Error::Protocol),
-            Err(packet::Error::Crypto | packet::Error::Header) if self.peer_ids.matches_reset(packet) => Err(Error::Closed),
+            Err(packet::Error::Crypto | packet::Error::Header)
+                if self.peer_ids.matches_reset(packet) =>
+            {
+                Err(Error::Closed)
+            }
             Err(_) => Ok(None),
         }
     }
@@ -1928,7 +1986,10 @@ mod tests {
         assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
         assert!(session.protection.is_none());
         assert!(matches!(session.open_uni(), Err(Error::Closed)));
-        assert!(matches!(session.queue(stream, b"retry", false), Err(Error::Closed)));
+        assert!(matches!(
+            session.queue(stream, b"retry", false),
+            Err(Error::Closed)
+        ));
     }
 
     #[tokio::test]
@@ -1958,7 +2019,9 @@ mod tests {
         };
         let replacement = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert!(matches!(
-            session.rebind_checked(replacement, Instant::now(), Some(&gate)).await,
+            session
+                .rebind_checked(replacement, Instant::now(), Some(&gate))
+                .await,
             Err(Error::Closed)
         ));
         assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
@@ -2018,13 +2081,11 @@ mod tests {
             assert_eq!(session.pending(), pending);
             assert!(session.flush(Instant::now()).await.unwrap());
             let mut buf = [0; MTU];
-            let (n, source) = tokio::time::timeout(
-                Duration::from_secs(2),
-                peer.recv_from(&mut buf),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, source) =
+                tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert!(n > 0);
             assert_eq!(source, local);
         }
@@ -2130,11 +2191,10 @@ mod tests {
                 false,
             )
             .unwrap();
-            let mut session = LabSession::connect(
-                socket, original, true, [1; 8], [2; 8], server_keys,
-            )
-            .await
-            .unwrap();
+            let mut session =
+                LabSession::connect(socket, original, true, [1; 8], [2; 8], server_keys)
+                    .await
+                    .unwrap();
             session.confirmed = true;
             let mut reader = Reader::new(client_keys.remote);
             let mut writer = Writer::new(client_keys.local);
@@ -2155,13 +2215,11 @@ mod tests {
             assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
             assert_eq!(session.peer_addr(), original);
             let mut packet = [0; MTU];
-            let (n, source) = tokio::time::timeout(
-                Duration::from_secs(1),
-                next.recv_from(&mut packet),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (n, source) =
+                tokio::time::timeout(Duration::from_secs(1), next.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(source, local);
             let opened = reader.open(&packet[..n], 1 + CID_LEN).unwrap();
             let challenge = frames::decode(&opened.payload, Space::Application)

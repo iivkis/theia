@@ -667,12 +667,10 @@ impl Scheduler {
 
     /// Unvalidated path probes have their own bounded amplification and
     /// retry policy. They consume the shared wire PN but not active flight.
-    pub(crate) fn record_candidate_path(
-        &mut self,
-        number: u64,
-        now: Instant,
-    ) -> Result<(), Error> {
-        self.ledger.record_candidate(number, now).map_err(|_| Error::Ledger)
+    pub(crate) fn record_candidate_path(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+        self.ledger
+            .record_candidate(number, now)
+            .map_err(|_| Error::Ledger)
     }
 
     pub fn record_path(&mut self, number: u64, bytes: usize, now: Instant) -> Result<(), Error> {
@@ -769,7 +767,9 @@ impl Scheduler {
     }
 
     pub(crate) fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
-        self.ledger.validate_ack(ack, now).map_err(|_| Error::Ledger)
+        self.ledger
+            .validate_ack(ack, now)
+            .map_err(|_| Error::Ledger)
     }
 
     pub fn acknowledge(&mut self, ack: &Ack, now: Instant) -> Result<(), Error> {
@@ -1627,7 +1627,8 @@ mod tests {
             assert_eq!(s.path.lock().unwrap().window.cwnd(), cwnd);
             assert_eq!(s.pto_deadline(), pto);
             assert_eq!(s.measured_rtt(), rtt);
-            s.acknowledge(&ack(0), now + Duration::from_millis(2)).unwrap();
+            s.acknowledge(&ack(0), now + Duration::from_millis(2))
+                .unwrap();
             assert_eq!(s.ledger.bytes_in_flight(), 0);
         }
     }

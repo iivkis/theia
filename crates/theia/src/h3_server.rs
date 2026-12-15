@@ -227,14 +227,14 @@ mod endpoint_tests {
     }
 
     async fn admitted_h3_streams_survive_rebind(registered: bool) {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        use sha2::{Digest, Sha256};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use crate::{
             config::{Inbound, ServerPolicy, User},
             h3_client::H3Client,
             protocol::Address,
         };
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         async fn exchange(
             app: &mut tokio::io::DuplexStream,
@@ -293,33 +293,31 @@ mod endpoint_tests {
             let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
             let mut servers = JoinSet::new();
             servers.spawn(serve(endpoint, context));
-            let client = H3Client::new(
-                remote,
-                "localhost",
-                &URL_SAFE_NO_PAD.encode(token),
-                roots,
-            )
-            .unwrap()
-            .with_connection_pool();
-            let digest = crate::routing::snapshot::Snapshot::build(
-                "theia-example", 1, &[], &[], &[],
-            )
-            .unwrap()
-            .0
-            .digest();
+            let client = H3Client::new(remote, "localhost", &URL_SAFE_NO_PAD.encode(token), roots)
+                .unwrap()
+                .with_connection_pool();
+            let digest =
+                crate::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
+                    .unwrap()
+                    .0
+                    .digest();
             let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
             use crate::routing::carrier_socket::{self, Registrar};
             #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-            let owner = registered.then(|| Arc::new(carrier_socket::migration_fixture::Owner::default()));
+            let owner =
+                registered.then(|| Arc::new(carrier_socket::migration_fixture::Owner::default()));
             #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-            let registrar: Option<Arc<dyn Registrar>> = owner.clone().map(|value| value as Arc<dyn Registrar>);
+            let registrar: Option<Arc<dyn Registrar>> =
+                owner.clone().map(|value| value as Arc<dyn Registrar>);
             #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
             let registrar: Option<Arc<dyn Registrar>> = None;
-            let open = || carrier_socket::scope(
-                registrar.clone(),
-                client.open(Address::V4([127, 0, 0, 1]), port, digest),
-            );
+            let open = || {
+                carrier_socket::scope(
+                    registrar.clone(),
+                    client.open(Address::V4([127, 0, 0, 1]), port, digest),
+                )
+            };
 
             let anchor = open().await.unwrap();
             let (anchor_origin, _) = target.accept().await.unwrap();
@@ -346,10 +344,16 @@ mod endpoint_tests {
                     assert_eq!(before.len(), 1);
                     assert!(anchor.migrate_native().await.is_err());
                     let foreign = Arc::new(carrier_socket::migration_fixture::Owner::default());
-                    assert!(carrier_socket::scope(Some(foreign.clone()), anchor.migrate_native()).await.is_err());
+                    assert!(
+                        carrier_socket::scope(Some(foreign.clone()), anchor.migrate_native())
+                            .await
+                            .is_err()
+                    );
                     assert!(foreign.tuples.lock().unwrap().is_empty());
                     assert_eq!(*owner.tuples.lock().unwrap(), before);
-                    carrier_socket::scope(registrar.clone(), anchor.migrate_native()).await.unwrap();
+                    carrier_socket::scope(registrar.clone(), anchor.migrate_native())
+                        .await
+                        .unwrap();
                     let after = owner.tuples.lock().unwrap().clone();
                     assert_eq!(after.len(), 1);
                     let &(old, old_peer) = before.iter().next().unwrap();

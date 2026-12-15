@@ -227,7 +227,10 @@ impl InitiatorProof {
     }
 
     pub(crate) fn acknowledge(&mut self, ack: &super::ack::Ack) {
-        self.remote_validated |= self.responses.iter().any(|number| ack.acknowledges(*number));
+        self.remote_validated |= self
+            .responses
+            .iter()
+            .any(|number| ack.acknowledges(*number));
     }
 
     pub(crate) fn peer_confirmed(&self) -> bool {
@@ -354,12 +357,7 @@ impl Paths {
 
     /// Reservations charge the amplification budget and throttle retries,
     /// but only a successful kernel send makes a response eligible.
-    pub(crate) fn challenge_sent(
-        &mut self,
-        address: SocketAddr,
-        challenge: [u8; 8],
-        now: Instant,
-    ) {
+    pub(crate) fn challenge_sent(&mut self, address: SocketAddr, challenge: [u8; 8], now: Instant) {
         if let Some(candidate) = self.candidate.as_mut() {
             if candidate.address == address
                 && candidate.challenge == challenge
@@ -409,10 +407,7 @@ impl Paths {
 
     pub fn response(&mut self, address: SocketAddr, response: [u8; 8], now: Instant) -> bool {
         if !self.candidate.as_ref().is_some_and(|c| {
-            address == c.address
-                && now < c.expires
-                && c.challenge_sent
-                && response == c.challenge
+            address == c.address && now < c.expires && c.challenge_sent && response == c.challenge
         }) {
             return false;
         }
@@ -478,7 +473,10 @@ mod tests {
         use super::super::ack::{Ack, Range};
         let ack = |number| Ack {
             delay: 0,
-            ranges: vec![Range { first: number, last: number }],
+            ranges: vec![Range {
+                first: number,
+                last: number,
+            }],
             ecn: None,
         };
         let mut proof = InitiatorProof::new([7; 8]);

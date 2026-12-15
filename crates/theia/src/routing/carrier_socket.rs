@@ -1,7 +1,12 @@
 //! Shared TCP/UDP socket factory and task-scoped native admission.
 //! No process-wide or target-wide exclusion. Ordinary System Proxy has
 //! no registrar or OS changes. Native callers retain the exact admission lease.
-use std::{future::Future, io, net::SocketAddr, sync::{Arc, Weak}};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 #[derive(Default)]
@@ -350,16 +355,20 @@ pub(crate) struct MigrationOwner(Weak<dyn Registrar>);
 
 impl MigrationOwner {
     pub(crate) fn current() -> io::Result<Self> {
-        let owner = CURRENT.try_with(Clone::clone).ok().flatten()
+        let owner = CURRENT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
             .ok_or(io::ErrorKind::PermissionDenied)?;
         Ok(Self(Arc::downgrade(&owner)))
     }
 
     pub(crate) async fn run<T>(self, future: impl Future<Output = T>) -> io::Result<T> {
         let owner = self.0.upgrade().ok_or(io::ErrorKind::PermissionDenied)?;
-        if CURRENT.try_with(|current| {
-            current.as_ref().is_none_or(|r| !Arc::ptr_eq(r, &owner))
-        }).unwrap_or(false) {
+        if CURRENT
+            .try_with(|current| current.as_ref().is_none_or(|r| !Arc::ptr_eq(r, &owner)))
+            .unwrap_or(false)
+        {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(CURRENT.scope(Some(owner), future).await)
@@ -373,12 +382,20 @@ pub(crate) struct PreparedUdp {
 
 impl Lease {
     fn scoped_udp_owner(&self, socket: &UdpSocket) -> io::Result<(&UdpOwner, Arc<dyn Registrar>)> {
-        let binding = self.udp_owner.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
-        let owner = binding.registrar.upgrade().ok_or(io::ErrorKind::PermissionDenied)?;
+        let binding = self
+            .udp_owner
+            .as_ref()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let owner = binding
+            .registrar
+            .upgrade()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
         if self._resource.is_none()
             || socket.local_addr()? != binding.local
             || socket.peer_addr()? != binding.peer
-            || !CURRENT.try_with(|current| current.as_ref().is_some_and(|r| Arc::ptr_eq(r, &owner))).unwrap_or(false)
+            || !CURRENT
+                .try_with(|current| current.as_ref().is_some_and(|r| Arc::ptr_eq(r, &owner)))
+                .unwrap_or(false)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -635,7 +652,10 @@ pub(crate) mod migration_fixture {
     use super::*;
     use std::{
         collections::HashSet,
-        sync::{atomic::{AtomicBool, Ordering}, Mutex},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
     };
     pub(crate) type Tuples = Arc<Mutex<HashSet<(SocketAddr, SocketAddr)>>>;
     struct Held {
@@ -658,13 +678,17 @@ pub(crate) mod migration_fixture {
         }
         fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
             let tuple = (socket.local_addr()?, peer);
-            if !tuple.0.ip().is_loopback() || !peer.ip().is_loopback()
+            if !tuple.0.ip().is_loopback()
+                || !peer.ip().is_loopback()
                 || self.retired.load(Ordering::Acquire)
                 || !self.tuples.lock().unwrap().insert(tuple)
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Ok(Lease::retain(Held { tuples: self.tuples.clone(), tuple }))
+            Ok(Lease::retain(Held {
+                tuples: self.tuples.clone(),
+                tuple,
+            }))
         }
         fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
             if !peer.ip().is_loopback() || self.retired.load(Ordering::Acquire) {
@@ -695,7 +719,6 @@ pub(crate) mod migration_fixture {
             Ok(())
         }
     }
-
 }
 
 #[cfg(test)]
@@ -765,15 +788,18 @@ mod tests {
                 dial_udp(bind.parse().unwrap(), remote, true, |_| true)
                     .await
                     .unwrap()
-            }).await;
+            })
+            .await;
             let old = socket.local_addr().unwrap();
             assert!(lease.prepare_udp_replacement(&socket).await.is_err());
             scope(Some(Arc::new(Owner::default())), async {
                 assert!(lease.prepare_udp_replacement(&socket).await.is_err());
-            }).await;
+            })
+            .await;
             let candidate = scope(Some(owner.clone()), async {
                 lease.prepare_udp_replacement(&socket).await.unwrap()
-            }).await;
+            })
+            .await;
             let next = candidate.socket.local_addr().unwrap();
             assert_ne!(old, next);
             assert_eq!(candidate.socket.peer_addr().unwrap(), remote);
@@ -788,14 +814,19 @@ mod tests {
             scope(Some(owner.clone()), async {
                 candidate.recheck(&lease, &socket).unwrap();
                 let mut commits = 0;
-                candidate.with_verified_pair(&lease, &socket, &mut || commits += 1).unwrap();
+                candidate
+                    .with_verified_pair(&lease, &socket, &mut || commits += 1)
+                    .unwrap();
                 assert_eq!(commits, 1);
                 owner.retire().unwrap();
                 assert!(candidate.recheck(&lease, &socket).is_err());
-                assert!(candidate.with_verified_pair(&lease, &socket, &mut || commits += 1).is_err());
+                assert!(candidate
+                    .with_verified_pair(&lease, &socket, &mut || commits += 1)
+                    .is_err());
                 assert_eq!(commits, 1);
                 assert!(lease.prepare_udp_replacement(&socket).await.is_err());
-            }).await;
+            })
+            .await;
             drop(candidate);
             assert_eq!(owner.tuples.lock().unwrap().len(), 1);
             assert_eq!(socket.local_addr().unwrap(), old);

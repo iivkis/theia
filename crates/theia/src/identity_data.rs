@@ -462,18 +462,22 @@ impl ManagedFixtureClient {
     }
 }
 
-#[cfg(all(test, feature = "server-runtime", any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+#[cfg(all(
+    test,
+    feature = "server-runtime",
+    any(target_os = "linux", all(windows, target_arch = "x86_64"))
+))]
 mod migration_tests {
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use sha2::{Digest, Sha256};
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use crate::{
         config::{Transport, XhttpMode},
         descriptor::{Descriptor, Padding, Reference, Rotation, Scope, SecurityMode},
         routing::carrier_socket::{self, migration_fixture::Owner},
     };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn admitted_identity_h3_migration_preserves_existing_authorized_streams() {
@@ -485,13 +489,23 @@ mod migration_tests {
                 let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
                 match TcpListener::bind(udp.local_addr().unwrap()).await {
                     Ok(tcp) => break tcp,
-                    Err(error) if matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) => rejected.push(udp),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        rejected.push(udp)
+                    }
                     Err(error) => panic!("fixture bind: {error}"),
                 }
             };
             drop(rejected);
             let remote = tcp.local_addr().unwrap();
-            let scope = Scope { inbound: "edge".into(), endpoint: remote.to_string() };
+            let scope = Scope {
+                inbound: "edge".into(),
+                endpoint: remote.to_string(),
+            };
             let identity = Identity::generate(scope.clone()).unwrap();
             let now = crate::reference_health::unix_now().unwrap();
             let descriptor = Descriptor {
@@ -508,14 +522,23 @@ mod migration_tests {
                 path_prefix: "/v1/fixture-prefix".into(),
                 next_identity: None,
                 scope,
-                padding: Padding { header_min: 0, header_max: 128, frame_min: 0, frame_max: 512 },
+                padding: Padding {
+                    header_min: 0,
+                    header_max: 128,
+                    frame_min: 0,
+                    frame_max: 512,
+                },
                 rotation: Rotation {
                     lifetime_min_s: 60,
                     lifetime_max_s: 60,
                     volume_min_bytes: 1024 * 1024,
                     volume_max_bytes: 1024 * 1024,
                 },
-                references: vec![Reference { server_name: "reference.example.org".into(), port: 443, h3: true }],
+                references: vec![Reference {
+                    server_name: "reference.example.org".into(),
+                    port: 443,
+                    h3: true,
+                }],
             };
             let signed = identity.sign_descriptor(&descriptor).unwrap();
             let token = [42u8; 32];
@@ -544,23 +567,55 @@ mod migration_tests {
                 connect_timeout_ms: 1500,
             };
             let secret = Arc::new(crate::reality_admission::Secret::generate().unwrap());
-            let replay = Arc::new(crate::reality_admission::ReplayGuard::new(65536, now.saturating_sub(121)).unwrap());
-            let server = PreparedFixture::new_admitted(tcp, &identity, &signed, &inbound, &users, &policy, (secret.clone(), replay)).unwrap();
+            let replay = Arc::new(
+                crate::reality_admission::ReplayGuard::new(65536, now.saturating_sub(121)).unwrap(),
+            );
+            let server = PreparedFixture::new_admitted(
+                tcp,
+                &identity,
+                &signed,
+                &inbound,
+                &users,
+                &policy,
+                (secret.clone(), replay),
+            )
+            .unwrap();
             let mut tasks = JoinSet::new();
             tasks.spawn(server.serve());
             let anchor = Anchor::new(
-                identity.scope().clone(), identity.public_key(), 1,
-                ClientPolicy { transport: Transport::Auto, xhttp_mode: XhttpMode::StreamOne },
-            ).unwrap();
+                identity.scope().clone(),
+                identity.public_key(),
+                1,
+                ClientPolicy {
+                    transport: Transport::Auto,
+                    xhttp_mode: XhttpMode::StreamOne,
+                },
+            )
+            .unwrap();
             let verified = descriptor::verify(&signed, &anchor).unwrap();
-            let client = H3Client::admitted_fixture(remote, &URL_SAFE_NO_PAD.encode(token), &verified, secret)
-                .unwrap().with_connection_pool();
+            let client = H3Client::admitted_fixture(
+                remote,
+                &URL_SAFE_NO_PAD.encode(token),
+                &verified,
+                secret,
+            )
+            .unwrap()
+            .with_connection_pool();
             let owner = Arc::new(Owner::default());
-            let wire = carrier_socket::scope(Some(owner.clone()), client.fetch_routing(None)).await.unwrap();
-            let digest = crate::routing::snapshot::Snapshot::decode(&wire, "edge").unwrap().digest();
+            let wire = carrier_socket::scope(Some(owner.clone()), client.fetch_routing(None))
+                .await
+                .unwrap();
+            let digest = crate::routing::snapshot::Snapshot::decode(&wire, "edge")
+                .unwrap()
+                .digest();
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
-            let open = || carrier_socket::scope(Some(owner.clone()), client.open(Address::V4([127, 0, 0, 1]), port, digest));
+            let open = || {
+                carrier_socket::scope(
+                    Some(owner.clone()),
+                    client.open(Address::V4([127, 0, 0, 1]), port, digest),
+                )
+            };
             let anchor = open().await.unwrap();
             let (mut anchor_origin, _) = target.accept().await.unwrap();
             let live = open().await.unwrap();
@@ -579,7 +634,9 @@ mod migration_tests {
 
             let before = owner.tuples.lock().unwrap().clone();
             assert_eq!(before.len(), 1);
-            carrier_socket::scope(Some(owner.clone()), anchor.migrate_native()).await.unwrap();
+            carrier_socket::scope(Some(owner.clone()), anchor.migrate_native())
+                .await
+                .unwrap();
             let after = owner.tuples.lock().unwrap().clone();
             assert_eq!(after.len(), 1);
             assert_ne!(before, after);
@@ -613,6 +670,8 @@ mod migration_tests {
             app.read_to_end(&mut tail).await.unwrap();
             assert!(tail.is_empty());
             assert!(relays.join_next().await.unwrap().unwrap().is_ok());
-        }).await.expect("bounded admitted identity H3 migration fixture");
+        })
+        .await
+        .expect("bounded admitted identity H3 migration fixture");
     }
 }

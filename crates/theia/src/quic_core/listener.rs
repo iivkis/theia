@@ -109,9 +109,12 @@ impl SessionIo {
         &self,
     ) -> io::Result<crate::routing::carrier_socket::PreparedUdp> {
         match self {
-            Self::Direct { socket, _carrier, pinned: Some(_), .. } => {
-                _carrier.prepare_udp_replacement(socket).await
-            }
+            Self::Direct {
+                socket,
+                _carrier,
+                pinned: Some(_),
+                ..
+            } => _carrier.prepare_udp_replacement(socket).await,
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
@@ -121,9 +124,12 @@ impl SessionIo {
         candidate: &crate::routing::carrier_socket::PreparedUdp,
     ) -> io::Result<()> {
         match self {
-            Self::Direct { socket, _carrier, pinned: Some(_), .. } => {
-                candidate.recheck(_carrier, socket)
-            }
+            Self::Direct {
+                socket,
+                _carrier,
+                pinned: Some(_),
+                ..
+            } => candidate.recheck(_carrier, socket),
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
@@ -135,7 +141,13 @@ impl SessionIo {
         candidate: &mut crate::routing::carrier_socket::PreparedUdp,
     ) -> io::Result<()> {
         match self {
-            Self::Direct { socket, _carrier, options, pinned: Some(_), .. } => {
+            Self::Direct {
+                socket,
+                _carrier,
+                options,
+                pinned: Some(_),
+                ..
+            } => {
                 candidate.swap_verified(socket, _carrier)?;
                 *options = Options::configure(socket);
                 Ok(())

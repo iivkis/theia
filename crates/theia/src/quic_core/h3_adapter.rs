@@ -140,7 +140,10 @@ struct MigrationRequest {
 struct MigrationCancel(Arc<Mutex<bool>>);
 impl Drop for MigrationCancel {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 }
 
@@ -483,8 +486,16 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
                 Some(request)
             }
         });
-        if let Some(MigrationRequest { owner, cancelled, mut reply }) = request {
-            let gate = DriverPacketGate { weak: &weak, ready: &ready };
+        if let Some(MigrationRequest {
+            owner,
+            cancelled,
+            mut reply,
+        }) = request
+        {
+            let gate = DriverPacketGate {
+                weak: &weak,
+                ready: &ready,
+            };
             let result = tokio::select! {
                 biased;
                 _ = reply.closed() => Err(NativeError::Closed),
@@ -759,16 +770,25 @@ impl Opener {
     /// Explicit owner-scoped request on an already admitted carrier.
     /// No implicit topology trigger and no supplied raw socket.
     pub(crate) async fn migrate_native(&self) -> Result<(), NativeError> {
-        let owner = crate::routing::carrier_socket::MigrationOwner::current().map_err(NativeError::Io)?;
+        let owner =
+            crate::routing::carrier_socket::MigrationOwner::current().map_err(NativeError::Io)?;
         let cancelled = Arc::new(Mutex::new(false));
         let _cancel = MigrationCancel(cancelled.clone());
         let (reply, result) = oneshot::channel();
         {
             let mut state = self.shared.lock().map_err(|_| NativeError::Closed)?;
-            if state.error.is_some() || state.close.is_some() || state.migrating || state.migration.is_some() {
+            if state.error.is_some()
+                || state.close.is_some()
+                || state.migrating
+                || state.migration.is_some()
+            {
                 return Err(NativeError::Scope);
             }
-            state.migration = Some(MigrationRequest { owner, cancelled, reply });
+            state.migration = Some(MigrationRequest {
+                owner,
+                cancelled,
+                reply,
+            });
         }
         self.shared.ready.notify_one();
         result.await.map_err(|_| NativeError::Closed)?
@@ -783,8 +803,11 @@ impl Opener {
         let (reply, result) = oneshot::channel();
         {
             let mut state = self.shared.lock().expect("bridge mutex");
-            if state.error.is_some() || state.close.is_some() || state.rebind.is_some()
-                || state.migrating || state.migration.is_some()
+            if state.error.is_some()
+                || state.close.is_some()
+                || state.rebind.is_some()
+                || state.migrating
+                || state.migration.is_some()
             {
                 return Err(NativeError::Scope);
             }

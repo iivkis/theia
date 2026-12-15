@@ -436,8 +436,7 @@ impl Ledger {
                 skipped -= 1;
             }
             let lost = p.number < largest
-                && (largest - p.number - skipped >= threshold
-                    || now.duration_since(p.at) >= delay);
+                && (largest - p.number - skipped >= threshold || now.duration_since(p.at) >= delay);
             if lost {
                 if p.in_flight {
                     let bytes = u64::from(p.bytes);
@@ -664,7 +663,10 @@ mod tests {
         assert!(ledger.acknowledge(&ack(6), now, delay).is_ok());
         assert_eq!(ledger.largest_ack, None);
         ledger.burn(7, now).unwrap();
-        assert_eq!(ledger.acknowledge(&ack(7), now, delay).unwrap_err(), Error::Ack);
+        assert_eq!(
+            ledger.acknowledge(&ack(7), now, delay).unwrap_err(),
+            Error::Ack
+        );
     }
 
     #[test]

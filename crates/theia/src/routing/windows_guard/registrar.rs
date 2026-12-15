@@ -737,12 +737,16 @@ impl Registrar for WindowsRegistrar {
             return Err(denied());
         }
         for local in std::iter::once(old).chain(candidate) {
-            let entry = state.live.values().find(|entry| {
-                entry.tuple.local == local
-                    && entry.tuple.peer == peer
-                    && entry.tuple.protocol == 17
-                    && entry.tuple.luid == self.inner.physical.luid()
-            }).ok_or_else(denied)?;
+            let entry = state
+                .live
+                .values()
+                .find(|entry| {
+                    entry.tuple.local == local
+                        && entry.tuple.peer == peer
+                        && entry.tuple.protocol == 17
+                        && entry.tuple.luid == self.inner.physical.luid()
+                })
+                .ok_or_else(denied)?;
             for (i, key) in entry.keys.iter().copied().enumerate() {
                 with_filter(
                     &self.inner.plan,

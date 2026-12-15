@@ -1142,7 +1142,11 @@ impl H3Tunnel {
     /// calling task must be scoped to its original live registrar.
     /// No new HTTP admission, TLS identity or user quota is acquired.
     pub async fn migrate_native(&self) -> Result<(), ClientError> {
-        self._lease.connection().close_opener.migrate_native().await
+        self._lease
+            .connection()
+            .close_opener
+            .migrate_native()
+            .await
             .map_err(|_| ClientError::Io)
     }
 
