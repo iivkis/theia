@@ -890,8 +890,9 @@ async fn http_connect(proxy: SocketAddr, origin: u16, successful: bool) {
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
     assert_eq!(
-        echoed, payload,
-        "cross-OS HTTP CONNECT relay corrupted data"
+        echoed,
+        [b"linux-tcp-origin:".as_slice(), payload.as_slice()].concat(),
+        "cross-OS HTTP CONNECT response did not come from the Linux application"
     );
 }
 
@@ -916,7 +917,51 @@ async fn socks5_connect(proxy: SocketAddr, origin: u16, successful: bool) {
     stream.shutdown().await.unwrap();
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.unwrap();
-    assert_eq!(echoed, payload, "cross-OS SOCKS5 relay corrupted data");
+    assert_eq!(
+        echoed,
+        [b"linux-tcp-origin:".as_slice(), payload.as_slice()].concat(),
+        "cross-OS SOCKS5 response did not come from the Linux application"
+    );
+}
+
+// Exercise the real Windows SOCKS5 UDP ingress and the independent Linux
+// application using the already authenticated XHTTP profile. The TCP control
+// stream owns this association; do not bypass the production UDP relay.
+async fn socks5_udp(proxy: SocketAddr, origin: u16) {
+    let mut control = TcpStream::connect(proxy).await.unwrap();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    control.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut associate = vec![5, 3, 0, 1, 127, 0, 0, 1];
+    associate.extend_from_slice(&socket.local_addr().unwrap().port().to_be_bytes());
+    control.write_all(&associate).await.unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+    let port = u16::from_be_bytes([reply[8], reply[9]]);
+    assert_ne!(port, 0);
+    let relay = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut header = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    header.extend_from_slice(&origin.to_be_bytes());
+    for payload in [
+        b"native-cross-host-udp-first".as_slice(),
+        b"".as_slice(),
+        b"native-cross-host-udp-last".as_slice(),
+    ] {
+        let request = [header.as_slice(), payload].concat();
+        assert_eq!(socket.send_to(&request, relay).await.unwrap(), request.len());
+        let mut response = [0; 2048];
+        let (size, source) = timeout(Duration::from_secs(8), socket.recv_from(&mut response))
+            .await
+            .expect("cross-OS UDP reply deadline")
+            .unwrap();
+        assert_eq!(source, relay);
+        let expected = [header.as_slice(), b"linux-udp-origin:".as_slice(), payload].concat();
+        assert_eq!(&response[..size], expected.as_slice());
+    }
+    control.shutdown().await.unwrap();
 }
 
 struct CrossOsFixture<'a> {
@@ -1187,6 +1232,7 @@ async fn run_client(
     await_client(socks, &mut process).await;
     http_connect(http, origin, successful).await;
     socks5_connect(socks, origin, successful).await;
+    socks5_udp(socks, origin).await;
     // The identical domain rule selects the native Windows listener rather
     // than the Linux VM origin. The distinctive reply proves the local dial.
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
