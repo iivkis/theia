@@ -82,6 +82,12 @@ pub(crate) trait PacketGate: Sync {
     ) -> std::task::Poll<Option<MarkedSend>>;
     fn ready(&self) -> &tokio::sync::Notify;
 
+    /// Synchronous close fence for the final native socket handoff.
+    /// Standalone/test gates do not grant migration by default.
+    fn migration_fence(&self, _commit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
+        Err(Error::Scope)
+    }
+
     /// Publish authenticated terminal stream state before any further I/O.
     /// The bridge implements this synchronously; standalone sessions have
     /// no frontend handoff slots to revoke.
@@ -519,6 +525,232 @@ impl LabSession {
         commit.committed = true;
         drop(previous);
         Ok(())
+    }
+
+    /// Explicit same-source native migration on the sole H3 driver.
+    /// Preparation is reversible. After rotating the CID, uncertain
+    /// completion is terminal rather than reusing a CID on the old path.
+    pub(crate) async fn migrate_native(
+        &mut self,
+        gate: &dyn PacketGate,
+        cancelled: &std::sync::Mutex<bool>,
+    ) -> Result<(), Error> {
+        if self.server
+            || self.peer_disable_migration
+            || !self.confirmed
+            || !self.active()
+            || !self.socket.native_pinned()
+            || !matches!(self.protection, Some(Protection::Rotating { .. }))
+            || !self.peer_ids.has_spare()
+            || !self.scheduler.can_queue()
+            || !self.scheduler.can_send_candidate()
+        {
+            return Err(Error::Scope);
+        }
+        let now = Instant::now();
+        let pto = self.scheduler.base_pto().max(Duration::from_millis(1));
+        let limit = pto.saturating_mul(3).clamp(Duration::from_secs(3), Duration::from_secs(30));
+        let deadline = now.checked_add(limit).ok_or(Error::Protocol)?;
+        let deadline = self.idle.deadline(pto).map_or(deadline, |idle| deadline.min(idle));
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.migrate_native_inner(gate, cancelled, pto, deadline),
+        )
+        .await
+        .map_err(|_| Error::Closed)?
+    }
+
+    async fn migrate_native_inner(
+        &mut self,
+        gate: &dyn PacketGate,
+        cancelled: &std::sync::Mutex<bool>,
+        pto: Duration,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let check = || {
+            gate.migration_fence(&mut || {
+                if *cancelled.lock().map_err(|_| Error::Closed)? {
+                    Err(Error::Closed)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        check()?;
+        let mut candidate = self.socket.prepare_native_replacement().await.map_err(Error::Io)?;
+        let peer = self.paths.active();
+        let next = candidate.local_addr().map_err(Error::Io)?;
+        if !self.socket.scope().permits(next, peer) {
+            return Err(Error::Scope);
+        }
+        self.socket.check_native_replacement(&candidate).map_err(Error::Io)?;
+        let mut challenge = [0; 8];
+        SystemRandom::new().fill(&mut challenge).map_err(|_| Error::Protocol)?;
+        check()?;
+
+        let mut commit = RebindCommit { session: self, committed: false };
+        let session = &mut *commit.session;
+        let retired = session.peer_ids.rotate().ok_or(Error::Protocol)?;
+        let mut own_challenge = vec![0x1a];
+        own_challenge.extend_from_slice(&challenge);
+        let mut next_retry = Instant::now();
+        let mut attempts = 0;
+        let mut responses = Vec::new();
+        let mut answered = false;
+        let mut remote_validated = false;
+        let mut buffer = [0; super::mtu::MAX_UDP_PAYLOAD + 1];
+
+        // The sole driver temporarily pauses application I/O; the old
+        // socket/lease stay alive. No application frames received on the
+        // candidate are applied or ACKed until commit. Reliable frames
+        // still pending are requeued when the new path is installed.
+        while !answered || !remote_validated {
+            check()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Closed);
+            }
+            if !answered && attempts < 3 && now >= next_retry {
+                session.send_native_probe(&candidate, &own_challenge, gate, deadline).await?;
+                attempts += 1;
+                next_retry = Instant::now().checked_add(pto).ok_or(Error::Protocol)?;
+            }
+            let wake_at = if !answered && attempts < 3 {
+                deadline.min(next_retry)
+            } else {
+                deadline
+            };
+            let received = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => continue,
+                _ = gate.ready().notified() => continue,
+                result = candidate.recv_probe(&mut buffer) => result.map_err(Error::Io)?,
+            };
+            let now = Instant::now();
+            let Some(opened) = session.open_native_probe(&buffer[..received], now)? else {
+                continue;
+            };
+            let frames = frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
+            // Reject forged/future/burned ACK evidence before processing
+            // any proof or issuing another packet number.
+            for frame in &frames {
+                if let Frame::Ack(ack) = frame {
+                    session.scheduler.validate_ack(ack, now).map_err(Error::Schedule)?;
+                }
+            }
+            let mut peer_challenge = None;
+            for frame in frames {
+                match frame {
+                    Frame::PathResponse(value) if value == challenge => answered = true,
+                    Frame::PathChallenge(value) if peer_challenge.is_none() => peer_challenge = Some(value),
+                    Frame::Ack(ack) => {
+                        remote_validated |= responses.iter().any(|number| ack.acknowledges(*number));
+                    }
+                    Frame::Close { .. } => return Err(Error::Closed),
+                    // Do not deliver or acknowledge unrelated application
+                    // data on the candidate before its validation.
+                    _ => {}
+                }
+            }
+            if let Some(value) = peer_challenge {
+                // A fixed response budget limits authenticated peer work.
+                if responses.len() >= 6 {
+                    return Err(Error::Protocol);
+                }
+                let mut response = vec![0x1b];
+                response.extend_from_slice(&value);
+                let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                responses.push(number);
+            }
+        }
+
+        // All irreversible changes after the proof are synchronous and
+        // serialized with frontend close, request cancellation and owner
+        // revoke. Never drop the displaced kernel lease under either lock.
+        gate.migration_fence(&mut || {
+            let cancellation = cancelled.lock().map_err(|_| Error::Closed)?;
+            if *cancellation || Instant::now() >= deadline {
+                return Err(Error::Closed);
+            }
+            session.queue_retire_cid(retired)?;
+            session.socket.install_native_replacement(&mut candidate).map_err(Error::Io)?;
+            let now = Instant::now();
+            session.scheduler.restart_path(now);
+            if !session.socket.options().df {
+                session.scheduler.disable_mtu();
+            }
+            session.idle.received(now);
+            Ok(())
+        })?;
+        commit.committed = true;
+        drop(candidate);
+        Ok(())
+    }
+
+    async fn send_native_probe(
+        &mut self,
+        candidate: &crate::routing::carrier_socket::PreparedUdp,
+        frame: &[u8],
+        gate: &dyn PacketGate,
+        deadline: Instant,
+    ) -> Result<u64, Error> {
+        if !self.scheduler.can_send_candidate() {
+            return Err(Error::Scope);
+        }
+        self.socket.check_native_replacement(candidate).map_err(Error::Io)?;
+        let cid_len = self.peer_ids.current().ok_or(Error::Protocol)?.len();
+        let capacity = MTU.checked_sub(1 + cid_len + 4 + 16).ok_or(Error::Protocol)?;
+        if frame.len() > capacity {
+            return Err(Error::Protocol);
+        }
+        let mut payload = frame.to_vec();
+        payload.resize(capacity, 0);
+        let (number, packet) = self.seal(&payload)?;
+        let result = Self::send_before_idle(
+            Some(deadline),
+            async { candidate.send_probe(&packet).await.map(|n| (n, super::ecn::Mark::NotEct)) },
+            Some(gate),
+            false,
+        ).await?;
+        let now = Instant::now();
+        match result {
+            Some(Ok((n, _))) if n == packet.len() => {
+                self.scheduler.record_candidate_path(number, now).map_err(Error::Schedule)?;
+                Ok(number)
+            }
+            Some(Err(error)) => Err(Error::Io(error)),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    fn open_native_probe(&mut self, packet: &[u8], now: Instant) -> Result<Option<packet::Opened>, Error> {
+        if !(1 + CID_LEN + 4 + 16..=super::mtu::MAX_UDP_PAYLOAD).contains(&packet.len())
+            || packet[0] & 0xc0 != 0x40
+        {
+            return Ok(None);
+        }
+        let cid = self.local_ids.values().find(|cid| packet[1..1 + CID_LEN] == **cid).copied();
+        let Some(cid) = cid else {
+            if self.peer_ids.matches_reset(packet) {
+                return Err(Error::Closed);
+            }
+            return Ok(None);
+        };
+        let old_key_deadline = now.checked_add(self.scheduler.base_pto().saturating_mul(3))
+            .ok_or(Error::Protocol)?;
+        let Some(Protection::Rotating { reader, writer }) = self.protection.as_mut() else {
+            return Err(Error::Scope);
+        };
+        match reader.open(&cid, packet, now, old_key_deadline, self.confirmed) {
+            Ok(opened) => {
+                writer.respond(reader.generation()).map_err(Error::Packet)?;
+                Ok(Some(opened))
+            }
+            Err(packet::Error::Reserved | packet::Error::Limit) => Err(Error::Protocol),
+            Err(packet::Error::Crypto | packet::Error::Header) if self.peer_ids.matches_reset(packet) => Err(Error::Closed),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Bound an unwritable UDP socket by the existing idle deadline.
