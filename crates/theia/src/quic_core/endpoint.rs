@@ -559,8 +559,12 @@ impl LabSession {
         now: Instant,
         gate: Option<&dyn PacketGate>,
     ) -> Result<bool, Error> {
-        if !self.scheduler.can_send_path() {
-            return Err(Error::Protocol);
+        if peer == self.paths.active() {
+            if !self.scheduler.can_send_path() {
+                return Err(Error::Protocol);
+            }
+        } else if !self.scheduler.can_send_candidate() {
+            return Ok(false);
         }
         let mut payload = frame.to_vec();
         // Fixed four-byte PN and the 16-byte AEAD tag used by this fixture.
@@ -923,7 +927,7 @@ impl LabSession {
         } else {
             None
         };
-        let path_retry = if self.active() && self.scheduler.can_send_path() {
+        let path_retry = if self.active() && self.scheduler.can_send_candidate() {
             self.paths
                 .challenge_deadline(MTU as u64, self.scheduler.base_pto())
         } else {
@@ -1044,7 +1048,7 @@ impl LabSession {
         }
         self.scheduler.on_timer(now).map_err(Error::Schedule)?;
         self.replenish_cids(now).await?;
-        if self.scheduler.can_send_path() {
+        if self.scheduler.can_send_candidate() {
             let pto = self.scheduler.base_pto();
             if let Some((peer, challenge)) = self.paths.due_challenge(MTU as u64, now, pto) {
                 if self.paths.reserve_challenge(peer, MTU as u64, now, pto) {
@@ -1375,7 +1379,7 @@ impl LabSession {
                 // A peer may validate its own new path simultaneously. Answer
                 // only the first challenge, within this candidate's budget.
                 // No stream data, ACK or close is applied before validation.
-                if self.scheduler.can_send_path() {
+                if self.scheduler.can_send_candidate() {
                     if let Some(Frame::PathChallenge(value)) =
                         parsed.iter().find(|f| matches!(f, Frame::PathChallenge(_)))
                     {
@@ -1399,7 +1403,7 @@ impl LabSession {
                         }
                     }
                 }
-                if self.scheduler.can_send_path()
+                if self.scheduler.can_send_candidate()
                     && self.paths.reserve_challenge(
                         source,
                         MTU as u64,
