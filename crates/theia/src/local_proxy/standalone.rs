@@ -2311,20 +2311,26 @@ mod proxy_contract_tests {
             let socks_addr = socks.local_addr().unwrap();
             let forbidden = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = forbidden.local_addr().unwrap().port();
-            let forbidden_udp = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+            let forbidden_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_port = forbidden_udp.local_addr().unwrap().port();
             let serving = tokio::spawn({
                 let runtime = runtime.clone();
                 async move { serve(runtime, &http, &socks).await }
             });
 
-            let mut http_client = TcpStream::connect(http_addr).await.unwrap();
-            http_client
-                .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            let mut response = Vec::new();
-            http_client.read_to_end(&mut response).await.unwrap();
-            assert!(response.starts_with(b"HTTP/1.1 403 "));
+            for request in [
+                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            ] {
+                let mut http_client = TcpStream::connect(http_addr).await.unwrap();
+                http_client.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                http_client.read_to_end(&mut response).await.unwrap();
+                assert_eq!(
+                    response,
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
 
             let mut tcp = socks_request(socks_addr, 1, port).await;
             let mut reply = [0; 10];
@@ -2339,13 +2345,27 @@ mod proxy_contract_tests {
             assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
             let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
             let mut datagram = vec![0, 0, 0, 1, 127, 0, 0, 1];
-            datagram.extend_from_slice(&port.to_be_bytes());
+            datagram.extend_from_slice(&udp_port.to_be_bytes());
             datagram.extend_from_slice(b"forbidden-payload");
             udp.send_to(&datagram, relay).await.unwrap();
 
-            // Independently observe denial of the actual UDP relay target.
-            let target = runtime.target(&active, &Address::V4([127, 0, 0, 1]), port, true, None, None).await;
-            assert!(matches!(target, Err(ClientError::Open(ErrorCode::PolicyDenied))));
+            // A SOCKS UDP denial has no response on the control stream.
+            // Join a real relay worker with an independently queued first
+            // datagram so cancellation cannot masquerade as policy denial.
+            let (queue, receiver) = mpsc::channel(1);
+            queue.send(b"forbidden-payload".to_vec()).await.unwrap();
+            drop(queue);
+            let result = udp_flow(
+                runtime.clone(),
+                active.clone(),
+                Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                udp.local_addr().unwrap(),
+                Address::V4([127, 0, 0, 1]),
+                udp_port,
+                receiver,
+            )
+            .await;
+            assert!(matches!(result, Err(ClientError::Open(ErrorCode::PolicyDenied))));
 
             // Policy-file changes latch revocation. Restoring the original
             // bytes must not resurrect the open association or old authority.
