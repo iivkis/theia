@@ -5,12 +5,14 @@ import socket
 import ssl
 import sys
 
+from aioquic import tls
 from aioquic.asyncio import QuicConnectionProtocol, connect, serve
 from aioquic.asyncio.server import QuicServer
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.packet import QuicFrameType, QuicProtocolVersion, pull_ack_frame
+from aioquic.quic.connection import ACK_FRAME_CAPACITY
+from aioquic.quic.packet import QuicFrameType, QuicProtocolVersion, pull_ack_frame, push_ack_frame
 
 REQUEST = b"independent request"
 RESPONSE = b"independent response"
@@ -67,6 +69,7 @@ class Server(QuicConnectionProtocol):
         self.ect0 = 0
         self.after_second = None
         self.completed = 0
+        self.paths = [b"/interop", b"/ecn-confirmed", b"/ecn-fallback"] if oracle is not None else [b"/interop"]
 
     def datagram_received(self, data, addr):
         # Independent wire oracle: inspect actual UDP payload lengths at
@@ -130,9 +133,8 @@ class Server(QuicConnectionProtocol):
                 if isinstance(item, HeadersReceived):
                     headers = dict(item.headers)
                     assert headers[b":method"] == b"POST"
-                    paths = [b"/interop", b"/ecn-confirmed", b"/ecn-fallback"]
-                    assert self.completed < (3 if self.oracle is not None else 1)
-                    assert headers[b":path"] == paths[self.completed]
+                    assert self.completed < len(self.paths)
+                    assert headers[b":path"] == self.paths[self.completed]
                     assert not self.requests and self.pending_response is None
                     self.requests[item.stream_id] = bytearray()
                 elif isinstance(item, DataReceived):
@@ -148,6 +150,108 @@ class Server(QuicConnectionProtocol):
         except Exception as exc:
             self.errors.append(repr(exc))
             self.close()
+
+
+class FeedbackServer(Server):
+    """Test-only ACK_ECN writer on the pinned independent QUIC stack.
+
+    Real kernel ECT0 marks are associated with newly authenticated application
+    packet numbers. One marked packet is deliberately reported as CE to model
+    a congested path; one impossible cumulative report tests safe fallback.
+    This is not a general-purpose ECN implementation in aioquic.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.paths = [b"/ecn-positive/clean", b"/ecn-positive/ce",
+                      b"/ecn-positive/invalid", b"/ecn-positive/fallback",
+                      b"/ecn-positive/reuse"]
+        self.marked = set()
+        self.counts = [0, 0, 0]
+        self.reported = (0, 0, 0)
+        self.injected = False
+        self.forged = False
+        self.baseline = 0
+        self.original_ack = self._quic._write_ack_frame
+        self._quic._write_ack_frame = self.write_ecn_ack
+
+    def application_numbers(self):
+        space = self._quic._spaces.get(tls.Epoch.ONE_RTT)
+        if space is None:
+            return set()
+        assert sum(len(span) for span in space.ack_queue) <= 4096
+        return {pn for span in space.ack_queue for pn in span}
+
+    def datagram_received(self, data, addr):
+        try:
+            short = not data[0] & 0x80
+            before = self.application_numbers() if short else set()
+            self._quic.receive_datagram(data, addr, now=self._loop.time())
+            if short:
+                assert self.oracle.mark in (0, 2), self.oracle.mark
+                fresh = self.application_numbers() - before - self.marked
+                assert len(fresh) <= 1, fresh
+                if self.oracle.mark == 2 and fresh:
+                    self.marked.update(fresh)
+                    assert len(self.marked) <= 4096
+                    if self.completed == 1 and not self.injected:
+                        self.counts[2] += 1
+                        self.injected = True
+                    else:
+                        self.counts[0] += 1
+            self._process_events()
+            self.transmit()
+        except Exception as exc:
+            self.errors.append(repr(exc))
+            self.close()
+
+    def write_ecn_ack(self, builder, space, now):
+        if space is not self._quic._spaces.get(tls.Epoch.ONE_RTT) or not any(self.counts):
+            return self.original_ack(builder, space, now)
+        counts = tuple(self.counts)
+        if self.completed == 2 and len(self.marked) > self.baseline:
+            self.forged = True
+        if self.forged:
+            counts = (1 << 20, 0, counts[2])
+        delay = int((now - space.largest_received_time) * 1000000) >> self._quic._local_ack_delay_exponent
+        buf = builder.start_frame(
+            QuicFrameType.ACK_ECN, capacity=ACK_FRAME_CAPACITY + 24,
+            handler=self._quic._on_ack_delivery,
+            handler_args=(space, space.largest_received_packet))
+        ranges = push_ack_frame(buf, space.ack_queue, delay)
+        for count in counts:
+            buf.push_uint_var(count)
+        space.ack_at = None
+        self.reported = counts
+        if ranges > 1 and builder.packet_number % 8 == 0:
+            self._quic._write_ping_frame(builder, comment="ACK-of-ACK trigger")
+
+    def transmit(self):
+        super().transmit()
+        # A timer-driven ACK must be emitted before releasing the next
+        # application response; the next request is the causal barrier.
+        self.maybe_respond()
+
+    def maybe_respond(self):
+        if self.pending_response is None:
+            return
+        if self.completed == 0 and not self.reported[0]:
+            return
+        if self.completed == 1 and not self.reported[2]:
+            return
+        if self.completed == 2 and not self.forged:
+            return
+        if self.completed == 4:
+            assert len(self.marked) == self.baseline, "ECT after invalid ACK_ECN"
+            assert self.label not in self.ecn_evidence
+            self.ecn_evidence[self.label] = (tuple(self.counts), self.reported)
+            self.seen.add(self.label)
+        stream = self.pending_response
+        self.pending_response = None
+        self.completed += 1
+        self.baseline = len(self.marked)
+        self.http.send_headers(stream, [(b":status", b"200")])
+        self.http.send_data(stream, RESPONSE, end_stream=True)
+        self.transmit()
 
 
 class Client(QuicConnectionProtocol):
@@ -227,6 +331,7 @@ class Client(QuicConnectionProtocol):
 
 async def serve_both(directory, pmtud=False):
     seen, errors, servers, evidence, ecn_evidence = set(), [], [], {}, {}
+    positive_seen, positive_evidence = set(), {}
     try:
         for i, version in enumerate(VERSIONS):
             oracle = EcnSocket() if pmtud else None
@@ -249,6 +354,24 @@ async def serve_both(directory, pmtud=False):
                     oracle.close()
                     raise
             servers.append(server)
+        if pmtud:
+            for i, version in enumerate(VERSIONS):
+                oracle = EcnSocket()
+
+                def factory(*args, label=i, oracle=oracle, **kwargs):
+                    return FeedbackServer(*args, seen=positive_seen, errors=errors,
+                                          label=label, pmtud=False, evidence={},
+                                          oracle=oracle, ecn_evidence=positive_evidence, **kwargs)
+
+                cfg = configuration(directory, version, False)
+                try:
+                    _, server = await asyncio.get_running_loop().create_datagram_endpoint(
+                        lambda: QuicServer(configuration=cfg, create_protocol=factory, retry=True),
+                        sock=oracle)
+                except BaseException:
+                    oracle.close()
+                    raise
+                servers.append(server)
         ports = [server._transport.get_extra_info("sockname")[1] for server in servers]
         temp = directory / "ready.tmp"
         temp.write_text("\n".join(map(str, ports)), encoding="ascii")
@@ -264,6 +387,9 @@ async def serve_both(directory, pmtud=False):
             print(f"Independent UDP probe evidence: v1={evidence[0]}, v2={evidence[1]}", flush=True)
             assert set(ecn_evidence) == {0, 1}, ecn_evidence
             print(f"Independent ECT0 then Not-ECT fallback: {ecn_evidence}", flush=True)
+            assert positive_seen == {0, 1}, positive_seen
+            assert set(positive_evidence) == {0, 1}, positive_evidence
+            print(f"Independent positive ECN, injected CE and invalid-counter fallback: {positive_evidence}", flush=True)
     finally:
         for server in servers:
             server.close()
