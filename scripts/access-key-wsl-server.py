@@ -215,6 +215,10 @@ language = "ru"
                     if not all(thread.is_alive() for thread in origins):
                         raise RuntimeError("Linux application origin exited during cross-OS test")
                     time.sleep(0.25)
+                # The stop file cannot turn an already dead application
+                # or server into a successful shutdown.
+                if process.poll() is not None or not all(thread.is_alive() for thread in origins):
+                    raise RuntimeError("Linux fixture lost a process before shutdown")
             finally:
                 stop.set()
                 process.terminate()
