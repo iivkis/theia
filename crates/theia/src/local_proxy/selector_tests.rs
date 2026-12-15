@@ -1345,6 +1345,15 @@ async fn http_connect_validation_preserves_pipelined_bytes_and_rejects_ambiguous
     let mut trailing = [0; 8];
     proxy.read_exact(&mut trailing).await.unwrap();
     assert_eq!(&trailing, b"sentinel");
+    let (mut client, mut proxy) = paired().await;
+    client
+        .write_all(b"CONNECT EXAMPLE.org:443 HTTP/1.1\r\nHost: example.org:443\r\nProxy-Connection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        http_target(&mut proxy).await.unwrap(),
+        HttpRequest::Connect(Address::Dns("example.org".into()), 443)
+    );
     let cases: &[(&[u8], &[u8])] = &[
             (b"GET example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n",HTTP_METHOD),
             (b"CONNECT example.org:443 HTTP/1.1\r\n\r\n",HTTP_BAD),
@@ -1352,6 +1361,13 @@ async fn http_connect_validation_preserves_pipelined_bytes_and_rejects_ambiguous
             (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nHost: example.org:443\r\n\r\n",HTTP_BAD),
             (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nContent-Length: 0\r\n\r\n",HTTP_BAD),
             (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nTransfer-Encoding: chunked\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nExpect: 100-continue\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nUpgrade: websocket\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nTrailer: X-Test\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nConnection: keep-alive, Host\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nProxy-Connection: Upgrade\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nConnection: keep-alive,\r\n\r\n",HTTP_BAD),
+            (b"CONNECT example.org:+443 HTTP/1.0\r\n\r\n",HTTP_BAD),
             (b"CONNECT [bad]:443 HTTP/1.0\r\n\r\n",HTTP_BAD),
             (b"CONNECT example.org:0 HTTP/1.0\r\n\r\n",HTTP_BAD),
             (b"CONNECT example.org:65536 HTTP/1.0\r\n\r\n",HTTP_BAD),
@@ -1422,6 +1438,8 @@ async fn absolute_http_rejects_ambiguous_authority_and_framing() {
             "POST http://example.org/ HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1048577\r\n\r\n",
             "POST http://example.org/ HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\n\r\na",
             "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\nConnection: host\r\n\r\n",
+            "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\nConnection: Expect\r\n\r\n",
+            "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\nProxy-Connection: Trailer\r\n\r\n",
             "GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\n\r\n",
             "POST http://example.org/ HTTP/1.1\r\nHost: example.org\r\nExpect: 100-continue\r\n\r\n",
         ];
@@ -1838,6 +1856,29 @@ async fn real_local_proxy_modes_fixture() {
                 app.read_to_end(&mut reply).await.unwrap();
                 assert_eq!(reply, HTTP_DENIED);
                 assert!(matches!(denied.await.unwrap(), Err(ClientError::Open(ErrorCode::PolicyDenied))));
+                // The shared ingress must reject unsupported CONNECT
+                // framing before opening an otherwise reachable origin.
+                let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let trap_addr = trap.local_addr().unwrap();
+                for header in [
+                    "Expect: 100-continue",
+                    "Upgrade: websocket",
+                    "Connection: Content-Length",
+                ] {
+                    let (mut app, local) = paired().await;
+                    let proxy = proxy_client.clone();
+                    let rejected = tokio::spawn(async move {
+                        handle(local, true, &proxy, 0).await
+                    });
+                    app.write_all(format!(
+                        "CONNECT {trap_addr} HTTP/1.1\r\nHost: {trap_addr}\r\n{header}\r\n\r\n"
+                    ).as_bytes()).await.unwrap();
+                    let mut reply = Vec::new();
+                    app.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(reply, HTTP_BAD);
+                    assert!(matches!(rejected.await.unwrap(), Err(ClientError::Protocol)));
+                }
+                assert!(timeout(Duration::from_millis(50), trap.accept()).await.is_err());
                 assert_eq!(
                     snapshot
                         .policy()
