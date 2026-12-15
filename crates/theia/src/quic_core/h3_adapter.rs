@@ -456,10 +456,14 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
             if let Some((socket, mut reply)) = request {
                 // A cancelled command is not permission to change a live
                 // path. After commit begins, dropping rebind is terminal.
+                let gate = DriverPacketGate {
+                    weak: &weak,
+                    ready: &ready,
+                };
                 tokio::select! {
                     biased;
                     _ = reply.closed() => {}
-                    result = session.rebind(socket, Instant::now()) => {
+                    result = session.rebind_checked(socket, Instant::now(), Some(&gate)) => {
                         let _ = reply.send(result);
                     }
                 }
