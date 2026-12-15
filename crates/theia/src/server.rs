@@ -983,21 +983,7 @@ where
                 .take(MAX_DNS_RESULTS + 1)
                 .collect(),
         };
-        let permitted = permitted_candidates(candidates, policy.allow_private_ips)?;
-        let mut routed = Vec::new();
-        for candidate in permitted {
-            if routing
-                .matching_action(domain, Some(candidate.ip()))
-                .map_err(|_| ErrorCode::PolicyDenied)?
-                .unwrap_or(crate::routing::Action::Allowed)
-                .permits_server_egress()
-            {
-                routed.push(candidate);
-            }
-        }
-        if routed.is_empty() {
-            return Err(ErrorCode::PolicyDenied);
-        }
+        let routed = routed_candidates(candidates, policy.allow_private_ips, routing, domain)?;
         // Pin each ACL-checked SocketAddr. Share the remaining deadline
         // between candidates so an unresponsive IPv6 route cannot starve IPv4.
         dial_candidates(&routed, deadline, dial, authorized).await
@@ -1048,14 +1034,42 @@ fn permitted_candidates(
     if candidates.len() > MAX_DNS_RESULTS {
         return Err(ErrorCode::ResourceLimit);
     }
-    let mut seen = HashSet::new();
-    let permitted: Vec<_> = candidates
-        .into_iter()
-        .filter(|candidate| allowed_destination(candidate.ip(), allow_private))
-        .filter(|candidate| seen.insert(*candidate))
-        .collect();
-    if permitted.is_empty() {
+    if candidates.is_empty()
+        || candidates
+            .iter()
+            .any(|candidate| !allowed_destination(candidate.ip(), allow_private))
+    {
+        // A mixed answer is denied as a whole; selecting only its public
+        // subset would change the authorization decision for the target.
         return Err(ErrorCode::PolicyDenied);
+    }
+    let mut seen = HashSet::new();
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| seen.insert(*candidate))
+        .collect())
+}
+
+fn routed_candidates(
+    candidates: Vec<SocketAddr>,
+    allow_private: bool,
+    routing: &crate::routing::Policy,
+    domain: Option<&str>,
+) -> Result<Vec<SocketAddr>, ErrorCode> {
+    let permitted = permitted_candidates(candidates, allow_private)?;
+    let mut selected = None;
+    for candidate in &permitted {
+        // Preserve the server's known-domain/IP projection: application
+        // claims are not trusted evidence. Every address must agree on
+        // the action, even when two distinct actions allow server egress.
+        let action = routing
+            .matching_action(domain, Some(candidate.ip()))
+            .map_err(|_| ErrorCode::PolicyDenied)?
+            .unwrap_or(crate::routing::Action::Allowed);
+        if !action.permits_server_egress() || selected.is_some_and(|previous| previous != action) {
+            return Err(ErrorCode::PolicyDenied);
+        }
+        selected = Some(action);
     }
     Ok(permitted)
 }
@@ -4415,7 +4429,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn dns_candidate_filter_pins_public_ips_and_caps_results() {
+    fn dns_candidate_set_rejects_mixed_acl_pins_public_ips_and_caps_results() {
         let mixed: Vec<SocketAddr> = [
             "127.0.0.1:443",
             "8.8.8.8:443",
@@ -4426,9 +4440,27 @@ mod hardening_tests {
         .iter()
         .map(|s| s.parse().unwrap())
         .collect();
+        for candidates in [mixed.clone(), mixed.into_iter().rev().collect()] {
+            assert_eq!(
+                permitted_candidates(candidates, false),
+                Err(ErrorCode::PolicyDenied)
+            );
+        }
+        let public: Vec<SocketAddr> = [
+            "8.8.8.8:443",
+            "[2606:4700:4700::1111]:443",
+            "8.8.8.8:443",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
         assert_eq!(
-            permitted_candidates(mixed, false).unwrap(),
-            vec!["8.8.8.8:443".parse().unwrap()]
+            permitted_candidates(public.clone(), false).unwrap(),
+            public[..2]
+        );
+        assert_eq!(
+            permitted_candidates(Vec::new(), false),
+            Err(ErrorCode::PolicyDenied)
         );
         let denied = vec!["127.0.0.1:443".parse().unwrap()];
         assert_eq!(
@@ -4439,6 +4471,59 @@ mod hardening_tests {
         assert_eq!(
             permitted_candidates(many, false),
             Err(ErrorCode::ResourceLimit)
+        );
+    }
+
+    #[test]
+    fn server_resolved_route_requires_whole_set_consensus_before_dial() {
+        use crate::routing::{Action, Policy, Rule};
+        // Controlled DNS answer vectors only: no external lookup or dial.
+        let first: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let second: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let domain = Some("example.org");
+        for action in [Action::Blocked, Action::Direct, Action::DirectDpi, Action::Allowed] {
+            let rule = Rule {
+                name: "candidate policy".into(),
+                action,
+                domains: vec![],
+                ips: vec!["1.1.1.0/24".into()],
+                applications: vec![],
+            };
+            let policy = Policy::compile(&[rule], &[], &[]).unwrap();
+            for pair in [[first, second], [second, first]] {
+                let expected = if action == Action::Allowed {
+                    Ok(pair.to_vec())
+                } else {
+                    Err(ErrorCode::PolicyDenied)
+                };
+                assert_eq!(
+                    routed_candidates(pair.to_vec(), false, &policy, domain),
+                    expected
+                );
+            }
+            // A uniform explicitly allowed fallback remains valid.
+            if action == Action::DirectDpi {
+                assert_eq!(
+                    routed_candidates(vec![first, first], false, &policy, domain),
+                    Ok(vec![first])
+                );
+            }
+        }
+        let empty = Policy::compile(&[], &[], &[]).unwrap();
+        assert_eq!(
+            routed_candidates(vec![first, second], false, &empty, domain),
+            Ok(vec![first, second])
+        );
+        // A private mapped answer poisons the entire set, including when
+        // its sibling would otherwise be allowed by the routing policy.
+        assert_eq!(
+            routed_candidates(
+                vec![first, "[::ffff:127.0.0.1]:443".parse().unwrap()],
+                false,
+                &empty,
+                domain
+            ),
+            Err(ErrorCode::PolicyDenied)
         );
     }
 
