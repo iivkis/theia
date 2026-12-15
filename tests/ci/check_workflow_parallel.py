@@ -337,7 +337,15 @@ contains(lifecycle_script, "Get-VMNetworkAdapter -ManagementOS", "SwitchType -ne
          "'-ExecutionPolicy','RemoteSigned','-File'", "[IO.FileShare]::ReadWrite",
          "test-owner-vm.ps1", "verify-payload-lifecycle",
          "Official Wintun archive could not be verified.", "Client transfer digest mismatch.",
-         "Independent lifecycle payload evidence rejected.")
+         "Independent lifecycle payload evidence rejected.",
+         "-StandaloneEvidencePath", "standalone-guest.jsonl", "--standalone-guest")
+contains(owner_fixture, "function Test-StandaloneProxy", "Test-StandaloneProxy\nAssert-PhysicalSettings",
+         "owner_released=$true", "HTTP CONNECT did not open.", "UDP relay response bytes or target differ.")
+contains((ROOT / "drivers/windows/wintun/owner-peer.py").read_text(encoding="utf-8"),
+         "verify_standalone_payload", "STANDALONE_PROXY_PAYLOAD_MATRIX_OK: 6 Pass probes",
+         "missing independent standalone receipt")
+contains((ROOT / "crates/theia/tests/tui_real_terminal.rs").read_text(encoding="utf-8"),
+         "native standalone owner lifecycle evidence missing", "STANDALONE_PROXY_NATIVE_LIFECYCLE_OK")
 require("-SwitchType External" not in lifecycle_script and "-SwitchType Internal" not in lifecycle_script
         and "Install-WindowsFeature" not in lifecycle_script
         and "Set-ExecutionPolicy" not in lifecycle_script and "'Bypass'" not in lifecycle_script,

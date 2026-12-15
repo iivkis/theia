@@ -751,16 +751,28 @@ def verify(application, origin, packets, doh, sha256):
             or application.get("success") is not (phase == "modify")):
         raise ValueError("invalid application outcome")
     flights, receipts, handshakes = [], [], set()
+    accepted_flights = set()
     for row in origin[1:-1]:
-        if not re.fullmatch(r"[0-9a-f]{64}",row.get("transcript","")):
+        witness = row.get("transcript", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", witness):
             raise ValueError("invalid origin transcript")
         if row.get("kind") == "flight":
             if row.get("allowed") is not (row.get("shape") == strategy):
                 raise ValueError("inconsistent independent filter")
+            if row["allowed"]:
+                if witness in accepted_flights:
+                    raise ValueError("repeated accepted origin transcript")
+                accepted_flights.add(witness)
             flights.append(row)
         elif row.get("kind") == "handshake":
-            handshakes.add(row["transcript"])
+            if (strategy == "stun_fingerprint" or witness not in accepted_flights
+                    or witness in handshakes):
+                raise ValueError("unbound or repeated origin handshake")
+            handshakes.add(witness)
         elif row.get("kind") == "receipt":
+            if (witness not in accepted_flights
+                    or (strategy != "stun_fingerprint" and witness not in handshakes)):
+                raise ValueError("application receipt precedes authenticated origin evidence")
             receipts.append(row)
         else:
             raise ValueError("unexpected origin evidence")

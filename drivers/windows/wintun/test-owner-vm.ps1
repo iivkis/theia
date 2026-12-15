@@ -18,6 +18,7 @@ param(
     [Parameter(Mandatory=$true)][string]$EvidencePath,
     [Parameter(Mandatory=$true)][string]$DnsEvidencePath,
     [Parameter(Mandatory=$true)][string]$DnsFixtureDomain,
+    [string]$StandaloneEvidencePath,
     [ValidateRange(1024,65480)][int]$SourcePortBase = 26000
 )
 $ErrorActionPreference = 'Stop'
@@ -431,6 +432,151 @@ function Test-Matrix([string]$Phase, [bool]$Physical, [bool]$Expected) {
         }
     }
 }
+# Optional positive standalone application fixture. It reuses the already
+# isolated guest/peer and its nonce oracle, not the TUN capture path.
+function Test-StandaloneProxy {
+    if (!$StandaloneEvidencePath) { return }
+    $output = [IO.Path]::GetFullPath($StandaloneEvidencePath)
+    if ($output -in @($EvidencePath,$DnsEvidencePath) -or (Test-Path -LiteralPath $output)) {
+        throw 'Standalone evidence must be distinct and new.'
+    }
+    if ((Get-FileHash -LiteralPath $TheiaExe -Algorithm SHA256).Hash -ine $TheiaSha256) {
+        throw 'Standalone executable identity mismatch.'
+    }
+    $proxyPolicy = Join-Path (Split-Path -Parent $Config) 'standalone-pass.toml'
+    if (Test-Path -LiteralPath $proxyPolicy) { throw 'Existing standalone fixture policy.' }
+    $text = [IO.File]::ReadAllText($Config)
+    if ([regex]::Matches($text,'(?m)^ingress_mode = "tun"\r?$').Count -ne 1 -or
+        [regex]::Matches($text,'(?m)^id = "isolated-tun-ci"\r?$').Count -ne 1 -or
+        [regex]::Matches($text,'(?m)^rules = \[\]\r?$').Count -ne 1 -or
+        [regex]::Matches($text,'(?m)^direct_dpi = false\r?$').Count -ne 1 -or
+        [regex]::Matches($text,'(?m)^direct_dpi_stun = false\r?$').Count -ne 1) {
+        throw 'Expected existing exact Pass-only guest fixture.'
+    }
+    $text = $text.Replace('ingress_mode = "tun"','ingress_mode = "system_proxy"').Replace('id = "isolated-tun-ci"','id = "isolated-proxy-ci"')
+    [IO.File]::WriteAllText($proxyPolicy,$text,[Text.UTF8Encoding]::new($false))
+    $write = {
+        param($Row)
+        $Row.run = $runId
+        [IO.File]::AppendAllText($output,(ConvertTo-Json -InputObject $Row -Compress)+[Environment]::NewLine,[Text.UTF8Encoding]::new($false))
+    }
+    $invoke = {
+        param([string[]]$Arguments)
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $result = & $TheiaExe @Arguments 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Standalone command failed ($($Arguments[1]))." }
+            $result -join [Environment]::NewLine
+        } finally { $ErrorActionPreference = $previous }
+    }
+    if ((& $invoke @('client','proxy','--status')) -notmatch 'NoJournal') { throw 'Unexpected prior WinINet owner.' }
+    $pin = Policy-Digest (& $invoke @('anti-dpi','enroll','--config',$proxyPolicy))
+    $null = & $invoke @('anti-dpi','enroll','--config',$proxyPolicy,'--confirm',$pin)
+    if ((Policy-Digest (& $invoke @('anti-dpi','connect','--config',$proxyPolicy))) -cne $pin) {
+        throw 'Standalone policy review changed.'
+    }
+    $process = Start-Process -FilePath $TheiaExe -ArgumentList @('anti-dpi','connect','--config',('"{0}"' -f $proxyPolicy),'--confirm',$pin) -PassThru -NoNewWindow
+    $null = $process.Handle
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $instance = $null
+        do {
+            if ($process.HasExited) { throw 'Standalone process exited before readiness.' }
+            $status = $null
+            try { $status = & $invoke @('anti-dpi','status','--config',$proxyPolicy) } catch {
+                if ($process.HasExited) { throw }
+            }
+            if ($status -match '(?m)^Theia Anti-DPI: connected revision=1 admission=true\r?$' -and
+                $status -match '(?m)^instance=([0-9a-f]{64}) policy-sha256=([0-9a-f]{64})\r?$') {
+                if ($Matches[2] -cne $pin) { throw 'Wrong standalone policy binding.' }
+                $instance = $Matches[1]
+            }
+            if (!$instance) { Start-Sleep -Milliseconds 100 }
+        } while (!$instance -and $clock.Elapsed.TotalSeconds -lt 10)
+        if (!$instance) { throw 'Standalone readiness deadline.' }
+        if ((& $invoke @('client','proxy','--status')) -notmatch 'PendingOwned') {
+            throw 'Standalone WinINet ownership not confirmed.'
+        }
+        & $write @{kind='start';sha256=$TheiaSha256.ToLowerInvariant();policy_sha256=$pin;instance=$instance}
+        foreach ($peer in $peers) {
+            $family = if ($peer.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 4 } else { 6 }
+            $atyp = if ($family -eq 4) { 1 } else { 4 }
+            $target = [byte[]](@($atyp) + $peer.GetAddressBytes() + @([byte]($TestPort -shr 8),[byte]($TestPort -band 255)))
+            foreach ($mode in @('http','socks-tcp','socks-udp')) {
+                $nonce = [Guid]::NewGuid().ToByteArray()
+                $hex = [BitConverter]::ToString($nonce).Replace('-','').ToLowerInvariant()
+                & $write @{kind='probe';family=$family;mode=$mode;nonce=$hex}
+                $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Stream,[Net.Sockets.ProtocolType]::Tcp)
+                $udp = $null
+                try {
+                    $socket.ReceiveTimeout = 5000
+                    $socket.SendTimeout = 5000
+                    $localPort = if ($mode -eq 'http') { 8080 } else { 1080 }
+                    $socket.Connect([Net.IPAddress]::Loopback,$localPort)
+                    if ($mode -eq 'http') {
+                        $hostPort = if ($family -eq 4) { "${peer}:$TestPort" } else { "[$peer]:$TestPort" }
+                        $request = [Text.Encoding]::ASCII.GetBytes("CONNECT $hostPort HTTP/1.1`r`nHost: $hostPort`r`n`r`n")
+                        if ($socket.Send($request) -ne $request.Length) { throw 'Short HTTP request.' }
+                        $expected = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 Connection Established`r`n`r`n")
+                        if ([Convert]::ToBase64String((Read-Exact $socket $expected.Length)) -cne [Convert]::ToBase64String($expected)) {
+                            throw 'HTTP CONNECT did not open.'
+                        }
+                    } else {
+                        if ($socket.Send([byte[]]@(5,1,0)) -ne 3 -or
+                            [Convert]::ToBase64String((Read-Exact $socket 2)) -cne 'BQA=') { throw 'SOCKS negotiation failed.' }
+                        if ($mode -eq 'socks-udp') {
+                            $udp = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Dgram,[Net.Sockets.ProtocolType]::Udp)
+                            $udp.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,0))
+                            $udp.ReceiveTimeout = 5000
+                            $udp.SendTimeout = 5000
+                            $port = $udp.LocalEndPoint.Port
+                            $request = [byte[]]@(5,3,0,1,127,0,0,1,([byte]($port -shr 8)),([byte]($port -band 255)))
+                        } else {
+                            $request = [byte[]](@(5,1,0) + $target)
+                        }
+                        if ($socket.Send($request) -ne $request.Length) { throw 'Short SOCKS request.' }
+                        $reply = Read-Exact $socket 10
+                        if ($reply[0] -ne 5 -or $reply[1] -ne 0 -or $reply[2] -ne 0 -or $reply[3] -ne 1) {
+                            throw 'SOCKS open failed.'
+                        }
+                    }
+                    if ($mode -eq 'socks-udp') {
+                        $relayPort = ([int]$reply[8] -shl 8) -bor [int]$reply[9]
+                        if ($relayPort -eq 0 -or [Convert]::ToBase64String([byte[]]$reply[4..7]) -cne 'fwAAAQ==') {
+                            throw 'Invalid loopback UDP association.'
+                        }
+                        $udp.Connect([Net.IPAddress]::Loopback,$relayPort)
+                        $datagram = [byte[]](@(0,0,0) + $target + $nonce)
+                        if ($udp.Send($datagram) -ne $datagram.Length) { throw 'Short UDP datagram.' }
+                        $buffer = [byte[]]::new($datagram.Length+1)
+                        $n = $udp.Receive($buffer)
+                        if ($n -ne $datagram.Length -or [Convert]::ToBase64String([byte[]]$buffer[0..($n-1)]) -cne [Convert]::ToBase64String($datagram)) {
+                            throw 'UDP relay response bytes or target differ.'
+                        }
+                    } else {
+                        if ($socket.Send($nonce) -ne $nonce.Length -or
+                            [Convert]::ToBase64String((Read-Exact $socket $nonce.Length)) -cne [Convert]::ToBase64String($nonce)) {
+                            throw 'TCP application response differs.'
+                        }
+                    }
+                    & $write @{kind='result';nonce=$hex;received=$true}
+                } finally {
+                    if ($udp) { $udp.Dispose() }
+                    $socket.Dispose()
+                }
+            }
+        }
+        $null = & $invoke @('anti-dpi','disconnect','--config',$proxyPolicy,'--instance',$instance,'--revision','1','--policy',$pin)
+        if (!$process.WaitForExit(7000) -or $process.ExitCode -ne 0 -or
+            (& $invoke @('client','proxy','--status')) -notmatch 'NoJournal') { throw 'Standalone release failed.' }
+        & $write @{kind='complete';owner_released=$true;instance=$instance}
+        Write-Host 'Standalone proxy payload fixture completed; independent receipt verification required.'
+    } finally {
+        if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
+        $process.Dispose()
+    }
+}
 # Compare only the persistent settings of the supplied physical adapter;
 # DHCP lifetimes and dynamic neighbour state are deliberately excluded.
 function Physical-Settings {
@@ -455,6 +601,8 @@ function Capture-Adapters {
 if (@(Capture-Adapters).Count -ne 0 -or (Pending) -or (Test-Path -LiteralPath $root) -or (Get-Service TheiaAntiDpiOwner -ErrorAction SilentlyContinue)) { throw 'Guest must start without prior TUN ownership.' }
 Test-CaptureIdentityOracle
 $script:physicalBefore = Physical-Settings
+Test-StandaloneProxy
+Assert-PhysicalSettings
 Test-Matrix 'baseline' $true $true
 & (Join-Path $PSScriptRoot 'install-owner.ps1') -TheiaExe $TheiaExe -TheiaSha256 $TheiaSha256 -WintunArchive $WintunArchive -Config $Config -ConfirmInstall
 $preview = Run-Theia @('anti-dpi','enroll','--config',$policy)

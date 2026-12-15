@@ -2246,6 +2246,157 @@ pub(crate) async fn run_owned_tun(
     result
 }
 
+#[cfg(all(test, windows))]
+mod proxy_contract_tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn socks_request(proxy: SocketAddr, command: u8, port: u16) -> TcpStream {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        stream.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        let mut request = vec![5, command, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&port.to_be_bytes());
+        stream.write_all(&request).await.unwrap();
+        stream
+    }
+
+    // Exercise actual ingress workers and the saved policy authority.
+    // The local peer is deliberately forbidden by the public-address ACL.
+    // This is a negative System Proxy fixture, not a Modify or WinINet test.
+    #[tokio::test]
+    async fn standalone_proxy_denies_private_targets_and_drains_on_revocation() {
+        timeout(Duration::from_secs(8), async {
+            let directory = Fixture(std::env::temp_dir().join(format!(
+                "theia-standalone-proxy-contract-{}",
+                std::process::id()
+            )));
+            fs::create_dir(&directory.0).unwrap();
+            let path = directory.0.join("anti-dpi.toml");
+            let source = include_str!("../../../../examples/anti-dpi.toml")
+                .replace("direct_egress = false", "direct_egress = true");
+            fs::write(&path, &source).unwrap();
+            let candidate = Candidate::read(&path).unwrap();
+            candidate.enroll(candidate.digest()).unwrap();
+            let active = Arc::new(candidate.activate().unwrap());
+            let (control, _commands) = Control::channel().unwrap();
+            control.set_phase(Phase::Connected);
+            let runtime = Arc::new(Runtime {
+                active: RwLock::new(active.clone()),
+                epoch: network_scope::generation().unwrap(),
+                roots: crate::pki::TrustRoots::empty(),
+                resolver_slots: crate::net::probe::PriorityBudget::new(),
+                flows: FlowTable::standalone(),
+                tun_evidence: dpi::StandaloneEvidence::new(),
+                native_tun: false,
+                native_guard: None,
+                native_udp_pass_rx: AtomicU64::new(0),
+                control: control.clone(),
+            });
+            runtime.publication_status();
+            assert!(control.status().admitting);
+            let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http.local_addr().unwrap();
+            let socks_addr = socks.local_addr().unwrap();
+            let forbidden = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = forbidden.local_addr().unwrap().port();
+            let forbidden_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_port = forbidden_udp.local_addr().unwrap().port();
+            let serving = tokio::spawn({
+                let runtime = runtime.clone();
+                async move { serve(runtime, &http, &socks).await }
+            });
+
+            for request in [
+                format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            ] {
+                let mut http_client = TcpStream::connect(http_addr).await.unwrap();
+                http_client.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                http_client.read_to_end(&mut response).await.unwrap();
+                assert_eq!(
+                    response,
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+
+            let mut tcp = socks_request(socks_addr, 1, port).await;
+            let mut reply = [0; 10];
+            tcp.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+
+            // A real association can be established, but it does not
+            // authorize delivery to a private destination.
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut association = socks_request(socks_addr, 3, udp.local_addr().unwrap().port()).await;
+            association.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
+            let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
+            let mut datagram = vec![0, 0, 0, 1, 127, 0, 0, 1];
+            datagram.extend_from_slice(&udp_port.to_be_bytes());
+            datagram.extend_from_slice(b"forbidden-payload");
+            udp.send_to(&datagram, relay).await.unwrap();
+
+            // A SOCKS UDP denial has no response on the control stream.
+            // Join a real relay worker with an independently queued first
+            // datagram so cancellation cannot masquerade as policy denial.
+            let (queue, receiver) = mpsc::channel(1);
+            queue.send(b"forbidden-payload".to_vec()).await.unwrap();
+            drop(queue);
+            let result = udp_flow(
+                runtime.clone(),
+                active.clone(),
+                Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                udp.local_addr().unwrap(),
+                Address::V4([127, 0, 0, 1]),
+                udp_port,
+                receiver,
+            )
+            .await;
+            assert!(matches!(result, Err(ClientError::Open(ErrorCode::PolicyDenied))));
+
+            // Policy-file changes latch revocation. Restoring the original
+            // bytes must not resurrect the open association or old authority.
+            fs::write(&path, source.replace("direct_egress = true", "direct_egress = false")).unwrap();
+            let mut closed = Vec::new();
+            association.read_to_end(&mut closed).await.unwrap();
+            assert!(closed.is_empty());
+            fs::write(&path, &source).unwrap();
+            assert!(!active.live());
+            runtime.publication_status();
+            assert!(!control.status().admitting);
+            control.disconnect();
+            assert!(serving.await.unwrap().is_err());
+            assert_eq!(control.status().active, 0);
+            assert_eq!(control.status().uploaded, 0);
+            assert_eq!(control.status().downloaded, 0);
+            assert_eq!(control.strategy_counts(), [0; 6]);
+            assert!(timeout(Duration::from_millis(100), forbidden.accept()).await.is_err());
+            let mut received = [0; 64];
+            assert!(matches!(
+                forbidden_udp.try_recv_from(&mut received),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            assert!(TcpStream::connect(http_addr).await.is_err());
+            assert!(TcpStream::connect(socks_addr).await.is_err());
+        })
+        .await
+        .expect("standalone proxy denial/revocation deadline");
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod native_output_tests {
     use super::*;

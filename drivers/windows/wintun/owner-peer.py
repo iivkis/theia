@@ -560,7 +560,67 @@ def verify_packets(guest, peer, capture):
     return count
 
 
-def verify_payload_lifecycle(echo_guest, echo_peer, dns_guest, dns_peer, doh, sha256):
+def verify_standalone_payload(guest, peer, sha256, run, excluded_nonces):
+    """Separate six positive standalone proxy probes from the existing TUN log.
+
+    An application reply alone is not delivery evidence; require the exact
+    independent remote nonce receipt, transport, family and fixture source.
+    This is Pass evidence only, not a strategy or packet-capture claim.
+    """
+    if (len(guest) != 14 or guest[0].get("kind") != "start"
+            or guest[-1].get("kind") != "complete"
+            or guest[0].get("sha256") != sha256
+            or not re.fullmatch(r"[0-9a-f]{32}", run)
+            or any(row.get("run") != run for row in guest)
+            or any(not re.fullmatch(r"[0-9a-f]{64}", guest[0].get(k, ""))
+                   for k in ("instance", "policy_sha256"))
+            or guest[-1].get("instance") != guest[0]["instance"]
+            or guest[-1].get("owner_released") is not True):
+        raise ValueError("incomplete or mixed standalone owner evidence")
+    expected = {(f, mode) for f in (4, 6) for mode in ("http", "socks-tcp", "socks-udp")}
+    probes, seen = {}, set()
+    for probe, result in zip(guest[1:-1:2], guest[2:-1:2]):
+        key = probe.get("family"), probe.get("mode")
+        nonce = probe.get("nonce", "")
+        if (probe.get("kind") != "probe" or key not in expected or key in seen
+                or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+                or nonce in probes or nonce in excluded_nonces
+                or result != dict(kind="result", nonce=nonce, received=True, run=run)
+                or result["received"] is not True):
+            raise ValueError("missing, duplicate or wrong standalone probe")
+        probes[nonce] = key
+        seen.add(key)
+    if seen != expected:
+        raise ValueError("incomplete standalone application matrix")
+    if (len(peer) < 2 or peer[0].get("kind") != "ready"
+            or peer[0].get("port") != 49003
+            or peer[0].get("ipv4") != "11.77.1.2"
+            or ipaddress.IPv6Address(peer[0].get("ipv6", "")) != ipaddress.IPv6Address("2001:4860:77:2::2")
+            or peer[-1].get("kind") != "complete"):
+        raise ValueError("wrong independent standalone peer")
+    receipts, remaining = set(), [peer[0]]
+    sources = {4: ipaddress.IPv4Address("11.77.0.10"), 6: ipaddress.IPv6Address("2001:4860:77:1::10")}
+    for row in peer[1:-1]:
+        nonce = row.get("nonce")
+        if nonce not in probes:
+            remaining.append(row)
+            continue
+        family, mode = probes[nonce]
+        if (row.get("kind") != "receipt" or nonce in receipts
+                or row.get("family") != family
+                or row.get("protocol") != ("udp" if mode == "socks-udp" else "tcp")
+                or ipaddress.ip_address(row.get("source_ip", "")) != sources[family]
+                or type(row.get("source_port")) is not int
+                or not 1 <= row["source_port"] <= 65535):
+            raise ValueError("wrong or duplicate standalone peer receipt")
+        receipts.add(nonce)
+    if receipts != probes.keys():
+        raise ValueError("missing independent standalone receipt")
+    return remaining + [peer[-1]]
+
+
+def verify_payload_lifecycle(echo_guest, echo_peer, dns_guest, dns_peer, doh, sha256,
+                             standalone_guest=None):
     """Bind the two actual guest payload matrices and authenticated DoH evidence.
 
     Unlike verify_lifecycle, this Windows-peer mode cannot attest packet-level
@@ -568,6 +628,14 @@ def verify_payload_lifecycle(echo_guest, echo_peer, dns_guest, dns_peer, doh, sh
     """
     if not re.fullmatch(r"[0-9a-f]{64}", sha256):
         raise ValueError("invalid expected image digest")
+    if standalone_guest is not None:
+        excluded_nonces = {row["nonce"] for rows in (echo_guest, dns_guest)
+                           for row in rows if row.get("kind") == "probe"}
+        if not echo_guest:
+            raise ValueError("missing TUN run identity")
+        echo_peer = verify_standalone_payload(
+            standalone_guest, echo_peer, sha256, echo_guest[0]["run"], excluded_nonces
+        )
     count = verify(echo_guest, echo_peer) + verify(dns_guest, dns_peer)
     if (echo_peer[0]["port"] != 49003 or dns_peer[0]["port"] != 53
             or echo_guest[0]["run"] != dns_guest[0]["run"]
@@ -1180,6 +1248,8 @@ def main():
         for source in ("guest", "peer"):
             payload.add_argument(f"--{kind}-{source}", type=Path, required=True)
     payload.add_argument("--doh", type=Path, required=True)
+    payload.add_argument("--standalone-guest", type=Path,
+                         help="also verify separate positive standalone proxy receipts")
     payload.add_argument("--sha256", required=True)
     both = sub.add_parser("verify-lifecycle", help="require both echo and DNS packet matrices")
     for kind in ("echo", "dns"):
@@ -1226,8 +1296,11 @@ def main():
     elif args.command == "verify-payload-lifecycle":
         count = verify_payload_lifecycle(load(args.echo_guest), load(args.echo_peer),
                                          load(args.dns_guest), load(args.dns_peer),
-                                         load(args.doh), args.sha256)
+                                         load(args.doh), args.sha256,
+                                         load(args.standalone_guest) if args.standalone_guest else None)
         print(f"OWNER_ECHO_DNS_PAYLOAD_MATRIX_OK: {count} probes; no packet-level claim")
+        if args.standalone_guest:
+            print("STANDALONE_PROXY_PAYLOAD_MATRIX_OK: 6 Pass probes; no strategy or packet-level claim")
     elif args.command == "verify-lifecycle":
         count = verify_lifecycle(load(args.echo_guest), load(args.echo_peer), load(args.echo_packets),
                                  load(args.dns_guest), load(args.dns_peer), load(args.dns_packets),

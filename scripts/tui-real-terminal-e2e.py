@@ -492,6 +492,249 @@ def drive_client_proxy(binary, config, http_port, socks_port, echo_port):
             tty.close(expect_success=False)
 
 
+
+def wininet_snapshot():
+    """Independent read-only registry observation; preserve absence and types."""
+    import winreg
+
+    def read_values(key, names):
+        try:
+            handle = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key)
+        except FileNotFoundError:
+            return None
+        with handle:
+            values = []
+            for name in names:
+                try:
+                    values.append(winreg.QueryValueEx(handle, name))
+                except FileNotFoundError:
+                    values.append(None)
+            return values
+
+    settings = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    return (
+        read_values(settings, ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL")),
+        read_values(settings + r"\Connections", ("DefaultConnectionSettings", "SavedLegacySettings")),
+    )
+
+
+def wininet_effective_snapshot():
+    """Query the actual four documented WinINet options, not registry caches."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Value(c.Union):
+        _fields_ = [("number", w.DWORD), ("text", c.c_void_p), ("filetime", w.FILETIME)]
+
+    class Option(c.Structure):
+        _fields_ = [("id", w.DWORD), ("value", Value)]
+
+    class Options(c.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("connection", c.c_void_p),
+            ("count", w.DWORD), ("error", w.DWORD), ("options", c.POINTER(Option)),
+        ]
+
+    query = c.WinDLL("wininet", use_last_error=True).InternetQueryOptionW
+    query.argtypes = [c.c_void_p, w.DWORD, c.c_void_p, c.POINTER(w.DWORD)]
+    query.restype = w.BOOL
+    free = c.WinDLL("kernel32").GlobalFree
+    free.argtypes = [c.c_void_p]
+    free.restype = c.c_void_p
+    # FLAGS_UI first, then the documented legacy FLAGS option if unavailable.
+    for flag in (10, 1):
+        fields = (Option * 4)()
+        for option, identifier in zip(fields, (flag, 2, 3, 4)):
+            option.id = identifier
+        request = Options(c.sizeof(Options), None, 4, 0, fields)
+        length = w.DWORD(c.sizeof(Options))
+        try:
+            if query(None, 75, c.byref(request), c.byref(length)) and request.error == 0:
+                return (
+                    fields[0].value.number,
+                    *(c.wstring_at(option.value.text) if option.value.text else ""
+                      for option in fields[1:]),
+                )
+        finally:
+            for option in fields[1:]:
+                if option.value.text:
+                    free(option.value.text)
+    raise AssertionError("independent WinINet readback failed")
+
+
+def drive_standalone_proxy_lifecycle(binary, config):
+    """Reuse the disposable native WinINet lane, with no external egress."""
+    assert os.name == "nt"
+    assert os.environ.get("THEIA_WINDOWS_PROXY_E2E_ALLOWED") == "yes"
+    assert os.environ.get("CI") == "true"
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    path = Path(config).parent / "standalone-native-proxy.toml"
+    assert not path.exists()
+    with socket.socket() as http, socket.socket() as socks:
+        http.bind(("127.0.0.1", 0))
+        socks.bind(("127.0.0.1", 0))
+        http_port = http.getsockname()[1]
+        socks_port = socks.getsockname()[1]
+    # The all-IP deny rule also denies the configured resolver's bootstrap.
+    # The valid reserved fixture names exercise routing rather than the
+    # hostname validator; no resolution or external peer is needed.
+    source = f"""schema_version = 1
+
+[anti_dpi]
+id = "standalone-native-proxy"
+revision = 1
+ingress_mode = "system_proxy"
+
+[anti_dpi.proxy]
+http_listen = "127.0.0.1:{http_port}"
+socks5_listen = "127.0.0.1:{socks_port}"
+
+[anti_dpi.consent]
+direct_egress = true
+direct_dpi = false
+direct_dpi_stun = false
+
+[anti_dpi.resolver]
+hostname = "resolver.theia-fixture.com"
+bootstrap = ["1.1.1.1"]
+
+[[anti_dpi.rules]]
+name = "deny-all-fixture"
+action = "blackhole"
+domains = ["full:blocked.theia-fixture.com"]
+ips = ["0.0.0.0/0", "::/0"]
+
+[management]
+ipc = "auto"
+log_level = "info"
+
+[ui]
+language = "ru"
+"""
+    path.write_text(source, encoding="utf-8")
+    initial = path.read_bytes()
+    base = [binary, "anti-dpi"]
+
+    def invoke(operation, *extra):
+        return subprocess.run(
+            [*base, operation, "--config", str(path), *extra],
+            capture_output=True, text=True, timeout=7, check=False,
+        )
+
+    def assert_closed():
+        for port in (http_port, socks_port):
+            with socket.socket() as sock:
+                sock.settimeout(1)
+                assert sock.connect_ex(("127.0.0.1", port)) != 0, "standalone listener leaked"
+
+    def digest_of(preview):
+        assert preview.returncode == 0, "standalone review failed"
+        matches = re.findall(r"^Confirm policy SHA256=([0-9a-f]{64})\s*$",
+                             preview.stdout, re.M)
+        assert len(matches) == 1, "standalone review did not supply exact digest"
+        return matches[0]
+
+    before = wininet_effective_snapshot()
+    proxy_status(binary, "NoJournal")
+    digest = digest_of(invoke("enroll"))
+    assert digest_of(invoke("connect")) == digest
+    assert path.read_bytes() == initial and wininet_effective_snapshot() == before
+    assert_closed()
+    assert invoke("connect", "--confirm", "00" * 32).returncode != 0
+    assert invoke("connect", "--confirm", digest).returncode != 0, "unenrolled policy activated"
+    proxy_status(binary, "NoJournal")
+    assert_closed()
+    assert invoke("enroll", "--confirm", digest).returncode == 0
+    assert path.read_bytes() == initial and wininet_effective_snapshot() == before
+    proxy_status(binary, "NoJournal")
+
+    prior = None
+    for _ in range(2):
+        process = subprocess.Popen(
+            [*base, "connect", "--config", str(path), "--confirm", digest],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        complete = False
+        try:
+            deadline = time.monotonic() + 10
+            binding = None
+            while time.monotonic() < deadline:
+                assert process.poll() is None, "standalone owner exited before readiness"
+                status = invoke("status")
+                if status.returncode == 0:
+                    match = re.search(
+                        r"^Theia Anti-DPI: connected revision=1 admission=true\r?\n"
+                        r"instance=([0-9a-f]{64}) policy-sha256=([0-9a-f]{64})\r?$",
+                        status.stdout, re.M,
+                    )
+                    if match is not None:
+                        binding = match.groups()
+                        break
+                time.sleep(0.05)
+            assert binding is not None and binding[1] == digest, "standalone live binding missing"
+            instance, policy = binding
+            proxy_status(binary, "PendingOwned")
+            assert wininet_effective_snapshot() == (
+                3, f"http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}",
+                "<local>;localhost;127.0.0.1;[::1]", before[3],
+            ), "standalone did not publish the exact WinINet settings"
+            stale = prior if prior is not None else "00" * 32
+            assert instance != stale, "standalone owner identity reused"
+            assert invoke("disconnect", "--instance", stale, "--revision", "1",
+                          "--policy", policy).returncode != 0
+            assert process.poll() is None
+            # The first name is conclusively blocked before resolution.
+            # The second reaches resolver policy, which denies its bootstrap.
+            for host in ("blocked.theia-fixture.com", "resolver-denied.theia-fixture.com"):
+                with socket.create_connection(("127.0.0.1", http_port), timeout=3) as sock:
+                    sock.sendall(
+                        f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii")
+                    )
+                    assert read_exact(sock, 24) == b"HTTP/1.1 403 Forbidden\r\n"
+            with socket.create_connection(("127.0.0.1", socks_port), timeout=3) as sock:
+                sock.sendall(b"\x05\x01\x00")
+                assert read_exact(sock, 2) == b"\x05\x00"
+                sock.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x01\xbb")
+                assert read_exact(sock, 10) == b"\x05\x02\x00\x01" + bytes(6)
+            stopped = invoke("disconnect", "--instance", instance, "--revision", "1",
+                             "--policy", policy)
+            assert stopped.returncode == 0, "standalone disconnect not accepted"
+            assert process.wait(timeout=7) == 0, "standalone owner did not exit cleanly"
+            proxy_status(binary, "NoJournal")
+            assert wininet_effective_snapshot() == before, "standalone stop did not restore exact WinINet options"
+            assert path.read_bytes() == initial
+            assert_closed()
+            prior = instance
+            complete = True
+        finally:
+            if not complete:
+                # The host is disposable and this fixture started with no
+                # pending journal. A nonzero child exit may still leave one.
+                # Preserve the primary error and never restore a foreign
+                # or ambiguous snapshot.
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    status = subprocess.run(
+                        [binary, "client", "proxy", "--status"],
+                        capture_output=True, text=True, timeout=7, check=False,
+                    )
+                    if status.returncode == 0 and "PendingOwned" in status.stdout:
+                        recovered = subprocess.run(
+                            [binary, "client", "proxy", "--recover", "--confirm"],
+                            capture_output=True, timeout=7, check=False,
+                        )
+                        if recovered.returncode != 0:
+                            raise RuntimeError("standalone fixture recovery refused")
+                    elif status.returncode != 0 or "NoJournal" not in status.stdout:
+                        raise RuntimeError("standalone fixture ownership uncertain")
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    print("Standalone fixture cleanup failed: " + type(error).__name__, file=sys.stderr)
+    print("STANDALONE_PROXY_NATIVE_LIFECYCLE_OK", flush=True)
+
+
 def drive_dual_product(binary, client_binary, server, client, cert, admission, fingerprint,
                        http_port, socks_port, echo_port):
     # Rust starts this process only after real server IPC readiness. The
@@ -823,27 +1066,6 @@ def drive_anti_dpi_setup_review(binary, config):
     config = Path(config)
     root = Path(os.environ["ProgramFiles"]) / "TheiaAntiDpi"
 
-    def snapshot():
-        def read_values(key, names):
-            try:
-                handle = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key)
-            except FileNotFoundError:
-                return None
-            with handle:
-                values = []
-                for name in names:
-                    try:
-                        values.append(winreg.QueryValueEx(handle, name))
-                    except FileNotFoundError:
-                        values.append(None)
-                return values
-
-        settings = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-        return (
-            read_values(settings, ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL")),
-            read_values(settings + r"\Connections", ("DefaultConnectionSettings", "SavedLegacySettings")),
-        )
-
     def assert_no_setup():
         assert not root.exists(), "offline TUI review published a machine installation"
         service = subprocess.run(
@@ -864,7 +1086,7 @@ def drive_anti_dpi_setup_review(binary, config):
             pass
 
     assert_no_setup()
-    before = snapshot()
+    before = wininet_snapshot()
     original = config.read_bytes()
     initial = tomllib.loads(original.decode("utf-8"))["anti_dpi"]
     assert initial["ingress_mode"] == "tun"
@@ -921,7 +1143,7 @@ def drive_anti_dpi_setup_review(binary, config):
         saved = tomllib.loads(config.read_text(encoding="utf-8"))["anti_dpi"]
         assert saved == dict(initial, revision=initial["revision"] + 2)
         assert_no_setup()
-        assert snapshot() == before, "offline ingress switch changed WinINet settings"
+        assert wininet_snapshot() == before, "offline ingress switch changed WinINet settings"
         tty.send("q")
         finished = True
     finally:
@@ -955,6 +1177,7 @@ def main():
                    (args.http_port, args.socks_port, args.echo_port))
         drive_client_proxy(args.binary, args.config, args.http_port,
                            args.socks_port, args.echo_port)
+        drive_standalone_proxy_lifecycle(args.binary, args.config)
     else:
         if args.scenario == "client":
             assert args.client_binary, "client scenario requires a distinct client executable"

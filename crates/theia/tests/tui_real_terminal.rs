@@ -846,7 +846,17 @@ async fn compiled_client_proxy_conpty_lifecycle() {
         "client ConPTY failure: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("REAL_TUI_PTY_E2E_OK: client-proxy"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("REAL_TUI_PTY_E2E_OK: client-proxy"));
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| *line == "STANDALONE_PROXY_NATIVE_LIFECYCLE_OK")
+            .count(),
+        1,
+        "native standalone owner lifecycle evidence missing"
+    );
+    println!("STANDALONE_PROXY_NATIVE_LIFECYCLE_OK");
     drop(running);
     drop(bearer);
 }
