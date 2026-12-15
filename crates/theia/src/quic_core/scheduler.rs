@@ -1623,7 +1623,8 @@ mod tests {
             s.confirm_handshake();
             s.enable_mtu(1452, start);
             s.enable_ecn(true);
-            let id = s.enqueue(vec![0x0a, 0, 1, 42]).unwrap();
+            let id = s.next_id;
+            s.enqueue(vec![0x0a, 0, 1, 42]).unwrap();
             s.record_batch(0, 100, &[id], false, start).unwrap();
             s.record_ecn(0, Mark::Ect0, start);
             s.acknowledge(
@@ -1662,8 +1663,10 @@ mod tests {
             assert_eq!(s.measured_rtt(), rtt);
             assert!(s.should_mark_ecn());
 
-            let first = s.enqueue(vec![0x0a, 2, 1, 43]).unwrap();
-            let second = s.enqueue(vec![0x0a, 6, 1, 44]).unwrap();
+            let first = s.next_id;
+            s.enqueue(vec![0x0a, 2, 1, 43]).unwrap();
+            let second = s.next_id;
+            s.enqueue(vec![0x0a, 6, 1, 44]).unwrap();
             s.record_batch(3, size, &[first, second], false, received)
                 .unwrap();
             s.record_ecn(3, Mark::Ect0, received);
