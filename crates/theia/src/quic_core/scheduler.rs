@@ -1605,6 +1605,60 @@ mod tests {
     }
 
     #[test]
+    fn validated_ce_reduces_window_but_invalid_feedback_only_disables_marking() {
+        use super::super::ecn::Mark;
+
+        for bbr in [false, true] {
+            let start = Instant::now();
+            let at = start + Duration::from_millis(50);
+            let mut windows = Vec::new();
+            for (counters, capable) in [
+                (Some([1, 0, 0]), true),
+                (Some([0, 0, 1]), true),
+                (Some([0, 0, 2]), false),
+                (None, false),
+            ] {
+                let mut s = if bbr {
+                    Scheduler::with_bbr(start)
+                } else {
+                    Scheduler::default()
+                };
+                s.confirm_handshake();
+                s.enable_ecn(true);
+                s.enqueue(vec![1]).unwrap();
+                s.record(0, 1200, Some((0, false)), start).unwrap();
+                s.record_ecn(0, Mark::Ect0, start);
+                let mut feedback = ack(0);
+                feedback.ecn = counters;
+                s.acknowledge(&feedback, at).unwrap();
+                assert_eq!(s.should_mark_ecn(), capable);
+                assert_eq!(s.ledger.bytes_in_flight(), 0);
+                assert_eq!(s.pending(), 0);
+                let cwnd = s.path.lock().unwrap().window.cwnd();
+                windows.push(cwnd);
+                // Repeated reports for an already acknowledged PN do
+                // not apply another congestion event or release credit.
+                s.acknowledge(&feedback, at).unwrap();
+                assert_eq!(s.path.lock().unwrap().window.cwnd(), cwnd);
+                assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
+
+                // Even a failed ECN experiment leaves reliable delivery
+                // usable. ACK an unmarked packet without new CE evidence.
+                s.enqueue(vec![1]).unwrap();
+                s.record(1, 1200, Some((1, false)), at).unwrap();
+                s.acknowledge(&ack(1), at + Duration::from_millis(50))
+                    .unwrap();
+                assert_eq!(s.pending(), 0);
+                assert_eq!(s.ledger.bytes_in_flight(), 0);
+                assert_eq!(s.should_mark_ecn(), capable);
+            }
+            assert!(windows[1] < windows[0], "validated CE must reduce cwnd");
+            assert_eq!(windows[2], windows[0], "fabricated CE is not congestion");
+            assert_eq!(windows[3], windows[0], "missing ECN is not congestion");
+        }
+    }
+
+    #[test]
     fn ecn_pmtud_candidate_ack_cancellation_and_path_reset_share_one_ledger() {
         use super::super::ecn::Mark;
 

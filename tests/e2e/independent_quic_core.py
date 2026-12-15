@@ -1,14 +1,16 @@
 """Pinned aioquic reference for the native QUIC core. Loopback only."""
 import asyncio
 from pathlib import Path
+import socket
 import ssl
 import sys
 
 from aioquic.asyncio import QuicConnectionProtocol, connect, serve
+from aioquic.asyncio.server import QuicServer
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.packet import QuicProtocolVersion
+from aioquic.quic.packet import QuicFrameType, QuicProtocolVersion, pull_ack_frame
 
 REQUEST = b"independent request"
 RESPONSE = b"independent response"
@@ -29,8 +31,27 @@ def configuration(directory, version, client):
     return cfg
 
 
+class EcnSocket(socket.socket):
+    """Linux selector UDP socket: read the kernel's actual IPv4 TOS."""
+    def __init__(self):
+        super().__init__(socket.AF_INET, socket.SOCK_DGRAM)
+        self.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTOS, 1)
+        self.bind(("127.0.0.1", 0))
+        self.setblocking(False)
+        self.mark = None
+
+    def recvfrom(self, size, flags=0):
+        data, control, status, addr = self.recvmsg(size, socket.CMSG_SPACE(1), flags)
+        assert not status & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        marks = [value[0] & 3 for level, kind, value in control
+                 if level == socket.IPPROTO_IP and kind == socket.IP_TOS]
+        assert len(marks) == 1, control
+        self.mark = marks[0]
+        return data, addr
+
+
 class Server(QuicConnectionProtocol):
-    def __init__(self, *args, seen, errors, label, pmtud, evidence, **kwargs):
+    def __init__(self, *args, seen, errors, label, pmtud, evidence, oracle, ecn_evidence, **kwargs):
         super().__init__(*args, **kwargs)
         self.http = H3Connection(self._quic)
         self.requests = {}
@@ -41,6 +62,11 @@ class Server(QuicConnectionProtocol):
         self.evidence = evidence
         self.probes = []
         self.pending_response = None
+        self.oracle = oracle
+        self.ecn_evidence = ecn_evidence
+        self.ect0 = 0
+        self.after_second = None
+        self.completed = 0
 
     def datagram_received(self, data, addr):
         # Independent wire oracle: inspect actual UDP payload lengths at
@@ -48,6 +74,9 @@ class Server(QuicConnectionProtocol):
         # Requests are tiny; a >1200-byte short-header datagram in this
         # phase is a padded path probe. Drop the first one only for v2.
         try:
+            if self.oracle is not None and not data[0] & 0x80:
+                assert self.oracle.mark in (0, 2), self.oracle.mark
+                self.ect0 += self.oracle.mark == 2
             if self.pmtud and len(self.probes) < (3 if self.label else 2) and len(data) > 1200 and not data[0] & 0x80:
                 size = len(data)
                 assert 1200 < size <= 1452, size
@@ -68,7 +97,7 @@ class Server(QuicConnectionProtocol):
     def maybe_respond(self):
         if self.pending_response is None:
             return
-        if self.pmtud:
+        if self.pmtud and self.completed == 0:
             needed = 3 if self.label else 2
             if len(self.probes) < needed:
                 return
@@ -76,8 +105,21 @@ class Server(QuicConnectionProtocol):
             self.evidence[self.label] = tuple(self.probes)
         stream = self.pending_response
         self.pending_response = None
-        assert self.label not in self.seen
-        self.seen.add(self.label)
+        self.completed += 1
+        if self.oracle is not None:
+            # aioquic 1.2.0 sends ordinary ACKs, not ACK_ECN. After
+            # two completed requests there must have been actual ECT(0)
+            # traffic; a third request must use Not-ECT after fallback.
+            if self.completed == 2:
+                assert self.ect0 > 0, "native sender never tried ECN"
+                self.after_second = self.ect0
+            elif self.completed == 3:
+                assert self.ect0 == self.after_second, "ECT after ordinary ACK fallback"
+                assert self.label not in self.ecn_evidence
+                self.ecn_evidence[self.label] = self.ect0
+        if self.completed == (3 if self.oracle is not None else 1):
+            assert self.label not in self.seen
+            self.seen.add(self.label)
         self.http.send_headers(stream, [(b":status", b"200")])
         self.http.send_data(stream, RESPONSE, end_stream=True)
         self.transmit()
@@ -88,7 +130,10 @@ class Server(QuicConnectionProtocol):
                 if isinstance(item, HeadersReceived):
                     headers = dict(item.headers)
                     assert headers[b":method"] == b"POST"
-                    assert headers[b":path"] == b"/interop"
+                    paths = [b"/interop", b"/ecn-confirmed", b"/ecn-fallback"]
+                    assert self.completed < (3 if self.oracle is not None else 1)
+                    assert headers[b":path"] == paths[self.completed]
+                    assert not self.requests and self.pending_response is None
                     self.requests[item.stream_id] = bytearray()
                 elif isinstance(item, DataReceived):
                     self.requests[item.stream_id].extend(item.data)
@@ -113,6 +158,42 @@ class Client(QuicConnectionProtocol):
         self.body = bytearray()
         self.status = None
         self.stream = None
+        self.ack_ecn = []
+
+    async def check_ecn_feedback(self):
+        # Pinned aioquic independently authenticates and decodes packets.
+        # Its ACK handler discards ECN counters; observe them before handing
+        # the same buffer back to the original handler, without altering ACKs.
+        handlers = self._quic._QuicConnection__frame_handlers
+        original, epochs = handlers[QuicFrameType.ACK_ECN]
+
+        def observe(context, frame_type, buf):
+            offset = buf.tell()
+            ranges, _ = pull_ack_frame(buf)
+            counts = tuple(buf.pull_uint_var() for _ in range(3))
+            self.ack_ecn.append((ranges[-1].stop - 1, counts))
+            buf.seek(offset)
+            original(context, frame_type, buf)
+
+        handlers[QuicFrameType.ACK_ECN] = (observe, epochs)
+        sock = self._transport.get_extra_info("socket")
+        try:
+            # Drain handshake/control activity first. Each subsequent ping
+            # is authenticated and acknowledged before changing the IP mark.
+            await asyncio.wait_for(self.ping(), 3)
+            previous = (0, 0, 0)
+            for index, mark in enumerate((2, 1, 3)):
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, mark)
+                await asyncio.wait_for(self.ping(), 3)
+                assert self.ack_ecn, "native peer omitted ACK_ECN"
+                current = max(self.ack_ecn, key=lambda item: item[0])[1]
+                assert all(a >= b for a, b in zip(current, previous)), (previous, current)
+                assert current[index] > previous[index], (mark, previous, current)
+                previous = current
+            print(f"Independent authenticated ACK_ECN counters: {previous}", flush=True)
+        finally:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0)
+            handlers[QuicFrameType.ACK_ECN] = (original, epochs)
 
     async def request(self):
         self.stream = self._quic.get_next_available_stream_id()
@@ -145,15 +226,29 @@ class Client(QuicConnectionProtocol):
 
 
 async def serve_both(directory, pmtud=False):
-    seen, errors, servers, evidence = set(), [], [], {}
+    seen, errors, servers, evidence, ecn_evidence = set(), [], [], {}, {}
     try:
         for i, version in enumerate(VERSIONS):
-            def factory(*args, label=i, **kwargs):
+            oracle = EcnSocket() if pmtud else None
+
+            def factory(*args, label=i, oracle=oracle, **kwargs):
                 return Server(*args, seen=seen, errors=errors, label=label,
-                              pmtud=pmtud, evidence=evidence, **kwargs)
-            servers.append(await serve("127.0.0.1", 0,
-                configuration=configuration(directory, version, False),
-                create_protocol=factory, retry=True))
+                              pmtud=pmtud, evidence=evidence, oracle=oracle,
+                              ecn_evidence=ecn_evidence, **kwargs)
+
+            cfg = configuration(directory, version, False)
+            if oracle is None:
+                server = await serve("127.0.0.1", 0, configuration=cfg,
+                                     create_protocol=factory, retry=True)
+            else:
+                try:
+                    _, server = await asyncio.get_running_loop().create_datagram_endpoint(
+                        lambda: QuicServer(configuration=cfg, create_protocol=factory, retry=True),
+                        sock=oracle)
+                except BaseException:
+                    oracle.close()
+                    raise
+            servers.append(server)
         ports = [server._transport.get_extra_info("sockname")[1] for server in servers]
         temp = directory / "ready.tmp"
         temp.write_text("\n".join(map(str, ports)), encoding="ascii")
@@ -167,6 +262,8 @@ async def serve_both(directory, pmtud=False):
             assert len(evidence[0]) == 2 and evidence[0][0] < evidence[0][1]
             assert len(evidence[1]) == 3 and evidence[1][0] == evidence[1][1] < evidence[1][2]
             print(f"Independent UDP probe evidence: v1={evidence[0]}, v2={evidence[1]}", flush=True)
+            assert set(ecn_evidence) == {0, 1}, ecn_evidence
+            print(f"Independent ECT0 then Not-ECT fallback: {ecn_evidence}", flush=True)
     finally:
         for server in servers:
             server.close()
@@ -176,6 +273,8 @@ async def client_one(directory, port, version):
     async with connect("127.0.0.1", port,
             configuration=configuration(directory, VERSIONS[version-1], True),
             create_protocol=Client) as protocol:
+        if sys.platform == "linux":
+            await protocol.check_ecn_feedback()
         await protocol.request()
 
 

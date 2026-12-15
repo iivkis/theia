@@ -1,7 +1,7 @@
 //! Independent aioquic 1.2.0 against the native QUIC laboratory, both
 //! directions and both versions. Linux also checks reference-observed
-//! PMTUD probe growth and a single controlled loss. This is not a
-//! production admission test.
+//! PMTUD probe growth, a single controlled loss and independent ECN
+//! codepoint/ACK_ECN evidence. This is not a production admission test.
 #[path = "support/private_pem.rs"]
 mod private_pem;
 
@@ -76,30 +76,41 @@ async fn native_request(session: theia::quic_core::endpoint::LabSession) {
     let driver = tokio::spawn(async move {
         let _ = poll_fn(|cx| driver.poll_close(cx)).await;
     });
-    let mut request = sender
-        .send_request(
-            http::Request::builder()
-                .method("POST")
-                .uri("https://localhost/interop")
-                .body(())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    request
-        .send_data(Bytes::from_static(b"independent request"))
-        .await
-        .unwrap();
-    request.finish().await.unwrap();
-    assert_eq!(request.recv_response().await.unwrap().status(), 200);
-    let mut body = Vec::new();
-    while let Some(mut buf) = request.recv_data().await.unwrap() {
-        body.extend_from_slice(&buf.copy_to_bytes(buf.remaining()));
+    let paths = [
+        "https://localhost/interop",
+        #[cfg(target_os = "linux")]
+        "https://localhost/ecn-confirmed",
+        #[cfg(target_os = "linux")]
+        "https://localhost/ecn-fallback",
+    ];
+    // Each next request is opened only after the previous H3 response
+    // and FIN. This exercises the same carrier after ECN fallback.
+    for path in paths {
+        let mut request = sender
+            .send_request(
+                http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        request
+            .send_data(Bytes::from_static(b"independent request"))
+            .await
+            .unwrap();
+        request.finish().await.unwrap();
+        assert_eq!(request.recv_response().await.unwrap().status(), 200);
+        let mut body = Vec::new();
+        while let Some(mut buf) = request.recv_data().await.unwrap() {
+            body.extend_from_slice(&buf.copy_to_bytes(buf.remaining()));
+        }
+        assert_eq!(body, b"independent response");
     }
-    assert_eq!(body, b"independent response");
-    drop(request);
     drop(sender);
     driver.abort();
+    let _ = driver.await;
 }
 
 async fn native_response(session: theia::quic_core::endpoint::LabSession) {
@@ -128,7 +139,10 @@ async fn native_response(session: theia::quic_core::endpoint::LabSession) {
     stream.finish().await.unwrap();
     // Keep the connection alive and continue driving H3 until peer closure.
     drop(stream);
-    let _ = server.accept().await;
+    assert!(
+        !matches!(server.accept().await, Ok(Some(_))),
+        "unexpected extra request during peer shutdown"
+    );
 }
 
 fn configs(path: &Path) -> (TrustRoots, TrustRoots, handshake_udp::Config) {
@@ -210,10 +224,18 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
             let session = handshake_udp::accept(listener.accept().await.unwrap(), tls.clone())
                 .await
                 .unwrap();
-            let task = tokio::spawn(native_response(session));
+            let mut task = tokio::spawn(native_response(session));
             wait_success(&mut client).await;
-            task.abort();
-            let _ = task.await;
+            // Do not conceal a stuck native driver by unconditionally
+            // aborting the server task when the independent peer exits.
+            match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+                Ok(result) => result.expect("native response task failed"),
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    panic!("native server did not finish after independent peer close");
+                }
+            }
         }
         fs::write(scratch.0.join("done"), b"done").unwrap();
         wait_success(&mut peer).await;
