@@ -1595,6 +1595,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_socket_rebind_rejection_preserves_live_transport() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let peer = UdpSocket::bind(bind).await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let remote = peer.local_addr().unwrap();
+            socket.connect(remote).await.unwrap();
+            let keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                false,
+            )
+            .unwrap();
+            let io = SessionIo::direct_carrier(
+                socket,
+                super::super::scope::NetworkScope::loopback(),
+                Default::default(),
+                Some(remote),
+            );
+            let mut session = LabSession::connect_inner(
+                io,
+                remote,
+                false,
+                [1; 8],
+                &[2; 8],
+                Protection::Fixed {
+                    reader: Reader::new(keys.remote),
+                    writer: Writer::new(keys.local),
+                },
+                true,
+            )
+            .unwrap();
+            let stream = session.open_uni().unwrap();
+            session.queue(stream, b"still live", false).unwrap();
+            let pending = session.pending();
+            let replacement = UdpSocket::bind(bind).await.unwrap();
+            assert!(matches!(
+                session.rebind(replacement, Instant::now()).await,
+                Err(Error::Scope)
+            ));
+            assert!(session.socket.native_pinned());
+            assert_eq!(session.socket.local_addr().unwrap(), local);
+            assert_eq!(session.peer_addr(), remote);
+            assert_eq!(session.pending(), pending);
+            assert!(session.flush(Instant::now()).await.unwrap());
+            let mut buf = [0; MTU];
+            let (n, source) = tokio::time::timeout(
+                Duration::from_secs(2),
+                peer.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(n > 0);
+            assert_eq!(source, local);
+        }
+    }
+
+    #[tokio::test]
     async fn terminal_receive_progress_does_not_require_unrelated_credit_slots() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
