@@ -103,6 +103,47 @@ impl SessionIo {
         )
     }
 
+    /// Only a live connected carrier with a real registrar-issued lease
+    /// can prepare an independently registered replacement.
+    pub(crate) async fn prepare_native_replacement(
+        &self,
+    ) -> io::Result<crate::routing::carrier_socket::PreparedUdp> {
+        match self {
+            Self::Direct { socket, _carrier, pinned: Some(_), .. } => {
+                _carrier.prepare_udp_replacement(socket).await
+            }
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    pub(crate) fn check_native_replacement(
+        &self,
+        candidate: &crate::routing::carrier_socket::PreparedUdp,
+    ) -> io::Result<()> {
+        match self {
+            Self::Direct { socket, _carrier, pinned: Some(_), .. } => {
+                candidate.recheck(_carrier, socket)
+            }
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    /// The caller holds the H3 close/cancellation fence and has completed
+    /// candidate validation. No await or lease destruction during swap.
+    pub(crate) fn install_native_replacement(
+        &mut self,
+        candidate: &mut crate::routing::carrier_socket::PreparedUdp,
+    ) -> io::Result<()> {
+        match self {
+            Self::Direct { socket, _carrier, options, pinned: Some(_), .. } => {
+                candidate.swap_verified(socket, _carrier)?;
+                *options = Options::configure(socket);
+                Ok(())
+            }
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
     pub(crate) fn scope(&self) -> NetworkScope {
         match self {
             Self::Direct { scope, .. } | Self::Routed { scope, .. } => *scope,
