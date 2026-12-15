@@ -1797,6 +1797,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn candidate_path_rejects_wrong_response_and_prevalidation_stream_data() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let old = UdpSocket::bind(bind).await.unwrap();
+            let next = UdpSocket::bind(bind).await.unwrap();
+            let original = old.local_addr().unwrap();
+            let candidate = next.local_addr().unwrap();
+            let server_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                true,
+            )
+            .unwrap();
+            let client_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                false,
+            )
+            .unwrap();
+            let mut session = LabSession::connect(
+                socket, original, true, [1; 8], [2; 8], server_keys,
+            )
+            .await
+            .unwrap();
+            session.confirmed = true;
+            let mut reader = Reader::new(client_keys.remote);
+            let mut writer = Writer::new(client_keys.local);
+            let mut header = vec![0x43];
+            header.extend_from_slice(&[1; 8]);
+            header.extend_from_slice(&[0; 4]);
+            let mut seal = |frame: &[u8]| {
+                let mut payload = frame.to_vec();
+                payload.resize(MTU - header.len() - 16, 0);
+                writer.seal(&header, &payload).unwrap().1
+            };
+
+            // STREAM on an authenticated but unvalidated path must not
+            // reach the receive flow, even though its AEAD is valid.
+            next.send_to(&seal(&[0x0a, 0, 3, b'b', b'a', b'd']), local)
+                .await
+                .unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+            let mut packet = [0; MTU];
+            let (n, source) = tokio::time::timeout(
+                Duration::from_secs(1),
+                next.recv_from(&mut packet),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(source, local);
+            let opened = reader.open(&packet[..n], 1 + CID_LEN).unwrap();
+            let challenge = frames::decode(&opened.payload, Space::Application)
+                .unwrap()
+                .into_iter()
+                .find_map(|frame| match frame {
+                    Frame::PathChallenge(value) => Some(value),
+                    _ => None,
+                })
+                .expect("authenticated challenge on the candidate tuple");
+
+            let mut wrong = challenge;
+            wrong[0] ^= 1;
+            let mut response = vec![0x1b];
+            response.extend_from_slice(&wrong);
+            next.send_to(&seal(&response), local).await.unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            response.truncate(1);
+            response.extend_from_slice(&challenge);
+            old.send_to(&seal(&response), local).await.unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            next.send_to(&seal(&response), local).await.unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), candidate);
+            next.send_to(&seal(&[0x0b, 0, 3, b'n', b'e', b'w']), local)
+                .await
+                .unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            let mut bytes = [0; 3];
+            assert_eq!(session.read(0, &mut bytes).unwrap(), 3);
+            assert_eq!(&bytes, b"new");
+            assert!(session.finished(0));
+        }
+    }
+
+    #[tokio::test]
     async fn path_challenge_before_ack_cannot_ack_a_future_response() {
         for forged in [false, true] {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
