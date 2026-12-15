@@ -2340,10 +2340,12 @@ mod proxy_contract_tests {
             // A real association can be established, but it does not
             // authorize delivery to a private destination.
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut association = socks_request(socks_addr, 3, udp.local_addr().unwrap().port()).await;
+            let mut association =
+                socks_request(socks_addr, 3, udp.local_addr().unwrap().port()).await;
             association.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply[..8], &[5, 0, 0, 1, 127, 0, 0, 1]);
-            let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
+            let relay =
+                SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
             let mut datagram = vec![0, 0, 0, 1, 127, 0, 0, 1];
             datagram.extend_from_slice(&udp_port.to_be_bytes());
             datagram.extend_from_slice(b"forbidden-payload");
@@ -2365,11 +2367,18 @@ mod proxy_contract_tests {
                 receiver,
             )
             .await;
-            assert!(matches!(result, Err(ClientError::Open(ErrorCode::PolicyDenied))));
+            assert!(matches!(
+                result,
+                Err(ClientError::Open(ErrorCode::PolicyDenied))
+            ));
 
             // Policy-file changes latch revocation. Restoring the original
             // bytes must not resurrect the open association or old authority.
-            fs::write(&path, source.replace("direct_egress = true", "direct_egress = false")).unwrap();
+            fs::write(
+                &path,
+                source.replace("direct_egress = true", "direct_egress = false"),
+            )
+            .unwrap();
             let mut closed = Vec::new();
             association.read_to_end(&mut closed).await.unwrap();
             assert!(closed.is_empty());
@@ -2383,7 +2392,9 @@ mod proxy_contract_tests {
             assert_eq!(control.status().uploaded, 0);
             assert_eq!(control.status().downloaded, 0);
             assert_eq!(control.strategy_counts(), [0; 6]);
-            assert!(timeout(Duration::from_millis(100), forbidden.accept()).await.is_err());
+            assert!(timeout(Duration::from_millis(100), forbidden.accept())
+                .await
+                .is_err());
             let mut received = [0; 64];
             assert!(matches!(
                 forbidden_udp.try_recv_from(&mut received),
