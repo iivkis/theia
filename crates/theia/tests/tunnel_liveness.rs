@@ -283,6 +283,7 @@ async fn churn_lane(
     relay: tokio::task::JoinHandle<Result<(), ClientError>>,
     marker: u8,
     cancel: bool,
+    after_cancel: Arc<tokio::sync::Barrier>,
 ) {
     let (mut remote, _) = target.accept().await.unwrap();
     churn_exchange(&mut app, &mut remote, marker).await;
@@ -301,7 +302,11 @@ async fn churn_lane(
                 ) => {}
             result => panic!("cancelled origin remained active: {result:?}"),
         }
+        after_cancel.wait().await;
     } else {
+        // Both cancelled origins must be closed before this second round.
+        after_cancel.wait().await;
+        churn_exchange(&mut app, &mut remote, marker | 0x80).await;
         app.shutdown().await.unwrap();
         let mut tail = Vec::new();
         remote.read_to_end(&mut tail).await.unwrap();
@@ -339,6 +344,7 @@ macro_rules! pooled_churn {
             let tunnels = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
             assert!(tunnels.iter().all(|tunnel| anchor.shares_transport_with(tunnel)));
             let mut lanes = JoinSet::new();
+            let after_cancel = Arc::new(tokio::sync::Barrier::new(4));
             for (index, (target, tunnel)) in targets.into_iter().zip(tunnels).enumerate() {
                 let (app, local) = tokio::io::duplex(128);
                 let relay = tokio::spawn(tunnel.relay(local));
@@ -348,6 +354,7 @@ macro_rules! pooled_churn {
                     relay,
                     wave * 4 + index as u8,
                     (index + usize::from(wave)) % 2 == 0,
+                    after_cancel.clone(),
                 ));
             }
             while let Some(result) = lanes.join_next().await {
