@@ -40,6 +40,7 @@ impl Reordering {
         base: Duration,
         outcome: &Outcome,
         candidates: &BTreeSet<u64>,
+        burned: &BTreeSet<u64>,
     ) {
         let mut learned = false;
         for packet in &outcome.late_acknowledged {
@@ -48,7 +49,10 @@ impl Reordering {
             }
             learned = true;
             let distance = if packet.number < largest {
-                largest - packet.number - candidates.range(packet.number..largest).count() as u64
+                largest
+                    - packet.number
+                    - candidates.range(packet.number..largest).count() as u64
+                    - burned.range(packet.number..largest).count() as u64
             } else {
                 0
             };
@@ -282,6 +286,12 @@ impl Ledger {
         self.sent.iter().any(|packet| packet.ack_eliciting)
     }
 
+    /// First packet number not yet committed or burned on this connection.
+    /// Path-local evidence can use it without resetting the wire space.
+    pub(crate) fn next_packet_number(&self) -> u64 {
+        self.next
+    }
+
     pub fn bytes_in_flight(&self) -> u64 {
         self.bytes_in_flight
     }
@@ -405,6 +415,7 @@ impl Ledger {
             loss_delay,
             &result,
             &self.candidate_sent,
+            &self.burned,
         );
         self.detect(now, loss_delay, &mut result);
         Ok(result)
@@ -426,13 +437,20 @@ impl Ledger {
         let threshold = self.reordering.threshold();
         let delay = self.reordering.delay(delay);
         let mut pending = VecDeque::with_capacity(self.sent.len());
-        // Sent packets and candidate PN are ordered; a single sweep avoids
-        // a per-outstanding-packet scan over the candidate history.
+        // Validation-only and definitively unsent numbers never
+        // represent active transmissions. Both histories are disjoint and
+        // ordered; sweep each once instead of rescanning per packet.
         let mut candidates = self.candidate_sent.range(..largest).peekable();
-        let mut skipped = self.candidate_sent.range(..largest).count() as u64;
+        let mut burned = self.burned.range(..largest).peekable();
+        let mut skipped = (self.candidate_sent.range(..largest).count()
+            + self.burned.range(..largest).count()) as u64;
         while let Some(p) = self.sent.pop_front() {
             while candidates.peek().is_some_and(|number| **number < p.number) {
                 candidates.next();
+                skipped -= 1;
+            }
+            while burned.peek().is_some_and(|number| **number < p.number) {
+                burned.next();
                 skipped -= 1;
             }
             let lost = p.number < largest
@@ -670,6 +688,36 @@ mod tests {
     }
 
     #[test]
+    fn unsent_and_candidate_gaps_do_not_inflate_loss_or_reordering_threshold() {
+        let now = Instant::now();
+        let delay = Duration::from_secs(1);
+        let mut ledger = Ledger::default();
+        ledger.record(packet(0, now)).unwrap();
+        ledger.burn(1, now).unwrap();
+        ledger.record_candidate(2, now).unwrap();
+        ledger.burn(3, now).unwrap();
+        // One and two genuine active transmissions beyond packet zero
+        // must not declare it lost, despite the larger wire PN gap.
+        for n in [4, 5] {
+            ledger.record(packet(n, now)).unwrap();
+            let outcome = ledger.acknowledge(&ack(n), now, delay).unwrap();
+            assert!(outcome.lost.is_empty());
+            assert_eq!(ledger.bytes_in_flight(), 1200);
+        }
+        ledger.record(packet(6, now)).unwrap();
+        let outcome = ledger.acknowledge(&ack(6), now, delay).unwrap();
+        assert_eq!(outcome.lost.len(), 1);
+        assert_eq!(outcome.lost[0].number, 0);
+        assert_eq!(ledger.bytes_in_flight(), 0);
+        let late = ledger.acknowledge(&ack(0), now, delay).unwrap();
+        assert_eq!(late.late_acknowledged.len(), 1);
+        assert_eq!(ledger.reordering.threshold(), 4);
+        for n in [1, 3] {
+            assert_eq!(ledger.acknowledge(&ack(n), now, delay).unwrap_err(), Error::Ack);
+        }
+    }
+
+    #[test]
     fn burned_packet_numbers_never_become_acknowledgeable_after_migration() {
         let now = Instant::now();
         let mut l = Ledger::default();
@@ -779,7 +827,7 @@ mod tests {
             late_acknowledged: vec![packet(0, start)],
             ..Outcome::default()
         };
-        model.observe(100, start + base * 20, base, &sample, &BTreeSet::new());
+        model.observe(100, start + base * 20, base, &sample, &BTreeSet::new(), &BTreeSet::new());
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD);
         assert_eq!(model.delay(base), base + base / 4);
         let clean = Outcome {
@@ -788,7 +836,7 @@ mod tests {
             ..Outcome::default()
         };
         for _ in 0..CLEAN_ACKS_PER_DECAY {
-            model.observe(100, start + base * 20, base, &clean, &BTreeSet::new());
+            model.observe(100, start + base * 20, base, &clean, &BTreeSet::new(), &BTreeSet::new());
         }
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD - 1);
         assert_eq!(model.delay(base), base + base / 8);

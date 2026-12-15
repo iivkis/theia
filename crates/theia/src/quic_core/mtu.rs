@@ -10,6 +10,7 @@ const STEP: usize = 16;
 
 pub(crate) struct Discovery {
     peer_cap: usize,
+    first_packet: u64,
     current: usize,
     upper: usize,
     next: Option<Instant>,
@@ -22,6 +23,7 @@ impl Default for Discovery {
     fn default() -> Self {
         Self {
             peer_cap: BASE,
+            first_packet: 0,
             current: BASE,
             upper: BASE,
             next: None,
@@ -67,8 +69,9 @@ impl Discovery {
         self.next = None;
     }
 
-    pub(crate) fn reset_path(&mut self, now: Instant) {
+    pub(crate) fn reset_path(&mut self, now: Instant, first_packet: u64) {
         *self = Self::new(self.peer_cap as u64, now);
+        self.first_packet = first_packet;
     }
 
     /// The kernel rejected this datagram before transmission. The caller
@@ -107,17 +110,22 @@ impl Discovery {
         // packet; retransmit the original small frame descriptors.
         if self.current > BASE {
             for packet in &outcome.lost {
-                if packet.bytes as usize > BASE && !packet.frames.contains(&FrameRef::MtuProbe) {
+                if packet.number >= self.first_packet
+                    && packet.bytes as usize > BASE
+                    && !packet.frames.contains(&FrameRef::MtuProbe)
+                {
                     self.large_losses = self.large_losses.saturating_add(1);
                 }
             }
-            if outcome.acknowledged.iter().any(|p| p.bytes as usize > BASE) {
+            if outcome.acknowledged.iter().any(|p| {
+                p.number >= self.first_packet && p.bytes as usize > BASE
+            }) {
                 self.large_losses = 0;
             } else if self.large_losses >= 3
                 && outcome
                     .acknowledged
                     .iter()
-                    .any(|p| p.bytes as usize <= BASE)
+                    .any(|p| p.number >= self.first_packet && p.bytes as usize <= BASE)
             {
                 let old = self.current;
                 self.local_reject(old, now);
@@ -198,7 +206,7 @@ mod tests {
         assert!(d.candidate().unwrap() < next);
         d.local_reject(size, now);
         assert_eq!(d.current(), BASE);
-        d.reset_path(now);
+        d.reset_path(now, 5);
         assert_eq!(d.candidate(), Some(size));
         assert!(Discovery::new(BASE as u64, now).candidate().is_none());
     }
@@ -210,7 +218,7 @@ mod tests {
         let old_size = d.candidate().unwrap();
         d.sent(1, old_size);
         let changed = start + Duration::from_secs(2);
-        d.reset_path(changed);
+        d.reset_path(changed, 2);
         let new_size = d.candidate().unwrap();
         d.sent(2, new_size);
         d.feedback(
@@ -244,6 +252,52 @@ mod tests {
             changed,
         );
         assert_eq!(d.current(), next);
+    }
+
+    #[test]
+    fn old_port_feedback_cannot_create_or_hide_new_path_blackhole() {
+        let now = Instant::now();
+        let mut d = Discovery::new(1452, now);
+        d.reset_path(now, 10);
+        let size = d.candidate().unwrap();
+        d.sent(10, size);
+        d.feedback(
+            &Outcome {
+                acknowledged: vec![packet(10, size, now, true)],
+                ..Outcome::default()
+            },
+            now,
+        );
+        // Three losses from the previous path plus a current base ACK
+        // must not lower a newly confirmed MTU.
+        d.feedback(
+            &Outcome {
+                lost: (1..4).map(|n| packet(n, size, now, false)).collect(),
+                acknowledged: vec![packet(11, BASE, now, false)],
+                ..Outcome::default()
+            },
+            now,
+        );
+        assert_eq!(d.current(), size);
+        // Current-path losses are real evidence; an old large ACK
+        // cannot clear them, and an old base ACK cannot trigger fallback.
+        d.feedback(
+            &Outcome {
+                lost: (12..15).map(|n| packet(n, size, now, false)).collect(),
+                acknowledged: vec![packet(4, size, now, false), packet(5, BASE, now, false)],
+                ..Outcome::default()
+            },
+            now,
+        );
+        assert_eq!(d.current(), size);
+        d.feedback(
+            &Outcome {
+                acknowledged: vec![packet(15, BASE, now, false)],
+                ..Outcome::default()
+            },
+            now,
+        );
+        assert_eq!(d.current(), BASE);
     }
 
     #[test]
