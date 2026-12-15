@@ -12,6 +12,7 @@ from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import HeadersReceived, DataReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import ACK_FRAME_CAPACITY
+from aioquic.quic.events import StreamDataReceived
 from aioquic.quic.packet import QuicFrameType, QuicProtocolVersion, pull_ack_frame, push_ack_frame
 
 REQUEST = b"independent request"
@@ -259,6 +260,88 @@ class FeedbackServer(Server):
         self.transmit()
 
 
+class BlackholeServer(QuicConnectionProtocol):
+    """Independent size-selective UDP loss, followed by exact raw stream reuse.
+
+    The first larger packet is a probe, because the only application data
+    is the small barrier. A second larger probe proves the first was ACKed.
+    From that point on, all short-header packets above 1200 bytes are lost.
+    No native scheduler state or expected MTU is read from the test subject.
+    """
+    def __init__(self, *args, label, seen, errors, evidence, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.label = label
+        self.seen = seen
+        self.errors = errors
+        self.evidence = evidence
+        self.probes = []
+        self.drops = []
+        self.data = {}
+        self.barrier = False
+        self.armed = False
+        self.recovered = False
+        self.data_drops = None
+
+    def datagram_received(self, data, addr):
+        try:
+            if len(data) > 1200 and not data[0] & 0x80:
+                if self.armed:
+                    assert len(self.drops) < 128, self.drops
+                    self.drops.append(len(data))
+                    return
+                self.probes.append(len(data))
+                if len(self.probes) == 2:
+                    assert self.probes[0] == 1326
+                    assert self.probes[1] > self.probes[0]
+                    assert self.barrier
+                    self.armed = True
+                    self._quic.send_stream_data(0, b"size loss armed", end_stream=True)
+                    self.transmit()
+                    return
+            super().datagram_received(data, addr)
+        except Exception as exc:
+            self.errors.append(repr(exc))
+            self.close()
+
+    def quic_event_received(self, event):
+        if not isinstance(event, StreamDataReceived):
+            return
+        assert event.stream_id in (0, 4, 8), event.stream_id
+        body = self.data.setdefault(event.stream_id, bytearray())
+        body.extend(event.data)
+        if event.stream_id == 0:
+            expected = b"arm size loss"
+        elif event.stream_id == 4:
+            assert self.armed
+            expected = b"".join(bytes([0x21 + i]) * (630 if i < 6 else 900)
+                                for i in range(9))
+        else:
+            assert self.recovered
+            expected = b"\x71" * 630 + b"\x72" * 630
+        assert expected.startswith(body)
+        if not event.end_stream:
+            return
+        assert bytes(body) == expected
+        if event.stream_id == 0:
+            assert not self.barrier
+            self.barrier = True
+        elif event.stream_id == 4:
+            assert not self.recovered
+            # 12-byte reference CID, 4-byte PN and 16-byte AEAD tag;
+            # length-delimited STREAM frames with 630-byte payloads.
+            # These sizes are distinct from the discovered probe lengths.
+            self.data_drops = sum(n in (1304, 1305) for n in self.drops)
+            assert self.data_drops >= 3, self.drops
+            self.recovered = True
+            self._quic.send_stream_data(4, b"blackhole recovered", end_stream=True)
+        else:
+            assert sum(n in (1304, 1305) for n in self.drops) == self.data_drops, self.drops
+            assert self.label not in self.seen
+            self.evidence[self.label] = (tuple(self.probes), tuple(self.drops))
+            self.seen.add(self.label)
+            self._quic.send_stream_data(8, b"base reuse", end_stream=True)
+
+
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -337,9 +420,11 @@ class Client(QuicConnectionProtocol):
 async def serve_both(directory, pmtud=False):
     seen, errors, servers, evidence, ecn_evidence = set(), [], [], {}, {}
     positive_seen, positive_evidence = set(), {}
+    blackhole_seen, blackhole_evidence = set(), {}
+    ecn = pmtud and sys.platform == "linux"
     try:
         for i, version in enumerate(VERSIONS):
-            oracle = EcnSocket() if pmtud else None
+            oracle = EcnSocket() if ecn else None
 
             def factory(*args, label=i, oracle=oracle, **kwargs):
                 return Server(*args, seen=seen, errors=errors, label=label,
@@ -359,7 +444,7 @@ async def serve_both(directory, pmtud=False):
                     oracle.close()
                     raise
             servers.append(server)
-        if pmtud:
+        if ecn:
             for i, version in enumerate(VERSIONS):
                 oracle = EcnSocket()
 
@@ -377,6 +462,15 @@ async def serve_both(directory, pmtud=False):
                     oracle.close()
                     raise
                 servers.append(server)
+        if pmtud:
+            for i, version in enumerate(VERSIONS):
+                def factory(*args, label=i, **kwargs):
+                    return BlackholeServer(*args, label=label, seen=blackhole_seen,
+                                           errors=errors, evidence=blackhole_evidence, **kwargs)
+
+                cfg = configuration(directory, version, False)
+                servers.append(await serve("127.0.0.1", 0, configuration=cfg,
+                                           create_protocol=factory, retry=True))
         ports = [server._transport.get_extra_info("sockname")[1] for server in servers]
         temp = directory / "ready.tmp"
         temp.write_text("\n".join(map(str, ports)), encoding="ascii")
@@ -390,6 +484,10 @@ async def serve_both(directory, pmtud=False):
             assert len(evidence[0]) == 2 and evidence[0][0] < evidence[0][1]
             assert len(evidence[1]) == 3 and evidence[1][0] == evidence[1][1] < evidence[1][2]
             print(f"Independent UDP probe evidence: v1={evidence[0]}, v2={evidence[1]}", flush=True)
+            assert blackhole_seen == {0, 1}, blackhole_seen
+            assert set(blackhole_evidence) == {0, 1}, blackhole_evidence
+            print(f"Independent persistent UDP size loss and base reuse: {blackhole_evidence}", flush=True)
+        if ecn:
             assert set(ecn_evidence) == {0, 1}, ecn_evidence
             print(f"Independent ECT0 then Not-ECT fallback: {ecn_evidence}", flush=True)
             assert positive_seen == {0, 1}, positive_seen

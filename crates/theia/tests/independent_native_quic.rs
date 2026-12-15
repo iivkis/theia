@@ -1,7 +1,7 @@
 //! Independent aioquic 1.2.0 against the native QUIC laboratory, both
-//! directions and both versions. Linux also checks reference-observed
-//! PMTUD probe growth, a single controlled loss and independent ECN
-//! codepoint/ACK_ECN evidence. This is not a production admission test.
+//! directions and both versions. Both native OSes check reference-observed
+//! PMTUD growth/loss and exact client/listener UDP release. Linux also
+//! checks independent ECN codepoint/ACK_ECN evidence. Not an admission test.
 #[path = "support/private_pem.rs"]
 mod private_pem;
 
@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use theia::pki::TrustRoots;
 use theia::quic_core::{
@@ -72,10 +72,43 @@ async fn native_client(
     .map(|session| (session, local))
 }
 
+fn port_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(target_os = "windows") && error.raw_os_error() == Some(10013))
+}
+
+async fn assert_endpoint_owned(local: SocketAddr) {
+    match UdpSocket::bind(local).await {
+        Err(error) if port_busy(&error) => {}
+        Err(error) => panic!("unexpected duplicate UDP bind error: {error}"),
+        Ok(_) => panic!("duplicate UDP bind succeeded while endpoint was owned"),
+    }
+}
+
+async fn assert_endpoint_released(local: SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match UdpSocket::bind(local).await {
+                Ok(rebound) => {
+                    assert_eq!(rebound.local_addr().unwrap(), local);
+                    break;
+                }
+                Err(error) if port_busy(&error) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("unexpected UDP rebind error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("native UDP socket retained after shutdown");
+}
+
 async fn native_request(
     (session, local): (theia::quic_core::endpoint::LabSession, SocketAddr),
     paths: &[&str],
 ) {
+    assert_endpoint_owned(local).await;
     let (connection, _) = NativeConnection::start(session).unwrap();
     let (mut driver, mut sender) = h3::client::new(connection).await.unwrap();
     let driver = tokio::spawn(async move {
@@ -110,28 +143,70 @@ async fn native_request(
     driver.abort();
     let _ = driver.await;
 
-    // The H3 task is only a frontend. The detached native driver owns
-    // the UDP socket until its shutdown timer expires. Prove that the
-    // exact local endpoint is released, rather than only testing Drop.
-    #[cfg(target_os = "linux")]
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // The native driver, not the H3 frontend, owns the UDP endpoint.
+    assert_endpoint_released(local).await;
+}
+
+async fn raw_reply(
+    session: &mut theia::quic_core::endpoint::LabSession,
+    stream: u64,
+    expected: &[u8],
+) {
+    let mut body = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            match UdpSocket::bind(local).await {
-                Ok(rebound) => {
-                    assert_eq!(rebound.local_addr().unwrap(), local);
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("unexpected UDP rebind error: {error}"),
+            while session.flush(Instant::now()).await.unwrap() {}
+            let mut chunk = [0; 1024];
+            let n = session.read(stream, &mut chunk).unwrap();
+            body.extend_from_slice(&chunk[..n]);
+            assert!(expected.starts_with(&body));
+            if session.finished(stream) && session.pending() == 0 {
+                break;
             }
+            let wait = session
+                .deadline()
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(5))
+                .min(Duration::from_millis(5));
+            session.recv(wait).await.unwrap();
         }
     })
     .await
-    .expect("native client UDP socket retained after shutdown");
-    #[cfg(not(target_os = "linux"))]
-    let _ = local;
+    .expect("raw independent QUIC reply deadline");
+    assert_eq!(body, expected);
+}
+
+// Raw stream fixture (not H3): queue complete reliable descriptors before
+// flushing so actual UDP coalescing cannot depend on H3 task scheduling.
+async fn native_blackhole(
+    (mut session, local): (theia::quic_core::endpoint::LabSession, SocketAddr),
+) {
+    assert_endpoint_owned(local).await;
+    let barrier = session.open_bidi().unwrap();
+    assert_eq!(barrier, 0);
+    session.queue(barrier, b"arm size loss", true).unwrap();
+    // The independent peer sends this only after a successful 1326-byte
+    // probe and the next larger probe arrives. The larger probe is dropped.
+    raw_reply(&mut session, barrier, b"size loss armed").await;
+
+    let stream = session.open_bidi().unwrap();
+    assert_eq!(stream, 4);
+    for index in 0..9 {
+        let size = if index < 6 { 630 } else { 900 };
+        let payload = vec![0x21 + index as u8; size];
+        session.queue(stream, &payload, index == 8).unwrap();
+    }
+    raw_reply(&mut session, stream, b"blackhole recovered").await;
+
+    let reuse = session.open_bidi().unwrap();
+    assert_eq!(reuse, 8);
+    session.queue(reuse, &[0x71; 630], false).unwrap();
+    session.queue(reuse, &[0x72; 630], true).unwrap();
+    raw_reply(&mut session, reuse, b"base reuse").await;
+    session.close(0, Instant::now()).unwrap();
+    session.flush(Instant::now()).await.unwrap();
+    drop(session);
+    assert_endpoint_released(local).await;
 }
 
 async fn native_response(session: theia::quic_core::endpoint::LabSession) {
@@ -192,12 +267,10 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
         let (trusted, wrong, tls) = configs(&scratch.0);
         let mut command = python();
         command.arg("serve").arg(&scratch.0);
-        // Linux loopback must support the production DF socket option.
-        // On Windows retain the existing interoperable H3 matrix until
-        // independent DF capability/fallback evidence is available.
-        if cfg!(target_os = "linux") {
-            command.arg("pmtud");
-        }
+        // Both native OSes have a mandatory DF socket-capability test.
+        // The independent peer needs only UDP lengths for PMTUD; ECN
+        // ancillary observation remains Linux-only.
+        command.arg("pmtud");
         let mut peer = Fixture(command.spawn().unwrap());
         let ports = loop {
             if let Ok(raw) = fs::read_to_string(scratch.0.join("ready")) {
@@ -212,7 +285,8 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(ports.len(), if cfg!(target_os = "linux") { 4 } else { 2 });
+        let blackhole_offset = if cfg!(target_os = "linux") { 4 } else { 2 };
+        assert_eq!(ports.len(), blackhole_offset + 2);
         let paths = [
             "https://localhost/interop",
             #[cfg(target_os = "linux")]
@@ -258,9 +332,23 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
             )
             .await;
 
+            native_blackhole(
+                native_client(
+                    SocketAddr::from(([127, 0, 0, 1], ports[blackhole_offset + i])),
+                    version,
+                    trusted.clone(),
+                    "localhost",
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+
             let mut listener =
                 Listener::new(UdpSocket::bind("127.0.0.1:0").await.unwrap(), 4).unwrap();
-            let port = listener.local_addr().port();
+            let local = listener.local_addr();
+            assert_endpoint_owned(local).await;
+            let port = local.port();
             let mut client = Fixture(
                 python()
                     .arg("client")
@@ -285,6 +373,8 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
                     panic!("native server did not finish after independent peer close");
                 }
             }
+            drop(listener);
+            assert_endpoint_released(local).await;
         }
         fs::write(scratch.0.join("done"), b"done").unwrap();
         wait_success(&mut peer).await;

@@ -1493,6 +1493,101 @@ mod tests {
     }
 
     #[test]
+    fn persistent_large_data_loss_repackages_every_reliable_frame_at_base_mtu() {
+        for bbr in [false, true] {
+            let start = Instant::now();
+            let mut s = if bbr {
+                Scheduler::with_bbr(start)
+            } else {
+                Scheduler::default()
+            };
+            s.confirm_handshake();
+            s.enable_mtu(1452, start);
+            let at = s.mtu_deadline().unwrap();
+            let size = s.mtu_probe(at).unwrap();
+            assert_eq!(size, 1326);
+            s.record_mtu_probe(0, size, at).unwrap();
+            let mut now = at + Duration::from_millis(10);
+            s.acknowledge(&ack(0), now).unwrap();
+            assert_eq!(s.current_mtu(), size);
+
+            // Model a size-selective path failure after successful PMTUD.
+            // Six independently identified descriptors are sent in three
+            // large packets. The three following small packets survive.
+            let expected: Vec<_> = (0..6)
+                .map(|i| {
+                    // Independent length-delimited STREAM encoding: one
+                    // byte type, one byte stream ID, two byte length.
+                    let len = if i % 2 == 0 { 696usize } else { 586 };
+                    let mut frame = vec![0x0a, (4 * i) as u8];
+                    frame.extend_from_slice(&(0x4000 | len as u16).to_be_bytes());
+                    frame.extend(std::iter::repeat_n(0x20 + i as u8, len));
+                    frame
+                })
+                .collect();
+            for frame in &expected {
+                s.enqueue(frame.clone()).unwrap();
+            }
+            for pn in 1..=3 {
+                now = now.max(s.path.lock().unwrap().next_send.unwrap());
+                let (ids, data, probe) = s.candidate_batch(now, size - 29).unwrap().unwrap();
+                assert!(!probe);
+                assert_eq!(ids, vec![(pn - 1) * 2, (pn - 1) * 2 + 1]);
+                assert_eq!(data.len(), 1290);
+                let first = ((pn - 1) * 2) as usize;
+                assert_eq!(
+                    data,
+                    [expected[first].as_slice(), expected[first + 1].as_slice()].concat()
+                );
+                s.record_batch(pn, data.len() + 29, &ids, false, now)
+                    .unwrap();
+            }
+            for pn in 4..=6 {
+                now = now.max(s.path.lock().unwrap().next_send.unwrap());
+                s.enqueue(vec![1]).unwrap();
+                let (ids, data, probe) = s.candidate_batch(now, size - 29).unwrap().unwrap();
+                assert!(!probe);
+                assert_eq!(data, [1]);
+                s.record_batch(pn, data.len() + 29, &ids, false, now)
+                    .unwrap();
+            }
+            now += Duration::from_millis(10);
+            s.acknowledge(
+                &Ack {
+                    delay: 0,
+                    ranges: vec![Range { first: 4, last: 6 }],
+                    ecn: None,
+                },
+                now,
+            )
+            .unwrap();
+            assert_eq!(s.current_mtu(), 1200);
+            assert_eq!(s.pending(), expected.len());
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+
+            // The oracle is the original independently constructed
+            // byte sequence, not the scheduler's retained descriptor map.
+            // A surviving base path must deliver every descriptor once.
+            for (index, frame) in expected.iter().enumerate() {
+                now = now.max(s.path.lock().unwrap().next_send.unwrap_or(now));
+                let (ids, data, probe) = s.candidate_batch(now, 1171).unwrap().unwrap();
+                assert!(!probe);
+                assert_eq!(ids, vec![index as u64]);
+                assert_eq!(&data, frame);
+                let pn = 7 + index as u64;
+                s.record_batch(pn, data.len() + 29, &ids, false, now)
+                    .unwrap();
+                now += Duration::from_millis(10);
+                s.acknowledge(&ack(pn), now).unwrap();
+            }
+            assert_eq!(s.pending(), 0);
+            assert!(!s.has_queued());
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
+        }
+    }
+
+    #[test]
     fn recovery_ready_set_prioritizes_older_loss_without_duplicate_or_stale_work() {
         let now = Instant::now();
         for bbr in [false, true] {
