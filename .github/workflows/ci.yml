@@ -181,7 +181,8 @@ jobs:
   access-key-build:
     name: ${{ matrix.job_name }}
     needs: specification
-    if: needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
+    cache-mode: write
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && needs.specification.outputs.rust_ready == 'true' && needs.specification.outputs.native_required == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -202,7 +203,9 @@ jobs:
             lane: client-profile
             job_name: Isolated Windows client (windows-latest)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 9
+    # A cold isolated role may finish and publish its exact dependency cache.
+    # The final gate still rejects every attempt exceeding 500 seconds.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.lane != 'native' && 15 || 9 }}
     env:
       THEIA_TRACE_DIR: ${{ github.workspace }}/theia-traces
       CARGO_INCREMENTAL: "0"
@@ -431,6 +434,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
           python scripts/ci-role-sources.py --role server --target-os windows --events $events
           if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
+      - name: Detect source-built native dependency archives
+        if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        id: boringssl-native-ready
+        run: python scripts/ci-boringssl-cache.py ready
+      - name: Save exact BoringSSL native dependency archives
+        if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.boringssl-native-key.outputs.path }}
+          key: ${{ steps.boringssl-native-key.outputs.key }}
       - name: Upload sanitized trace logs on CI failure
         if: failure()
         uses: actions/upload-artifact@v4
