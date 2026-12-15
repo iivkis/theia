@@ -493,9 +493,16 @@ async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) 
                 }
             };
             if let Some(shared) = weak.upgrade() {
-                let mut state = shared.lock().expect("bridge mutex");
-                state.migrating = false;
-                let _ = reply.send(result);
+                let mut wakes = Vec::new();
+                {
+                    let mut state = shared.lock().expect("bridge mutex");
+                    state.migrating = false;
+                    if session.shutdown_phase() == ShutdownPhase::Closed {
+                        state.fail(internal(), &mut wakes);
+                    }
+                    let _ = reply.send(result);
+                }
+                notify(wakes);
             }
         }
         #[cfg(test)]
