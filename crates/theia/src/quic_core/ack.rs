@@ -97,6 +97,42 @@ mod tests {
     }
 
     #[test]
+    fn exact_range_budget_and_ecn_tail_are_atomic() {
+        // Independent wire values: largest=512, count=256, gap=0,
+        // singleton ranges at even packet numbers down to zero.
+        let mut wire = vec![0x42, 0, 0, 0x41, 0, 0];
+        wire.extend([0; 512]);
+        wire.extend([1, 2, 3]);
+        let mut pos = 0;
+        let ack = Ack::decode(&wire, &mut pos, true).unwrap();
+        assert_eq!(pos, wire.len());
+        assert_eq!(ack.ranges.len(), 257);
+        assert_eq!(ack.ecn, Some([1, 2, 3]));
+        for (index, range) in ack.ranges.iter().enumerate() {
+            let packet = 512 - 2 * index as u64;
+            assert_eq!(
+                *range,
+                Range {
+                    first: packet,
+                    last: packet,
+                }
+            );
+        }
+        for end in 0..wire.len() {
+            let mut cursor = 0;
+            assert!(Ack::decode(&wire[..end], &mut cursor, true).is_none());
+            assert_eq!(cursor, 0);
+        }
+
+        // A complete extra range must not bypass the configured budget.
+        let mut excessive = vec![0x42, 2, 0, 0x41, 1, 0];
+        excessive.extend([0; 514]);
+        let mut cursor = 0;
+        assert!(Ack::decode(&excessive, &mut cursor, false).is_none());
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
     fn rejects_underflow_and_excessive_range_count() {
         for bytes in [
             &[1, 0, 0, 2][..],
