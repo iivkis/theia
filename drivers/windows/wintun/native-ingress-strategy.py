@@ -858,7 +858,14 @@ def check_guest_release(application, capture, policy_sha256=None):
         raise ValueError("missing exact guest lifecycle or reviewed policy evidence")
 
 
-def verify_matrix(directory, sha256):
+def verify_matrix(directory, sha256, cases):
+    """Revalidate all evidence against the exact, previously validated plan."""
+    planned = {(case["ingress"], case["strategy"], case["family"], case["phase"]): case
+               for case in cases}
+    expected = {(i,s,f,p) for i in ("proxy","tun") for s in STRATEGIES
+                for f in (4,6) for p in ("direct","modify")}
+    if len(cases) != len(expected) or planned.keys() != expected:
+        raise ValueError("matrix evidence requires the complete reviewed plan")
     seen_runs, seen_captures, seen_names = set(), set(), set()
     count = 0
     for ingress in ("proxy","tun"):
@@ -867,9 +874,15 @@ def verify_matrix(directory, sha256):
                 comparison = None
                 for phase in ("direct","modify"):
                     app, peer = verify_case(directory/f"{ingress}-{strategy}-v{family}-{phase}",sha256)
-                    check_guest_release(app, peer["capture"])
+                    case = planned[ingress,strategy,family,phase]
+                    check_guest_release(app, peer["capture"], case["policy_sha256"])
                     if (app["ingress"],app["strategy"],app["family"],app["phase"])!=(ingress,strategy,family,phase):
                         raise ValueError("mislabelled matrix case")
+                    if (any(app.get(k) != case[k] for k in ("run","name","resolver"))
+                            or ipaddress.ip_address(peer["origin"]) != ipaddress.ip_address(case["origin"])
+                            or ipaddress.ip_address(peer["guest_source"]) != ipaddress.ip_address(case["guest_source"])
+                            or ipaddress.ip_address(app["resolver_bootstrap"]) != ipaddress.ip_address(case["resolver_bind"])):
+                        raise ValueError("matrix evidence differs from reviewed case plan")
                     if app["run"] in seen_runs or app["name"] in seen_names or peer["capture"] in seen_captures:
                         raise ValueError("reused matrix identity")
                     seen_runs.add(app["run"])
@@ -936,7 +949,7 @@ def peer_matrix(args):
         peer_suite(argparse.Namespace(**fields,sha256=sha,seconds=args.seconds,
                                        policy_sha256=case["policy_sha256"],
                                        directory=args.directory/name))
-    count=verify_matrix(args.directory,sha)
+    count=verify_matrix(args.directory,sha,cases)
     temporary=args.directory/"matrix-complete.pending"
     with temporary.open("x",encoding="utf-8") as output:
         json.dump(dict(sha256=sha,plan_sha256=digest(plan_bytes),cases=count),output)
@@ -1102,6 +1115,8 @@ def main():
     matrix = sub.add_parser("verify-matrix")
     matrix.add_argument("--directory",type=Path,required=True)
     matrix.add_argument("--sha256",required=True)
+    matrix.add_argument("--plan",type=Path,required=True,
+                        help="original reviewed 48-case plan; never infer it from evidence")
     suite = sub.add_parser("peer-matrix")
     suite.add_argument("--isolated-fixture",required=True,action="store_true")
     suite.add_argument("--plan",type=Path,required=True)
@@ -1118,7 +1133,13 @@ def main():
             verify_case(args.directory,args.sha256)
             print("NATIVE_STRATEGY_APPLICATION_PEER_PACKET_OK")
         else:
-            print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {verify_matrix(args.directory,args.sha256)} cases")
+            if args.plan.stat().st_size>1024*1024:
+                raise ValueError("oversized reviewed matrix plan")
+            sha,cases=matrix_plan(json.loads(args.plan.read_bytes()))
+            if sha!=args.sha256:
+                raise ValueError("reviewed plan image differs from expected image")
+            count=verify_matrix(args.directory,sha,cases)
+            print(f"NATIVE_STRATEGY_APPLICATION_PEER_MATRIX_OK: {count} cases")
         return
     if (not re.fullmatch(r"[0-9a-f]{32}",args.run) or args.run not in args.name.split(".")
             or not product_hostname(args.name)
