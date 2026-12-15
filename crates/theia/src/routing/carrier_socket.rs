@@ -649,7 +649,7 @@ pub(crate) mod migration_fixture {
     }
     #[derive(Default)]
     pub(crate) struct Owner {
-        tuples: Tuples,
+        pub(crate) tuples: Tuples,
         retired: AtomicBool,
     }
     impl Registrar for Owner {
@@ -658,7 +658,8 @@ pub(crate) mod migration_fixture {
         }
         fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
             let tuple = (socket.local_addr()?, peer);
-            if self.retired.load(Ordering::Acquire)
+            if !tuple.0.ip().is_loopback() || !peer.ip().is_loopback()
+                || self.retired.load(Ordering::Acquire)
                 || !self.tuples.lock().unwrap().insert(tuple)
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -666,7 +667,7 @@ pub(crate) mod migration_fixture {
             Ok(Lease::retain(Held { tuples: self.tuples.clone(), tuple }))
         }
         fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-            if self.retired.load(Ordering::Acquire) {
+            if !peer.ip().is_loopback() || self.retired.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             Ok(SocketAddr::new(peer.ip(), 0))
