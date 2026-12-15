@@ -261,6 +261,168 @@ async fn production_h2_h3_asymmetric_traffic_half_close_and_idle() {
     .await;
 }
 
+async fn churn_exchange(
+    app: &mut tokio::io::DuplexStream,
+    remote: &mut tokio::net::TcpStream,
+    marker: u8,
+) {
+    let outbound = [marker; 32];
+    let inbound = [!marker; 32];
+    app.write_all(&outbound).await.unwrap();
+    let mut actual = [0; 32];
+    remote.read_exact(&mut actual).await.unwrap();
+    assert_eq!(actual, outbound);
+    remote.write_all(&inbound).await.unwrap();
+    app.read_exact(&mut actual).await.unwrap();
+    assert_eq!(actual, inbound);
+}
+
+async fn churn_lane(
+    target: TcpListener,
+    mut app: tokio::io::DuplexStream,
+    relay: tokio::task::JoinHandle<Result<(), ClientError>>,
+    marker: u8,
+    cancel: bool,
+    after_cancel: Arc<tokio::sync::Barrier>,
+) {
+    let (mut remote, _) = target.accept().await.unwrap();
+    churn_exchange(&mut app, &mut remote, marker).await;
+    if cancel {
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        // The origin must lose exactly this stream, not wait for the
+        // carrier idle deadline. A reset is also a terminal close.
+        let mut byte = [0];
+        match remote.read(&mut byte).await {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            result => panic!("cancelled origin remained active: {result:?}"),
+        }
+        after_cancel.wait().await;
+    } else {
+        // Both cancelled origins must be closed before this second round.
+        after_cancel.wait().await;
+        churn_exchange(&mut app, &mut remote, marker | 0x80).await;
+        app.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        remote.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        remote.shutdown().await.unwrap();
+        app.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        relay.await.unwrap().unwrap();
+    }
+}
+
+macro_rules! pooled_churn {
+    ($client:expr) => {{
+        let client = $client;
+        let anchor_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let anchor = client
+            .open(
+                Address::V4([127, 0, 0, 1]),
+                anchor_target.local_addr().unwrap().port(),
+                fixture_digest(),
+            )
+            .await
+            .unwrap();
+        let (mut anchor_remote, _) = anchor_target.accept().await.unwrap();
+        // Keep an admitted lease throughout all waves to prove reuse.
+        // Its relay starts once all admissions have been checked.
+        for wave in 0..5u8 {
+            let mut targets = Vec::new();
+            for _ in 0..4 {
+                targets.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            }
+            let port = |index: usize| targets[index].local_addr().unwrap().port();
+            let open = |port| client.open(Address::V4([127, 0, 0, 1]), port, fixture_digest());
+            let (a, b, c, d) = tokio::join!(open(port(0)), open(port(1)), open(port(2)), open(port(3)));
+            let tunnels = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
+            assert!(tunnels.iter().all(|tunnel| anchor.shares_transport_with(tunnel)));
+            let mut lanes = JoinSet::new();
+            let after_cancel = Arc::new(tokio::sync::Barrier::new(4));
+            for (index, (target, tunnel)) in targets.into_iter().zip(tunnels).enumerate() {
+                let (app, local) = tokio::io::duplex(128);
+                let relay = tokio::spawn(tunnel.relay(local));
+                lanes.spawn(churn_lane(
+                    target,
+                    app,
+                    relay,
+                    wave * 4 + index as u8,
+                    (index + usize::from(wave)) % 2 == 0,
+                    after_cancel.clone(),
+                ));
+            }
+            while let Some(result) = lanes.join_next().await {
+                result.unwrap();
+            }
+        }
+        let (mut app, local) = tokio::io::duplex(128);
+        let relay = tokio::spawn(anchor.relay(local));
+        churn_exchange(&mut app, &mut anchor_remote, 0x7f).await;
+        app.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        anchor_remote.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        anchor_remote.shutdown().await.unwrap();
+        app.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        relay.await.unwrap().unwrap();
+    }};
+}
+
+async fn exercise_pooled_churn(transport: Transport, split: bool) {
+    let (fixture, _servers) = Fixture::start().await;
+    let token = URL_SAFE_NO_PAD.encode(TOKEN);
+    match transport {
+        Transport::H2 => {
+            pooled_churn!(H2Client::new(
+                &fixture.h2.to_string(),
+                "localhost",
+                &token,
+                fixture.roots.clone(),
+            )
+            .unwrap()
+            .with_stream_up(split)
+            .unwrap()
+            .with_connection_pool());
+        }
+        Transport::H3 => {
+            pooled_churn!(H3Client::new(
+                fixture.h3,
+                "localhost",
+                &token,
+                fixture.roots.clone(),
+            )
+            .unwrap()
+            .with_stream_up(split)
+            .unwrap()
+            .with_connection_pool());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_pooled_h2_h3_cancel_and_reuse_across_waves() {
+    timeout(Duration::from_secs(20), async {
+        let mut cases = JoinSet::new();
+        for transport in [Transport::H2, Transport::H3] {
+            for split in [false, true] {
+                cases.spawn(exercise_pooled_churn(transport, split));
+            }
+        }
+        while let Some(result) = cases.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .expect("bounded concurrent native pooled churn matrix");
+}
+
 fn fixture_digest() -> [u8; 32] {
     theia::routing::snapshot::Snapshot::build("theia-example", 1, &[], &[], &[])
         .unwrap()

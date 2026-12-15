@@ -204,6 +204,49 @@ mod tests {
     }
 
     #[test]
+    fn retired_probe_feedback_cannot_raise_new_path_or_rejected_mtu() {
+        let start = Instant::now();
+        let mut d = Discovery::new(1452, start);
+        let old_size = d.candidate().unwrap();
+        d.sent(1, old_size);
+        let changed = start + Duration::from_secs(2);
+        d.reset_path(changed);
+        let new_size = d.candidate().unwrap();
+        d.sent(2, new_size);
+        d.feedback(
+            &Outcome {
+                acknowledged: vec![packet(1, old_size, start, true)],
+                ..Outcome::default()
+            },
+            changed,
+        );
+        assert_eq!(d.current(), BASE);
+        assert!(d.candidate().is_none()); // new probe still pending
+
+        d.local_reject(new_size, changed);
+        let next = d.candidate().unwrap();
+        assert!(next < new_size);
+        d.feedback(
+            &Outcome {
+                acknowledged: vec![packet(2, new_size, changed, true)],
+                ..Outcome::default()
+            },
+            changed,
+        );
+        assert_eq!(d.current(), BASE);
+        assert_eq!(d.candidate(), Some(next));
+        d.sent(3, next);
+        d.feedback(
+            &Outcome {
+                acknowledged: vec![packet(3, next, changed, true)],
+                ..Outcome::default()
+            },
+            changed,
+        );
+        assert_eq!(d.current(), next);
+    }
+
+    #[test]
     fn larger_data_blackhole_falls_back_to_base() {
         let now = Instant::now();
         let mut d = Discovery::new(1452, now);

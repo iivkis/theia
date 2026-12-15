@@ -265,6 +265,69 @@ mod tests {
         assert_eq!(result, Err("close timeout"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn terminal_tail_keeps_inflight_read_across_opposite_fin() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut decoder, mut peer) = tokio::io::duplex(8);
+        let (done, finished) = oneshot::channel();
+        let (entered, observed) = oneshot::channel();
+        let tail = async {
+            let first = decoder.read_u8().await.map_err(|_| "read")?;
+            entered.send(()).unwrap();
+            let second = decoder.read_u8().await.map_err(|_| "read")?;
+            Ok::<_, &str>([first, second])
+        };
+        let exchange = async move {
+            use tokio::io::AsyncWriteExt;
+            peer.write_all(&[1]).await.unwrap();
+            observed.await.unwrap();
+            done.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            peer.write_all(&[2]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(receive_tail(tail, finished, "timeout"), exchange);
+        assert_eq!(result, Ok([1, 2]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_and_peer_error_drop_the_other_pending_direction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropNotice<'a>(&'a AtomicBool);
+        impl Drop for DropNotice<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for peer_error in [false, true] {
+            for upload_pending in [false, true] {
+                let activity = Activity::new();
+                let dropped = AtomicBool::new(false);
+                let notice = DropNotice(&dropped);
+                let pending = async move {
+                    let _notice = notice;
+                    std::future::pending::<Result<(), &str>>().await
+                };
+                let other = async {
+                    if peer_error {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        Err("peer")
+                    } else {
+                        std::future::pending::<Result<(), &str>>().await
+                    }
+                };
+                let result = if upload_pending {
+                    activity.run(pending, other, "idle").await
+                } else {
+                    activity.run(other, pending, "idle").await
+                };
+                assert_eq!(result, Err(if peer_error { "peer" } else { "idle" }));
+                assert!(dropped.load(Ordering::SeqCst));
+            }
+        }
+    }
+
     // Exercise the real shared deadline implementation with paused Tokio time.
     // No network-soak claim: the real H2/H3 socket matrix is separately bounded.
     #[tokio::test(start_paused = true)]
