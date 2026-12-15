@@ -363,6 +363,54 @@ mod tests {
     }
 
     #[test]
+    fn frame_decoder_enforces_length_and_offset_boundaries() {
+        let mut maximum = vec![0x06];
+        maximum.extend([0xff; 8]); // Offset = 2^62 - 1.
+        maximum.push(0);
+        assert_eq!(
+            decode(&maximum, Space::Handshake).unwrap(),
+            [Frame::Crypto {
+                offset: MAX_VARINT,
+                data: &[],
+            }]
+        );
+        *maximum.last_mut().unwrap() = 1;
+        maximum.push(0x42);
+        assert_eq!(decode(&maximum, Space::Handshake), Err(Error::Limit));
+
+        let mut stream = vec![0x0e, 0];
+        stream.extend([0xff; 8]);
+        stream.extend([1, 0x42]);
+        assert_eq!(decode(&stream, Space::Application), Err(Error::Limit));
+
+        // Independent, length-bearing frame vectors; every strict prefix
+        // must fail rather than expose a partially decoded frame.
+        let cases: &[(&[u8], Space)] = &[
+            (&[6, 3, 3, 1, 2, 3], Space::Handshake),
+            (&[0x0f, 4, 2, 3, 1, 2, 3], Space::Application),
+            (&[0x1c, 1, 6, 3, 1, 2, 3], Space::Initial),
+        ];
+        for &(wire, space) in cases {
+            assert_eq!(decode(wire, space).unwrap().len(), 1);
+            for end in 0..wire.len() {
+                assert!(decode(&wire[..end], space).is_err());
+            }
+        }
+        assert_eq!(
+            decode(&[1; MAX_FRAMES], Space::Application).unwrap().len(),
+            MAX_FRAMES
+        );
+        assert_eq!(
+            decode(&vec![0; MAX_PACKET], Space::Initial).unwrap(),
+            [Frame::Padding]
+        );
+        assert_eq!(
+            decode(&vec![0; MAX_PACKET + 1], Space::Initial),
+            Err(Error::Limit)
+        );
+    }
+
+    #[test]
     fn cid_and_path_frames() {
         let mut bytes = vec![0x18, 2, 1, 1, 9];
         bytes.extend([4; 16]);
