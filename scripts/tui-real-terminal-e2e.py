@@ -518,6 +518,50 @@ def wininet_snapshot():
     )
 
 
+def wininet_effective_snapshot():
+    """Query the actual four documented WinINet options, not registry caches."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Value(c.Union):
+        _fields_ = [("number", w.DWORD), ("text", c.c_void_p), ("filetime", w.FILETIME)]
+
+    class Option(c.Structure):
+        _fields_ = [("id", w.DWORD), ("value", Value)]
+
+    class Options(c.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("connection", c.c_void_p),
+            ("count", w.DWORD), ("error", w.DWORD), ("options", c.POINTER(Option)),
+        ]
+
+    query = c.WinDLL("wininet", use_last_error=True).InternetQueryOptionW
+    query.argtypes = [c.c_void_p, w.DWORD, c.c_void_p, c.POINTER(w.DWORD)]
+    query.restype = w.BOOL
+    free = c.WinDLL("kernel32").GlobalFree
+    free.argtypes = [c.c_void_p]
+    free.restype = c.c_void_p
+    # FLAGS_UI first, then the documented legacy FLAGS option if unavailable.
+    for flag in (10, 1):
+        fields = (Option * 4)()
+        for option, identifier in zip(fields, (flag, 2, 3, 4)):
+            option.id = identifier
+        request = Options(c.sizeof(Options), None, 4, 0, fields)
+        length = w.DWORD(c.sizeof(Options))
+        try:
+            if query(None, 75, c.byref(request), c.byref(length)) and request.error == 0:
+                return (
+                    fields[0].value.number,
+                    *(c.wstring_at(option.value.text) if option.value.text else ""
+                      for option in fields[1:]),
+                )
+        finally:
+            for option in fields[1:]:
+                if option.value.text:
+                    free(option.value.text)
+    raise AssertionError("independent WinINet readback failed")
+
+
 def drive_standalone_proxy_lifecycle(binary, config):
     """Reuse the disposable native WinINet lane, with no external egress."""
     assert os.name == "nt"
@@ -591,15 +635,15 @@ language = "ru"
         assert len(matches) == 1, "standalone review did not supply exact digest"
         return matches[0]
 
-    before = wininet_snapshot()
+    before = wininet_effective_snapshot()
     proxy_status(binary, "NoJournal")
     digest = digest_of(invoke("enroll"))
     assert digest_of(invoke("connect")) == digest
-    assert path.read_bytes() == initial and wininet_snapshot() == before
+    assert path.read_bytes() == initial and wininet_effective_snapshot() == before
     assert_closed()
     assert invoke("connect", "--confirm", "00" * 32).returncode != 0
     assert invoke("enroll", "--confirm", digest).returncode == 0
-    assert path.read_bytes() == initial and wininet_snapshot() == before
+    assert path.read_bytes() == initial and wininet_effective_snapshot() == before
     proxy_status(binary, "NoJournal")
 
     prior = None
@@ -627,7 +671,10 @@ language = "ru"
             assert binding is not None and binding[1] == digest, "standalone live binding missing"
             instance, policy = binding
             proxy_status(binary, "PendingOwned")
-            assert wininet_snapshot() != before, "standalone did not own WinINet"
+            assert wininet_effective_snapshot() == (
+                3, f"http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}",
+                "<local>;localhost;127.0.0.1;[::1]", before[3],
+            ), "standalone did not publish the exact WinINet settings"
             stale = prior if prior is not None else "00" * 32
             assert instance != stale, "standalone owner identity reused"
             assert invoke("disconnect", "--instance", stale, "--revision", "1",
@@ -646,7 +693,7 @@ language = "ru"
             assert stopped.returncode == 0, "standalone disconnect not accepted"
             assert process.wait(timeout=7) == 0, "standalone owner did not exit cleanly"
             proxy_status(binary, "NoJournal")
-            assert wininet_snapshot() == before, "standalone stop did not restore exact registry values"
+            assert wininet_effective_snapshot() == before, "standalone stop did not restore exact WinINet options"
             assert path.read_bytes() == initial
             assert_closed()
             prior = instance
