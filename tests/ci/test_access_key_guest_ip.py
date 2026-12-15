@@ -100,5 +100,59 @@ class StreamedGuestArtifactTests(TestCase):
                 driver.copy_into_guest(source, "/tmp/theia")
 
 
+class CrossHostEvidenceTests(TestCase):
+    def test_requires_exact_named_windows_test_and_success_summary(self) -> None:
+        marker = f"test {driver.WINDOWS_FIXTURE} ... ok\n".encode()
+        summary = b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"
+        for code, output, accepted in (
+            (0, marker + summary, True),
+            (0, b"test result: ok. 0 passed; 0 failed;\n", False),
+            (0, summary, False),
+            (0, marker + marker + summary, False),
+            (0, marker + summary + summary, False),
+            (1, marker + summary, False),
+        ):
+            with self.subTest(code=code, output=output):
+                reply = SimpleNamespace(returncode=code, stdout=output)
+                with patch.object(driver.subprocess, "run", return_value=reply):
+                    if accepted:
+                        driver.run_windows_fixture(Path("fixture.exe"), {})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "failed or did not run"):
+                            driver.run_windows_fixture(Path("fixture.exe"), {})
+
+    def test_requires_guest_exit_zero_and_no_premature_exit(self) -> None:
+        from unittest.mock import Mock
+        for status in (0, 7):
+            server = Mock()
+            server.poll.side_effect = [None, status]
+            server.wait.return_value = status
+            with patch.object(driver.subprocess, "run") as stop:
+                if status == 0:
+                    driver.stop_guest(server, "/tmp/test")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
+                        driver.stop_guest(server, "/tmp/test")
+                self.assertTrue(stop.call_args.kwargs["check"])
+                server.kill.assert_not_called()
+        server = Mock()
+        server.poll.return_value = 0
+        with patch.object(driver.subprocess, "run") as stop:
+            with self.assertRaisesRegex(RuntimeError, "exited before"):
+                driver.stop_guest(server, "/tmp/test")
+            stop.assert_not_called()
+
+    def test_guest_stop_timeout_kills_and_remains_failure(self) -> None:
+        from unittest.mock import Mock
+        server = Mock()
+        server.poll.return_value = None
+        server.wait.side_effect = [subprocess.TimeoutExpired("guest", 12), -9]
+        with patch.object(driver.subprocess, "run"):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                driver.stop_guest(server, "/tmp/test")
+        server.kill.assert_called_once()
+        self.assertEqual(server.wait.call_count, 2)
+
+
 if __name__ == "__main__":
     main()
