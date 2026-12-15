@@ -630,6 +630,73 @@ fn windows_route_binding_inner(
         .then_some((SocketAddr::new(ip, 0), interface))
 }
 
+#[cfg(all(test, any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+pub(crate) mod migration_fixture {
+    use super::*;
+    use std::{
+        collections::HashSet,
+        sync::{atomic::{AtomicBool, Ordering}, Mutex},
+    };
+    pub(crate) type Tuples = Arc<Mutex<HashSet<(SocketAddr, SocketAddr)>>>;
+    struct Held {
+        tuples: Tuples,
+        tuple: (SocketAddr, SocketAddr),
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.tuples.lock().unwrap().remove(&self.tuple);
+        }
+    }
+    #[derive(Default)]
+    pub(crate) struct Owner {
+        tuples: Tuples,
+        retired: AtomicBool,
+    }
+    impl Registrar for Owner {
+        fn tcp(&self, _: &TcpSocket, _: SocketAddr) -> io::Result<Lease> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
+            let tuple = (socket.local_addr()?, peer);
+            if self.retired.load(Ordering::Acquire)
+                || !self.tuples.lock().unwrap().insert(tuple)
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(Lease::retain(Held { tuples: self.tuples.clone(), tuple }))
+        }
+        fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+            if self.retired.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(SocketAddr::new(peer.ip(), 0))
+        }
+        fn with_udp_migration(
+            &self,
+            old: SocketAddr,
+            candidate: Option<SocketAddr>,
+            peer: SocketAddr,
+            verified: &mut dyn FnMut(),
+        ) -> io::Result<()> {
+            let tuples = self.tuples.lock().unwrap();
+            if self.retired.load(Ordering::Acquire)
+                || !tuples.contains(&(old, peer))
+                || candidate.is_some_and(|local| !tuples.contains(&(local, peer)))
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            verified();
+            Ok(())
+        }
+        fn retire(&self) -> io::Result<()> {
+            let _tuples = self.tuples.lock().unwrap();
+            self.retired.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,67 +754,7 @@ mod tests {
     #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
     #[tokio::test]
     async fn staged_udp_registration_retains_both_tuples_and_rejects_wrong_owner() {
-        use std::{
-            collections::HashSet,
-            sync::{atomic::{AtomicBool, Ordering}, Mutex},
-        };
-        type Tuples = Arc<Mutex<HashSet<(SocketAddr, SocketAddr)>>>;
-        struct Held {
-            tuples: Tuples,
-            tuple: (SocketAddr, SocketAddr),
-        }
-        impl Drop for Held {
-            fn drop(&mut self) {
-                self.tuples.lock().unwrap().remove(&self.tuple);
-            }
-        }
-        #[derive(Default)]
-        struct Owner {
-            tuples: Tuples,
-            retired: AtomicBool,
-        }
-        impl Registrar for Owner {
-            fn tcp(&self, _: &TcpSocket, _: SocketAddr) -> io::Result<Lease> {
-                Err(io::ErrorKind::PermissionDenied.into())
-            }
-            fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
-                let tuple = (socket.local_addr()?, peer);
-                if self.retired.load(Ordering::Acquire)
-                    || !self.tuples.lock().unwrap().insert(tuple)
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Ok(Lease::retain(Held { tuples: self.tuples.clone(), tuple }))
-            }
-            fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-                if self.retired.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Ok(SocketAddr::new(peer.ip(), 0))
-            }
-            fn with_udp_migration(
-                &self,
-                old: SocketAddr,
-                candidate: Option<SocketAddr>,
-                peer: SocketAddr,
-                verified: &mut dyn FnMut(),
-            ) -> io::Result<()> {
-                let tuples = self.tuples.lock().unwrap();
-                if self.retired.load(Ordering::Acquire)
-                    || !tuples.contains(&(old, peer))
-                    || candidate.is_some_and(|local| !tuples.contains(&(local, peer)))
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                verified();
-                Ok(())
-            }
-            fn retire(&self) -> io::Result<()> {
-                let _tuples = self.tuples.lock().unwrap();
-                self.retired.store(true, Ordering::Release);
-                Ok(())
-            }
-        }
+        use super::migration_fixture::Owner;
 
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             let peer = UdpSocket::bind(bind).await.unwrap();
