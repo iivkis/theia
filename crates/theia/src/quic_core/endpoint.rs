@@ -454,6 +454,15 @@ impl LabSession {
     /// CID and recovery reset. The original socket scope cannot be expanded.
     /// Existing streams and cryptographic packet numbers remain intact.
     pub async fn rebind(&mut self, socket: UdpSocket, now: Instant) -> Result<(), Error> {
+        self.rebind_checked(socket, now, None).await
+    }
+
+    pub(crate) async fn rebind_checked(
+        &mut self,
+        socket: UdpSocket,
+        now: Instant,
+        gate: Option<&dyn PacketGate>,
+    ) -> Result<(), Error> {
         // The native carrier lease belongs to the old kernel socket.
         // Never replace it with an unregistered SessionIo::direct.
         // A fresh admitted connection is required until transactional
@@ -504,7 +513,9 @@ impl LabSession {
             session.scheduler.disable_mtu();
         }
         let peer = session.paths.active();
-        session.send_path(peer, &[1], now, None).await?;
+        if !session.send_path(peer, &[1], now, gate).await? {
+            return Err(Error::Closed);
+        }
         commit.committed = true;
         drop(previous);
         Ok(())
@@ -536,7 +547,7 @@ impl LabSession {
         frame: &[u8],
         now: Instant,
         gate: Option<&dyn PacketGate>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.send_path_sized(peer, frame, MTU, now, gate).await
     }
 
@@ -547,7 +558,7 @@ impl LabSession {
         size: usize,
         now: Instant,
         gate: Option<&dyn PacketGate>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if !self.scheduler.can_send_path() {
             return Err(Error::Protocol);
         }
@@ -580,7 +591,7 @@ impl LabSession {
             self.scheduler
                 .burn_unsent(number, now)
                 .map_err(Error::Schedule)?;
-            return Ok(());
+            return Ok(false);
         };
         match result {
             Ok((n, _)) if n == packet.len() => {
@@ -599,7 +610,7 @@ impl LabSession {
                         }
                     }
                 }
-                Ok(())
+                Ok(true)
             }
             // A failed candidate must not kill the old validated route.
             // These synchronous failures did not transmit this packet;
@@ -615,7 +626,8 @@ impl LabSession {
             {
                 self.scheduler
                     .burn_unsent(number, now)
-                    .map_err(Error::Schedule)
+                    .map_err(Error::Schedule)?;
+                Ok(false)
             }
             Ok(_) => Err(Error::Protocol),
             Err(e) => Err(Error::Io(e)),
@@ -1665,6 +1677,46 @@ mod tests {
         assert!(session.protection.is_none());
         assert!(matches!(session.open_uni(), Err(Error::Closed)));
         assert!(matches!(session.queue(stream, b"retry", false), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn rebind_send_cancelled_by_driver_gate_cannot_commit() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
+        let mut session = LabSession::connect(
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
+        session.confirmed = true;
+        let gate = TestGate {
+            cancelled: AtomicBool::new(true),
+            ready: Notify::new(),
+        };
+        let replacement = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(matches!(
+            session.rebind_checked(replacement, Instant::now(), Some(&gate)).await,
+            Err(Error::Closed)
+        ));
+        assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
+        assert!(session.protection.is_none());
+        let mut buffer = [0; MTU];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
