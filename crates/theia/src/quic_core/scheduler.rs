@@ -661,6 +661,10 @@ impl Scheduler {
         path.window.in_flight().saturating_add(MTU) <= path.window.cwnd()
     }
 
+    pub(crate) fn can_send_candidate(&self) -> bool {
+        self.ledger.can_record_candidate()
+    }
+
     /// Unvalidated path probes have their own bounded amplification and
     /// retry policy. They consume the shared wire PN but not active flight.
     pub(crate) fn record_candidate_path(
