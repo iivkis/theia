@@ -256,9 +256,13 @@ language = "ru"
         for thread in origins:
             thread.start()
         logs = private / "server.log"
+        # Use the same real management-readiness boundary as the accepted
+        # dual-mode terminal fixture before starting the replay barrier.
+        server_env = dict(os.environ, THEIA_CONTROL_DIR=str(private))
         with logs.open("wb") as stderr:
             process = subprocess.Popen(
                 [str(binary), "server", "run", "--config", str(runtime_toml)],
+                env=server_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
@@ -270,11 +274,20 @@ language = "ru"
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
                         raise RuntimeError(f"Linux Theia server exited before readiness (exit={process.returncode})")
-                    try:
-                        with socket.create_connection(("127.0.0.1", args.port), timeout=0.25):
-                            break
-                    except OSError:
-                        time.sleep(0.1)
+                    status = subprocess.run(
+                        [str(binary), "server", "status"], env=server_env,
+                        stdin=subprocess.DEVNULL, capture_output=True,
+                        timeout=3, check=False,
+                    )
+                    if status.returncode == 0 and b"authorization revision=1" in status.stdout:
+                        try:
+                            # Probe only Own-TLS, never the isolated reference
+                            # or the REALITY listener without authentication.
+                            with socket.create_connection(("127.0.0.1", args.port), timeout=0.25):
+                                break
+                        except OSError:
+                            pass
+                    time.sleep(0.1)
                 else:
                     raise RuntimeError("Linux Theia server failed to bind")
                 (shared / "ready").write_text("LINUX_SERVER_READY\n", encoding="ascii")
