@@ -661,6 +661,16 @@ impl Scheduler {
         path.window.in_flight().saturating_add(MTU) <= path.window.cwnd()
     }
 
+    /// Unvalidated path probes have their own bounded amplification and
+    /// retry policy. They consume the shared wire PN but not active flight.
+    pub(crate) fn record_candidate_path(
+        &mut self,
+        number: u64,
+        now: Instant,
+    ) -> Result<(), Error> {
+        self.ledger.record_candidate(number, now).map_err(|_| Error::Ledger)
+    }
+
     pub fn record_path(&mut self, number: u64, bytes: usize, now: Instant) -> Result<(), Error> {
         if bytes == 0 || bytes > MTU as usize || !self.can_send_path() {
             return Err(Error::Window);
@@ -759,10 +769,8 @@ impl Scheduler {
             Duration::from_micros(ack.delay.saturating_mul(1u64 << self.ack_delay_exponent));
         let limit = self.ack_delay_limit();
         let confirmed = self.confirmed;
-        let largest_sent_at = ack
-            .ranges
-            .first()
-            .and_then(|range| self.ledger.sent_at(range.last));
+        let largest = self.ledger.largest_recovery_ack(ack);
+        let largest_sent_at = largest.and_then(|number| self.ledger.sent_at(number));
         let outcome = {
             let mut path = self.path.lock().expect("path lock");
             self.ledger
@@ -775,6 +783,11 @@ impl Scheduler {
                 })
                 .map_err(|_| Error::Ledger)?
         };
+        // A validated ACK for candidate-only sends is not delivery
+        // evidence for the active path, including ECN and PTO backoff.
+        if largest.is_none() {
+            return Ok(());
+        }
         // Retain aliases for declared-lost packets until any copy is ACKed.
         let completed: BTreeSet<u64> = self
             .aliases
@@ -810,7 +823,13 @@ impl Scheduler {
             }
         }
         let new_delivery = outcome.newly_acked_eliciting;
-        let ce = self.ecn.acknowledge(ack, largest_sent_at, now);
+        // If a candidate PN is the largest, do not associate the ECN
+        // report with a different active-path send timestamp.
+        let ce = if ack.ranges.first().is_some_and(|r| Some(r.last) == largest) {
+            self.ecn.acknowledge(ack, largest_sent_at, now)
+        } else {
+            None
+        };
         if ce.is_some() {
             self.path.lock().expect("path lock").undo = None;
         }
@@ -1575,6 +1594,34 @@ mod tests {
             s.path.lock().unwrap().bbr.as_ref().unwrap().bandwidth(),
             5000
         );
+    }
+
+    #[test]
+    fn candidate_probes_do_not_change_active_flight_rtt_or_pto() {
+        for bbr in [false, true] {
+            let now = Instant::now();
+            let mut s = if bbr {
+                Scheduler::with_bbr(now)
+            } else {
+                Scheduler::default()
+            };
+            s.record_path(0, 1200, now).unwrap();
+            let pto = s.pto_deadline();
+            let rtt = s.measured_rtt();
+            let cwnd = s.path.lock().unwrap().window.cwnd();
+            for pn in 1..=4 {
+                s.record_candidate_path(pn, now).unwrap();
+                s.acknowledge(&ack(pn), now + Duration::from_millis(1))
+                    .unwrap();
+            }
+            assert_eq!(s.ledger.bytes_in_flight(), 1200);
+            assert_eq!(s.path.lock().unwrap().window.in_flight(), 1200);
+            assert_eq!(s.path.lock().unwrap().window.cwnd(), cwnd);
+            assert_eq!(s.pto_deadline(), pto);
+            assert_eq!(s.measured_rtt(), rtt);
+            s.acknowledge(&ack(0), now + Duration::from_millis(2)).unwrap();
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+        }
     }
 
     #[test]
