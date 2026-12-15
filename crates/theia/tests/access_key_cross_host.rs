@@ -951,7 +951,10 @@ async fn socks5_udp(proxy: SocketAddr, origin: u16) {
         b"native-cross-host-udp-last".as_slice(),
     ] {
         let request = [header.as_slice(), payload].concat();
-        assert_eq!(socket.send_to(&request, relay).await.unwrap(), request.len());
+        assert_eq!(
+            socket.send_to(&request, relay).await.unwrap(),
+            request.len()
+        );
         let mut response = [0; 2048];
         let (size, source) = timeout(Duration::from_secs(8), socket.recv_from(&mut response))
             .await
@@ -1226,14 +1229,18 @@ async fn reality_client_scenario(
             ..approval
         },
     ] {
-        assert!(reality_bootstrap::import(uri, bad, &enrollment, &trust, material, policy, now)
-            .is_err());
+        assert!(
+            reality_bootstrap::import(uri, bad, &enrollment, &trust, material, policy, now)
+                .is_err()
+        );
         assert!(!enrollment.exists() && !trust.exists());
         assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
     }
-    reality_bootstrap::import(uri, approval, &enrollment, &trust, material, policy, now)
-        .unwrap();
-    assert!(!absent_admission.exists(), "self-contained key required external material");
+    reality_bootstrap::import(uri, approval, &enrollment, &trust, material, policy, now).unwrap();
+    assert!(
+        !absent_admission.exists(),
+        "self-contained key required external material"
+    );
     let request = Request::Client(ClientRequest {
         enrollment,
         identity_sha256: fingerprint,
@@ -1257,7 +1264,11 @@ async fn reality_client_scenario(
     assert!(imported.auth_token.starts_with("file:"));
     assert!(reality_config::validate_client(imported, now).is_ok());
     let mut invalid = imported.clone();
-    invalid.transport = if transport == Transport::H2 { Transport::H3 } else { Transport::H2 };
+    invalid.transport = if transport == Transport::H2 {
+        Transport::H3
+    } else {
+        Transport::H2
+    };
     assert!(reality_config::validate_client(&invalid, now).is_err());
     let credential = PathBuf::from(imported.auth_token.strip_prefix("file:").unwrap());
     assert!(!fs::read_to_string(&config_path).unwrap().contains(uri));

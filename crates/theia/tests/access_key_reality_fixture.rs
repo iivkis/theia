@@ -10,8 +10,7 @@ use std::{fs, net::SocketAddr, path::PathBuf};
 use theia::{
     config::{self, Config, User},
     identity_publication::Publication,
-    reality_bootstrap,
-    reality_cli,
+    reality_bootstrap, reality_cli,
     reality_config::{self, Request, ServerRequest},
     reference_health::{self, Evidence, Plan, State, Store, Target},
 };
@@ -22,7 +21,10 @@ use zeroize::Zeroizing;
 fn prepare_authenticated_reality_cross_host() {
     use std::os::unix::fs::PermissionsExt;
 
-    assert_eq!(std::env::var("THEIA_REALITY_XHOST_RUN").as_deref(), Ok("yes"));
+    assert_eq!(
+        std::env::var("THEIA_REALITY_XHOST_RUN").as_deref(),
+        Ok("yes")
+    );
     let base = PathBuf::from(std::env::var_os("THEIA_REALITY_XHOST_DIRECTORY").unwrap());
     assert!(base.is_absolute());
     assert_eq!(fs::metadata(&base).unwrap().permissions().mode() & 0o077, 0);
@@ -116,6 +118,10 @@ fn prepare_authenticated_reality_cross_host() {
     let invitation = reality_bootstrap::Invitation::decode(&uri, now).unwrap();
     assert!(invitation.has_token());
     assert_eq!(invitation.fingerprint(), record.identity_sha256);
-    let fingerprint: String = record.identity_sha256.iter().map(|b| format!("{b:02x}")).collect();
+    let fingerprint: String = record
+        .identity_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     fs::write(base.join("cross-reality.identity"), fingerprint).unwrap();
 }
