@@ -1061,6 +1061,116 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn tcp_peer_half_close_preserves_upload_and_requires_clean_tail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct Writer {
+            frames: Vec<Frame>,
+            finished: Option<tokio::sync::oneshot::Sender<()>>,
+            aborted: bool,
+        }
+
+        impl FrameWriter for Writer {
+            async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
+                self.frames.push(frame.clone());
+                Ok(())
+            }
+
+            async fn finish(&mut self) -> Result<(), ClientError> {
+                self.finished.take().unwrap().send(()).unwrap();
+                Ok(())
+            }
+
+            fn abort(&mut self) {
+                self.aborted = true;
+            }
+        }
+
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for trailing in [false, true] {
+                let (mut state, _) = begin_hello().unwrap();
+                state
+                    .apply(
+                        Direction::Receive,
+                        &Frame::HelloAck {
+                            version: protocol::VERSION,
+                            accepted_capabilities: 0,
+                        },
+                    )
+                    .unwrap();
+                state
+                    .apply(
+                        Direction::Send,
+                        &Frame::OpenTcp {
+                            address: crate::protocol::Address::V4([127, 0, 0, 1]),
+                            port: 80,
+                        },
+                    )
+                    .unwrap();
+                state.apply(Direction::Receive, &Frame::OpenOk).unwrap();
+
+                let (local, mut app) = tokio::io::duplex(64);
+                let (peer, frames) = mpsc::channel(2);
+                let mut reader = CloseReader(frames);
+                let (finished, observed) = tokio::sync::oneshot::channel();
+                let mut writer = Writer {
+                    finished: Some(finished),
+                    ..Writer::default()
+                };
+                let exchange = async move {
+                    peer.send(Frame::Data(vec![9, 8])).await.unwrap();
+                    peer.send(Frame::Fin).await.unwrap();
+                    let mut received = Vec::new();
+                    app.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, [9, 8]);
+                    app.write_all(&[1, 2, 3]).await.unwrap();
+                    app.shutdown().await.unwrap();
+                    observed.await.unwrap();
+                    if trailing {
+                        peer.send(Frame::Data(vec![4])).await.unwrap();
+                    }
+                };
+                let (result, ()) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        relay_tcp(
+                            kind,
+                            1,
+                            &mut state,
+                            &mut writer,
+                            &mut reader,
+                            local,
+                            None,
+                            |_| {}
+                        ),
+                        exchange,
+                    )
+                })
+                .await
+                .expect("half-close exchange stalled");
+                assert_eq!(
+                    result,
+                    if trailing {
+                        Err(ClientError::Protocol)
+                    } else {
+                        Ok(())
+                    }
+                );
+                let mut sent = Vec::new();
+                for frame in writer.frames {
+                    match frame {
+                        Frame::Data(bytes) => sent.extend(bytes),
+                        _ => panic!("unexpected upload frame"),
+                    }
+                }
+                assert_eq!(sent, [1, 2, 3]);
+                assert!(writer.finished.is_none());
+                assert_eq!(writer.aborted, trailing);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames() {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             for peer_first in [false, true] {
