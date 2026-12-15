@@ -151,22 +151,51 @@ def failed_jobs(records, shards):
     return failed
 
 
-def get_json(url, token):
+def get_json(url, token, deadline=None):
+    """Retry transient REST metadata failures, never invalid evidence.
+
+    The initial run lookup has its own short bound; all subsequent lookups
+    share the original absolute attempt deadline, including pagination.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + 10
     request = Request(url, headers={
         "Authorization": "Bearer " + token,
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     })
-    with urlopen(request, timeout=5) as response:
-        return json.load(response)
+    for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("REST metadata request exceeded deadline")
+        try:
+            with urlopen(request, timeout=min(5, remaining)) as response:
+                data = json.load(response)
+            if time.monotonic() >= deadline:
+                raise ValueError("REST metadata response exceeded deadline")
+            return data
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            if status not in (408, 500, 502, 503, 504):
+                raise ValueError(f"REST metadata HTTP {status}") from None
+            reason = f"HTTP {status}"
+        except (URLError, TimeoutError, ConnectionError):
+            reason = "transport failure"
+        remaining = deadline - time.monotonic()
+        if attempt == 2 or remaining <= 0:
+            raise ValueError(f"REST metadata unavailable: {reason}") from None
+        print(f"Retrying transient REST metadata failure ({reason})", flush=True)
+        time.sleep(min(2 ** attempt, remaining))
+    raise AssertionError("unreachable metadata retry state")
 
 
-def list_artifacts(base, token):
+def list_artifacts(base, token, deadline):
     # A full retry has new artifact names. Older attempts can make the
     # manifest larger than one page; do not silently miss those pages.
     result = []
     for page in range(1, 21):
-        data = get_json(f"{base}/artifacts?per_page=100&page={page}", token)
+        data = get_json(f"{base}/artifacts?per_page=100&page={page}", token, deadline)
         records = data["artifacts"]
         if not isinstance(records, list) or len(records) > 100:
             raise ValueError("invalid artifact manifest")
@@ -246,8 +275,8 @@ def wait_native(mode):
     _, run_id, attempt, token, base, deadline = run_deadline()
     previous = None
     while (remaining := deadline - time.monotonic()) > 0:
-        missing = native_artifacts(list_artifacts(base, token), attempt, mode, run_id)
-        jobs = get_json(f"{base}/attempts/{attempt}/jobs?per_page=100", token)
+        missing = native_artifacts(list_artifacts(base, token, deadline), attempt, mode, run_id)
+        jobs = get_json(f"{base}/attempts/{attempt}/jobs?per_page=100", token, deadline)
         if jobs["total_count"] != len(jobs["jobs"]):
             raise ValueError("incomplete current-attempt jobs manifest")
         failed = failed_native_jobs(jobs["jobs"], mode)
@@ -271,7 +300,7 @@ def wait(shards, output):
     next_jobs = 0.0
     previous_missing = None
     while (remaining := deadline - time.monotonic()) > 0:
-        missing = collect_available(list_artifacts(base, token), attempt, shards, run_id,
+        missing = collect_available(list_artifacts(base, token, deadline), attempt, shards, run_id,
                                     downloaded, output,
                                     lambda identity: download_archive(repo, token, identity, deadline))
         if not missing:
@@ -282,7 +311,7 @@ def wait(shards, output):
             previous_missing = missing
         now = time.monotonic()
         if now >= next_jobs:
-            jobs = get_json(f"{base}/attempts/{attempt}/jobs?per_page=100", token)
+            jobs = get_json(f"{base}/attempts/{attempt}/jobs?per_page=100", token, deadline)
             if jobs["total_count"] != len(jobs["jobs"]):
                 raise ValueError("incomplete current-attempt jobs manifest")
             failed = failed_jobs(jobs["jobs"], shards)

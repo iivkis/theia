@@ -52,6 +52,49 @@ class CoverageTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "outside 500s budget"):
                             wait_cov.run_deadline()
 
+    def test_rest_metadata_retries_transient_errors_without_extending_deadline(self):
+        import io
+        from urllib.error import HTTPError, URLError
+
+        url = "https://api.github.com/repos/owner/repo/actions/runs/42/artifacts"
+        def error(status):
+            return HTTPError(url, status, "fixture", {}, io.BytesIO(b""))
+        clock = [1000.0]
+        def sleep(delay):
+            clock[0] += delay
+
+        with patch.object(wait_cov.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(wait_cov.time, "sleep", side_effect=sleep), \
+                patch.object(wait_cov, "urlopen", side_effect=[
+                    error(500), URLError("temporary"), io.BytesIO(b'{"artifacts":[]}'),
+                ]) as fetch:
+            self.assertEqual(wait_cov.get_json(url, "fixture-token", 1005.0), {"artifacts": []})
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(clock[0], 1003.0)
+            self.assertEqual([call.kwargs["timeout"] for call in fetch.call_args_list],
+                             [5, 4, 2])
+
+        clock[0] = 1000.0
+        with patch.object(wait_cov.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(wait_cov.time, "sleep", side_effect=sleep), \
+                patch.object(wait_cov, "urlopen", side_effect=error(500)) as fetch:
+            with self.assertRaisesRegex(ValueError, "exceeded deadline"):
+                wait_cov.get_json(url, "fixture-token", 1000.5)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(clock[0], 1000.5)
+
+        for status in (401, 403, 404):
+            with self.subTest(status=status), \
+                    patch.object(wait_cov, "urlopen", side_effect=error(status)) as fetch:
+                with self.assertRaisesRegex(ValueError, f"HTTP {status}"):
+                    wait_cov.get_json(url, "fixture-token")
+                self.assertEqual(fetch.call_count, 1)
+
+        with patch.object(wait_cov, "urlopen", return_value=io.BytesIO(b"bad json")) as fetch:
+            with self.assertRaises(json.JSONDecodeError):
+                wait_cov.get_json(url, "fixture-token")
+            self.assertEqual(fetch.call_count, 1)
+
     def test_native_wait_requires_exact_attempt_unique_artifacts_and_producers(self):
         names = ("access-key-linux-server-a2", "access-key-windows-compiled-a2", "access-key-windows-boringssl-a2")
         records = [{"name": name, "id": n + 1, "expired": False,
