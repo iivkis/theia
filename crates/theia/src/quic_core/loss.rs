@@ -606,6 +606,28 @@ mod tests {
     }
 
     #[test]
+    fn candidate_history_exhaustion_preserves_active_number_space() {
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        for number in 0..MAX_OUTSTANDING as u64 {
+            assert!(ledger.can_record_candidate());
+            ledger.record_candidate(number, now).unwrap();
+        }
+        let next = MAX_OUTSTANDING as u64;
+        assert!(!ledger.can_record_candidate());
+        assert_eq!(ledger.record_candidate(next, now), Err(Error::Limit));
+        ledger.record(packet(next, now)).unwrap();
+        let old = ledger
+            .acknowledge(&ack(next - 1), now, Duration::ZERO)
+            .unwrap();
+        assert_eq!(old.acknowledged_bytes, 0);
+        assert_eq!(ledger.bytes_in_flight(), 1200);
+        let active = ledger.acknowledge(&ack(next), now, Duration::ZERO).unwrap();
+        assert_eq!(active.acknowledged_bytes, 1200);
+        assert_eq!(ledger.bytes_in_flight(), 0);
+    }
+
+    #[test]
     fn candidate_numbers_do_not_advance_loss_frontier_or_inflate_packet_gap() {
         let now = Instant::now();
         let mut ledger = Ledger::default();
