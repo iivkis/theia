@@ -1500,7 +1500,11 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_driver_batches_release_owned_loopback_sockets() {
-        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, sync::oneshot};
+        use tokio::{
+            io::AsyncReadExt,
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

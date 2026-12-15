@@ -241,7 +241,10 @@ mod tests {
             (&[0x11, 0, 0, 0, 0, 1, 0], InvalidLength),
             (&[0x04, 0, 0, 0, 0, 1, 0], InvalidLength),
             (&[0x01, 0, 0, 0, 0, 6, 0, 2, 0, 0, 0, 0], UnsupportedVersion),
-            (&[0x02, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 2], UnsupportedCapabilities),
+            (
+                &[0x02, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 2],
+                UnsupportedCapabilities,
+            ),
             (&[0x12, 0, 0, 0, 0, 2, 0xff, 0xff], InvalidCode),
             (&[0x03, 0, 0, 0, 0, 5, 1, 0, 4, 0, 1], InvalidLength),
             (&[0x06, 0, 0, 0, 0, 6, 3, 0, 1, 0xff, 0, 1], InvalidAddress),
@@ -258,13 +261,20 @@ mod tests {
                             reader.feed(chunk)
                         };
                         assert!(reader.pop().is_none());
-                        assert!(reader.decoder.pending_len() <= protocol::HEADER_LEN + protocol::MAX_PAYLOAD);
+                        assert!(
+                            reader.decoder.pending_len()
+                                <= protocol::HEADER_LEN + protocol::MAX_PAYLOAD
+                        );
                         if let Err(error) = result {
                             failure = Some(error);
                             break;
                         }
                     }
-                    assert_eq!(failure, Some(expected), "h3={h3} width={width} wire={wire:?}");
+                    assert_eq!(
+                        failure,
+                        Some(expected),
+                        "h3={h3} width={width} wire={wire:?}"
+                    );
                     assert!(reader.finish().is_err());
                     assert!(!reader.hello_silent());
                 }
@@ -279,7 +289,9 @@ mod tests {
             for h3 in [false, true] {
                 let mut reader = FrameQueue::default();
                 if h3 {
-                    reader.feed_buf(Bytes::copy_from_slice(&wire[..end])).unwrap();
+                    reader
+                        .feed_buf(Bytes::copy_from_slice(&wire[..end]))
+                        .unwrap();
                 } else {
                     reader.feed(&wire[..end]).unwrap();
                 }
@@ -292,7 +304,9 @@ mod tests {
         for split in 0..=wire.len() {
             let mut reader = FrameQueue::default();
             reader.feed(&wire[..split]).unwrap();
-            reader.feed_buf(Bytes::copy_from_slice(&wire[split..])).unwrap();
+            reader
+                .feed_buf(Bytes::copy_from_slice(&wire[split..]))
+                .unwrap();
             assert_eq!(reader.pop(), Some(Frame::Data(vec![0x21, 0x22, 0x23])));
             assert!(reader.pop().is_none());
             reader.finish().unwrap();
