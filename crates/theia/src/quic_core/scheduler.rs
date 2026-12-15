@@ -260,7 +260,7 @@ impl Scheduler {
         self.ledger.restart_path();
         self.active_tx.clear();
         self.lost_tx.clear();
-        self.mtu.reset_path(now);
+        self.mtu.reset_path(now, self.ledger.next_packet_number());
         self.ecn.disable();
         self.queue.clear();
         self.queue.extend(self.frames.keys().copied());
@@ -468,7 +468,7 @@ impl Scheduler {
         self.ecn.disable();
         self.path.lock().expect("path lock").undo = None;
         let before = self.mtu.current();
-        self.mtu.reset_path(now);
+        self.mtu.reset_path(now, self.ledger.next_packet_number());
         self.apply_mtu(before);
     }
 
