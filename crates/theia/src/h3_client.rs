@@ -1138,6 +1138,14 @@ pub struct H3Tunnel {
 }
 
 impl H3Tunnel {
+    /// Explicit migration of an existing admitted native carrier. The
+    /// calling task must be scoped to its original live registrar.
+    /// No new HTTP admission, TLS identity or user quota is acquired.
+    pub async fn migrate_native(&self) -> Result<(), ClientError> {
+        self._lease.connection().close_opener.migrate_native().await
+            .map_err(|_| ClientError::Io)
+    }
+
     #[cfg(test)]
     pub(crate) fn used_pre_admission(&self) -> bool {
         self.pre_admitted

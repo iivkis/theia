@@ -710,6 +710,59 @@ impl Registrar for WindowsRegistrar {
         self.inner.lock()?.check_continuity()?;
         self.inner.physical.source(peer)
     }
+    fn with_udp_migration(
+        &self,
+        old: SocketAddr,
+        candidate: Option<SocketAddr>,
+        peer: SocketAddr,
+        verified: &mut dyn FnMut(),
+    ) -> io::Result<()> {
+        let mut state = self.inner.lock()?;
+        state.check_continuity()?;
+        // A setup-time registrar without an installed network epoch
+        // is not a live migration authority.
+        if state.network_epoch.is_none()
+            || candidate.is_some_and(|local| local == old || local.ip() != old.ip())
+        {
+            return Err(denied());
+        }
+        let mut expected = old;
+        expected.set_port(0);
+        if self.inner.physical.source(peer)? != expected {
+            return Err(denied());
+        }
+        let engine = &state.engine.as_ref().ok_or_else(denied)?.0;
+        let tx = engine.transaction(true)?;
+        if inspect(engine, &self.inner.plan)? != Observation::Exact {
+            return Err(denied());
+        }
+        for local in std::iter::once(old).chain(candidate) {
+            let entry = state.live.values().find(|entry| {
+                entry.tuple.local == local
+                    && entry.tuple.peer == peer
+                    && entry.tuple.protocol == 17
+                    && entry.tuple.luid == self.inner.physical.luid()
+            }).ok_or_else(denied)?;
+            for (i, key) in entry.keys.iter().copied().enumerate() {
+                with_filter(
+                    &self.inner.plan,
+                    &self.inner.identity,
+                    entry.tuple,
+                    key,
+                    i == 1,
+                    |rule| verify(engine, &self.inner.plan, rule),
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.inner.physical.verify()?;
+        state.check_continuity()?;
+        // Keep the registrar state lock until the synchronous handoff
+        // fence completes. Lease destruction must happen outside this lock.
+        verified();
+        drop(state);
+        Ok(())
+    }
     fn retire(&self) -> io::Result<()> {
         self.revoke()
     }

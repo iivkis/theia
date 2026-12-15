@@ -189,6 +189,56 @@ impl PeerIds {
     }
 }
 
+/// Proof for an explicitly initiated local socket change. The caller
+/// must authenticate every packet on the connected candidate and validate
+/// ACK ranges against the shared send ledger before using this state.
+pub(crate) struct InitiatorProof {
+    challenge: [u8; 8],
+    answered: bool,
+    responses: Vec<u64>,
+    remote_validated: bool,
+}
+
+impl InitiatorProof {
+    pub(crate) fn new(challenge: [u8; 8]) -> Self {
+        Self {
+            challenge,
+            answered: false,
+            responses: Vec::new(),
+            remote_validated: false,
+        }
+    }
+
+    pub(crate) fn response(&mut self, value: [u8; 8]) {
+        self.answered |= value == self.challenge;
+    }
+
+    pub(crate) fn can_respond(&self) -> bool {
+        self.responses.len() < 6
+    }
+
+    /// Call only after successful candidate UDP send.
+    pub(crate) fn sent_response(&mut self, number: u64) -> Result<(), Error> {
+        if !self.can_respond() || self.responses.last().is_some_and(|last| *last >= number) {
+            return Err(Error::Limit);
+        }
+        self.responses.push(number);
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge(&mut self, ack: &super::ack::Ack) {
+        self.remote_validated |= self.responses.iter().any(|number| ack.acknowledges(*number));
+    }
+
+    pub(crate) fn peer_confirmed(&self) -> bool {
+        self.remote_validated
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.answered && self.remote_validated
+    }
+}
+
 struct Candidate {
     address: SocketAddr,
     challenge: [u8; 8],
@@ -196,6 +246,7 @@ struct Candidate {
     expires: Instant,
     budget: PathBudget,
     last_challenge: Option<Instant>,
+    challenge_sent: bool,
 }
 
 /// One already validated active path and one bounded candidate. A valid
@@ -263,6 +314,7 @@ impl Paths {
             expires,
             budget,
             last_challenge: None,
+            challenge_sent: false,
         });
         Ok(challenge)
     }
@@ -298,6 +350,25 @@ impl Paths {
         }
         c.last_challenge = Some(now);
         true
+    }
+
+    /// Reservations charge the amplification budget and throttle retries,
+    /// but only a successful kernel send makes a response eligible.
+    pub(crate) fn challenge_sent(
+        &mut self,
+        address: SocketAddr,
+        challenge: [u8; 8],
+        now: Instant,
+    ) {
+        if let Some(candidate) = self.candidate.as_mut() {
+            if candidate.address == address
+                && candidate.challenge == challenge
+                && candidate.last_challenge.is_some()
+                && now < candidate.expires
+            {
+                candidate.challenge_sent = true;
+            }
+        }
     }
 
     /// Return a timer only while a retry fits the candidate amplification budget.
@@ -340,7 +411,7 @@ impl Paths {
         if !self.candidate.as_ref().is_some_and(|c| {
             address == c.address
                 && now < c.expires
-                && c.last_challenge.is_some()
+                && c.challenge_sent
                 && response == c.challenge
         }) {
             return false;
@@ -403,6 +474,34 @@ mod tests {
     }
 
     #[test]
+    fn local_migration_requires_both_exact_response_and_sent_response_ack() {
+        use super::super::ack::{Ack, Range};
+        let ack = |number| Ack {
+            delay: 0,
+            ranges: vec![Range { first: number, last: number }],
+            ecn: None,
+        };
+        let mut proof = InitiatorProof::new([7; 8]);
+        proof.response([8; 8]);
+        proof.acknowledge(&ack(4));
+        assert!(!proof.complete());
+        proof.sent_response(5).unwrap();
+        proof.acknowledge(&ack(4));
+        assert!(!proof.peer_confirmed());
+        proof.acknowledge(&ack(5));
+        assert!(proof.peer_confirmed());
+        assert!(!proof.complete());
+        proof.response([7; 8]);
+        assert!(proof.complete());
+        assert_eq!(proof.sent_response(5), Err(Error::Limit));
+        for n in 6..=10 {
+            proof.sent_response(n).unwrap();
+        }
+        assert!(!proof.can_respond());
+        assert_eq!(proof.sent_response(11), Err(Error::Limit));
+    }
+
+    #[test]
     fn slow_path_validation_uses_pto_and_counts_small_responses() {
         let active = "127.0.0.1:1000".parse().unwrap();
         let next = "127.0.0.1:1001".parse().unwrap();
@@ -417,6 +516,8 @@ mod tests {
             .begin_with_timeout(next, 1200, now + pto, pto * 3)
             .unwrap();
         assert!(paths.reserve_challenge(next, 1200, now + pto, pto));
+        assert!(!paths.response(next, challenge, now + pto));
+        paths.challenge_sent(next, challenge, now + pto);
         assert!(paths.response(next, challenge, now + pto * 2));
         assert_eq!(paths.active(), next);
     }
@@ -430,6 +531,7 @@ mod tests {
         let mut paths = Paths::new_validated(active);
         let challenge = paths.begin(next, 1200, now).unwrap();
         assert!(paths.reserve_challenge(next, 1200, now, pto));
+        paths.challenge_sent(next, challenge, now);
         assert_eq!(paths.challenge_deadline(1200, pto), Some(now + pto));
         assert_eq!(paths.due_challenge(1200, now, pto), None);
         for at in [now + pto, now + 2 * pto] {
@@ -462,6 +564,10 @@ mod tests {
         let challenge = paths.begin(next, 100, now + CHALLENGE_TTL).unwrap();
         assert!(!paths.response(next, challenge, now + CHALLENGE_TTL));
         assert!(paths.reserve_challenge(next, 300, now + CHALLENGE_TTL, Duration::from_secs(1)));
+        assert!(!paths.response(next, challenge, now + CHALLENGE_TTL));
+        paths.challenge_sent(other, challenge, now + CHALLENGE_TTL);
+        assert!(!paths.response(next, challenge, now + CHALLENGE_TTL));
+        paths.challenge_sent(next, challenge, now + CHALLENGE_TTL);
         assert!(paths.response(next, challenge, now + CHALLENGE_TTL));
         assert_eq!(paths.active(), next);
         assert!(!paths.response(next, challenge, now + CHALLENGE_TTL));

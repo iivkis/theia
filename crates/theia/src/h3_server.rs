@@ -215,6 +215,178 @@ async fn serve_native_generation(
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_h3_streams_survive_loopback_socket_rebind() {
+        admitted_h3_streams_survive_rebind(false).await;
+    }
+
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_h3_streams_survive_registered_native_migration() {
+        admitted_h3_streams_survive_rebind(true).await;
+    }
+
+    async fn admitted_h3_streams_survive_rebind(registered: bool) {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::{
+            config::{Inbound, ServerPolicy, User},
+            h3_client::H3Client,
+            protocol::Address,
+        };
+
+        async fn exchange(
+            app: &mut tokio::io::DuplexStream,
+            origin: &mut tokio::net::TcpStream,
+            marker: u8,
+        ) {
+            let up = [marker; 32];
+            let down = [!marker; 32];
+            let mut observed = [0; 32];
+            app.write_all(&up).await.unwrap();
+            origin.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, up);
+            origin.write_all(&down).await.unwrap();
+            app.read_exact(&mut observed).await.unwrap();
+            assert_eq!(observed, down);
+        }
+
+        timeout(Duration::from_secs(12), async {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let der = cert.cert.der().clone();
+            let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+            let mut roots = crate::pki::TrustRoots::empty();
+            roots.add(der.clone()).unwrap();
+            let endpoint = crate::quic_transport::server_endpoint(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![der],
+                key.into(),
+            )
+            .unwrap();
+            let remote = endpoint.local_addr().unwrap();
+            let token = [0x42; 32];
+            let inbound = Inbound {
+                id: "test".into(),
+                path_prefix: Some("/v1/theia-example".into()),
+                allowed_user_ids: vec!["client".into()],
+                h2_listen: "127.0.0.1:0".into(),
+                quic_listen: remote.to_string(),
+                server_name: "localhost".into(),
+                tls_cert: "unused".into(),
+                security_mode: Default::default(),
+                reality: None,
+                tls_key: "unused".into(),
+            };
+            let user = User {
+                id: "client".into(),
+                token_sha256: format!("{:x}", Sha256::digest(token)),
+                disabled: false,
+            };
+            let policy = ServerPolicy {
+                routing: None,
+                allow_private_ips: true,
+                max_connections_per_user: 8,
+                max_connections_total: 8,
+                connect_timeout_ms: 2000,
+            };
+            let context = Arc::new(ServerContext::new(&inbound, &[user], &policy));
+            let mut servers = JoinSet::new();
+            servers.spawn(serve(endpoint, context));
+            let client = H3Client::new(
+                remote,
+                "localhost",
+                &URL_SAFE_NO_PAD.encode(token),
+                roots,
+            )
+            .unwrap()
+            .with_connection_pool();
+            let digest = crate::routing::snapshot::Snapshot::build(
+                "theia-example", 1, &[], &[], &[],
+            )
+            .unwrap()
+            .0
+            .digest();
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = target.local_addr().unwrap().port();
+            use crate::routing::carrier_socket::{self, Registrar};
+            #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+            let owner = registered.then(|| Arc::new(carrier_socket::migration_fixture::Owner::default()));
+            #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+            let registrar: Option<Arc<dyn Registrar>> = owner.clone().map(|value| value as Arc<dyn Registrar>);
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+            let registrar: Option<Arc<dyn Registrar>> = None;
+            let open = || carrier_socket::scope(
+                registrar.clone(),
+                client.open(Address::V4([127, 0, 0, 1]), port, digest),
+            );
+
+            let anchor = open().await.unwrap();
+            let (anchor_origin, _) = target.accept().await.unwrap();
+            let mut lanes = Vec::new();
+            let mut relays = JoinSet::new();
+            for marker in [1, 2] {
+                let tunnel = open().await.unwrap();
+                assert!(anchor.shares_transport_with(&tunnel));
+                let (mut origin, _) = target.accept().await.unwrap();
+                let (mut app, local) = tokio::io::duplex(128);
+                relays.spawn(tunnel.relay(local));
+                exchange(&mut app, &mut origin, marker).await;
+                lanes.push((app, origin));
+            }
+
+            if registered {
+                // Both the original and the replacement are real bound
+                // UDP sockets. The fixture models registrar ownership,
+                // not actual WFP filters. Use the production H3 command.
+                #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+                {
+                    let owner = owner.as_ref().unwrap();
+                    let before = owner.tuples.lock().unwrap().clone();
+                    assert_eq!(before.len(), 1);
+                    assert!(anchor.migrate_native().await.is_err());
+                    let foreign = Arc::new(carrier_socket::migration_fixture::Owner::default());
+                    assert!(carrier_socket::scope(Some(foreign.clone()), anchor.migrate_native()).await.is_err());
+                    assert!(foreign.tuples.lock().unwrap().is_empty());
+                    assert_eq!(*owner.tuples.lock().unwrap(), before);
+                    carrier_socket::scope(registrar.clone(), anchor.migrate_native()).await.unwrap();
+                    let after = owner.tuples.lock().unwrap().clone();
+                    assert_eq!(after.len(), 1);
+                    let &(old, old_peer) = before.iter().next().unwrap();
+                    let &(new, new_peer) = after.iter().next().unwrap();
+                    assert_ne!(old, new);
+                    assert_eq!(old.ip(), new.ip());
+                    assert_eq!(old_peer, new_peer);
+                    assert_eq!(new_peer, remote);
+                }
+            } else {
+                // Preserve the existing unscoped controlled-rebind test.
+                let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                replacement.set_nonblocking(true).unwrap();
+                anchor.rebind_for_test(replacement).await.unwrap();
+            }
+
+            let (app, local) = tokio::io::duplex(128);
+            relays.spawn(anchor.relay(local));
+            lanes.push((app, anchor_origin));
+            for (index, (app, origin)) in lanes.iter_mut().enumerate() {
+                exchange(app, origin, 10 + index as u8).await;
+                app.shutdown().await.unwrap();
+                let mut tail = Vec::new();
+                origin.read_to_end(&mut tail).await.unwrap();
+                assert!(tail.is_empty());
+                origin.shutdown().await.unwrap();
+                app.read_to_end(&mut tail).await.unwrap();
+                assert!(tail.is_empty());
+            }
+            while let Some(result) = relays.join_next().await {
+                result.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("bounded native own-TLS H3 rebind fixture");
+    }
+
     #[tokio::test]
     async fn concrete_own_tls_uses_native_and_prebinds_once() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

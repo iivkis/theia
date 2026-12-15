@@ -82,6 +82,12 @@ pub(crate) trait PacketGate: Sync {
     ) -> std::task::Poll<Option<MarkedSend>>;
     fn ready(&self) -> &tokio::sync::Notify;
 
+    /// Synchronous close fence for the final native socket handoff.
+    /// Standalone/test gates do not grant migration by default.
+    fn migration_fence(&self, _commit: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
+        Err(Error::Scope)
+    }
+
     /// Publish authenticated terminal stream state before any further I/O.
     /// The bridge implements this synchronously; standalone sessions have
     /// no frontend handoff slots to revoke.
@@ -136,6 +142,22 @@ pub struct LabSession {
     binding: Option<zeroize::Zeroizing<[u8; 32]>>,
     peer_leaf: Option<Vec<u8>>,
     peer_application_close: Option<u64>,
+}
+
+/// Once a rebind mutates CID or packet state, rollback is no longer safe:
+/// the peer may have observed a packet. Cancellation must be terminal,
+/// exactly like an uncertain UDP send. Preflight never arms this guard.
+struct RebindCommit<'a> {
+    session: &'a mut LabSession,
+    committed: bool,
+}
+
+impl Drop for RebindCommit<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.session.abort();
+        }
+    }
 }
 
 impl LabSession {
@@ -438,6 +460,15 @@ impl LabSession {
     /// CID and recovery reset. The original socket scope cannot be expanded.
     /// Existing streams and cryptographic packet numbers remain intact.
     pub async fn rebind(&mut self, socket: UdpSocket, now: Instant) -> Result<(), Error> {
+        self.rebind_checked(socket, now, None).await
+    }
+
+    pub(crate) async fn rebind_checked(
+        &mut self,
+        socket: UdpSocket,
+        now: Instant,
+        gate: Option<&dyn PacketGate>,
+    ) -> Result<(), Error> {
         // The native carrier lease belongs to the old kernel socket.
         // Never replace it with an unregistered SessionIo::direct.
         // A fresh admitted connection is required until transactional
@@ -465,25 +496,269 @@ impl LabSession {
         {
             return Err(Error::Scope);
         }
+        let replacement = SessionIo::direct(socket, scope);
+        let mut commit = RebindCommit {
+            session: self,
+            committed: false,
+        };
+        let session = &mut *commit.session;
         if rotate {
-            let retired = self.peer_ids.rotate().ok_or(Error::Protocol)?;
-            self.queue_retire_cid(retired)?;
+            let retired = session.peer_ids.rotate().ok_or(Error::Protocol)?;
+            session.queue_retire_cid(retired)?;
         }
         if cross_ip {
-            self.scheduler.restart_path(now);
+            session.scheduler.restart_path(now);
         } else {
-            self.scheduler.reset_mtu(now);
+            session.scheduler.reset_mtu(now);
         }
-        self.socket = SessionIo::direct(socket, scope);
-        if !self.socket.options().df {
-            self.scheduler.disable_mtu();
+        // Keep ownership of the previous socket until the send resolves.
+        // On any error/cancellation the guard makes the mutated session
+        // terminal; never try to replay on an obsolete path or packet number.
+        let previous = std::mem::replace(&mut session.socket, replacement);
+        if !session.socket.options().df {
+            session.scheduler.disable_mtu();
         }
-        let peer = self.paths.active();
-        if let Err(e) = self.send_path(peer, &[1], now, None).await {
-            self.abort();
-            return Err(e);
+        let peer = session.paths.active();
+        if !session.send_path(peer, &[1], now, gate).await? {
+            return Err(Error::Closed);
         }
+        commit.committed = true;
+        drop(previous);
         Ok(())
+    }
+
+    /// Explicit same-source native migration on the sole H3 driver.
+    /// Preparation is reversible. After rotating the CID, uncertain
+    /// completion is terminal rather than reusing a CID on the old path.
+    pub(crate) async fn migrate_native(
+        &mut self,
+        gate: &dyn PacketGate,
+        cancelled: &std::sync::Mutex<bool>,
+    ) -> Result<(), Error> {
+        if self.server
+            || self.peer_disable_migration
+            || !self.confirmed
+            || !self.active()
+            || !self.socket.native_pinned()
+            || self.handshake_tail.is_some()
+            || !self.early_application.is_empty()
+            || !matches!(&self.protection, Some(Protection::Rotating { .. }))
+            || !self.peer_ids.has_spare()
+            || !self.scheduler.can_queue()
+            || !self.scheduler.can_send_candidate()
+        {
+            return Err(Error::Scope);
+        }
+        let now = Instant::now();
+        let pto = self.scheduler.base_pto().max(Duration::from_millis(1));
+        let limit = pto.saturating_mul(3).clamp(Duration::from_secs(3), Duration::from_secs(30));
+        let deadline = now.checked_add(limit).ok_or(Error::Protocol)?;
+        let deadline = self.idle.deadline(pto).map_or(deadline, |idle| deadline.min(idle));
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.migrate_native_inner(gate, cancelled, pto, deadline),
+        )
+        .await
+        .map_err(|_| Error::Closed)?
+    }
+
+    async fn migrate_native_inner(
+        &mut self,
+        gate: &dyn PacketGate,
+        cancelled: &std::sync::Mutex<bool>,
+        pto: Duration,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let check = || {
+            gate.migration_fence(&mut || {
+                if *cancelled.lock().map_err(|_| Error::Closed)? {
+                    Err(Error::Closed)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        check()?;
+        let mut candidate = self.socket.prepare_native_replacement().await.map_err(Error::Io)?;
+        let peer = self.paths.active();
+        let next = candidate.local_addr().map_err(Error::Io)?;
+        if !self.socket.scope().permits(next, peer) {
+            return Err(Error::Scope);
+        }
+        self.socket.check_native_replacement(&candidate).map_err(Error::Io)?;
+        let mut challenge = [0; 8];
+        SystemRandom::new().fill(&mut challenge).map_err(|_| Error::Protocol)?;
+        check()?;
+
+        let mut commit = RebindCommit { session: self, committed: false };
+        let session = &mut *commit.session;
+        let retired = session.peer_ids.rotate().ok_or(Error::Protocol)?;
+        let mut own_challenge = vec![0x1a];
+        own_challenge.extend_from_slice(&challenge);
+        let mut next_retry = Instant::now();
+        let mut attempts = 0;
+        let mut proof = super::path::InitiatorProof::new(challenge);
+        let mut last_peer_challenge: Option<[u8; 8]> = None;
+        let mut buffer = [0; super::mtu::MAX_UDP_PAYLOAD + 1];
+
+        // The sole driver temporarily pauses application I/O; the old
+        // socket/lease stay alive. No application frames received on the
+        // candidate are applied or ACKed until commit. Reliable frames
+        // still pending are requeued when the new path is installed.
+        while !proof.complete() {
+            check()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Closed);
+            }
+            if attempts < 3 && now >= next_retry {
+                // A repeated challenge also replenishes the peer's
+                // amplification budget if its own challenge was lost.
+                session.send_native_probe(&candidate, &own_challenge, gate, deadline).await?;
+                if let Some(value) = last_peer_challenge.filter(|_| !proof.peer_confirmed() && proof.can_respond()) {
+                    let mut response = vec![0x1b];
+                    response.extend_from_slice(&value);
+                    let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                    proof.sent_response(number).map_err(|_| Error::Protocol)?;
+                }
+                attempts += 1;
+                next_retry = Instant::now().checked_add(pto).ok_or(Error::Protocol)?;
+            }
+            let wake_at = if attempts < 3 {
+                deadline.min(next_retry)
+            } else {
+                deadline
+            };
+            let received = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)) => continue,
+                result = candidate.recv_probe(&mut buffer) => result.map_err(Error::Io)?,
+                _ = gate.ready().notified() => continue,
+            };
+            let now = Instant::now();
+            let Some(opened) = session.open_native_probe(&buffer[..received], now)? else {
+                continue;
+            };
+            let frames = frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
+            // Reject forged/future/burned ACK evidence before processing
+            // any proof or issuing another packet number.
+            for frame in &frames {
+                if let Frame::Ack(ack) = frame {
+                    session.scheduler.validate_ack(ack, now).map_err(Error::Schedule)?;
+                }
+            }
+            let mut peer_challenge = None;
+            for frame in frames {
+                match frame {
+                    Frame::PathResponse(value) => proof.response(value),
+                    Frame::PathChallenge(value) if peer_challenge.is_none() => peer_challenge = Some(value),
+                    Frame::Ack(ack) => proof.acknowledge(&ack),
+                    Frame::Close { .. } => return Err(Error::Closed),
+                    // Do not deliver or acknowledge unrelated application
+                    // data on the candidate before its validation.
+                    _ => {}
+                }
+            }
+            if let Some(value) = peer_challenge {
+                last_peer_challenge = Some(value);
+                // A fixed response budget limits authenticated peer work.
+                if !proof.can_respond() {
+                    return Err(Error::Protocol);
+                }
+                let mut response = vec![0x1b];
+                response.extend_from_slice(&value);
+                let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                proof.sent_response(number).map_err(|_| Error::Protocol)?;
+            }
+        }
+
+        // All irreversible changes after the proof are synchronous and
+        // serialized with frontend close, request cancellation and owner
+        // revoke. Never drop the displaced kernel lease under either lock.
+        gate.migration_fence(&mut || {
+            let cancellation = cancelled.lock().map_err(|_| Error::Closed)?;
+            if *cancellation || Instant::now() >= deadline {
+                return Err(Error::Closed);
+            }
+            session.queue_retire_cid(retired)?;
+            session.socket.install_native_replacement(&mut candidate).map_err(Error::Io)?;
+            let now = Instant::now();
+            session.scheduler.restart_path(now);
+            if !session.socket.options().df {
+                session.scheduler.disable_mtu();
+            }
+            session.idle.received(now);
+            Ok(())
+        })?;
+        commit.committed = true;
+        drop(candidate);
+        Ok(())
+    }
+
+    async fn send_native_probe(
+        &mut self,
+        candidate: &crate::routing::carrier_socket::PreparedUdp,
+        frame: &[u8],
+        gate: &dyn PacketGate,
+        deadline: Instant,
+    ) -> Result<u64, Error> {
+        if !self.scheduler.can_send_candidate() {
+            return Err(Error::Scope);
+        }
+        self.socket.check_native_replacement(candidate).map_err(Error::Io)?;
+        let cid_len = self.peer_ids.current().ok_or(Error::Protocol)?.len();
+        let capacity = MTU.checked_sub(1 + cid_len + 4 + 16).ok_or(Error::Protocol)?;
+        if frame.len() > capacity {
+            return Err(Error::Protocol);
+        }
+        let mut payload = frame.to_vec();
+        payload.resize(capacity, 0);
+        let (number, packet) = self.seal(&payload)?;
+        let result = Self::send_before_idle(
+            Some(deadline),
+            async { candidate.send_probe(&packet).await.map(|n| (n, super::ecn::Mark::NotEct)) },
+            Some(gate),
+            false,
+        ).await?;
+        let now = Instant::now();
+        match result {
+            Some(Ok((n, _))) if n == packet.len() => {
+                self.scheduler.record_candidate_path(number, now).map_err(Error::Schedule)?;
+                Ok(number)
+            }
+            Some(Err(error)) => Err(Error::Io(error)),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    fn open_native_probe(&mut self, packet: &[u8], now: Instant) -> Result<Option<packet::Opened>, Error> {
+        if !(1 + CID_LEN + 4 + 16..=super::mtu::MAX_UDP_PAYLOAD).contains(&packet.len())
+            || packet[0] & 0xc0 != 0x40
+        {
+            return Ok(None);
+        }
+        let cid = self.local_ids.values().find(|cid| packet[1..1 + CID_LEN] == **cid).copied();
+        let Some(cid) = cid else {
+            if self.peer_ids.matches_reset(packet) {
+                return Err(Error::Closed);
+            }
+            return Ok(None);
+        };
+        let old_key_deadline = now.checked_add(self.scheduler.base_pto().saturating_mul(3))
+            .ok_or(Error::Protocol)?;
+        let Some(Protection::Rotating { reader, writer }) = self.protection.as_mut() else {
+            return Err(Error::Scope);
+        };
+        match reader.open(&cid, packet, now, old_key_deadline, self.confirmed) {
+            Ok(opened) => {
+                writer.respond(reader.generation()).map_err(Error::Packet)?;
+                Ok(Some(opened))
+            }
+            Err(packet::Error::Reserved | packet::Error::Limit) => Err(Error::Protocol),
+            Err(packet::Error::Crypto | packet::Error::Header) if self.peer_ids.matches_reset(packet) => Err(Error::Closed),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Bound an unwritable UDP socket by the existing idle deadline.
@@ -512,7 +787,7 @@ impl LabSession {
         frame: &[u8],
         now: Instant,
         gate: Option<&dyn PacketGate>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.send_path_sized(peer, frame, MTU, now, gate).await
     }
 
@@ -523,9 +798,13 @@ impl LabSession {
         size: usize,
         now: Instant,
         gate: Option<&dyn PacketGate>,
-    ) -> Result<(), Error> {
-        if !self.scheduler.can_send_path() {
-            return Err(Error::Protocol);
+    ) -> Result<bool, Error> {
+        if peer == self.paths.active() {
+            if !self.scheduler.can_send_path() {
+                return Err(Error::Protocol);
+            }
+        } else if !self.scheduler.can_send_candidate() {
+            return Ok(false);
         }
         let mut payload = frame.to_vec();
         // Fixed four-byte PN and the 16-byte AEAD tag used by this fixture.
@@ -556,17 +835,26 @@ impl LabSession {
             self.scheduler
                 .burn_unsent(number, now)
                 .map_err(Error::Schedule)?;
-            return Ok(());
+            return Ok(false);
         };
         match result {
             Ok((n, _)) if n == packet.len() => {
-                self.scheduler
-                    .record_path(number, n, now)
-                    .map_err(Error::Schedule)?;
                 if peer == self.paths.active() {
+                    self.scheduler
+                        .record_path(number, n, now)
+                        .map_err(Error::Schedule)?;
                     self.idle.sent(now);
+                } else {
+                    self.scheduler
+                        .record_candidate_path(number, now)
+                        .map_err(Error::Schedule)?;
+                    if let Some(challenge) = frame.strip_prefix(&[0x1a]) {
+                        if let Ok(challenge) = <[u8; 8]>::try_from(challenge) {
+                            self.paths.challenge_sent(peer, challenge, now);
+                        }
+                    }
                 }
-                Ok(())
+                Ok(true)
             }
             // A failed candidate must not kill the old validated route.
             // These synchronous failures did not transmit this packet;
@@ -582,7 +870,8 @@ impl LabSession {
             {
                 self.scheduler
                     .burn_unsent(number, now)
-                    .map_err(Error::Schedule)
+                    .map_err(Error::Schedule)?;
+                Ok(false)
             }
             Ok(_) => Err(Error::Protocol),
             Err(e) => Err(Error::Io(e)),
@@ -878,7 +1167,7 @@ impl LabSession {
         } else {
             None
         };
-        let path_retry = if self.active() && self.scheduler.can_send_path() {
+        let path_retry = if self.active() && self.scheduler.can_send_candidate() {
             self.paths
                 .challenge_deadline(MTU as u64, self.scheduler.base_pto())
         } else {
@@ -999,7 +1288,7 @@ impl LabSession {
         }
         self.scheduler.on_timer(now).map_err(Error::Schedule)?;
         self.replenish_cids(now).await?;
-        if self.scheduler.can_send_path() {
+        if self.scheduler.can_send_candidate() {
             let pto = self.scheduler.base_pto();
             if let Some((peer, challenge)) = self.paths.due_challenge(MTU as u64, now, pto) {
                 if self.paths.reserve_challenge(peer, MTU as u64, now, pto) {
@@ -1313,6 +1602,14 @@ impl LabSession {
         let parsed =
             frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
         if new_path {
+            // Even a matching PATH_RESPONSE cannot authorize a packet
+            // that acknowledges an unsent PN. Check the entire candidate
+            // ACK evidence without feeding it into active recovery.
+            if parsed.iter().any(|frame| {
+                matches!(frame, Frame::Ack(ack) if self.scheduler.validate_ack(ack, now).is_err())
+            }) {
+                return Ok(false);
+            }
             // Only authenticated 1-RTT packets can establish a candidate.
             // Never apply stream data, ACKs or close from an unvalidated path.
             let old_ip = self.paths.active().ip();
@@ -1330,7 +1627,7 @@ impl LabSession {
                 // A peer may validate its own new path simultaneously. Answer
                 // only the first challenge, within this candidate's budget.
                 // No stream data, ACK or close is applied before validation.
-                if self.scheduler.can_send_path() {
+                if self.scheduler.can_send_candidate() {
                     if let Some(Frame::PathChallenge(value)) =
                         parsed.iter().find(|f| matches!(f, Frame::PathChallenge(_)))
                     {
@@ -1354,7 +1651,7 @@ impl LabSession {
                         }
                     }
                 }
-                if self.scheduler.can_send_path()
+                if self.scheduler.can_send_candidate()
                     && self.paths.reserve_challenge(
                         source,
                         MTU as u64,
@@ -1595,6 +1892,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_rebind_commit_closes_session() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
+        let mut session = LabSession::connect(
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
+        let stream = session.open_uni().unwrap();
+        session.queue(stream, b"pending", false).unwrap();
+        {
+            let commit = RebindCommit {
+                session: &mut session,
+                committed: false,
+            };
+            // Model a future dropped after the replacement has been
+            // installed but before its first send has completed.
+            commit.session.socket = SessionIo::direct(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                super::super::scope::NetworkScope::loopback(),
+            );
+        }
+        assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
+        assert!(session.protection.is_none());
+        assert!(matches!(session.open_uni(), Err(Error::Closed)));
+        assert!(matches!(session.queue(stream, b"retry", false), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn rebind_send_cancelled_by_driver_gate_cannot_commit() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let keys = super::super::key_material::initial_pair(
+            super::super::wire::Version::V1,
+            &[7; 8],
+            false,
+        )
+        .unwrap();
+        let mut session = LabSession::connect(
+            socket,
+            peer.local_addr().unwrap(),
+            false,
+            [1; 8],
+            [2; 8],
+            keys,
+        )
+        .await
+        .unwrap();
+        session.confirmed = true;
+        let gate = TestGate {
+            cancelled: AtomicBool::new(true),
+            ready: Notify::new(),
+        };
+        let replacement = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(matches!(
+            session.rebind_checked(replacement, Instant::now(), Some(&gate)).await,
+            Err(Error::Closed)
+        ));
+        assert_eq!(session.shutdown_phase(), ShutdownPhase::Closed);
+        assert!(session.protection.is_none());
+        let mut buffer = [0; MTU];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_socket_rebind_rejection_preserves_live_transport() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let peer = UdpSocket::bind(bind).await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let remote = peer.local_addr().unwrap();
+            socket.connect(remote).await.unwrap();
+            let keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                false,
+            )
+            .unwrap();
+            let io = SessionIo::direct_carrier(
+                socket,
+                super::super::scope::NetworkScope::loopback(),
+                Default::default(),
+                Some(remote),
+            );
+            let mut session = LabSession::connect_inner(
+                io,
+                remote,
+                false,
+                [1; 8],
+                &[2; 8],
+                Protection::Fixed {
+                    reader: Reader::new(keys.remote),
+                    writer: Writer::new(keys.local),
+                },
+                true,
+            )
+            .unwrap();
+            let stream = session.open_uni().unwrap();
+            session.queue(stream, b"still live", false).unwrap();
+            let pending = session.pending();
+            let replacement = UdpSocket::bind(bind).await.unwrap();
+            assert!(matches!(
+                session.rebind(replacement, Instant::now()).await,
+                Err(Error::Scope)
+            ));
+            assert!(session.socket.native_pinned());
+            assert_eq!(session.socket.local_addr().unwrap(), local);
+            assert_eq!(session.peer_addr(), remote);
+            assert_eq!(session.pending(), pending);
+            assert!(session.flush(Instant::now()).await.unwrap());
+            let mut buf = [0; MTU];
+            let (n, source) = tokio::time::timeout(
+                Duration::from_secs(2),
+                peer.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(n > 0);
+            assert_eq!(source, local);
+        }
+    }
+
+    #[tokio::test]
     async fn terminal_receive_progress_does_not_require_unrelated_credit_slots() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1671,6 +2107,104 @@ mod tests {
         assert!(session.retire_stream(reset, false, true).unwrap());
         assert_eq!(session.pending(), pending);
         assert!(!session.retire_stream(reset, false, true).unwrap());
+    }
+
+    #[tokio::test]
+    async fn candidate_path_rejects_wrong_response_and_prevalidation_stream_data() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let local = socket.local_addr().unwrap();
+            let old = UdpSocket::bind(bind).await.unwrap();
+            let next = UdpSocket::bind(bind).await.unwrap();
+            let original = old.local_addr().unwrap();
+            let candidate = next.local_addr().unwrap();
+            let server_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                true,
+            )
+            .unwrap();
+            let client_keys = super::super::key_material::initial_pair(
+                super::super::wire::Version::V1,
+                &[7; 8],
+                false,
+            )
+            .unwrap();
+            let mut session = LabSession::connect(
+                socket, original, true, [1; 8], [2; 8], server_keys,
+            )
+            .await
+            .unwrap();
+            session.confirmed = true;
+            let mut reader = Reader::new(client_keys.remote);
+            let mut writer = Writer::new(client_keys.local);
+            let mut header = vec![0x43];
+            header.extend_from_slice(&[1; 8]);
+            header.extend_from_slice(&[0; 4]);
+            let mut seal = |frame: &[u8]| {
+                let mut payload = frame.to_vec();
+                payload.resize(MTU - header.len() - 16, 0);
+                writer.seal(&header, &payload).unwrap().1
+            };
+
+            // STREAM on an authenticated but unvalidated path must not
+            // reach the receive flow, even though its AEAD is valid.
+            next.send_to(&seal(&[0x0a, 0, 3, b'b', b'a', b'd']), local)
+                .await
+                .unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+            let mut packet = [0; MTU];
+            let (n, source) = tokio::time::timeout(
+                Duration::from_secs(1),
+                next.recv_from(&mut packet),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(source, local);
+            let opened = reader.open(&packet[..n], 1 + CID_LEN).unwrap();
+            let challenge = frames::decode(&opened.payload, Space::Application)
+                .unwrap()
+                .into_iter()
+                .find_map(|frame| match frame {
+                    Frame::PathChallenge(value) => Some(value),
+                    _ => None,
+                })
+                .expect("authenticated challenge on the candidate tuple");
+
+            let mut wrong = challenge;
+            wrong[0] ^= 1;
+            let mut response = vec![0x1b];
+            response.extend_from_slice(&wrong);
+            next.send_to(&seal(&response), local).await.unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            response.truncate(1);
+            response.extend_from_slice(&challenge);
+            old.send_to(&seal(&response), local).await.unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            let mut invalid = response.clone();
+            invalid.extend_from_slice(&[2, 63, 0, 0, 0]);
+            next.send_to(&seal(&invalid), local).await.unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            next.send_to(&seal(&response), local).await.unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), candidate);
+            next.send_to(&seal(&[0x0b, 0, 3, b'n', b'e', b'w']), local)
+                .await
+                .unwrap();
+            assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            let mut bytes = [0; 3];
+            assert_eq!(session.read(0, &mut bytes).unwrap(), 3);
+            assert_eq!(&bytes, b"new");
+            assert!(session.finished(0));
+        }
     }
 
     #[tokio::test]

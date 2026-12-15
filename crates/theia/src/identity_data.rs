@@ -461,3 +461,158 @@ impl ManagedFixtureClient {
         Ok(change)
     }
 }
+
+#[cfg(all(test, feature = "server-runtime", any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+mod migration_tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::{
+        config::{Transport, XhttpMode},
+        descriptor::{Descriptor, Padding, Reference, Rotation, Scope, SecurityMode},
+        routing::carrier_socket::{self, migration_fixture::Owner},
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_identity_h3_migration_preserves_existing_authorized_streams() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            // Reserve UDP first to avoid Windows UDP-only exclusion ranges.
+            let mut rejected = Vec::new();
+            let tcp = loop {
+                assert!(rejected.len() < 256);
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                match TcpListener::bind(udp.local_addr().unwrap()).await {
+                    Ok(tcp) => break tcp,
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) => rejected.push(udp),
+                    Err(error) => panic!("fixture bind: {error}"),
+                }
+            };
+            drop(rejected);
+            let remote = tcp.local_addr().unwrap();
+            let scope = Scope { inbound: "edge".into(), endpoint: remote.to_string() };
+            let identity = Identity::generate(scope.clone()).unwrap();
+            let now = crate::reference_health::unix_now().unwrap();
+            let descriptor = Descriptor {
+                schema_version: 1,
+                wire_version: 1,
+                security_mode: SecurityMode::SmartReality,
+                revision: 1,
+                not_before: now.saturating_sub(1),
+                not_after: now + 600,
+                active_reference: 0,
+                h3: true,
+                stream_one: true,
+                stream_up: true,
+                path_prefix: "/v1/fixture-prefix".into(),
+                next_identity: None,
+                scope,
+                padding: Padding { header_min: 0, header_max: 128, frame_min: 0, frame_max: 512 },
+                rotation: Rotation {
+                    lifetime_min_s: 60,
+                    lifetime_max_s: 60,
+                    volume_min_bytes: 1024 * 1024,
+                    volume_max_bytes: 1024 * 1024,
+                },
+                references: vec![Reference { server_name: "reference.example.org".into(), port: 443, h3: true }],
+            };
+            let signed = identity.sign_descriptor(&descriptor).unwrap();
+            let token = [42u8; 32];
+            let inbound = Inbound {
+                id: "edge".into(),
+                path_prefix: Some("/v1/theia-example".into()),
+                security_mode: Default::default(),
+                reality: None,
+                allowed_user_ids: vec!["allowed".into()],
+                quic_listen: remote.to_string(),
+                h2_listen: remote.to_string(),
+                server_name: "localhost".into(),
+                tls_cert: "unused".into(),
+                tls_key: "unused".into(),
+            };
+            let users = [User {
+                id: "allowed".into(),
+                token_sha256: format!("{:x}", Sha256::digest(token)),
+                disabled: false,
+            }];
+            let policy = ServerPolicy {
+                routing: None,
+                allow_private_ips: true,
+                max_connections_per_user: 8,
+                max_connections_total: 8,
+                connect_timeout_ms: 1500,
+            };
+            let secret = Arc::new(crate::reality_admission::Secret::generate().unwrap());
+            let replay = Arc::new(crate::reality_admission::ReplayGuard::new(65536, now.saturating_sub(121)).unwrap());
+            let server = PreparedFixture::new_admitted(tcp, &identity, &signed, &inbound, &users, &policy, (secret.clone(), replay)).unwrap();
+            let mut tasks = JoinSet::new();
+            tasks.spawn(server.serve());
+            let anchor = Anchor::new(
+                identity.scope().clone(), identity.public_key(), 1,
+                ClientPolicy { transport: Transport::Auto, xhttp_mode: XhttpMode::StreamOne },
+            ).unwrap();
+            let verified = descriptor::verify(&signed, &anchor).unwrap();
+            let client = H3Client::admitted_fixture(remote, &URL_SAFE_NO_PAD.encode(token), &verified, secret)
+                .unwrap().with_connection_pool();
+            let owner = Arc::new(Owner::default());
+            let wire = carrier_socket::scope(Some(owner.clone()), client.fetch_routing(None)).await.unwrap();
+            let digest = crate::routing::snapshot::Snapshot::decode(&wire, "edge").unwrap().digest();
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = target.local_addr().unwrap().port();
+            let open = || carrier_socket::scope(Some(owner.clone()), client.open(Address::V4([127, 0, 0, 1]), port, digest));
+            let anchor = open().await.unwrap();
+            let (mut anchor_origin, _) = target.accept().await.unwrap();
+            let live = open().await.unwrap();
+            assert!(anchor.shares_transport_with(&live));
+            let (mut origin, _) = target.accept().await.unwrap();
+            let (mut app, local) = tokio::io::duplex(128);
+            let mut relays = JoinSet::new();
+            relays.spawn(live.relay(local));
+            let mut bytes = [0; 6];
+            app.write_all(b"before").await.unwrap();
+            origin.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"before");
+            origin.write_all(b"return").await.unwrap();
+            app.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"return");
+
+            let before = owner.tuples.lock().unwrap().clone();
+            assert_eq!(before.len(), 1);
+            carrier_socket::scope(Some(owner.clone()), anchor.migrate_native()).await.unwrap();
+            let after = owner.tuples.lock().unwrap().clone();
+            assert_eq!(after.len(), 1);
+            assert_ne!(before, after);
+            app.write_all(b"after!").await.unwrap();
+            origin.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"after!");
+            origin.write_all(b"reply!").await.unwrap();
+            app.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"reply!");
+            app.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            origin.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+            origin.shutdown().await.unwrap();
+            app.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+            assert!(relays.join_next().await.unwrap().unwrap().is_ok());
+
+            let (mut app, local) = tokio::io::duplex(128);
+            relays.spawn(anchor.relay(local));
+            app.write_all(b"anchor").await.unwrap();
+            anchor_origin.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"anchor");
+            anchor_origin.write_all(b"return").await.unwrap();
+            app.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"return");
+            app.shutdown().await.unwrap();
+            anchor_origin.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+            anchor_origin.shutdown().await.unwrap();
+            app.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+            assert!(relays.join_next().await.unwrap().unwrap().is_ok());
+        }).await.expect("bounded admitted identity H3 migration fixture");
+    }
+}
