@@ -1,5 +1,7 @@
 //! Independent aioquic 1.2.0 against the native QUIC laboratory, both
-//! directions and both versions. This is not a production admission test.
+//! directions and both versions. Linux also checks reference-observed
+//! PMTUD probe growth and a single controlled loss. This is not a
+//! production admission test.
 #[path = "support/private_pem.rs"]
 mod private_pem;
 
@@ -153,7 +155,15 @@ async fn independent_aioquic_v1_v2_bidirectional_h3() {
     fs::create_dir(&scratch.0).unwrap();
     tokio::time::timeout(Duration::from_secs(55), async {
         let (trusted, wrong, tls) = configs(&scratch.0);
-        let mut peer = Fixture(python().arg("serve").arg(&scratch.0).spawn().unwrap());
+        let mut command = python();
+        command.arg("serve").arg(&scratch.0);
+        // Linux loopback must support the production DF socket option.
+        // On Windows retain the existing interoperable H3 matrix until
+        // independent DF capability/fallback evidence is available.
+        if cfg!(target_os = "linux") {
+            command.arg("pmtud");
+        }
+        let mut peer = Fixture(command.spawn().unwrap());
         let ports = loop {
             if let Ok(raw) = fs::read_to_string(scratch.0.join("ready")) {
                 break raw
