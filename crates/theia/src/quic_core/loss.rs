@@ -135,6 +135,9 @@ pub struct Ledger {
     ack_only: BTreeMap<u64, Instant>,
     recent_lost: BTreeMap<u64, Sent>,
     burned: BTreeSet<u64>,
+    // Successfully sent validation-only PN on an unvalidated path.
+    // Retain separately from unsent PN and active congestion history.
+    candidate_sent: BTreeSet<u64>,
     reordering: Reordering,
 }
 
@@ -223,6 +226,43 @@ impl Ledger {
         Ok(())
     }
 
+    /// Candidate validation shares the wire PN space but not recovery
+    /// credit. Its independent path budget is enforced by the caller.
+    /// Never forget a retained number while an active ACK may cover it.
+    pub(crate) fn record_candidate(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+        if number != self.next || number > MAX_VARINT {
+            return Err(Error::Sequence);
+        }
+        if self.candidate_sent.len() >= MAX_OUTSTANDING {
+            return Err(Error::Limit);
+        }
+        if self.last_send.is_some_and(|last| now < last) {
+            return Err(Error::Clock);
+        }
+        self.candidate_sent.insert(number);
+        self.next += 1;
+        self.last_send = Some(now);
+        Ok(())
+    }
+
+    /// Ignore candidate-only ACK ranges for the active loss frontier.
+    /// The full original ACK still undergoes unsent/range validation.
+    pub(crate) fn largest_recovery_ack(&self, ack: &Ack) -> Option<u64> {
+        for range in &ack.ranges {
+            let mut last = range.last;
+            while last >= range.first {
+                if !self.candidate_sent.contains(&last) {
+                    return Some(last);
+                }
+                let Some(previous) = last.checked_sub(1) else {
+                    break;
+                };
+                last = previous;
+            }
+        }
+        None
+    }
+
     pub(crate) fn has_eliciting_flight(&self) -> bool {
         self.sent.iter().any(|packet| packet.ack_eliciting)
     }
@@ -284,20 +324,20 @@ impl Ledger {
         if self.last_send.is_some_and(|at| now < at) {
             return Err(Error::Clock);
         }
-        self.largest_ack = Some(
-            self.largest_ack
-                .map_or(first.last, |old| old.max(first.last)),
-        );
+        let Some(largest) = self.largest_recovery_ack(ack) else {
+            return Ok(Outcome::default());
+        };
+        self.largest_ack = Some(self.largest_ack.map_or(largest, |old| old.max(largest)));
         // RFC 9002 section 5.1: sample the largest newly acknowledged
         // packet, provided at least one newly ACKed packet is eliciting.
         // The largest itself can be ACK-only. Old-path timestamps were
         // cleared on migration, and an ACK can never sample twice.
         let largest_at = self
             .congestion_history
-            .get(&first.last)
+            .get(&largest)
             .filter(|(_, status)| *status != Status::Acked)
             .map(|(at, _)| *at)
-            .or_else(|| self.ack_only.get(&first.last).copied());
+            .or_else(|| self.ack_only.get(&largest).copied());
         let mut result = Outcome::default();
         for range in &ack.ranges {
             for (_, (_, status)) in self.congestion_history.range_mut(range.first..=range.last) {
@@ -361,7 +401,10 @@ impl Ledger {
         let mut pending = VecDeque::with_capacity(self.sent.len());
         while let Some(p) = self.sent.pop_front() {
             let lost = p.number < largest
-                && (largest - p.number >= threshold || now.duration_since(p.at) >= delay);
+                && (largest - p.number
+                    - self.candidate_sent.range(p.number..largest).count() as u64
+                    >= threshold
+                    || now.duration_since(p.at) >= delay);
             if lost {
                 if p.in_flight {
                     let bytes = u64::from(p.bytes);
