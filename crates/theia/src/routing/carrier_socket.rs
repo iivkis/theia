@@ -362,8 +362,8 @@ impl Lease {
         Ok((binding, owner))
     }
 
-    /// The first migration phase deliberately supports same-source-port
-    /// rebinding only; a different physical source is not implicitly authorized.
+    /// The first migration phase deliberately supports same-source-address
+    /// rebinding to a different port only; a different physical source is not implicitly authorized.
     pub(crate) async fn prepare_udp_replacement(
         &self,
         old_socket: &UdpSocket,
@@ -607,6 +607,107 @@ mod tests {
             Err(UdpDialError::Denied)
         ));
     }
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn staged_udp_registration_retains_both_tuples_and_rejects_wrong_owner() {
+        use std::{
+            collections::HashSet,
+            sync::{atomic::{AtomicBool, Ordering}, Mutex},
+        };
+        type Tuples = Arc<Mutex<HashSet<(SocketAddr, SocketAddr)>>>;
+        struct Held {
+            tuples: Tuples,
+            tuple: (SocketAddr, SocketAddr),
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.tuples.lock().unwrap().remove(&self.tuple);
+            }
+        }
+        #[derive(Default)]
+        struct Owner {
+            tuples: Tuples,
+            retired: AtomicBool,
+        }
+        impl Registrar for Owner {
+            fn tcp(&self, _: &TcpSocket, _: SocketAddr) -> io::Result<Lease> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+            fn udp(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
+                let tuple = (socket.local_addr()?, peer);
+                if self.retired.load(Ordering::Acquire)
+                    || !self.tuples.lock().unwrap().insert(tuple)
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(Lease::retain(Held { tuples: self.tuples.clone(), tuple }))
+            }
+            fn source(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+                if self.retired.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(SocketAddr::new(peer.ip(), 0))
+            }
+            fn check_udp_migration(
+                &self,
+                old: SocketAddr,
+                candidate: Option<SocketAddr>,
+                peer: SocketAddr,
+            ) -> io::Result<()> {
+                let tuples = self.tuples.lock().unwrap();
+                if self.retired.load(Ordering::Acquire)
+                    || !tuples.contains(&(old, peer))
+                    || candidate.is_some_and(|local| !tuples.contains(&(local, peer)))
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            }
+            fn retire(&self) -> io::Result<()> {
+                self.retired.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let peer = UdpSocket::bind(bind).await.unwrap();
+            let remote = peer.local_addr().unwrap();
+            let owner = Arc::new(Owner::default());
+            let (socket, lease) = scope(Some(owner.clone()), async {
+                dial_udp(bind.parse().unwrap(), remote, true, |_| true)
+                    .await
+                    .unwrap()
+            }).await;
+            let old = socket.local_addr().unwrap();
+            assert!(lease.prepare_udp_replacement(&socket).await.is_err());
+            scope(Some(Arc::new(Owner::default())), async {
+                assert!(lease.prepare_udp_replacement(&socket).await.is_err());
+            }).await;
+            let candidate = scope(Some(owner.clone()), async {
+                lease.prepare_udp_replacement(&socket).await.unwrap()
+            }).await;
+            let next = candidate.socket.local_addr().unwrap();
+            assert_ne!(old, next);
+            assert_eq!(candidate.socket.peer_addr().unwrap(), remote);
+            assert_eq!(owner.tuples.lock().unwrap().len(), 2);
+            assert_eq!(
+                peer.try_recv_from(&mut [0u8; 1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            scope(Some(owner.clone()), async {
+                candidate.recheck(&lease, &socket).unwrap();
+                owner.retire().unwrap();
+                assert!(candidate.recheck(&lease, &socket).is_err());
+                assert!(lease.prepare_udp_replacement(&socket).await.is_err());
+            }).await;
+            drop(candidate);
+            assert_eq!(owner.tuples.lock().unwrap().len(), 1);
+            assert_eq!(socket.local_addr().unwrap(), old);
+            drop(lease);
+            assert!(owner.tuples.lock().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn scoped_denial_never_leaks_to_other_tasks() {
         let socket = TcpSocket::new_v4().unwrap();
