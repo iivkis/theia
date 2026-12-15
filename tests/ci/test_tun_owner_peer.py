@@ -1108,6 +1108,16 @@ class OwnerPeerTests(unittest.TestCase):
                         key=f"{ingress}-{strategy}-v{family}-{phase}"
                         cases[key]=(rows[0],rows[1][0])
                         all_rows[key]=rows
+        # These are synthetic offline evidence rows, not runnable network
+        # addresses. The CLI separately validates the actual lab plan.
+        plan = [
+            dict(ingress=a["ingress"], strategy=a["strategy"], family=a["family"],
+                 phase=a["phase"], run=a["run"], name=a["name"],
+                 resolver=a["resolver"], resolver_bind=a["resolver_bootstrap"],
+                 origin=p["origin"], guest_source=p["guest_source"],
+                 policy_sha256=a["policy_sha256"])
+            for a,p in cases.values()
+        ]
         with tempfile.TemporaryDirectory() as directory:
             # Exercise actual JSONL I/O and every case verifier, not just
             # a mocked return value from verify_case.
@@ -1116,7 +1126,7 @@ class OwnerPeerTests(unittest.TestCase):
                 target.mkdir()
                 for file,rows in (("app.json",[a]),("peer.jsonl",p),("packets.jsonl",c),("doh.jsonl",d)):
                     (target/file).write_text("".join(json.dumps(row)+"\n" for row in rows),encoding="utf-8")
-            self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
+            self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64,plan),48)
             # Directly exercise the offline matrix entry point, which must
             # not accept an application receipt from a still-active owner.
             key="proxy-tcp_header-v4-direct"
@@ -1126,16 +1136,29 @@ class OwnerPeerTests(unittest.TestCase):
                 bad=dict(all_rows[key][0], **{field:value})
                 target.write_text(json.dumps(bad)+"\n",encoding="utf-8")
                 with self.subTest(field=field), self.assertRaises(ValueError):
-                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                    NATIVE.verify_matrix(Path(directory),"b"*64,plan)
             target.write_bytes(original_bytes)
+            # Even a complete, internally coherent set must correspond to
+            # the independently supplied plan, not a different run/policy.
+            for field,value in (("run","9"*32), ("name","unrelated.fixture.example"),
+                                ("policy_sha256","9"*64), ("resolver","other.fixture.example"),
+                                ("resolver_bind","192.0.2.54"), ("origin","192.0.2.99"),
+                                ("guest_source","192.0.2.11")):
+                changed=copy.deepcopy(plan)
+                changed[0][field]=value
+                with self.subTest(planned_field=field), self.assertRaises(ValueError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64,changed)
+            for changed in (plan[:-1], plan[:-1]+[plan[0]]):
+                with self.assertRaises(ValueError):
+                    NATIVE.verify_matrix(Path(directory),"b"*64,changed)
             with patch.object(NATIVE,"verify_case",side_effect=lambda path, _: cases[path.name]):
-                self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64),48)
+                self.assertEqual(NATIVE.verify_matrix(Path(directory),"b"*64,plan),48)
                 key="proxy-tcp_header-v4-direct"
                 other="proxy-tcp_header-v4-modify"
                 original=cases[key]
                 cases[key]=cases[other]
                 with self.assertRaises(ValueError):
-                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                    NATIVE.verify_matrix(Path(directory),"b"*64,plan)
                 cases[key]=original
                 for field, value in (("origin","192.0.2.99"),("guest_source","192.0.2.11")):
                     good=cases[other]
@@ -1143,18 +1166,18 @@ class OwnerPeerTests(unittest.TestCase):
                     p[field]=value
                     cases[other]=(a,p)
                     with self.assertRaises(ValueError):
-                        NATIVE.verify_matrix(Path(directory),"b"*64)
+                        NATIVE.verify_matrix(Path(directory),"b"*64,plan)
                     cases[other]=good
                 good=cases[other]
                 a,p=copy.deepcopy(good)
                 a["resolver_bootstrap"]="192.0.2.54"
                 cases[other]=(a,p)
                 with self.assertRaises(ValueError):
-                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                    NATIVE.verify_matrix(Path(directory),"b"*64,plan)
                 cases[other]=good
                 del cases[other]
                 with self.assertRaises(KeyError):
-                    NATIVE.verify_matrix(Path(directory),"b"*64)
+                    NATIVE.verify_matrix(Path(directory),"b"*64,plan)
 
 
 
