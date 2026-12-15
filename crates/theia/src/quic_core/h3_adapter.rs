@@ -130,6 +130,20 @@ type RebindRequest = (
     oneshot::Sender<Result<(), NativeError>>,
 );
 
+struct MigrationRequest {
+    owner: crate::routing::carrier_socket::MigrationOwner,
+    cancelled: Arc<Mutex<bool>>,
+    reply: oneshot::Sender<Result<(), NativeError>>,
+}
+
+// Drop and final commit share the same short synchronous cancellation lock.
+struct MigrationCancel(Arc<Mutex<bool>>);
+impl Drop for MigrationCancel {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+}
+
 #[derive(Default)]
 struct State {
     streams: BTreeMap<u64, StreamState>,
@@ -141,6 +155,8 @@ struct State {
     error: Option<CE>,
     close: Option<u64>,
     cursor: Option<u64>,
+    migration: Option<MigrationRequest>,
+    migrating: bool,
     #[cfg(test)]
     rebind: Option<RebindRequest>,
 }
@@ -161,6 +177,9 @@ impl State {
         // Preserve the first terminal outcome while making cleanup
         // idempotent, including recovery from a poisoned driver lock.
         let error = self.error.get_or_insert(error).clone();
+        if let Some(request) = self.migration.take() {
+            let _ = request.reply.send(Err(NativeError::Closed));
+        }
         #[cfg(test)]
         if let Some((_, reply)) = self.rebind.take() {
             let _ = reply.send(Err(NativeError::Scope));
@@ -424,6 +443,20 @@ impl PacketGate for DriverPacketGate<'_> {
         self.ready
     }
 
+    fn migration_fence(
+        &self,
+        commit: &mut dyn FnMut() -> Result<(), NativeError>,
+    ) -> Result<(), NativeError> {
+        let shared = self.weak.upgrade().ok_or(NativeError::Closed)?;
+        let state = shared.lock().map_err(|_| NativeError::Closed)?;
+        if state.error.is_some() || state.close.is_some() || !state.migrating {
+            return Err(NativeError::Closed);
+        }
+        let result = commit();
+        drop(state);
+        result
+    }
+
     fn publish_peer_terminal(&self, session: &LabSession) {
         if let Some(shared) = self.weak.upgrade() {
             let mut wakes = Vec::new();
@@ -439,6 +472,32 @@ impl PacketGate for DriverPacketGate<'_> {
 async fn drive(mut session: LabSession, weak: Weak<Bridge>, ready: Arc<Notify>) {
     let mut burst = 0;
     loop {
+        let request = weak.upgrade().and_then(|shared| {
+            let mut state = shared.lock().expect("bridge mutex");
+            let request = state.migration.take()?;
+            if state.error.is_some() || state.close.is_some() || request.reply.is_closed() {
+                let _ = request.reply.send(Err(NativeError::Closed));
+                None
+            } else {
+                state.migrating = true;
+                Some(request)
+            }
+        });
+        if let Some(MigrationRequest { owner, cancelled, mut reply }) = request {
+            let gate = DriverPacketGate { weak: &weak, ready: &ready };
+            let result = tokio::select! {
+                biased;
+                _ = reply.closed() => Err(NativeError::Closed),
+                result = owner.run(session.migrate_native(&gate, &cancelled)) => {
+                    result.map_err(NativeError::Io).and_then(|result| result)
+                }
+            };
+            if let Some(shared) = weak.upgrade() {
+                let mut state = shared.lock().expect("bridge mutex");
+                state.migrating = false;
+                let _ = reply.send(result);
+            }
+        }
         #[cfg(test)]
         {
             // The test command runs on the sole session owner, never while
@@ -690,6 +749,24 @@ impl Drop for Opener {
 }
 
 impl Opener {
+    /// Explicit owner-scoped request on an already admitted carrier.
+    /// No implicit topology trigger and no supplied raw socket.
+    pub(crate) async fn migrate_native(&self) -> Result<(), NativeError> {
+        let owner = crate::routing::carrier_socket::MigrationOwner::current().map_err(NativeError::Io)?;
+        let cancelled = Arc::new(Mutex::new(false));
+        let _cancel = MigrationCancel(cancelled.clone());
+        let (reply, result) = oneshot::channel();
+        {
+            let mut state = self.shared.lock().map_err(|_| NativeError::Closed)?;
+            if state.error.is_some() || state.close.is_some() || state.migrating || state.migration.is_some() {
+                return Err(NativeError::Scope);
+            }
+            state.migration = Some(MigrationRequest { owner, cancelled, reply });
+        }
+        self.shared.ready.notify_one();
+        result.await.map_err(|_| NativeError::Closed)?
+    }
+
     #[cfg(test)]
     pub(crate) async fn rebind_for_test(
         &self,
@@ -699,7 +776,9 @@ impl Opener {
         let (reply, result) = oneshot::channel();
         {
             let mut state = self.shared.lock().expect("bridge mutex");
-            if state.error.is_some() || state.close.is_some() || state.rebind.is_some() {
+            if state.error.is_some() || state.close.is_some() || state.rebind.is_some()
+                || state.migrating || state.migration.is_some()
+            {
                 return Err(NativeError::Scope);
             }
             state.rebind = Some((socket, reply));
