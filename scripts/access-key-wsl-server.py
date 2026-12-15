@@ -56,22 +56,29 @@ def relay(socket_to_echo: socket.socket) -> None:
             data.extend(chunk)
             if len(data) > 2 * 1024 * 1024:
                 return
-        socket_to_echo.sendall(data)
+        socket_to_echo.sendall(b"linux-tcp-origin:" + data)
         socket_to_echo.shutdown(socket.SHUT_WR)
 
 
-def origin_listener(port: int, stop: threading.Event) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as origin:
-        origin.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        origin.bind(("127.0.0.1", port))
-        origin.listen(32)
-        origin.settimeout(0.5)
-        while not stop.is_set():
-            try:
-                connection, _ = origin.accept()
-            except socket.timeout:
-                continue
-            threading.Thread(target=relay, args=(connection,), daemon=True).start()
+def origin_listener(origin: socket.socket, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            connection, _ = origin.accept()
+        except socket.timeout:
+            continue
+        threading.Thread(target=relay, args=(connection,), daemon=True).start()
+
+
+def udp_origin_listener(origin: socket.socket, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            data, peer = origin.recvfrom(65535)
+        except socket.timeout:
+            continue
+        # The independent application produces a different response,
+        # including for an empty request. A local echo cannot pass.
+        if len(data) <= 1024:
+            origin.sendto(b"linux-udp-origin:" + data, peer)
 
 
 def require_guest_ipv4(raw: str) -> None:
@@ -95,7 +102,18 @@ def serve(args: argparse.Namespace) -> None:
     shared.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
 
-    with tempfile.TemporaryDirectory(prefix="theia-access-key-linux-") as raw:
+    with (
+        tempfile.TemporaryDirectory(prefix="theia-access-key-linux-") as raw,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_origin,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_origin,
+    ):
+        # Bind both application endpoints before publishing readiness.
+        # A failed background bind must never look like a ready fixture.
+        tcp_origin.bind(("127.0.0.1", args.origin_port))
+        tcp_origin.listen(32)
+        tcp_origin.settimeout(0.5)
+        udp_origin.bind(("127.0.0.1", args.origin_port))
+        udp_origin.settimeout(0.5)
         private = Path(raw)
         trusted, key = certificate(private, "server")
         untrusted, _ = certificate(private, "untrusted")
@@ -152,10 +170,15 @@ language = "ru"
 """
         server_toml = shared / "server.toml"
         server_toml.write_text(configuration, encoding="utf-8")
-        echo = threading.Thread(
-            target=origin_listener, args=(args.origin_port, stop), daemon=True
-        )
-        echo.start()
+        origins = [
+            threading.Thread(target=handler, args=(sock, stop), daemon=True)
+            for handler, sock in (
+                (origin_listener, tcp_origin),
+                (udp_origin_listener, udp_origin),
+            )
+        ]
+        for thread in origins:
+            thread.start()
         logs = private / "server.log"
         with logs.open("wb") as stderr:
             process = subprocess.Popen(
@@ -189,6 +212,8 @@ language = "ru"
                 while not (shared / "stop").exists():
                     if process.poll() is not None:
                         raise RuntimeError("Linux Theia server exited during cross-OS test")
+                    if not all(thread.is_alive() for thread in origins):
+                        raise RuntimeError("Linux application origin exited during cross-OS test")
                     time.sleep(0.25)
             finally:
                 stop.set()
@@ -198,6 +223,10 @@ language = "ru"
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+                for thread in origins:
+                    thread.join(timeout=2)
+                if any(thread.is_alive() for thread in origins):
+                    raise RuntimeError("Linux application origin did not stop")
 
 
 if __name__ == "__main__":
