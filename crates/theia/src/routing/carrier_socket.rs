@@ -690,10 +690,13 @@ mod tests {
             assert_ne!(old, next);
             assert_eq!(candidate.socket.peer_addr().unwrap(), remote);
             assert_eq!(owner.tuples.lock().unwrap().len(), 2);
-            assert_eq!(
-                peer.try_recv_from(&mut [0u8; 1]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
+            let mut probe = [0u8; 1];
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                peer.recv_from(&mut probe),
+            )
+            .await
+            .is_err());
             scope(Some(owner.clone()), async {
                 candidate.recheck(&lease, &socket).unwrap();
                 owner.retire().unwrap();
