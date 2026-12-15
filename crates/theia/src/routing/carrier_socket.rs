@@ -1,12 +1,19 @@
 //! Shared TCP/UDP socket factory and task-scoped native admission.
 //! No process-wide or target-wide exclusion. Ordinary System Proxy has
 //! no registrar or OS changes. Native callers retain the exact admission lease.
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{future::Future, io, net::SocketAddr, sync::{Arc, Weak}};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 #[derive(Default)]
 pub(crate) struct Lease {
     _resource: Option<Box<dyn Send + Sync>>,
+    udp_owner: Option<UdpOwner>,
+}
+
+struct UdpOwner {
+    registrar: Weak<dyn Registrar>,
+    local: SocketAddr,
+    peer: SocketAddr,
 }
 impl Lease {
     #[cfg(any(
@@ -16,6 +23,7 @@ impl Lease {
     pub(crate) fn retain<T: Send + Sync + 'static>(resource: T) -> Self {
         Self {
             _resource: Some(Box::new(resource)),
+            udp_owner: None,
         }
     }
 }
@@ -45,6 +53,16 @@ pub(crate) trait Registrar: Send + Sync {
     #[cfg(target_os = "linux")]
     fn udp_reply(&self, socket: &UdpSocket, peer: SocketAddr) -> io::Result<Lease> {
         self.udp(socket, peer)
+    }
+    /// Explicit opt-in for migration preparation. Verify the currently
+    /// owned UDP tuple(s) and the same live authority/physical epoch.
+    fn check_udp_migration(
+        &self,
+        _old: SocketAddr,
+        _candidate: Option<SocketAddr>,
+        _peer: SocketAddr,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
     }
     /// Permanently refuse new admission and revoke existing capabilities.
     /// This does not restore capture rules or authorize direct traffic.
@@ -301,14 +319,91 @@ pub(crate) async fn dial_udp(
     if !check_local(socket.local_addr().map_err(UdpDialError::Bind)?) {
         return Err(UdpDialError::Denied);
     }
-    let lease = udp(&socket, peer).map_err(|_| UdpDialError::Denied)?;
+    let mut lease = udp(&socket, peer).map_err(|_| UdpDialError::Denied)?;
     if connected {
         socket.connect(peer).await.map_err(UdpDialError::Connect)?;
         if socket.peer_addr().ok() != Some(peer) {
             return Err(UdpDialError::Denied);
         }
+        if lease._resource.is_some() {
+            if let Some(owner) = CURRENT.try_with(Clone::clone).ok().flatten() {
+                lease.udp_owner = Some(UdpOwner {
+                    registrar: Arc::downgrade(&owner),
+                    local: socket.local_addr().map_err(UdpDialError::Bind)?,
+                    peer,
+                });
+            }
+        }
     }
     Ok((socket, lease))
+}
+
+/// Staged registration only: no packet is sent and no QUIC state is
+/// changed. Do not expose the socket or consume the old lease before the
+/// separate candidate-path validator and commit protocol are implemented.
+#[allow(dead_code)] // Not yet connected to the native QUIC handoff.
+pub(crate) struct PreparedUdp {
+    socket: UdpSocket,
+    lease: Lease,
+}
+
+#[allow(dead_code)] // Used by the pending native QUIC migration transaction.
+impl Lease {
+    fn scoped_udp_owner(&self, socket: &UdpSocket) -> io::Result<(&UdpOwner, Arc<dyn Registrar>)> {
+        let binding = self.udp_owner.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
+        let owner = binding.registrar.upgrade().ok_or(io::ErrorKind::PermissionDenied)?;
+        if self._resource.is_none()
+            || socket.local_addr()? != binding.local
+            || socket.peer_addr()? != binding.peer
+            || !CURRENT.try_with(|current| current.as_ref().is_some_and(|r| Arc::ptr_eq(r, &owner))).unwrap_or(false)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((binding, owner))
+    }
+
+    /// The first migration phase deliberately supports same-source-port
+    /// rebinding only; a different physical source is not implicitly authorized.
+    pub(crate) async fn prepare_udp_replacement(
+        &self,
+        old_socket: &UdpSocket,
+    ) -> io::Result<PreparedUdp> {
+        let (old, owner) = self.scoped_udp_owner(old_socket)?;
+        owner.check_udp_migration(old.local, None, old.peer)?;
+        let mut bind = owner.source(old.peer)?;
+        bind.set_port(0);
+        let mut expected = old.local;
+        expected.set_port(0);
+        if bind != expected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (socket, lease) = dial_udp(bind, old.peer, true, |local| {
+            let mut source = local;
+            source.set_port(0);
+            local != old.local && local.port() != 0 && source == expected
+        })
+        .await
+        .map_err(UdpDialError::into_io)?;
+        let candidate = PreparedUdp { socket, lease };
+        candidate.recheck(self, old_socket)?;
+        Ok(candidate)
+    }
+}
+
+#[allow(dead_code)] // The commit stage must call this again after validation.
+impl PreparedUdp {
+    pub(crate) fn recheck(&self, old_lease: &Lease, old_socket: &UdpSocket) -> io::Result<()> {
+        let (old, owner) = old_lease.scoped_udp_owner(old_socket)?;
+        let (new, new_owner) = self.lease.scoped_udp_owner(&self.socket)?;
+        if !Arc::ptr_eq(&owner, &new_owner)
+            || old.peer != new.peer
+            || old.local == new.local
+            || old.local.ip() != new.local.ip()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        owner.check_udp_migration(old.local, Some(new.local), old.peer)
+    }
 }
 
 pub(crate) async fn connect_plain_udp(peer: SocketAddr) -> io::Result<UdpSocket> {
