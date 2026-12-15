@@ -1231,6 +1231,79 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn both_fins_without_carrier_eof_abort_at_terminal_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        for kind in [CarrierKind::H2, CarrierKind::H3] {
+            for udp in [false, true] {
+                let (peer, frames) = mpsc::channel(1);
+                peer.send(Frame::Fin).await.unwrap();
+                // Keep the peer body open after FIN; no trailing data and
+                // no EOF. The timeout must abort instead of declaring success.
+                let mut reader = CloseReader(frames);
+                let (finished, observed) = tokio::sync::oneshot::channel();
+                let mut writer = CloseWriter {
+                    finished: Some(finished),
+                    blocked: None,
+                    aborted: false,
+                };
+                let start = tokio::time::Instant::now();
+                let result = if udp {
+                    let state = udp_state();
+                    let (upload, rx) = mpsc::channel(1);
+                    drop(upload);
+                    let (download, mut down) = mpsc::channel(1);
+                    let result = relay_udp(
+                        kind, 1, &state, &mut writer, &mut reader, None, rx,
+                        download, None, |_| panic!("unexpected payload"),
+                    )
+                    .await;
+                    assert!(down.recv().await.is_none());
+                    result
+                } else {
+                    let (mut state, _) = begin_hello().unwrap();
+                    state
+                        .apply(
+                            Direction::Receive,
+                            &Frame::HelloAck {
+                                version: protocol::VERSION,
+                                accepted_capabilities: 0,
+                            },
+                        )
+                        .unwrap();
+                    state
+                        .apply(
+                            Direction::Send,
+                            &Frame::OpenTcp {
+                                address: crate::protocol::Address::V4([127, 0, 0, 1]),
+                                port: 80,
+                            },
+                        )
+                        .unwrap();
+                    state.apply(Direction::Receive, &Frame::OpenOk).unwrap();
+                    let (local, mut app) = tokio::io::duplex(64);
+                    app.shutdown().await.unwrap();
+                    relay_tcp(
+                        kind, 1, &mut state, &mut writer, &mut reader, local,
+                        None, |_| panic!("unexpected payload"),
+                    )
+                    .await
+                };
+                assert_eq!(result, Err(ClientError::Timeout));
+                observed.await.unwrap();
+                assert!(writer.aborted);
+                assert!(writer.finished.is_none());
+                let elapsed = start.elapsed();
+                assert!(elapsed >= crate::relay_liveness::CLOSE_TIMEOUT);
+                assert!(elapsed < crate::relay_liveness::CLOSE_TIMEOUT + Duration::from_secs(1));
+                // Explicit drop proves the sender was alive for the entire
+                // terminal wait rather than simulating a clean EOF.
+                drop(peer);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn udp_peer_fin_cancels_partial_frame_without_appending_fin() {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             let state = udp_state();
