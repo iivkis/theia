@@ -768,6 +768,10 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
+        self.ledger.validate_ack(ack, now).map_err(|_| Error::Ledger)
+    }
+
     pub fn acknowledge(&mut self, ack: &Ack, now: Instant) -> Result<(), Error> {
         let delay =
             Duration::from_micros(ack.delay.saturating_mul(1u64 << self.ack_delay_exponent));
