@@ -1160,6 +1160,13 @@ mod tests {
         drop(b_tx);
         timeout(Duration::from_secs(1), a).await.unwrap().unwrap();
         timeout(Duration::from_secs(1), b).await.unwrap().unwrap();
+        // Both actual upstream UDP sockets must be released by joined
+        // workers. Retain the first rebound while checking the second.
+        let rebound_a = UdpSocket::bind(addr_a).await.unwrap();
+        let rebound_b = UdpSocket::bind(addr_b).await.unwrap();
+        assert_eq!(rebound_a.local_addr().unwrap(), addr_a);
+        assert_eq!(rebound_b.local_addr().unwrap(), addr_b);
+        assert_ne!(addr_a, addr_b);
     }
 
     #[test]

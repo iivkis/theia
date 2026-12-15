@@ -317,6 +317,14 @@ async fn exercise_pinned_native_endpoint(ip: std::net::IpAddr, external: bool) {
     let local = SocketAddr::new(ip, 0);
     let socket = tokio::net::UdpSocket::bind(local).await.unwrap();
     let remote = socket.local_addr().unwrap();
+    // A successful post-drain bind is meaningful only if this exact
+    // endpoint was unavailable while its original socket was alive.
+    let duplicate = tokio::net::UdpSocket::bind(remote).await.unwrap_err();
+    assert!(
+        duplicate.kind() == std::io::ErrorKind::AddrInUse
+            || (cfg!(target_os = "windows") && duplicate.raw_os_error() == Some(10013)),
+        "unexpected duplicate bind: {duplicate}"
+    );
     let scope = NetworkScope::pinned([ip; 2], [ip; 2]).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -369,6 +377,26 @@ async fn exercise_pinned_native_endpoint(ip: std::net::IpAddr, external: bool) {
         .unwrap()
         .unwrap()
         .unwrap();
+    // Exercise the real pooled H3 server shutdown contract on both
+    // IPv4 and IPv6, not just the laboratory frontend task.
+    let rebound = timeout(Duration::from_secs(3), async {
+        loop {
+            match tokio::net::UdpSocket::bind(remote).await {
+                Ok(socket) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        || (cfg!(target_os = "windows")
+                            && error.raw_os_error() == Some(10013)) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("unexpected UDP rebind error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("production H3 server retained its endpoint after drain");
+    assert_eq!(rebound.local_addr().unwrap(), remote);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

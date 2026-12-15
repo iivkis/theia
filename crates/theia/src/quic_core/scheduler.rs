@@ -1515,7 +1515,15 @@ mod tests {
             // Six independently identified descriptors are sent in three
             // large packets. The three following small packets survive.
             let expected: Vec<_> = (0..6)
-                .map(|i| vec![0x20 + i as u8; if i % 2 == 0 { 700 } else { 590 }])
+                .map(|i| {
+                    // Independent length-delimited STREAM encoding: one
+                    // byte type, one byte stream ID, two byte length.
+                    let len = if i % 2 == 0 { 696usize } else { 586 };
+                    let mut frame = vec![0x0a, (4 * i) as u8];
+                    frame.extend_from_slice(&(0x4000 | len as u16).to_be_bytes());
+                    frame.extend(std::iter::repeat_n(0x20 + i as u8, len));
+                    frame
+                })
                 .collect();
             for frame in &expected {
                 s.enqueue(frame.clone()).unwrap();
@@ -1526,6 +1534,11 @@ mod tests {
                 assert!(!probe);
                 assert_eq!(ids, vec![(pn - 1) * 2, (pn - 1) * 2 + 1]);
                 assert_eq!(data.len(), 1290);
+                let first = ((pn - 1) * 2) as usize;
+                assert_eq!(
+                    data,
+                    [expected[first].as_slice(), expected[first + 1].as_slice()].concat()
+                );
                 s.record_batch(pn, data.len() + 29, &ids, false, now)
                     .unwrap();
             }
