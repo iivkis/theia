@@ -593,6 +593,11 @@ impl LabSession {
                     self.scheduler
                         .record_candidate_path(number, now)
                         .map_err(Error::Schedule)?;
+                    if let Some(challenge) = frame.strip_prefix(&[0x1a]) {
+                        if let Ok(challenge) = <[u8; 8]>::try_from(challenge) {
+                            self.paths.challenge_sent(peer, challenge, now);
+                        }
+                    }
                 }
                 Ok(())
             }
