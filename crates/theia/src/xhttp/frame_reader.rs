@@ -228,6 +228,78 @@ mod tests {
     }
 
     #[test]
+    fn malformed_frame_corpus_is_rejected_at_every_chunk_boundary() {
+        use ProtocolError::*;
+        // Hand-written wire vectors, independent of the production encoder.
+        // Each entry contains exactly one invalid frame or rejected header.
+        let cases: &[(&[u8], ProtocolError)] = &[
+            (&[0xff, 0, 0, 0, 0, 0], UnknownType),
+            (&[0x11, 1, 0, 0, 0, 0], InvalidFlags),
+            (&[0x10, 0, 0, 1, 0, 1], FrameTooLarge),
+            (&[0x14, 0, 0, 0, 0xff, 0xe4], FrameTooLarge),
+            (&[0x10, 0, 0xff, 0xff, 0xff, 0xff], FrameTooLarge),
+            (&[0x11, 0, 0, 0, 0, 1, 0], InvalidLength),
+            (&[0x04, 0, 0, 0, 0, 1, 0], InvalidLength),
+            (&[0x01, 0, 0, 0, 0, 6, 0, 2, 0, 0, 0, 0], UnsupportedVersion),
+            (&[0x02, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 2], UnsupportedCapabilities),
+            (&[0x12, 0, 0, 0, 0, 2, 0xff, 0xff], InvalidCode),
+            (&[0x03, 0, 0, 0, 0, 5, 1, 0, 4, 0, 1], InvalidLength),
+            (&[0x06, 0, 0, 0, 0, 6, 3, 0, 1, 0xff, 0, 1], InvalidAddress),
+        ];
+        for &(wire, expected) in cases {
+            for h3 in [false, true] {
+                for width in 1..=wire.len() {
+                    let mut reader = FrameQueue::default();
+                    let mut failure = None;
+                    for chunk in wire.chunks(width) {
+                        let result = if h3 {
+                            reader.feed_buf(Bytes::copy_from_slice(chunk))
+                        } else {
+                            reader.feed(chunk)
+                        };
+                        assert!(reader.pop().is_none());
+                        assert!(reader.decoder.pending_len() <= protocol::HEADER_LEN + protocol::MAX_PAYLOAD);
+                        if let Err(error) = result {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                    assert_eq!(failure, Some(expected), "h3={h3} width={width} wire={wire:?}");
+                    assert!(reader.finish().is_err());
+                    assert!(!reader.hello_silent());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_data_never_becomes_a_delivered_frame() {
+        let wire = [0x10, 0, 0, 0, 0, 3, 0x21, 0x22, 0x23];
+        for end in 1..wire.len() {
+            for h3 in [false, true] {
+                let mut reader = FrameQueue::default();
+                if h3 {
+                    reader.feed_buf(Bytes::copy_from_slice(&wire[..end])).unwrap();
+                } else {
+                    reader.feed(&wire[..end]).unwrap();
+                }
+                assert!(reader.pop().is_none());
+                assert_eq!(reader.finish(), Err(ProtocolError::Truncated));
+                assert!(!reader.hello_silent());
+            }
+        }
+        // The same complete, independently specified frame must be accepted.
+        for split in 0..=wire.len() {
+            let mut reader = FrameQueue::default();
+            reader.feed(&wire[..split]).unwrap();
+            reader.feed_buf(Bytes::copy_from_slice(&wire[split..])).unwrap();
+            assert_eq!(reader.pop(), Some(Frame::Data(vec![0x21, 0x22, 0x23])));
+            assert!(reader.pop().is_none());
+            reader.finish().unwrap();
+        }
+    }
+
+    #[test]
     fn truncated_eof_is_not_a_silent_hello_timeout() {
         let wire = protocol::encode(&Frame::Fin).unwrap();
         let mut reader = FrameQueue::default();
