@@ -945,7 +945,10 @@ async fn socks5_udp(proxy: SocketAddr, origin: u16) {
     let relay = SocketAddr::from(([127, 0, 0, 1], port));
     let mut header = vec![0, 0, 0, 1, 127, 0, 0, 1];
     header.extend_from_slice(&origin.to_be_bytes());
+    // A zero-length first datagram must establish the same association
+    // and be delivered as data, not treated as EOF or a missing packet.
     for payload in [
+        b"".as_slice(),
         b"native-cross-host-udp-first".as_slice(),
         b"".as_slice(),
         b"native-cross-host-udp-last".as_slice(),

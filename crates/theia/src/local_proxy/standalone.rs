@@ -2332,6 +2332,16 @@ mod proxy_contract_tests {
                 );
             }
 
+            for field in ["Expect: 100-continue", "Upgrade: websocket", "Connection: Host"] {
+                let mut http_client = TcpStream::connect(http_addr).await.unwrap();
+                http_client.write_all(format!(
+                    "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{field}\r\n\r\n"
+                ).as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                http_client.read_to_end(&mut response).await.unwrap();
+                assert_eq!(response, super::super::ingress::HTTP_BAD);
+            }
+
             let mut tcp = socks_request(socks_addr, 1, port).await;
             let mut reply = [0; 10];
             tcp.read_exact(&mut reply).await.unwrap();

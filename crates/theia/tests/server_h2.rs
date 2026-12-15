@@ -366,6 +366,42 @@ async fn h2_tls_default_policy_rejects_private_ip_without_tcp_dial() {
         assert!(timeout(Duration::from_millis(250), echo.accept())
             .await
             .is_err());
+        drop(tx);
+        let v6_tcp = TcpListener::bind("[::1]:0").await.unwrap();
+        let v4_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v6_udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let v6 = Address::V6(std::net::Ipv6Addr::LOCALHOST.octets());
+        let mapped = Address::V6("::ffff:127.0.0.1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        for frame in [
+            Frame::OpenTcp { address: v6.clone(), port: v6_tcp.local_addr().unwrap().port() },
+            Frame::OpenTcp { address: mapped.clone(), port: target.port() },
+            Frame::OpenUdp { address: Address::V4([127, 0, 0, 1]), port: v4_udp.local_addr().unwrap().port() },
+            Frame::OpenUdp { address: v6, port: v6_udp.local_addr().unwrap().port() },
+            Frame::OpenUdp { address: mapped, port: v4_udp.local_addr().unwrap().port() },
+        ] {
+            sender = sender.ready().await.unwrap();
+            let (response, mut tx) = sender.send_request(request(&bearer()), false).unwrap();
+            send(&mut tx, &Frame::Hello { version: VERSION, capabilities: 0 }, false).await;
+            let response = response.await.unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let mut rx = response.into_body();
+            let mut decoder = Decoder::new();
+            let mut queue = VecDeque::new();
+            assert!(matches!(next_frame(&mut rx, &mut decoder, &mut queue).await, Frame::HelloAck { .. }));
+            send(&mut tx, &frame, false).await;
+            assert_eq!(next_frame(&mut rx, &mut decoder, &mut queue).await, Frame::OpenError(ErrorCode::PolicyDenied));
+            while let Some(chunk) = rx.data().await {
+                assert!(chunk.unwrap().is_empty());
+            }
+            assert!(queue.is_empty());
+            decoder.finish().unwrap();
+        }
+        assert!(timeout(Duration::from_millis(50), echo.accept()).await.is_err());
+        assert!(timeout(Duration::from_millis(50), v6_tcp.accept()).await.is_err());
+        for socket in [&v4_udp, &v6_udp] {
+            let mut buf = [0; 64];
+            assert!(matches!(socket.try_recv_from(&mut buf), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        }
         driver.abort();
         server.abort();
     })

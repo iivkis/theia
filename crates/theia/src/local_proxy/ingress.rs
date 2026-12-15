@@ -41,6 +41,9 @@ fn validate_target(address: Address, port: u16) -> Result<(Address, u16), Client
 
 fn parse_authority(raw: &str) -> Result<(Address, u16), ClientError> {
     let (host, port) = raw.rsplit_once(':').ok_or(ClientError::Protocol)?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ClientError::Protocol);
+    }
     let port = port.parse::<u16>().map_err(|_| ClientError::Protocol)?;
     let address = if let Some(host) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Address::V6(
@@ -51,7 +54,7 @@ fn parse_authority(raw: &str) -> Result<(Address, u16), ClientError> {
     } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
         Address::V4(ip.octets())
     } else {
-        Address::Dns(host.to_owned())
+        Address::Dns(host.to_ascii_lowercase())
     };
     validate_target(address, port)
 }
@@ -111,11 +114,7 @@ fn http_authority(raw: &str) -> Result<(Address, u16), &'static [u8]> {
     } else {
         parse_authority(&format!("{raw}:80"))
     };
-    let (mut address, port) = target.map_err(|_| HTTP_BAD)?;
-    if let Address::Dns(name) = &mut address {
-        name.make_ascii_lowercase();
-    }
-    Ok((address, port))
+    target.map_err(|_| HTTP_BAD)
 }
 
 async fn plain_http<'a>(
@@ -184,7 +183,7 @@ async fn plain_http<'a>(
                         .map_err(|_| HTTP_BAD)?;
                     if matches!(
                         field.as_str(),
-                        "host" | "content-length" | "transfer-encoding" | "upgrade"
+                        "host" | "content-length" | "transfer-encoding" | "expect" | "upgrade" | "trailer"
                     ) {
                         return Err(HTTP_BAD);
                     }
@@ -256,8 +255,28 @@ pub(super) async fn http_target(socket: &mut TcpStream) -> Result<HttpRequest, &
         let name = http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| HTTP_BAD)?;
         let value = value.trim_matches([' ', '\t']);
         http::HeaderValue::from_str(value).map_err(|_| HTTP_BAD)?;
-        if name == http::header::TRANSFER_ENCODING || name == http::header::CONTENT_LENGTH {
-            return Err(HTTP_BAD);
+        // CONNECT has no HTTP request body or upgrade negotiation.
+        // Do not reinterpret unsupported HTTP framing as opaque tunnel
+        // bytes after granting the connection.
+        match name.as_str() {
+            "transfer-encoding" | "content-length" | "expect" | "upgrade" | "trailer" => {
+                return Err(HTTP_BAD);
+            }
+            "connection" | "proxy-connection" => {
+                for token in value.split(',') {
+                    let field = http::header::HeaderName::from_bytes(
+                        token.trim_matches([' ', '\t']).as_bytes(),
+                    )
+                    .map_err(|_| HTTP_BAD)?;
+                    if matches!(
+                        field.as_str(),
+                        "host" | "content-length" | "transfer-encoding" | "expect" | "upgrade" | "trailer"
+                    ) {
+                        return Err(HTTP_BAD);
+                    }
+                }
+            }
+            _ => {}
         }
         if name == http::header::HOST {
             if host_seen || !value.eq_ignore_ascii_case(authority) {
