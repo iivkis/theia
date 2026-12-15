@@ -282,6 +282,12 @@ impl Ledger {
         self.sent.iter().any(|packet| packet.ack_eliciting)
     }
 
+    /// First packet number not yet committed or burned on this connection.
+    /// Path-local evidence can use it without resetting the wire space.
+    pub(crate) fn next_packet_number(&self) -> u64 {
+        self.next
+    }
+
     pub fn bytes_in_flight(&self) -> u64 {
         self.bytes_in_flight
     }
