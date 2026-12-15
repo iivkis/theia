@@ -113,13 +113,37 @@ class CrossHostEvidenceTests(TestCase):
             (1, marker + summary, False),
         ):
             with self.subTest(code=code, output=output):
-                reply = SimpleNamespace(returncode=code, stdout=output)
-                with patch.object(driver.subprocess, "run", return_value=reply):
+                evidence = ("\n".join(driver.REALITY_MARKERS) + "\n").encode()
+                reply = SimpleNamespace(returncode=code, stdout=output, stderr=evidence)
+                with patch.object(driver.subprocess, "run", return_value=reply) as run:
                     if accepted:
-                        driver.run_windows_fixture(Path("fixture.exe"), {})
+                        driver.run_windows_fixture(Path("fixture.exe"), {}, b"private-fixture")
+                        self.assertEqual(run.call_args.kwargs["input"], b"private-fixture")
+                        self.assertNotIn("private-fixture", run.call_args.args[0])
                     else:
                         with self.assertRaisesRegex(RuntimeError, "failed or did not run"):
-                            driver.run_windows_fixture(Path("fixture.exe"), {})
+                            driver.run_windows_fixture(Path("fixture.exe"), {}, b"private-fixture")
+
+    def test_requires_each_reality_outcome_exactly_once(self) -> None:
+        output = (f"test {driver.WINDOWS_FIXTURE} ... ok\n"
+                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n").encode()
+        for markers in (driver.REALITY_MARKERS[:-1], (*driver.REALITY_MARKERS, driver.REALITY_MARKERS[0])):
+            reply = SimpleNamespace(returncode=0, stdout=output,
+                                    stderr="\n".join(markers).encode())
+            with patch.object(driver.subprocess, "run", return_value=reply):
+                with self.assertRaisesRegex(RuntimeError, "confirmed REALITY modes="):
+                    driver.run_windows_fixture(Path("fixture.exe"), {}, b"private-fixture")
+
+    def test_private_invitation_transfer_is_bounded(self) -> None:
+        for code, data in ((0, b"key"), (0, b""), (0, b"x" * 2049), (0, b"\xff"), (1, b"key")):
+            reply = SimpleNamespace(returncode=code, stdout=data)
+            with patch.object(driver.subprocess, "run", return_value=reply) as run:
+                if code == 0 and data == b"key":
+                    self.assertEqual(driver.read_private_invitation("/tmp/test"), data)
+                    self.assertIn("2049", run.call_args.args[0])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "bounded confidential"):
+                        driver.read_private_invitation("/tmp/test")
 
     def test_requires_guest_exit_zero_and_no_premature_exit(self) -> None:
         from unittest.mock import Mock
@@ -152,6 +176,29 @@ class CrossHostEvidenceTests(TestCase):
                 driver.stop_guest(server, "/tmp/test")
         server.kill.assert_called_once()
         self.assertEqual(server.wait.call_count, 2)
+
+
+class GuestIsolationTests(TestCase):
+    def test_owned_fixture_route_is_removed_after_use(self) -> None:
+        empty = SimpleNamespace(stdout=b"[]")
+        owned = SimpleNamespace(stdout=b'[{"type":"prohibit","dst":"93.184.216.2"}]')
+        with patch.object(guest_server.subprocess, "run",
+                          side_effect=[empty, empty, owned, owned, empty, empty]) as run:
+            with guest_server.isolated_reference():
+                pass
+            self.assertIn("add", run.call_args_list[1].args[0])
+            self.assertIn("del", run.call_args_list[4].args[0])
+
+    def test_existing_or_changed_route_is_not_removed(self) -> None:
+        empty = SimpleNamespace(stdout=b"[]")
+        owned = SimpleNamespace(stdout=b'[{"type":"prohibit","dst":"93.184.216.2"}]')
+        foreign = SimpleNamespace(stdout=b'[{"type":"unicast","dst":"93.184.216.2"}]')
+        for replies in ([foreign], [empty, empty, owned, foreign]):
+            with patch.object(guest_server.subprocess, "run", side_effect=replies) as run:
+                with self.assertRaises(RuntimeError):
+                    with guest_server.isolated_reference():
+                        pass
+                self.assertFalse(any("del" in call.args[0] for call in run.call_args_list))
 
 
 if __name__ == "__main__":
