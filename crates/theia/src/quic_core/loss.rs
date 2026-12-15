@@ -369,7 +369,9 @@ impl Ledger {
             }
         }
         self.sent = pending;
-        if result.newly_acked_eliciting {
+        // If the wire-largest PN belongs to a candidate, the ACK
+        // delay describes that packet, not an earlier active-path send.
+        if result.newly_acked_eliciting && first.last == largest {
             result.rtt_sample = largest_at.map(|at| now.duration_since(at));
         }
         let loss_delay = delay(result.rtt_sample);
@@ -570,6 +572,46 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.lost.len(), 1);
+    }
+
+    #[test]
+    fn candidate_numbers_do_not_advance_loss_frontier_or_inflate_packet_gap() {
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        let delay = Duration::from_secs(1);
+        ledger.record(packet(0, now)).unwrap();
+        for number in 1..=4 {
+            ledger.record_candidate(number, now).unwrap();
+        }
+        let candidate_ack = Ack {
+            delay: 0,
+            ranges: vec![Range { first: 1, last: 4 }],
+            ecn: None,
+        };
+        let outcome = ledger.acknowledge(&candidate_ack, now, delay).unwrap();
+        assert_eq!(outcome.lost_bytes, 0);
+        assert_eq!(outcome.rtt_sample, None);
+        assert!(!outcome.newly_acked_eliciting);
+        assert_eq!(ledger.largest_ack, None);
+        assert_eq!(ledger.loss_deadline(delay), None);
+        ledger.record(packet(5, now)).unwrap();
+        ledger.record_candidate(6, now).unwrap();
+        let mixed = Ack {
+            delay: 0,
+            ranges: vec![Range { first: 5, last: 6 }],
+            ecn: None,
+        };
+        let outcome = ledger.acknowledge(&mixed, now, delay).unwrap();
+        assert_eq!(outcome.acknowledged_bytes, 1200);
+        assert_eq!(outcome.rtt_sample, None);
+        assert_eq!(outcome.lost_bytes, 0);
+        assert_eq!(ledger.largest_ack, Some(5));
+        assert_eq!(ledger.bytes_in_flight(), 1200);
+        ledger.restart_path();
+        assert!(ledger.acknowledge(&ack(6), now, delay).is_ok());
+        assert_eq!(ledger.largest_ack, None);
+        ledger.burn(7, now).unwrap();
+        assert_eq!(ledger.acknowledge(&ack(7), now, delay).unwrap_err(), Error::Ack);
     }
 
     #[test]
