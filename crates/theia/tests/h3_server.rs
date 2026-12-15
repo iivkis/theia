@@ -172,11 +172,16 @@ async fn production_h3_client_rejects_tls_bearer_and_acl_failures() {
         ));
         let v6_target = TcpListener::bind("[::1]:0").await.unwrap();
         for (ip, denied_port) in [
-            (std::net::Ipv6Addr::LOCALHOST, v6_target.local_addr().unwrap().port()),
+            (
+                std::net::Ipv6Addr::LOCALHOST,
+                v6_target.local_addr().unwrap().port(),
+            ),
             ("::ffff:127.0.0.1".parse().unwrap(), port),
         ] {
             assert!(matches!(
-                valid.open(Address::V6(ip.octets()), denied_port, fixture_digest()).await,
+                valid
+                    .open(Address::V6(ip.octets()), denied_port, fixture_digest())
+                    .await,
                 Err(ClientError::Open(ErrorCode::PolicyDenied))
             ));
         }

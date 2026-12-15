@@ -4446,14 +4446,10 @@ mod hardening_tests {
                 Err(ErrorCode::PolicyDenied)
             );
         }
-        let public: Vec<SocketAddr> = [
-            "8.8.8.8:443",
-            "[2606:4700:4700::1111]:443",
-            "8.8.8.8:443",
-        ]
-        .iter()
-        .map(|s| s.parse().unwrap())
-        .collect();
+        let public: Vec<SocketAddr> = ["8.8.8.8:443", "[2606:4700:4700::1111]:443", "8.8.8.8:443"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
         assert_eq!(
             permitted_candidates(public.clone(), false).unwrap(),
             public[..2]
@@ -4481,7 +4477,12 @@ mod hardening_tests {
         let first: SocketAddr = "1.1.1.1:443".parse().unwrap();
         let second: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
         let domain = Some("example.org");
-        for action in [Action::Blocked, Action::Direct, Action::DirectDpi, Action::Allowed] {
+        for action in [
+            Action::Blocked,
+            Action::Direct,
+            Action::DirectDpi,
+            Action::Allowed,
+        ] {
             let rule = Rule {
                 name: "candidate policy".into(),
                 action,

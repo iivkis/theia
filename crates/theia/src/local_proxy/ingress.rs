@@ -183,7 +183,12 @@ async fn plain_http<'a>(
                         .map_err(|_| HTTP_BAD)?;
                     if matches!(
                         field.as_str(),
-                        "host" | "content-length" | "transfer-encoding" | "expect" | "upgrade" | "trailer"
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "expect"
+                            | "upgrade"
+                            | "trailer"
                     ) {
                         return Err(HTTP_BAD);
                     }
@@ -270,7 +275,12 @@ pub(super) async fn http_target(socket: &mut TcpStream) -> Result<HttpRequest, &
                     .map_err(|_| HTTP_BAD)?;
                     if matches!(
                         field.as_str(),
-                        "host" | "content-length" | "transfer-encoding" | "expect" | "upgrade" | "trailer"
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "expect"
+                            | "upgrade"
+                            | "trailer"
                     ) {
                         return Err(HTTP_BAD);
                     }
