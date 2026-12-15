@@ -189,6 +189,56 @@ impl PeerIds {
     }
 }
 
+/// Proof for an explicitly initiated local socket change. The caller
+/// must authenticate every packet on the connected candidate and validate
+/// ACK ranges against the shared send ledger before using this state.
+pub(crate) struct InitiatorProof {
+    challenge: [u8; 8],
+    answered: bool,
+    responses: Vec<u64>,
+    remote_validated: bool,
+}
+
+impl InitiatorProof {
+    pub(crate) fn new(challenge: [u8; 8]) -> Self {
+        Self {
+            challenge,
+            answered: false,
+            responses: Vec::new(),
+            remote_validated: false,
+        }
+    }
+
+    pub(crate) fn response(&mut self, value: [u8; 8]) {
+        self.answered |= value == self.challenge;
+    }
+
+    pub(crate) fn can_respond(&self) -> bool {
+        self.responses.len() < 6
+    }
+
+    /// Call only after successful candidate UDP send.
+    pub(crate) fn sent_response(&mut self, number: u64) -> Result<(), Error> {
+        if !self.can_respond() || self.responses.last().is_some_and(|last| *last >= number) {
+            return Err(Error::Limit);
+        }
+        self.responses.push(number);
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge(&mut self, ack: &super::ack::Ack) {
+        self.remote_validated |= self.responses.iter().any(|number| ack.acknowledges(*number));
+    }
+
+    pub(crate) fn peer_confirmed(&self) -> bool {
+        self.remote_validated
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.answered && self.remote_validated
+    }
+}
+
 struct Candidate {
     address: SocketAddr,
     challenge: [u8; 8],
@@ -421,6 +471,34 @@ mod tests {
         assert_eq!(ids.rotate(), None);
         assert_eq!(ids.insert(cid(2), 2), Ok(vec![1]));
         assert_eq!(ids.current(), Some([2; 8].as_slice()));
+    }
+
+    #[test]
+    fn local_migration_requires_both_exact_response_and_sent_response_ack() {
+        use super::super::ack::{Ack, Range};
+        let ack = |number| Ack {
+            delay: 0,
+            ranges: vec![Range { first: number, last: number }],
+            ecn: None,
+        };
+        let mut proof = InitiatorProof::new([7; 8]);
+        proof.response([8; 8]);
+        proof.acknowledge(&ack(4));
+        assert!(!proof.complete());
+        proof.sent_response(5).unwrap();
+        proof.acknowledge(&ack(4));
+        assert!(!proof.peer_confirmed());
+        proof.acknowledge(&ack(5));
+        assert!(proof.peer_confirmed());
+        assert!(!proof.complete());
+        proof.response([7; 8]);
+        assert!(proof.complete());
+        assert_eq!(proof.sent_response(5), Err(Error::Limit));
+        for n in 6..=10 {
+            proof.sent_response(n).unwrap();
+        }
+        assert!(!proof.can_respond());
+        assert_eq!(proof.sent_response(11), Err(Error::Limit));
     }
 
     #[test]
