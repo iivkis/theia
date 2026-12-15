@@ -171,6 +171,8 @@ class FeedbackServer(Server):
         self.injected = False
         self.forged = False
         self.baseline = 0
+        self.wire_ect0 = 0
+        self.wire_baseline = 0
         self.original_ack = self._quic._write_ack_frame
         self._quic._write_ack_frame = self.write_ecn_ack
 
@@ -188,6 +190,7 @@ class FeedbackServer(Server):
             self._quic.receive_datagram(data, addr, now=self._loop.time())
             if short:
                 assert self.oracle.mark in (0, 2), self.oracle.mark
+                self.wire_ect0 += self.oracle.mark == 2
                 fresh = self.application_numbers() - before - self.marked
                 assert len(fresh) <= 1, fresh
                 if self.oracle.mark == 2 and fresh:
@@ -208,9 +211,8 @@ class FeedbackServer(Server):
         if space is not self._quic._spaces.get(tls.Epoch.ONE_RTT) or not any(self.counts):
             return self.original_ack(builder, space, now)
         counts = tuple(self.counts)
-        if self.completed == 2 and len(self.marked) > self.baseline:
-            self.forged = True
-        if self.forged:
+        forge = self.forged or (self.completed == 2 and len(self.marked) > self.baseline)
+        if forge:
             counts = (1 << 20, 0, counts[2])
         delay = int((now - space.largest_received_time) * 1000000) >> self._quic._local_ack_delay_exponent
         buf = builder.start_frame(
@@ -222,6 +224,7 @@ class FeedbackServer(Server):
             buf.push_uint_var(count)
         space.ack_at = None
         self.reported = counts
+        self.forged = forge
         if ranges > 1 and builder.packet_number % 8 == 0:
             self._quic._write_ping_frame(builder, comment="ACK-of-ACK trigger")
 
@@ -241,7 +244,8 @@ class FeedbackServer(Server):
         if self.completed == 2 and not self.forged:
             return
         if self.completed == 4:
-            assert len(self.marked) == self.baseline, "ECT after invalid ACK_ECN"
+            assert len(self.marked) == self.baseline, "authenticated ECT after invalid ACK_ECN"
+            assert self.wire_ect0 == self.wire_baseline, "wire ECT after invalid ACK_ECN"
             assert self.label not in self.ecn_evidence
             self.ecn_evidence[self.label] = (tuple(self.counts), self.reported)
             self.seen.add(self.label)
@@ -249,6 +253,7 @@ class FeedbackServer(Server):
         self.pending_response = None
         self.completed += 1
         self.baseline = len(self.marked)
+        self.wire_baseline = self.wire_ect0
         self.http.send_headers(stream, [(b":status", b"200")])
         self.http.send_data(stream, RESPONSE, end_stream=True)
         self.transmit()
