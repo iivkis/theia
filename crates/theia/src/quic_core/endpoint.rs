@@ -138,6 +138,22 @@ pub struct LabSession {
     peer_application_close: Option<u64>,
 }
 
+/// Once a rebind mutates CID or packet state, rollback is no longer safe:
+/// the peer may have observed a packet. Cancellation must be terminal,
+/// exactly like an uncertain UDP send. Preflight never arms this guard.
+struct RebindCommit<'a> {
+    session: &'a mut LabSession,
+    committed: bool,
+}
+
+impl Drop for RebindCommit<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.session.abort();
+        }
+    }
+}
+
 impl LabSession {
     /// RTT learned by the native authenticated QUIC recovery path.
     pub(crate) fn measured_rtt(&self) -> Option<Duration> {
@@ -465,24 +481,32 @@ impl LabSession {
         {
             return Err(Error::Scope);
         }
+        let replacement = SessionIo::direct(socket, scope);
+        let mut commit = RebindCommit {
+            session: self,
+            committed: false,
+        };
+        let session = &mut *commit.session;
         if rotate {
-            let retired = self.peer_ids.rotate().ok_or(Error::Protocol)?;
-            self.queue_retire_cid(retired)?;
+            let retired = session.peer_ids.rotate().ok_or(Error::Protocol)?;
+            session.queue_retire_cid(retired)?;
         }
         if cross_ip {
-            self.scheduler.restart_path(now);
+            session.scheduler.restart_path(now);
         } else {
-            self.scheduler.reset_mtu(now);
+            session.scheduler.reset_mtu(now);
         }
-        self.socket = SessionIo::direct(socket, scope);
-        if !self.socket.options().df {
-            self.scheduler.disable_mtu();
+        // Keep ownership of the previous socket until the send resolves.
+        // On any error/cancellation the guard makes the mutated session
+        // terminal; never try to replay on an obsolete path or packet number.
+        let previous = std::mem::replace(&mut session.socket, replacement);
+        if !session.socket.options().df {
+            session.scheduler.disable_mtu();
         }
-        let peer = self.paths.active();
-        if let Err(e) = self.send_path(peer, &[1], now, None).await {
-            self.abort();
-            return Err(e);
-        }
+        let peer = session.paths.active();
+        session.send_path(peer, &[1], now, None).await?;
+        commit.committed = true;
+        drop(previous);
         Ok(())
     }
 
