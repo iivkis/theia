@@ -1605,6 +1605,110 @@ mod tests {
     }
 
     #[test]
+    fn ecn_pmtud_candidate_ack_cancellation_and_path_reset_share_one_ledger() {
+        use super::super::ecn::Mark;
+
+        for bbr in [false, true] {
+            let start = Instant::now();
+            let mut s = if bbr {
+                Scheduler::with_bbr(start)
+            } else {
+                Scheduler::default()
+            };
+            let feedback = |first, last, ecn| Ack {
+                delay: 0,
+                ranges: vec![Range { first, last }],
+                ecn,
+            };
+            s.confirm_handshake();
+            s.enable_mtu(1452, start);
+            s.enable_ecn(true);
+            let id = s.enqueue(vec![0x0a, 0, 1, 42]).unwrap();
+            s.record_batch(0, 100, &[id], false, start).unwrap();
+            s.record_ecn(0, Mark::Ect0, start);
+            s.acknowledge(
+                &feedback(0, 0, Some([1, 0, 0])),
+                start + Duration::from_millis(10),
+            )
+            .unwrap();
+            assert!(s.should_mark_ecn());
+            assert_eq!(s.pending(), 0);
+
+            let at = s.mtu_deadline().unwrap();
+            let size = s.mtu_probe(at).unwrap();
+            s.record_mtu_probe(1, size, at).unwrap();
+            s.record_candidate_path(2, at).unwrap();
+            let rtt = s.measured_rtt();
+            let pto = s.pto_deadline();
+            let cwnd = s.path.lock().unwrap().window.cwnd();
+            let received = at + Duration::from_millis(10);
+            // Even fabricated counters on a candidate-only ACK cannot
+            // mutate the active path. The probe is still in flight.
+            s.acknowledge(&feedback(2, 2, Some([0, 0, 99])), received)
+                .unwrap();
+            assert_eq!(s.current_mtu(), super::super::mtu::BASE);
+            assert_eq!(s.ledger.bytes_in_flight(), size as u64);
+            assert_eq!(s.path.lock().unwrap().window.cwnd(), cwnd);
+            assert_eq!(s.measured_rtt(), rtt);
+            assert_eq!(s.pto_deadline(), pto);
+            assert!(s.should_mark_ecn());
+
+            // The same ACK can acknowledge the genuine active MTU probe,
+            // but its candidate-largest delay/ECN cannot sample the path.
+            s.acknowledge(&feedback(1, 2, Some([0, 0, 99])), received)
+                .unwrap();
+            assert_eq!(s.current_mtu(), size);
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            assert_eq!(s.measured_rtt(), rtt);
+            assert!(s.should_mark_ecn());
+
+            let first = s.enqueue(vec![0x0a, 2, 1, 43]).unwrap();
+            let second = s.enqueue(vec![0x0a, 6, 1, 44]).unwrap();
+            s.record_batch(3, size, &[first, second], false, received)
+                .unwrap();
+            s.record_ecn(3, Mark::Ect0, received);
+            s.cancel_stream(2);
+            assert_eq!(s.aliases.get(&3), Some(&vec![second]));
+            assert_eq!(s.ledger.bytes_in_flight(), size as u64);
+
+            // Same-IP rebind preserves outstanding flight, but not MTU
+            // or ECN evidence from the retired port.
+            let changed = received + Duration::from_millis(1);
+            s.reset_mtu(changed);
+            assert_eq!(s.current_mtu(), super::super::mtu::BASE);
+            assert!(!s.should_mark_ecn());
+            assert_eq!(s.ledger.bytes_in_flight(), size as u64);
+            s.acknowledge(&feedback(3, 3, Some([1, 0, 1])), changed)
+                .unwrap();
+            assert_eq!(s.current_mtu(), super::super::mtu::BASE);
+            assert!(!s.should_mark_ecn());
+            assert_eq!(s.pending(), 0);
+            assert!(s.aliases.is_empty() && s.queue.is_empty());
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
+
+            // A locally rejected probe burns its PN without becoming
+            // delivery or congestion evidence. Discovery remains usable.
+            let at = s.mtu_deadline().unwrap();
+            let rejected = s.mtu_probe(at).unwrap();
+            s.reject_mtu(4, rejected, at).unwrap();
+            let cwnd = s.path.lock().unwrap().window.cwnd();
+            assert_eq!(s.acknowledge(&ack(4), at), Err(Error::Ledger));
+            assert_eq!(s.path.lock().unwrap().window.cwnd(), cwnd);
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            let at = s.mtu_deadline().unwrap();
+            let next = s.mtu_probe(at).unwrap();
+            assert!(next < rejected);
+            s.record_mtu_probe(5, next, at).unwrap();
+            s.acknowledge(&ack(5), at + Duration::from_millis(10)).unwrap();
+            assert_eq!(s.current_mtu(), next);
+            assert!(!s.should_mark_ecn());
+            assert_eq!(s.ledger.bytes_in_flight(), 0);
+            assert_eq!(s.path.lock().unwrap().window.in_flight(), 0);
+        }
+    }
+
+    #[test]
     fn candidate_probes_do_not_change_active_flight_rtt_or_pto() {
         for bbr in [false, true] {
             let now = Instant::now();
