@@ -217,6 +217,16 @@ mod endpoint_tests {
     use super::*;
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn admitted_h3_streams_survive_loopback_socket_rebind() {
+        admitted_h3_streams_survive_rebind(false).await;
+    }
+
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admitted_h3_streams_survive_registered_native_migration() {
+        admitted_h3_streams_survive_rebind(true).await;
+    }
+
+    async fn admitted_h3_streams_survive_rebind(registered: bool) {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -299,7 +309,17 @@ mod endpoint_tests {
             .digest();
             let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
-            let open = || client.open(Address::V4([127, 0, 0, 1]), port, digest);
+            use crate::routing::carrier_socket::{self, Registrar};
+            #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+            let owner = registered.then(|| Arc::new(carrier_socket::migration_fixture::Owner::default()));
+            #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+            let registrar: Option<Arc<dyn Registrar>> = owner.clone().map(|value| value as Arc<dyn Registrar>);
+            #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+            let registrar: Option<Arc<dyn Registrar>> = None;
+            let open = || carrier_socket::scope(
+                registrar.clone(),
+                client.open(Address::V4([127, 0, 0, 1]), port, digest),
+            );
 
             let anchor = open().await.unwrap();
             let (anchor_origin, _) = target.accept().await.unwrap();
@@ -315,11 +335,36 @@ mod endpoint_tests {
                 lanes.push((app, origin));
             }
 
-            // The test-only hook moves the existing carrier to a new
-            // loopback port. No fresh HTTP admission or origin dial.
-            let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            replacement.set_nonblocking(true).unwrap();
-            anchor.rebind_for_test(replacement).await.unwrap();
+            if registered {
+                // Both the original and the replacement are real bound
+                // UDP sockets. The fixture models registrar ownership,
+                // not actual WFP filters. Use the production H3 command.
+                #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+                {
+                    let owner = owner.as_ref().unwrap();
+                    let before = owner.tuples.lock().unwrap().clone();
+                    assert_eq!(before.len(), 1);
+                    assert!(anchor.migrate_native().await.is_err());
+                    let foreign = Arc::new(carrier_socket::migration_fixture::Owner::default());
+                    assert!(carrier_socket::scope(Some(foreign.clone()), anchor.migrate_native()).await.is_err());
+                    assert!(foreign.tuples.lock().unwrap().is_empty());
+                    assert_eq!(*owner.tuples.lock().unwrap(), before);
+                    carrier_socket::scope(registrar.clone(), anchor.migrate_native()).await.unwrap();
+                    let after = owner.tuples.lock().unwrap().clone();
+                    assert_eq!(after.len(), 1);
+                    let &(old, old_peer) = before.iter().next().unwrap();
+                    let &(new, new_peer) = after.iter().next().unwrap();
+                    assert_ne!(old, new);
+                    assert_eq!(old.ip(), new.ip());
+                    assert_eq!(old_peer, new_peer);
+                    assert_eq!(new_peer, remote);
+                }
+            } else {
+                // Preserve the existing unscoped controlled-rebind test.
+                let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                replacement.set_nonblocking(true).unwrap();
+                anchor.rebind_for_test(replacement).await.unwrap();
+            }
 
             let (app, local) = tokio::io::duplex(128);
             relays.spawn(anchor.relay(local));
