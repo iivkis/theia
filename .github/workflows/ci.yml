@@ -457,9 +457,10 @@ jobs:
     # Keep logical job names stable for exact artifact/gate contracts;
     # pin the Linux execution image to the supported LTS used by native build.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
-    # Trusted Windows dependency-cache producers (shared and TUI) may
-    # complete a cold recovery. All reports and the 500s gate remain required.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 9 }}
+    # The Windows integration lane can land on a newer hosted image than
+    # shard 1. Let it finish cold exact-key archive recovery too; the
+    # absolute 500s acceptance gate is unchanged.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard <= 3 && 15 || 9 }}
     env:
       CARGO_INCREMENTAL: "0"
       PYTHONIOENCODING: "utf-8"
@@ -621,7 +622,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Detect source-built native dependency archives
-        if: success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        # During image rollout, any successful trusted Windows coverage lane
+        # can populate its own exact native archive key. Rust/cache counters
+        # and registry index writer policies remain unchanged.
+        if: success() && (matrix.shard == 1 || runner.os == 'Windows') && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
         id: boringssl-native-ready
         run: python scripts/ci-boringssl-cache.py ready
       - name: Save exact BoringSSL native dependency archives
