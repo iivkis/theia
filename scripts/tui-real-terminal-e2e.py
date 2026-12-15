@@ -596,13 +596,13 @@ direct_dpi = false
 direct_dpi_stun = false
 
 [anti_dpi.resolver]
-hostname = "fixture.invalid"
+hostname = "resolver.theia-fixture.com"
 bootstrap = ["1.1.1.1"]
 
 [[anti_dpi.rules]]
 name = "deny-all-fixture"
 action = "blackhole"
-domains = ["full:fixture.invalid"]
+domains = ["full:blocked.theia-fixture.com"]
 ips = ["0.0.0.0/0", "::/0"]
 
 [management]
@@ -686,7 +686,7 @@ language = "ru"
             assert process.poll() is None
             # The first name is conclusively blocked before resolution.
             # The second reaches resolver policy, which denies its bootstrap.
-            for host in ("fixture.invalid", "resolver-denied.invalid"):
+            for host in ("blocked.theia-fixture.com", "resolver-denied.theia-fixture.com"):
                 with socket.create_connection(("127.0.0.1", http_port), timeout=3) as sock:
                     sock.sendall(
                         f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii")
