@@ -598,17 +598,15 @@ impl LabSession {
         own_challenge.extend_from_slice(&challenge);
         let mut next_retry = Instant::now();
         let mut attempts = 0;
-        let mut responses = Vec::new();
+        let mut proof = super::path::InitiatorProof::new(challenge);
         let mut last_peer_challenge: Option<[u8; 8]> = None;
-        let mut answered = false;
-        let mut remote_validated = false;
         let mut buffer = [0; super::mtu::MAX_UDP_PAYLOAD + 1];
 
         // The sole driver temporarily pauses application I/O; the old
         // socket/lease stay alive. No application frames received on the
         // candidate are applied or ACKed until commit. Reliable frames
         // still pending are requeued when the new path is installed.
-        while !answered || !remote_validated {
+        while !proof.complete() {
             check()?;
             let now = Instant::now();
             if now >= deadline {
@@ -618,12 +616,11 @@ impl LabSession {
                 // A repeated challenge also replenishes the peer's
                 // amplification budget if its own challenge was lost.
                 session.send_native_probe(&candidate, &own_challenge, gate, deadline).await?;
-                if !remote_validated && responses.len() < 6 {
-                    if let Some(value) = last_peer_challenge {
-                        let mut response = vec![0x1b];
-                        response.extend_from_slice(&value);
-                        responses.push(session.send_native_probe(&candidate, &response, gate, deadline).await?);
-                    }
+                if let Some(value) = last_peer_challenge.filter(|_| !proof.peer_confirmed() && proof.can_respond()) {
+                    let mut response = vec![0x1b];
+                    response.extend_from_slice(&value);
+                    let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
+                    proof.sent_response(number).map_err(|_| Error::Protocol)?;
                 }
                 attempts += 1;
                 next_retry = Instant::now().checked_add(pto).ok_or(Error::Protocol)?;
@@ -654,11 +651,9 @@ impl LabSession {
             let mut peer_challenge = None;
             for frame in frames {
                 match frame {
-                    Frame::PathResponse(value) if value == challenge => answered = true,
+                    Frame::PathResponse(value) => proof.response(value),
                     Frame::PathChallenge(value) if peer_challenge.is_none() => peer_challenge = Some(value),
-                    Frame::Ack(ack) => {
-                        remote_validated |= responses.iter().any(|number| ack.acknowledges(*number));
-                    }
+                    Frame::Ack(ack) => proof.acknowledge(&ack),
                     Frame::Close { .. } => return Err(Error::Closed),
                     // Do not deliver or acknowledge unrelated application
                     // data on the candidate before its validation.
@@ -668,13 +663,13 @@ impl LabSession {
             if let Some(value) = peer_challenge {
                 last_peer_challenge = Some(value);
                 // A fixed response budget limits authenticated peer work.
-                if responses.len() >= 6 {
+                if !proof.can_respond() {
                     return Err(Error::Protocol);
                 }
                 let mut response = vec![0x1b];
                 response.extend_from_slice(&value);
                 let number = session.send_native_probe(&candidate, &response, gate, deadline).await?;
-                responses.push(number);
+                proof.sent_response(number).map_err(|_| Error::Protocol)?;
             }
         }
 
