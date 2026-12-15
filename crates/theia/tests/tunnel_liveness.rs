@@ -340,9 +340,12 @@ macro_rules! pooled_churn {
             }
             let port = |index: usize| targets[index].local_addr().unwrap().port();
             let open = |port| client.open(Address::V4([127, 0, 0, 1]), port, fixture_digest());
-            let (a, b, c, d) = tokio::join!(open(port(0)), open(port(1)), open(port(2)), open(port(3)));
+            let (a, b, c, d) =
+                tokio::join!(open(port(0)), open(port(1)), open(port(2)), open(port(3)));
             let tunnels = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
-            assert!(tunnels.iter().all(|tunnel| anchor.shares_transport_with(tunnel)));
+            assert!(tunnels
+                .iter()
+                .all(|tunnel| anchor.shares_transport_with(tunnel)));
             let mut lanes = JoinSet::new();
             let after_cancel = Arc::new(tokio::sync::Barrier::new(4));
             for (index, (target, tunnel)) in targets.into_iter().zip(tunnels).enumerate() {
@@ -392,16 +395,13 @@ async fn exercise_pooled_churn(transport: Transport, split: bool) {
             .with_connection_pool());
         }
         Transport::H3 => {
-            pooled_churn!(H3Client::new(
-                fixture.h3,
-                "localhost",
-                &token,
-                fixture.roots.clone(),
-            )
-            .unwrap()
-            .with_stream_up(split)
-            .unwrap()
-            .with_connection_pool());
+            pooled_churn!(
+                H3Client::new(fixture.h3, "localhost", &token, fixture.roots.clone(),)
+                    .unwrap()
+                    .with_stream_up(split)
+                    .unwrap()
+                    .with_connection_pool()
+            );
         }
     }
 }

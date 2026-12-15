@@ -292,7 +292,10 @@ mod semantic_tests {
             let mut params = base.clone();
             params.extend_from_slice(wire);
             assert_eq!(
-                Parameters::parse(&params).unwrap().validate(client()).map(|_| ()),
+                Parameters::parse(&params)
+                    .unwrap()
+                    .validate(client())
+                    .map(|_| ()),
                 expected,
                 "wire={wire:?}"
             );
@@ -303,7 +306,10 @@ mod semantic_tests {
                 let mut params = base.clone();
                 params.extend([id, 8, 0xd0, 0, 0, 0, 0, 0, 0, last]);
                 assert_eq!(
-                    Parameters::parse(&params).unwrap().validate(client()).map(|_| ()),
+                    Parameters::parse(&params)
+                        .unwrap()
+                        .validate(client())
+                        .map(|_| ()),
                     expected
                 );
             }
@@ -318,9 +324,14 @@ mod semantic_tests {
         let mut params = base.clone();
         params.extend([0, 8]);
         params.extend(original);
-        assert!(Parameters::parse(&params).unwrap().validate(server(None)).is_ok());
+        assert!(Parameters::parse(&params)
+            .unwrap()
+            .validate(server(None))
+            .is_ok());
         assert_eq!(
-            Parameters::parse(&params).unwrap().validate(server(Some(&retry))),
+            Parameters::parse(&params)
+                .unwrap()
+                .validate(server(Some(&retry))),
             Err(SemanticError::Cid)
         );
         params.extend([0x10, 8]);
@@ -328,7 +339,10 @@ mod semantic_tests {
         let parsed = Parameters::parse(&params).unwrap();
         assert!(parsed.validate(server(Some(&retry))).is_ok());
         assert_eq!(parsed.validate(server(None)), Err(SemanticError::Cid));
-        assert_eq!(parsed.validate(server(Some(&original))), Err(SemanticError::Cid));
+        assert_eq!(
+            parsed.validate(server(Some(&original))),
+            Err(SemanticError::Cid)
+        );
     }
 
     #[test]
