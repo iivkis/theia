@@ -1362,6 +1362,14 @@ impl LabSession {
         let parsed =
             frames::decode(&opened.payload, Space::Application).map_err(|_| Error::Protocol)?;
         if new_path {
+            // Even a matching PATH_RESPONSE cannot authorize a packet
+            // that acknowledges an unsent PN. Check the entire candidate
+            // ACK evidence without feeding it into active recovery.
+            if parsed.iter().any(|frame| {
+                matches!(frame, Frame::Ack(ack) if self.scheduler.validate_ack(ack, now).is_err())
+            }) {
+                return Ok(false);
+            }
             // Only authenticated 1-RTT packets can establish a candidate.
             // Never apply stream data, ACKs or close from an unvalidated path.
             let old_ip = self.paths.active().ip();
@@ -1937,6 +1945,12 @@ mod tests {
             response.extend_from_slice(&challenge);
             old.send_to(&seal(&response), local).await.unwrap();
             assert!(session.recv(Duration::from_secs(1)).await.unwrap());
+            assert_eq!(session.peer_addr(), original);
+
+            let mut invalid = response.clone();
+            invalid.extend_from_slice(&[2, 63, 0, 0, 0]);
+            next.send_to(&seal(&invalid), local).await.unwrap();
+            assert!(!session.recv(Duration::from_secs(1)).await.unwrap());
             assert_eq!(session.peer_addr(), original);
 
             next.send_to(&seal(&response), local).await.unwrap();
