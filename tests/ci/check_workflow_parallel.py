@@ -413,7 +413,7 @@ wait_budget = (ROOT / "scripts/ci-wait-coverage.py").read_text(encoding="utf-8")
 contains(wait_budget, "CI_BUDGET_SECONDS = 500", "0 <= elapsed < CI_BUDGET_SECONDS",
          "time.monotonic() + CI_BUDGET_SECONDS - elapsed")
 contains(job("coverage-native"),
-         "timeout-minutes: ${{ matrix.os == 'windows-latest' && (matrix.shard == 1 || matrix.shard == 3) && 15 || 9 }}")
+         "timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard <= 3 && 15 || 9 }}")
 writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks"}
 for name in mandatory - {"specification"}:
     payload = job(name)
@@ -450,8 +450,10 @@ for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke
     if name == "access-key-build":
         require("ci-boringssl-cache.py ready" not in payload, "access-key lanes are read-only")
     else:
+        native_writer = ("(matrix.shard == 1 || runner.os == 'Windows')"
+                         if name == "coverage-native" else "matrix.shard == 1")
         contains(payload, "ci-boringssl-cache.py ready",
-                 "success() && matrix.shard == 1 && steps.boringssl-native-key.outputs.enabled == 'true'",
+                 f"success() && {native_writer} && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'",
                  "if: success() && steps.boringssl-native-ready.outputs.ready == 'true'")
 contains(job("specification"), "test_ci_boringssl_cache.py")
 require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must not change")
