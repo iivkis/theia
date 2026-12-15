@@ -33,14 +33,25 @@ impl Reordering {
         base.saturating_add(self.time_extra.min(base / 4))
     }
 
-    fn observe(&mut self, largest: u64, now: Instant, base: Duration, outcome: &Outcome) {
+    fn observe(
+        &mut self,
+        largest: u64,
+        now: Instant,
+        base: Duration,
+        outcome: &Outcome,
+        candidates: &BTreeSet<u64>,
+    ) {
         let mut learned = false;
         for packet in &outcome.late_acknowledged {
             if !packet.ack_eliciting || packet.frames.contains(&FrameRef::MtuProbe) {
                 continue;
             }
             learned = true;
-            let distance = largest.saturating_sub(packet.number);
+            let distance = if packet.number < largest {
+                largest - packet.number - candidates.range(packet.number..largest).count() as u64
+            } else {
+                0
+            };
             self.packet_extra = self.packet_extra.max(
                 distance
                     .saturating_add(1)
@@ -229,11 +240,15 @@ impl Ledger {
     /// Candidate validation shares the wire PN space but not recovery
     /// credit. Its independent path budget is enforced by the caller.
     /// Never forget a retained number while an active ACK may cover it.
+    pub(crate) fn can_record_candidate(&self) -> bool {
+        self.candidate_sent.len() < MAX_OUTSTANDING && self.next <= MAX_VARINT
+    }
+
     pub(crate) fn record_candidate(&mut self, number: u64, now: Instant) -> Result<(), Error> {
         if number != self.next || number > MAX_VARINT {
             return Err(Error::Sequence);
         }
-        if self.candidate_sent.len() >= MAX_OUTSTANDING {
+        if !self.can_record_candidate() {
             return Err(Error::Limit);
         }
         if self.last_send.is_some_and(|last| now < last) {
@@ -380,6 +395,7 @@ impl Ledger {
             now,
             loss_delay,
             &result,
+            &self.candidate_sent,
         );
         self.detect(now, loss_delay, &mut result);
         Ok(result)
@@ -401,11 +417,17 @@ impl Ledger {
         let threshold = self.reordering.threshold();
         let delay = self.reordering.delay(delay);
         let mut pending = VecDeque::with_capacity(self.sent.len());
+        // Sent packets and candidate PN are ordered; a single sweep avoids
+        // a per-outstanding-packet scan over the candidate history.
+        let mut candidates = self.candidate_sent.range(..largest).peekable();
+        let mut skipped = self.candidate_sent.range(..largest).count() as u64;
         while let Some(p) = self.sent.pop_front() {
+            while candidates.peek().is_some_and(|number| **number < p.number) {
+                candidates.next();
+                skipped -= 1;
+            }
             let lost = p.number < largest
-                && (largest - p.number
-                    - self.candidate_sent.range(p.number..largest).count() as u64
-                    >= threshold
+                && (largest - p.number - skipped >= threshold
                     || now.duration_since(p.at) >= delay);
             if lost {
                 if p.in_flight {
@@ -724,7 +746,7 @@ mod tests {
             late_acknowledged: vec![packet(0, start)],
             ..Outcome::default()
         };
-        model.observe(100, start + base * 20, base, &sample);
+        model.observe(100, start + base * 20, base, &sample, &BTreeSet::new());
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD);
         assert_eq!(model.delay(base), base + base / 4);
         let clean = Outcome {
@@ -733,7 +755,7 @@ mod tests {
             ..Outcome::default()
         };
         for _ in 0..CLEAN_ACKS_PER_DECAY {
-            model.observe(100, start + base * 20, base, &clean);
+            model.observe(100, start + base * 20, base, &clean, &BTreeSet::new());
         }
         assert_eq!(model.threshold(), MAX_PACKET_THRESHOLD - 1);
         assert_eq!(model.delay(base), base + base / 8);
