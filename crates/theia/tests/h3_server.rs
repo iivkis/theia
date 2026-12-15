@@ -385,8 +385,7 @@ async fn exercise_pinned_native_endpoint(ip: std::net::IpAddr, external: bool) {
                 Ok(socket) => break socket,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::AddrInUse
-                        || (cfg!(target_os = "windows")
-                            && error.raw_os_error() == Some(10013)) =>
+                        || (cfg!(target_os = "windows") && error.raw_os_error() == Some(10013)) =>
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
