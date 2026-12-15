@@ -999,6 +999,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_admission_cancellation_releases_carriers_and_both_budgets() {
+        struct Resource(Arc<AtomicUsize>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let pool = Pool::default();
+        let route = Some("127.0.0.1:0".parse().unwrap());
+        // 1,024 lease lifetimes, with a full carrier's worth of overlapping
+        // leases on every round. Use the actual pool and cleanup tasks.
+        for round in 0..64 {
+            let mut leases = Vec::new();
+            for index in 0..MAX_TUNNELS {
+                let mut lease = pool
+                    .acquire(route, true, |_| true, async {
+                        live.fetch_add(1, Ordering::AcqRel);
+                        Ok(Resource(live.clone()))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(lease.id(), (index + 1) as u32);
+                if index + 1 < MAX_TUNNELS {
+                    lease.admitted();
+                }
+                leases.push(lease);
+            }
+            assert_eq!(live.load(Ordering::Acquire), 1);
+            assert_eq!(pool.entries.lock().await.len(), 1);
+            assert_eq!(pool.connections.available_permits(), MAX_CONNECTIONS - 1);
+            assert_eq!(
+                pool.profile.available_permits(),
+                MAX_PROFILE_CONNECTIONS - 1
+            );
+
+            // The unadmitted lease is canceled. Existing admitted leases
+            // still own their carrier, but it no longer admits new streams.
+            drop(leases.pop().unwrap());
+            assert!(leases.iter().all(|lease| !lease.accepting_new_streams()));
+            assert_eq!(
+                leases[0].entry.active.load(Ordering::Acquire),
+                MAX_TUNNELS - 1
+            );
+            assert_eq!(live.load(Ordering::Acquire), 1);
+            drop(leases);
+
+            // Observe the real asynchronous retirement, rather than clearing
+            // entries or restoring semaphore permits from the test.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if pool.entries.lock().await.is_empty()
+                        && live.load(Ordering::Acquire) == 0
+                        && pool.connections.available_permits() == MAX_CONNECTIONS
+                        && pool.profile.available_permits() == MAX_PROFILE_CONNECTIONS
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("carrier retirement incomplete at round {round}"));
+        }
+    }
+
+    #[tokio::test]
     async fn scope_retirement_and_capacity_keep_live_leases() {
         let pool = Pool::default();
         let route = Some("127.0.0.1:0".parse().unwrap());
