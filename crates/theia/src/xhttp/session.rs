@@ -1389,6 +1389,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_driver_batches_release_owned_loopback_sockets() {
+        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}, sync::oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Exercise real socket ownership with overlapping drivers. Peer EOF,
+        // not an internal task counter, is the independent release oracle.
+        timeout(Duration::from_secs(10), async {
+            for _ in 0..16 {
+                let mut drivers = Vec::new();
+                let mut peers = Vec::new();
+                let mut entered = Vec::new();
+                for _ in 0..8 {
+                    let (client, accepted) =
+                        tokio::join!(TcpStream::connect(address), listener.accept());
+                    let socket = client.unwrap();
+                    let (peer, _) = accepted.unwrap();
+                    let (tx, rx) = oneshot::channel();
+                    drivers.push(Driver::spawn(async move {
+                        tx.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(socket);
+                    }));
+                    entered.push(rx);
+                    peers.push(peer);
+                }
+                for ready in entered {
+                    ready.await.unwrap();
+                }
+                drop(drivers);
+                for mut peer in peers {
+                    let mut byte = [0u8; 1];
+                    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+                }
+            }
+        })
+        .await
+        .expect("cancelled driver retained a loopback socket");
+    }
+
+    #[tokio::test]
     async fn common_handoff_rejects_retirement_scope_change_and_dead_driver() {
         use crate::connection_pool::Pool;
         for kind in [CarrierKind::H2, CarrierKind::H3] {
