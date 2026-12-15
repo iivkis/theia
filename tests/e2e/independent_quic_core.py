@@ -337,9 +337,10 @@ class Client(QuicConnectionProtocol):
 async def serve_both(directory, pmtud=False):
     seen, errors, servers, evidence, ecn_evidence = set(), [], [], {}, {}
     positive_seen, positive_evidence = set(), {}
+    ecn = pmtud and sys.platform == "linux"
     try:
         for i, version in enumerate(VERSIONS):
-            oracle = EcnSocket() if pmtud else None
+            oracle = EcnSocket() if ecn else None
 
             def factory(*args, label=i, oracle=oracle, **kwargs):
                 return Server(*args, seen=seen, errors=errors, label=label,
@@ -359,7 +360,7 @@ async def serve_both(directory, pmtud=False):
                     oracle.close()
                     raise
             servers.append(server)
-        if pmtud:
+        if ecn:
             for i, version in enumerate(VERSIONS):
                 oracle = EcnSocket()
 
@@ -390,6 +391,7 @@ async def serve_both(directory, pmtud=False):
             assert len(evidence[0]) == 2 and evidence[0][0] < evidence[0][1]
             assert len(evidence[1]) == 3 and evidence[1][0] == evidence[1][1] < evidence[1][2]
             print(f"Independent UDP probe evidence: v1={evidence[0]}, v2={evidence[1]}", flush=True)
+        if ecn:
             assert set(ecn_evidence) == {0, 1}, ecn_evidence
             print(f"Independent ECT0 then Not-ECT fallback: {ecn_evidence}", flush=True)
             assert positive_seen == {0, 1}, positive_seen
