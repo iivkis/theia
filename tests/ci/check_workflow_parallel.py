@@ -338,7 +338,16 @@ contains(lifecycle_script, "Get-VMNetworkAdapter -ManagementOS", "SwitchType -ne
          "test-owner-vm.ps1", "verify-payload-lifecycle",
          "Official Wintun archive could not be verified.", "Client transfer digest mismatch.",
          "Independent lifecycle payload evidence rejected.",
-         "-StandaloneEvidencePath", "standalone-guest.jsonl", "--standalone-guest")
+         "-StandaloneEvidencePath", "standalone-guest.jsonl", "--standalone-guest",
+         "pktmon-qualification.py start --isolated-fixture",
+         "pktmon-qualification.py finish --isolated-fixture",
+         "PKTMON_QUALIFICATION_OBSERVATION:", "qualified=false")
+contains((ROOT / "drivers/windows/wintun/pktmon-qualification.py").read_text(encoding="utf-8"),
+         "qualified=False", "loss_accounting_verified=False", "positive-controls-observed",
+         "baseline_controls", "unsupported or truncated captured Ethernet frame")
+require(lifecycle_script.index("Independent lifecycle payload evidence rejected.") <
+        lifecycle_script.index("pktmon-qualification.py finish --isolated-fixture"),
+        "experimental observer must not replace independent lifecycle verification")
 contains(owner_fixture, "function Test-StandaloneProxy", "Test-StandaloneProxy\nAssert-PhysicalSettings",
          "owner_released=$true", "HTTP CONNECT did not open.", "UDP relay response bytes or target differ.")
 contains((ROOT / "drivers/windows/wintun/owner-peer.py").read_text(encoding="utf-8"),

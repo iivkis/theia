@@ -14,7 +14,7 @@ function New-TheiaLifecycleBundle([string]$Root, [string]$Repository) {
     foreach ($file in @('test-owner-vm.ps1','install-owner.ps1')) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination $guest
     }
-    foreach ($file in @('owner-peer.py','owner-doh.py')) {
+    foreach ($file in @('owner-peer.py','owner-doh.py','pktmon-qualification.py')) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination $peer
     }
     $archive = Join-Path $guest 'wintun.zip'
@@ -109,7 +109,7 @@ function Open-TheiaGuestSession($Vm, $Credential) {
 function Receive-TheiaFixtureEvidence($Session, [string]$File, [string]$Destination) {
     $record = Invoke-Command -Session $Session -ErrorAction Stop -ArgumentList $File -ScriptBlock {
         param($Name)
-        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json')) {
+        if ($Name -notin @('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl','echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json','pktmon-qualification.json')) {
             throw 'Unexpected evidence filename.'
         }
         $path = Join-Path 'C:\theia-fixture' $Name
@@ -238,6 +238,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
     $client = $null
     $peer = $null
     $job = $null
+    $pktmonInvoked = $false
     try {
         $client = Open-TheiaGuestSession $ClientVm $Credential
         $peer = Open-TheiaGuestSession $PeerVm $Credential
@@ -322,6 +323,20 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
                 Start-Sleep -Milliseconds 200
             } while ($clock.Elapsed.TotalSeconds -lt 30)
             throw 'Independent peer readiness expired.'
+        }
+        # Experimental observer only. The existing peer and lifecycle
+        # verifiers remain authoritative; never turn a candidate into a
+        # qualified backend merely because the application tests pass.
+        try {
+            Invoke-Command -Session $peer -ErrorAction Stop -ScriptBlock {
+                $ErrorActionPreference = 'Stop'
+                Set-Location C:\theia-fixture
+                & .\python\python.exe .\pktmon-qualification.py start --isolated-fixture
+                if ($LASTEXITCODE -ne 0) { throw 'Pktmon pilot start process failed.' }
+            }
+            $pktmonInvoked = $true
+        } catch {
+            Write-Host "Pktmon qualification inconclusive: start process ($($_.FullyQualifiedErrorId))"
         }
         $scriptSha = (Get-FileHash -LiteralPath (Join-Path $Bundle 'client\test-owner-vm.ps1') -Algorithm SHA256).Hash
         $installSha = (Get-FileHash -LiteralPath (Join-Path $Bundle 'client\install-owner.ps1') -Algorithm SHA256).Hash
@@ -495,6 +510,43 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         & python (Join-Path $Repository 'drivers\windows\wintun\owner-peer.py') verify-payload-lifecycle --echo-guest (Join-Path $Evidence 'echo-guest.jsonl') --echo-peer (Join-Path $Evidence 'echo-peer.jsonl') --dns-guest (Join-Path $Evidence 'dns-guest.jsonl') --dns-peer (Join-Path $Evidence 'dns-peer.jsonl') --doh (Join-Path $Evidence 'doh.jsonl') --standalone-guest (Join-Path $Evidence 'standalone-guest.jsonl') --sha256 $ImageSha
         if ($LASTEXITCODE -ne 0) { throw 'Independent lifecycle payload evidence rejected.' }
+        # The input is the already verified, bounded guest log, not a new
+        # generated matrix. Analysis runs in the peer; no ETL/PCAPNG leaves it.
+        $pilot = [ordered]@{
+            schema=1; outcome='inconclusive'; stage='start-process'
+            qualified=$false; loss_accounting_verified=$false
+        }
+        if ($pktmonInvoked) {
+            try {
+                Copy-Item -LiteralPath (Join-Path $Evidence 'echo-guest.jsonl') -Destination 'C:\theia-fixture\pktmon-echo-guest.jsonl' -ToSession $peer
+                Invoke-Command -Session $peer -ErrorAction Stop -ScriptBlock {
+                    $ErrorActionPreference = 'Stop'
+                    Set-Location C:\theia-fixture
+                    & .\python\python.exe .\pktmon-qualification.py finish --isolated-fixture
+                    if ($LASTEXITCODE -ne 0) { throw 'Pktmon pilot finish process failed.' }
+                }
+                Receive-TheiaFixtureEvidence $peer 'pktmon-qualification.json' $Evidence
+                $candidate = Get-Content -LiteralPath (Join-Path $Evidence 'pktmon-qualification.json') -Raw | ConvertFrom-Json
+                if ($candidate.schema -ne 1 -or $candidate.qualified -ne $false -or
+                    $candidate.loss_accounting_verified -ne $false -or
+                    $candidate.outcome -notin @('inconclusive','positive-controls-observed')) {
+                    throw 'Invalid diagnostic observer report.'
+                }
+                if ($candidate.outcome -eq 'positive-controls-observed' -and
+                    (!$candidate.capture_started -or !$candidate.capture_stopped -or
+                    $candidate.control_interface_count -ne 1 -or
+                    (Compare-Object @('IPv4-tcp','IPv4-udp','IPv6-tcp','IPv6-udp') @($candidate.positive_controls)))) {
+                    throw 'Invalid positive-control observation.'
+                }
+                $pilot = $candidate
+            } catch {
+                $pilot.stage = 'finish-process'
+                Write-Host "Pktmon qualification inconclusive: finish process ($($_.FullyQualifiedErrorId))"
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $Evidence 'pktmon-qualification.json'),
+            (ConvertTo-Json -InputObject $pilot -Depth 20 -Compress),[Text.UTF8Encoding]::new($false))
+        Write-Host "PKTMON_QUALIFICATION_OBSERVATION: outcome=$($pilot.outcome) stage=$($pilot.stage) qualified=false"
     } finally {
         if ($null -ne $job) {
             if ($job.State -notin @('Completed','Failed','Stopped')) { Stop-Job -Job $job }
@@ -502,7 +554,7 @@ function Invoke-TheiaLifecycle($ClientVm, $PeerVm, $Credential, [string]$SwitchN
         }
         # Preserve partial evidence, including peer errors, without exporting
         # fixture certificates, credentials, or protected machine settings.
-        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json') })) {
+        foreach ($entry in @(@{ session=$client; vm=$ClientVm; names=@('startup.json','guest-setup.json','guest-lifecycle.stdout','guest-lifecycle.stderr','tun-service-evidence.json','echo-guest.jsonl','dns-guest.jsonl','standalone-guest.jsonl') },@{ session=$peer; vm=$PeerVm; names=@('echo-peer.jsonl','dns-peer.jsonl','doh.jsonl','echo-peer.jsonl.stderr','dns-peer.jsonl.stderr','doh.stderr','peer-exit.json','pktmon-qualification.json') })) {
             if ($null -ne $entry.session) {
                 Remove-PSSession -Session $entry.session -ErrorAction SilentlyContinue
                 $collection = $null
