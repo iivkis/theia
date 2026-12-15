@@ -256,6 +256,101 @@ mod semantic_tests {
     use super::*;
 
     #[test]
+    fn peer_parameter_boundaries_and_role_binding() {
+        let cid = [1; 8];
+        let original = [2; 8];
+        let retry = [3; 8];
+        let client = || PeerContext {
+            server: false,
+            initial_source: &cid,
+            original_destination: &original,
+            retry_source: None,
+        };
+        let mut base = vec![0x0f, 8];
+        base.extend(cid);
+
+        // Independent wire values, including non-minimal legal integers.
+        let cases: &[(&[u8], Result<(), SemanticError>)] = &[
+            (&[3, 2, 0x44, 0xaf], Err(SemanticError::Value)),
+            (&[3, 2, 0x44, 0xb0], Ok(())),
+            (&[0x0a, 1, 20], Ok(())),
+            (&[0x0a, 1, 21], Err(SemanticError::Value)),
+            (&[0x0b, 2, 0x7f, 0xff], Ok(())),
+            (&[0x0b, 4, 0x80, 0, 0x40, 0], Err(SemanticError::Value)),
+            (&[0x0e, 1, 1], Err(SemanticError::Value)),
+            (&[0x0e, 2, 0x40, 2], Ok(())),
+            (&[0x0c, 0], Ok(())),
+            (&[0x0c, 1, 0], Err(SemanticError::Encoding)),
+            (&[4, 2, 1, 2], Err(SemanticError::Encoding)),
+            (&[4, 1, 0x40], Err(SemanticError::Encoding)),
+            (&[0, 0], Err(SemanticError::Role)),
+            (&[2, 0], Err(SemanticError::Role)),
+            (&[0x0d, 0], Err(SemanticError::Role)),
+            (&[0x10, 0], Err(SemanticError::Role)),
+        ];
+        for &(wire, expected) in cases {
+            let mut params = base.clone();
+            params.extend_from_slice(wire);
+            assert_eq!(
+                Parameters::parse(&params).unwrap().validate(client()).map(|_| ()),
+                expected,
+                "wire={wire:?}"
+            );
+        }
+
+        for id in [8, 9] {
+            for (last, expected) in [(0, Ok(())), (1, Err(SemanticError::Value))] {
+                let mut params = base.clone();
+                params.extend([id, 8, 0xd0, 0, 0, 0, 0, 0, 0, last]);
+                assert_eq!(
+                    Parameters::parse(&params).unwrap().validate(client()).map(|_| ()),
+                    expected
+                );
+            }
+        }
+
+        let server = |retry_source| PeerContext {
+            server: true,
+            initial_source: &cid,
+            original_destination: &original,
+            retry_source,
+        };
+        let mut params = base.clone();
+        params.extend([0, 8]);
+        params.extend(original);
+        assert!(Parameters::parse(&params).unwrap().validate(server(None)).is_ok());
+        assert_eq!(
+            Parameters::parse(&params).unwrap().validate(server(Some(&retry))),
+            Err(SemanticError::Cid)
+        );
+        params.extend([0x10, 8]);
+        params.extend(retry);
+        let parsed = Parameters::parse(&params).unwrap();
+        assert!(parsed.validate(server(Some(&retry))).is_ok());
+        assert_eq!(parsed.validate(server(None)), Err(SemanticError::Cid));
+        assert_eq!(parsed.validate(server(Some(&original))), Err(SemanticError::Cid));
+    }
+
+    #[test]
+    fn duplicate_parameter_ids_are_numeric_not_wire_width_dependent() {
+        assert_eq!(
+            Parameters::parse(&[1, 0, 0x40, 1, 0]).unwrap_err(),
+            ParameterError::Duplicate
+        );
+        let mut exact = Vec::new();
+        for id in 0..MAX_PARAMETERS {
+            if id < 64 {
+                exact.extend([id as u8, 0]);
+            } else {
+                exact.extend([0x40, id as u8, 0]);
+            }
+        }
+        let params = Parameters::parse(&exact).unwrap();
+        assert_eq!(params.entries.len(), MAX_PARAMETERS);
+        assert_eq!(params.get(127), Some([].as_slice()));
+    }
+
+    #[test]
     fn cid_role_and_value_validation() {
         let cid = [1; 8];
         let original = [2; 8];
