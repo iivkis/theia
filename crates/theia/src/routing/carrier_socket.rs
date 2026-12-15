@@ -344,13 +344,33 @@ pub(crate) async fn dial_udp(
 /// Staged registration only: no packet is sent and no QUIC state is
 /// changed. Do not expose the socket or consume the old lease before the
 /// separate candidate-path validator and commit protocol are implemented.
-#[allow(dead_code)] // Not yet connected to the native QUIC handoff.
+/// Explicit authority for a request crossing the spawned transport task.
+/// Weak provenance prevents an idle command from keeping an owner alive.
+pub(crate) struct MigrationOwner(Weak<dyn Registrar>);
+
+impl MigrationOwner {
+    pub(crate) fn current() -> io::Result<Self> {
+        let owner = CURRENT.try_with(Clone::clone).ok().flatten()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        Ok(Self(Arc::downgrade(&owner)))
+    }
+
+    pub(crate) async fn run<T>(self, future: impl Future<Output = T>) -> io::Result<T> {
+        let owner = self.0.upgrade().ok_or(io::ErrorKind::PermissionDenied)?;
+        if CURRENT.try_with(|current| {
+            current.as_ref().is_none_or(|r| !Arc::ptr_eq(r, &owner))
+        }).unwrap_or(false) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(CURRENT.scope(Some(owner), future).await)
+    }
+}
+
 pub(crate) struct PreparedUdp {
     socket: UdpSocket,
     lease: Lease,
 }
 
-#[allow(dead_code)] // Used by the pending native QUIC migration transaction.
 impl Lease {
     fn scoped_udp_owner(&self, socket: &UdpSocket) -> io::Result<(&UdpOwner, Arc<dyn Registrar>)> {
         let binding = self.udp_owner.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
@@ -393,14 +413,57 @@ impl Lease {
     }
 }
 
-#[allow(dead_code)] // The commit stage must call this again after validation.
 impl PreparedUdp {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    pub(crate) async fn send_probe(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.send(bytes).await
+    }
+
+    pub(crate) async fn recv_probe(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.socket.recv(bytes).await
+    }
+
+    /// The caller has already validated the authenticated QUIC path and
+    /// holds the transport close/cancellation fence. Swap both resources
+    /// under the owner lock; the displaced lease is dropped by the caller
+    /// after the lock is released, never from inside the callback.
+    pub(crate) fn swap_verified(
+        &mut self,
+        old_socket: &mut UdpSocket,
+        old_lease: &mut Lease,
+    ) -> io::Result<()> {
+        let (old, owner) = old_lease.scoped_udp_owner(old_socket)?;
+        let (new, new_owner) = self.lease.scoped_udp_owner(&self.socket)?;
+        if !Arc::ptr_eq(&owner, &new_owner)
+            || old.peer != new.peer
+            || old.local == new.local
+            || old.local.ip() != new.local.ip()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (old_local, new_local, peer) = (old.local, new.local, old.peer);
+        let mut swapped = false;
+        owner.with_udp_migration(old_local, Some(new_local), peer, &mut || {
+            if !swapped {
+                std::mem::swap(old_socket, &mut self.socket);
+                std::mem::swap(old_lease, &mut self.lease);
+                swapped = true;
+            }
+        })?;
+        if !swapped {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn recheck(&self, old_lease: &Lease, old_socket: &UdpSocket) -> io::Result<()> {
         self.with_verified_pair(old_lease, old_socket, &mut || {})
     }
 
-    /// Registrar-side commit fence only. This does not establish QUIC
-    /// path validation and deliberately cannot expose or install the socket.
+    /// Registrar-side read-only proof. QUIC validation is separate.
     fn with_verified_pair(
         &self,
         old_lease: &Lease,
