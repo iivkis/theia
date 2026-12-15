@@ -314,13 +314,10 @@ impl Ledger {
         self.acknowledge_with_delay(ack, now, |_| loss_delay)
     }
 
-    /// The RFC 9002 ACK handler updates RTT before time-threshold loss detection.
-    pub(crate) fn acknowledge_with_delay(
-        &mut self,
-        ack: &Ack,
-        now: Instant,
-        delay: impl FnOnce(Option<Duration>) -> Duration,
-    ) -> Result<Outcome, Error> {
+    /// Validate ACK ranges against the shared wire PN without changing
+    /// active RTT, loss, aliases or PTO. Path proofs may inspect only
+    /// already-sent numbers before committing their recovery state.
+    pub(crate) fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
         let first = ack.ranges.first().ok_or(Error::Ack)?;
         if ack.ranges.len() > super::ack::MAX_ACK_RANGES as usize + 1 || first.last >= self.next {
             return Err(Error::Ack);
@@ -339,6 +336,18 @@ impl Ledger {
         if self.last_send.is_some_and(|at| now < at) {
             return Err(Error::Clock);
         }
+        Ok(())
+    }
+
+    /// The RFC 9002 ACK handler updates RTT before time-threshold loss detection.
+    pub(crate) fn acknowledge_with_delay(
+        &mut self,
+        ack: &Ack,
+        now: Instant,
+        delay: impl FnOnce(Option<Duration>) -> Duration,
+    ) -> Result<Outcome, Error> {
+        self.validate_ack(ack, now)?;
+        let first = ack.ranges.first().ok_or(Error::Ack)?;
         let Some(largest) = self.largest_recovery_ack(ack) else {
             return Ok(Outcome::default());
         };
