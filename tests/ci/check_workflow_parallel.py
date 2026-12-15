@@ -407,14 +407,16 @@ contains(workflow, "cache-mode: read", "cancel-in-progress: false",
 # The separate mandatory wall-clock gate still rejects over-500s attempts.
 contains(job("windows-smoke"), "timeout-minutes: ${{ matrix.shard == 1 && 15 || 9 }}")
 contains(job("native-checks"), "check: windows-clippy", "timeout-minutes: 15")
-for name in ("access-key-build", "rust-tests", "access-key-cross-host", "coverage-gate"):
+contains(job("access-key-build"),
+         "timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.lane != 'native' && 15 || 9 }}")
+for name in ("rust-tests", "access-key-cross-host", "coverage-gate"):
     contains(job(name), "    timeout-minutes: 9")
 wait_budget = (ROOT / "scripts/ci-wait-coverage.py").read_text(encoding="utf-8")
 contains(wait_budget, "CI_BUDGET_SECONDS = 500", "0 <= elapsed < CI_BUDGET_SECONDS",
          "time.monotonic() + CI_BUDGET_SECONDS - elapsed")
 contains(job("coverage-native"),
          "timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard <= 3 && 15 || 9 }}")
-writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks"}
+writers = {"rust-tests", "windows-smoke", "coverage-native", "native-checks", "access-key-build"}
 for name in mandatory - {"specification"}:
     payload = job(name)
     contains(payload, "needs.specification.outputs.native_required",
@@ -427,6 +429,8 @@ for name in mandatory - {"specification"}:
         if name == "coverage-native":
             contains(payload, "save-if: ${{ matrix.shard == 1 || (runner.os == 'Windows' && matrix.shard == 3) }}",
                      "key: native-coverage-dependencies-v2${{ runner.os == 'Windows' && matrix.shard == 3 && '-tui-test-v2' || '' }}")
+        elif name == "access-key-build":
+            contains(payload, "save-if: false")
         elif name != "native-checks":
             contains(payload, "save-if: ${{ matrix.shard == 1 }}")
     if name in {"rust-tests", "windows-smoke", "native-checks", "access-key-build", "coverage-native"}:
@@ -448,7 +452,14 @@ for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke
              "key: ${{ steps.boringssl-native-key.outputs.key }}")
     require("restore-keys:" not in payload, "native dependency cache must never restore a prefix")
     if name == "access-key-build":
-        require("ci-boringssl-cache.py ready" not in payload, "access-key lanes are read-only")
+        contains(payload, "ci-boringssl-cache.py ready",
+                 "success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'",
+                 "if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-ready.outputs.ready == 'true'",
+                 "actions/cache/save@v4")
+        require(payload.index("Compile-check isolated Windows server profile")
+                < payload.index("Detect source-built native dependency archives")
+                < payload.index("Save exact BoringSSL native dependency archives"),
+                "publish only after successful native role verification")
     else:
         native_writer = ("(matrix.shard == 1 || runner.os == 'Windows')"
                          if name == "coverage-native" else "matrix.shard == 1")
@@ -552,8 +563,8 @@ require(matrix_rows == [
     ("windows-latest", "client-profile", "Isolated Windows client (windows-latest)"),
 ], "native access-key matrix must include independent isolated Windows roles")
 contains(job("ci-gate"), '"Isolated Windows server (windows-latest)",', '"Isolated Windows client (windows-latest)",')
-require(access_build.count("save-if: false") == 1 and "cache-mode: write" not in access_build,
-        "all access-key lanes restore dependency cache read-only")
+require(access_build.count("save-if: false") == 1 and access_build.count("actions/cache/save@v4") == 1,
+        "only verified exact native archives may be saved by access-key lanes")
 for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
     contains(access_build, "if: runner.os == 'Windows' && matrix.lane == 'native'\n"
                   "        with:\n          name: " + artifact)
