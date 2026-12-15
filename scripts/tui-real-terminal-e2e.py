@@ -577,8 +577,8 @@ def drive_standalone_proxy_lifecycle(binary, config):
         http_port = http.getsockname()[1]
         socks_port = socks.getsockname()[1]
     # The all-IP deny rule also denies the configured resolver's bootstrap.
-    # No domain resolution, server profile, external peer or Modify traffic
-    # is needed for this real native ownership/lifecycle regression.
+    # The valid reserved fixture names exercise routing rather than the
+    # hostname validator; no resolution or external peer is needed.
     source = f"""schema_version = 1
 
 [anti_dpi]
