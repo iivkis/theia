@@ -21,7 +21,8 @@ pub fn reserve_shared_port_with<T>(
     let mut rejected_tcp = Vec::new();
     for _ in 0..64 {
         if let Ok(udp) = bind_udp(ephemeral) {
-            if let Ok(tcp) = TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address")) {
+            if let Ok(tcp) = TcpListener::bind(udp_addr(&udp).expect("bound UDP endpoint address"))
+            {
                 return (tcp, udp);
             }
             rejected_udp.push(udp);
