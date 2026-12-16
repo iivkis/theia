@@ -326,12 +326,7 @@ impl Config {
     }
 }
 
-pub(crate) fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+pub(crate) use theia_control::valid_id;
 pub(crate) fn valid_dns(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253

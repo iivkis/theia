@@ -73,11 +73,7 @@ impl<S> Default for ScopedDecision<S> {
 }
 
 impl<S: Eq> ScopedDecision<S> {
-    pub fn observe(
-        &mut self,
-        route: Option<S>,
-        now: Instant,
-    ) -> (u64, bool) {
+    pub fn observe(&mut self, route: Option<S>, now: Instant) -> (u64, bool) {
         if route.is_none() || self.route != route {
             self.route = route;
             self.invalidate();

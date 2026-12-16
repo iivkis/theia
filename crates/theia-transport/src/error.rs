@@ -1,7 +1,7 @@
 //! Typed network outcomes, independent of HTTP/2 or Anti-DPI. A class
 //! describes evidence; only the owning layer may authorize a retry.
-use theia_wire::protocol::ErrorCode;
 use std::fmt;
+use theia_wire::protocol::ErrorCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerError {

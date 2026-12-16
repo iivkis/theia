@@ -62,6 +62,7 @@ def groups(metadata):
 # This protects acyclic compile boundaries rather than directory counts.
 LEAVES = {
     "theia-wire": set(),
+    "theia-control": set(),
     "theia-policy": {"regex", "serde", "sha2", "toml"},
     "theia-tui": {"ratatui", "crossterm"},
     "theia-transport": {"theia-wire", "theia-quic", "h2", "rustls-pki-types", "rustls-webpki", "rcgen"},

@@ -155,21 +155,7 @@ mod xhttp;
 use std::fmt;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Server,
-    Client,
-}
-
-impl Role {
-    /// Whether this role's operations are compiled into the current profile.
-    pub(crate) const fn compiled(self) -> bool {
-        match self {
-            Self::Server => cfg!(feature = "server-runtime"),
-            Self::Client => cfg!(feature = "client-runtime"),
-        }
-    }
-}
+pub use theia_control::Role;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {

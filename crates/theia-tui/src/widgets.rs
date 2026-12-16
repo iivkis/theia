@@ -30,13 +30,7 @@ pub fn canvas(frame: &mut Frame<'_>, area: Rect) {
 
 /// Shared role chrome; this deliberately has no dependency on role state or
 /// commands. Server, SmartTheia and standalone all supply verified text.
-pub fn shell_header(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    brand: &str,
-    status: &str,
-    state: &str,
-) {
+pub fn shell_header(frame: &mut Frame<'_>, area: Rect, brand: &str, status: &str, state: &str) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![

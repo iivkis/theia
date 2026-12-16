@@ -56,11 +56,7 @@ impl PeerIds {
 
     /// Seed sequence zero from the authenticated handshake. An absent
     /// reset token is not replaced with a guessed or synthetic token.
-    pub fn with_initial(
-        cid: &[u8],
-        token: Option<[u8; 16]>,
-        limit: usize,
-    ) -> Result<Self, Error> {
+    pub fn with_initial(cid: &[u8], token: Option<[u8; 16]>, limit: usize) -> Result<Self, Error> {
         if cid.is_empty() || cid.len() > 20 {
             return Err(Error::Invalid);
         }

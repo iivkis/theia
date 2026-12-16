@@ -1,7 +1,8 @@
 //! Bind shared publication primitives to the OS-observed network scope.
 pub(crate) use theia_transport::evidence::{deadline, expiry, live, push_bounded, Publication};
 
-pub(crate) type ScopedDecision = theia_transport::evidence::ScopedDecision<crate::network_scope::Scope>;
+pub(crate) type ScopedDecision =
+    theia_transport::evidence::ScopedDecision<crate::network_scope::Scope>;
 
 #[cfg(test)]
 mod tests {

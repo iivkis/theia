@@ -63,14 +63,14 @@ pub mod windows_guard;
 #[cfg(all(windows, target_arch = "x86_64", any(feature = "client-runtime", test)))]
 pub mod wintun;
 pub use settings::Settings;
+pub(crate) use theia_policy::{category_catalog, domain_name};
 pub use theia_policy::{
     packet, snapshot, Action, ApplicationId, Classification, Evidence, PacketAction, Policy,
     RoutingError, Rule, GEOIP_URL, GEOSITE_URL,
 };
-pub(crate) use theia_policy::{category_catalog, domain_name};
 
 // Shared bounded status wire contract, not the client flow runtime.
-pub(crate) const MAX_CLIENT_FLOWS: usize = 4096;
+pub(crate) use theia_control::management::MAX_CLIENT_FLOWS;
 pub(crate) const UDP_MODIFY_CAPABILITIES: &str = "QUIC v1, QUIC v2, STUN FINGERPRINT";
 
 pub(crate) fn client_flow_summary(counts: Option<[u16; 4]>) -> String {
@@ -81,4 +81,3 @@ pub(crate) fn client_flow_summary(counts: Option<[u16; 4]>) -> String {
         None => "Состояние потоков не подтверждено".into(),
     }
 }
-

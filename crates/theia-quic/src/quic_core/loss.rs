@@ -484,11 +484,7 @@ impl Ledger {
     /// An unresolved or ACKed ack-eliciting packet breaks the run; ignored
     /// ACK-only numbers do not. Bounded history eviction is conservative.
     #[cfg(test)]
-    pub fn persistent_end(
-        &self,
-        first_rtt: Instant,
-        threshold: Duration,
-    ) -> Option<Instant> {
+    pub fn persistent_end(&self, first_rtt: Instant, threshold: Duration) -> Option<Instant> {
         let mut start = None;
         let mut end = None;
         for &(at, status) in self.congestion_history.values() {
