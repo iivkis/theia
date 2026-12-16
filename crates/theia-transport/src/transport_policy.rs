@@ -4,6 +4,17 @@ pub const VERSION: u32 = 1;
 pub const MAX_HEADER_LIST_BYTES: u32 = 8192;
 pub const MAX_PAIR_IDS: u32 = 1024;
 
+/// Only an admitted stream-one with no response frame bytes may be retried.
+/// This state is never set by an HTTP, TLS, protocol, OPEN or write error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HelloOutcome {
+    #[default]
+    Pending,
+    Silent,
+    Draining,
+    Acked,
+}
+
 /// Values supplied by the fixed Own-TLS policy or a verified descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RotationBounds {
