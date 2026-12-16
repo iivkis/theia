@@ -488,7 +488,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("name = 'client_binary_chromium_socks5_over_h3'; shard = 4", workflow)
         self.assertIn("python scripts/ci-coverage-interop.py @target $name", workflow)
         interop = read("scripts/ci-coverage-interop.py")
-        self.assertIn('"cargo", "llvm-cov", "test", "--workspace", "--all-features"', interop)
+        self.assertIn('"cargo", "llvm-cov", "test", "-p", "theia", "--all-features"', interop)
         self.assertIn('"--locked", "--no-report", *target, "--", name', interop)
         self.assertIn('"--ignored", "--exact", "--nocapture"', interop)
         self.assertIn("len(passed) != 1", interop)
