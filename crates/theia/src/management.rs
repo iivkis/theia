@@ -7,67 +7,20 @@
 pub use theia_control::management::{ManagementError, ProxyLifecycle, StatusCommand, StatusReply};
 
 #[cfg(all(
-    any(feature = "server-runtime", test),
+    any(feature = "client-runtime", test),
     any(target_os = "linux", target_os = "windows")
 ))]
-use theia_control::management::parse_apply_revision;
+use theia_control::management::decode_client_reply;
 #[cfg(all(
     any(feature = "server-runtime", test),
     any(target_os = "linux", target_os = "windows")
 ))]
-use theia_control::management::parse_bound_revision;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_restart_revision;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_restart_preview;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_restart_rollback;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_access_status;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_reality_status;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_auth_rollback_revision;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_tls_rollback_revision;
-#[cfg(all(
-    any(feature = "server-runtime", test),
-    any(target_os = "linux", target_os = "windows")
-))]
-use theia_control::management::parse_quota_revision;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use theia_control::management::parse_bound_command;
+use theia_control::management::decode_server_reply;
 #[cfg(all(
     any(feature = "client-runtime", test),
     any(target_os = "linux", target_os = "windows")
 ))]
 use theia_control::management::encode_client_hex;
-#[cfg(any(
-    all(windows, feature = "client-runtime"),
-    all(test, any(windows, target_os = "linux"))
-))]
-use theia_control::management::parse_disconnect;
 #[cfg(all(
     any(feature = "client-runtime", test),
     any(target_os = "linux", target_os = "windows")
@@ -79,15 +32,62 @@ use theia_control::management::encode_client_request;
 ))]
 use theia_control::management::encode_server_request;
 #[cfg(all(
-    any(feature = "client-runtime", test),
+    any(feature = "server-runtime", test),
     any(target_os = "linux", target_os = "windows")
 ))]
-use theia_control::management::decode_client_reply;
+use theia_control::management::parse_access_status;
 #[cfg(all(
     any(feature = "server-runtime", test),
     any(target_os = "linux", target_os = "windows")
 ))]
-use theia_control::management::decode_server_reply;
+use theia_control::management::parse_apply_revision;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_auth_rollback_revision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use theia_control::management::parse_bound_command;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_bound_revision;
+#[cfg(any(
+    all(windows, feature = "client-runtime"),
+    all(test, any(windows, target_os = "linux"))
+))]
+use theia_control::management::parse_disconnect;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_quota_revision;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_reality_status;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_restart_preview;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_restart_revision;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_restart_rollback;
+#[cfg(all(
+    any(feature = "server-runtime", test),
+    any(target_os = "linux", target_os = "windows")
+))]
+use theia_control::management::parse_tls_rollback_revision;
 
 #[cfg(target_os = "linux")]
 use std::path::Path;

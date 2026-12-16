@@ -682,8 +682,7 @@ pub fn decode_client_reply(
                     *count = u16::try_from(unsigned(parts.next()?)?).ok()?;
                 }
                 if parts.next().is_some()
-                    || counts.iter().map(|n| usize::from(*n)).sum::<usize>()
-                        > MAX_CLIENT_FLOWS
+                    || counts.iter().map(|n| usize::from(*n)).sum::<usize>() > MAX_CLIENT_FLOWS
                 {
                     return None;
                 }
@@ -1088,7 +1087,13 @@ mod tests {
     #[test]
     fn revision_and_digest_are_canonical() {
         assert_eq!(parse_apply_revision(b"apply-reload rev=7"), Some(7));
-        for value in [b"0".as_slice(), b"07", b"+7", b"7\n", b"18446744073709551616"] {
+        for value in [
+            b"0".as_slice(),
+            b"07",
+            b"+7",
+            b"7\n",
+            b"18446744073709551616",
+        ] {
             let command = [b"apply-reload rev=".as_slice(), value].concat();
             assert_eq!(parse_apply_revision(&command), None);
         }
