@@ -1,54 +1,13 @@
 //! Explicit additional TLS certificate identity. This is NOT a modified
 //! REALITY handshake or an alternative to normal PKI, hostname or ALPN.
 use crate::client::ClientError;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 const PROFILE_PREFIX: &str = "pinned-cert-v1:";
 const SPLIT_PROFILE_PREFIX: &str = "pinned-cert-stream-up-v1:";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SecurityMode {
-    #[default]
-    #[serde(rename = "own-tls")]
-    Plain,
-    // Laboratory-only typed fixtures. Neither mode is a product setting.
-    #[serde(skip)]
-    PinnedCertV1,
-    #[serde(skip)]
-    PinnedCertStreamUpV1,
-    SmartReality,
-}
-
-impl SecurityMode {
-    /// Only these two names are part of the product configuration contract.
-    pub fn from_product_name(name: &str) -> Option<Self> {
-        match name {
-            "own-tls" => Some(Self::Plain),
-            "smart-reality" => Some(Self::SmartReality),
-            _ => None,
-        }
-    }
-
-    pub fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Plain => "own-tls",
-            Self::SmartReality => "smart-reality",
-            Self::PinnedCertV1 => "pinned-cert-v1 (laboratory)",
-            Self::PinnedCertStreamUpV1 => "pinned-cert-stream-up-v1 (laboratory)",
-        }
-    }
-
-    pub fn is_plain(&self) -> bool {
-        *self == Self::Plain
-    }
-
-    pub(crate) fn is_stream_up(self) -> bool {
-        self == Self::PinnedCertStreamUpV1
-    }
-}
+pub use theia_config::SecurityMode;
 
 /// Pin the entire DER leaf, not just the SPKI. Certificate renewal requires
 /// explicit replacement of the pin. No implicit trust on first use.

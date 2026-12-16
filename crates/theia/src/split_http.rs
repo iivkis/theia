@@ -15,15 +15,7 @@ pub(crate) const UPLOAD_PATH: &str = "/v1/theia-example/stream-up/upload";
 #[cfg(test)]
 pub(crate) const DOWNLOAD_PATH: &str = "/v1/theia-example/stream-up/download";
 pub const EXAMPLE_PREFIX: &str = "/v1/theia-example";
-pub(crate) fn valid_prefix(prefix: &str) -> bool {
-    prefix.strip_prefix("/v1/").is_some_and(|tail| {
-        !tail.is_empty()
-            && tail.len() <= 64
-            && tail
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    })
-}
+pub(crate) use theia_config::valid_prefix;
 
 /// Routes are derived identically for configured own-TLS and signed REALITY.
 #[derive(Clone)]

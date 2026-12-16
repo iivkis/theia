@@ -6,9 +6,8 @@ use crate::pki::TrustRoots;
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use theia_config::ANCHOR_PREFIX as PREFIX;
 use webpki::Error;
-
-const PREFIX: &str = "anchor-sha256:";
 const MAX_CHAIN: usize = 32;
 
 // Standalone WebPKI: preserve the existing ring chain-signature policy,
@@ -115,23 +114,7 @@ impl Anchor {
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let hex = value.strip_prefix(PREFIX)?;
-        if hex.len() != 64
-            || !hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return None;
-        }
-        let mut bytes = [0; 32];
-        for (byte, pair) in bytes
-            .iter_mut()
-            .zip(hex.as_bytes().as_chunks::<2>().0.iter())
-        {
-            *byte =
-                (pair[0] as char).to_digit(16)? as u8 * 16 + (pair[1] as char).to_digit(16)? as u8;
-        }
-        Some(Self(bytes))
+        theia_config::parse_anchor(value).map(Self)
     }
 
     fn matches(self, der: &[u8]) -> bool {

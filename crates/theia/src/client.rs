@@ -932,7 +932,7 @@ impl H2Client {
                     decoder: &mut decoder,
                     stream: &mut incoming,
                 },
-                &mut outgoing,
+                &mut H2FrameWriter(&mut outgoing),
                 &self.padding,
                 &mut *stage,
             )
@@ -987,7 +987,7 @@ impl H2Client {
                 decoder: &mut decoder,
                 stream: &mut incoming,
             },
-            &mut outgoing,
+            &mut H2FrameWriter(&mut outgoing),
             open,
             &|| {
                 session::validate_handoff(
@@ -1163,7 +1163,7 @@ impl Tunnel {
             CarrierKind::H2,
             self.operation,
             &self.state,
-            &mut self.outgoing,
+            &mut H2FrameWriter(&mut self.outgoing),
             &mut reader,
             first,
             upload,
@@ -1209,7 +1209,7 @@ impl Tunnel {
             CarrierKind::H2,
             self.operation,
             &mut self.state,
-            &mut self.outgoing,
+            &mut H2FrameWriter(&mut self.outgoing),
             &mut reader,
             local,
             flow,
@@ -1235,14 +1235,16 @@ async fn send_frame(
     .await
 }
 
-impl FrameWriter for h2::SendStream<Bytes> {
+struct H2FrameWriter<'a>(&'a mut h2::SendStream<Bytes>);
+
+impl FrameWriter for H2FrameWriter<'_> {
     async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
-        timeout(IO_TIMEOUT, send_frame(self, frame, false))
+        timeout(IO_TIMEOUT, send_frame(self.0, frame, false))
             .await
             .map_err(|_| ClientError::Timeout)?
     }
     async fn finish(&mut self) -> Result<(), ClientError> {
-        timeout(IO_TIMEOUT, send_frame(self, &Frame::Fin, true))
+        timeout(IO_TIMEOUT, send_frame(self.0, &Frame::Fin, true))
             .await
             .map_err(|_| ClientError::Timeout)?
     }
@@ -1256,7 +1258,7 @@ impl FrameWriter for h2::SendStream<Bytes> {
             timeout(
                 IO_TIMEOUT,
                 crate::xhttp::h2_write::send(
-                    self,
+                    self.0,
                     frame,
                     false,
                     check,
@@ -1277,7 +1279,7 @@ impl FrameWriter for h2::SendStream<Bytes> {
             timeout(
                 IO_TIMEOUT,
                 crate::xhttp::h2_write::send(
-                    self,
+                    self.0,
                     &Frame::Fin,
                     true,
                     check,
@@ -1290,7 +1292,7 @@ impl FrameWriter for h2::SendStream<Bytes> {
         })
     }
     fn abort(&mut self) {
-        self.send_reset(h2::Reason::CANCEL);
+        self.0.send_reset(h2::Reason::CANCEL);
     }
 }
 

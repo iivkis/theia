@@ -7,40 +7,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// Reject ambiguous path forms before touching the filesystem. A drive
-// letter is not proof that a volume is physically local (mapped drives
-// and mounted filesystems are outside this lexical check).
-pub(crate) fn explicit_file_path(path: &Path) -> bool {
-    use std::path::Component;
-
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        let mut parts = path.components();
-        if !matches!(
-            parts.next(),
-            Some(Component::Prefix(prefix))
-                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        ) {
-            return false;
-        }
-        // Alternate data streams and device syntax are not invitation files.
-        if parts.any(|part| match part {
-            Component::Normal(name) => name.to_string_lossy().contains(':'),
-            _ => false,
-        }) {
-            return false;
-        }
-    }
-    true
-}
+pub(crate) use theia_config::explicit_file_path;
 
 pub(crate) fn regular_file(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]

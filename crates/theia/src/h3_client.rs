@@ -930,7 +930,7 @@ impl H3Client {
                     decoder: &mut decoder,
                     stream: &mut rx,
                 },
-                &mut tx,
+                &mut H3FrameWriter(&mut tx),
                 &self.padding,
                 &mut *stage,
             )
@@ -985,7 +985,7 @@ impl H3Client {
                 decoder: &mut decoder,
                 stream: &mut rx,
             },
-            &mut tx,
+            &mut H3FrameWriter(&mut tx),
             open,
             &|| {
                 session::validate_handoff(
@@ -1171,7 +1171,7 @@ impl H3Tunnel {
             CarrierKind::H3,
             self.operation,
             &self.state,
-            &mut self.tx,
+            &mut H3FrameWriter(&mut self.tx),
             &mut reader,
             first,
             upload,
@@ -1228,7 +1228,7 @@ impl H3Tunnel {
             CarrierKind::H3,
             self.operation,
             &mut self.state,
-            &mut self.tx,
+            &mut H3FrameWriter(&mut self.tx),
             &mut reader,
             local,
             flow,
@@ -1238,20 +1238,22 @@ impl H3Tunnel {
     }
 }
 
-impl FrameWriter for Tx {
+struct H3FrameWriter<'a>(&'a mut Tx);
+
+impl FrameWriter for H3FrameWriter<'_> {
     async fn send<'a>(&'a mut self, frame: &'a Frame) -> Result<(), ClientError> {
-        send(self, frame).await
+        send(self.0, frame).await
     }
     async fn finish(&mut self) -> Result<(), ClientError> {
-        send(self, &Frame::Fin).await?;
-        timeout(IO_TIMEOUT, RequestStream::finish(self))
+        send(self.0, &Frame::Fin).await?;
+        timeout(IO_TIMEOUT, RequestStream::finish(self.0))
             .await
             .map_err(|_| ClientError::Timeout)?
             .map_err(|_| ClientError::Http3)
     }
 
     fn abort(&mut self) {
-        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.0.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
     }
 }
 
