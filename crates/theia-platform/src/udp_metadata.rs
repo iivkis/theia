@@ -1,7 +1,7 @@
 //! Small OS boundary for native QUIC. The protocol core stays safe Rust.
 //! On unsupported platforms do not claim DF/ECN support. No global settings.
-use theia_quic::quic_core::ecn::Mark;
 use std::{io, net::SocketAddr};
+use theia_quic::quic_core::ecn::Mark;
 use tokio::net::UdpSocket;
 
 #[derive(Clone, Copy, Default)]

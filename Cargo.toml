@@ -2,16 +2,18 @@
 resolver = "2"
 members = [
     "crates/theia",
+    "crates/theia-client",
     "crates/theia-control",
     "crates/theia-platform",
     "crates/theia-policy",
     "crates/theia-quic",
     "crates/theia-relay",
+    "crates/theia-server",
     "crates/theia-transport",
     "crates/theia-tui",
     "crates/theia-wire",
 ]
-default-members = ["crates/theia", "crates/theia-control", "crates/theia-platform", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"]
+default-members = ["crates/theia", "crates/theia-client", "crates/theia-control", "crates/theia-platform", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-server", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"]
 # Isolated feasibility spikes retain their own dependencies and lockfiles.
 exclude = ["spikes/wintun-stack", "vendor/btls-sys"]
 

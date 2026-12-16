@@ -63,6 +63,8 @@ def groups(metadata):
 LEAVES = {
     "theia-wire": set(),
     "theia-control": set(),
+    "theia-client": {"png", "quircs", "zeroize", "qrcode"},
+    "theia-server": set(),
     "theia-platform": {"libc", "theia-quic", "tokio", "windows-sys"},
     "theia-policy": {"regex", "serde", "sha2", "toml"},
     "theia-tui": {"ratatui", "crossterm"},
@@ -90,6 +92,27 @@ def workspace_boundaries(metadata):
         raise ValueError("application must depend on extracted workspace crates")
 
 
+def role_graph(role, names):
+    if role not in ("client", "server"):
+        raise ValueError("unknown role")
+    foreign = "server" if role == "client" else "client"
+    if "theia-" + role not in names or "theia-" + foreign in names:
+        raise ValueError(f"foreign or missing role crate in {role} dependency graph")
+    if role == "server" and {"png", "quircs"} & names:
+        raise ValueError("client QR decoder in server dependency graph")
+
+
+def verify_role_graphs():
+    for role in ("client", "server"):
+        tree = subprocess.check_output(
+            ["cargo", "tree", "--locked", "-p", "theia", "--no-default-features",
+             "--features", role + "-runtime", "--target", "all", "-e", "normal",
+             "--prefix", "none", "--format", "{p}"], text=True)
+        names = {line.split()[0] for line in tree.splitlines() if line.strip()}
+        role_graph(role, names)
+        print(f"Isolated {role} dependency graph verified: {len(names)} packages")
+
+
 def main():
     try:
         metadata = json.loads(subprocess.check_output(
@@ -98,6 +121,8 @@ def main():
         ))
         grouped = groups(metadata)
         workspace_boundaries(metadata)
+        if "--role-graphs" in sys.argv[1:]:
+            verify_role_graphs()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Native target partition rejected: {error}")
     for name, targets in sorted(grouped.items()):
