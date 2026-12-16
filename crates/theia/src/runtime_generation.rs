@@ -10,10 +10,8 @@ use crate::{
     live_auth::{LiveAuthError, LiveAuthorization, StagedAuthorization},
     reload_preflight::ReloadPreflight,
 };
-use std::{
-    sync::{Arc, RwLock},
-    time::Instant,
-};
+use std::sync::Arc;
+use theia_server::runtime_generation::{Carrier, GenerationView, Runtime};
 use tokio::sync::oneshot;
 
 pub(crate) struct View {
@@ -23,18 +21,58 @@ pub(crate) struct View {
     pub(crate) live: Arc<LiveAuthorization>,
 }
 
-pub(crate) type RealityMap =
-    std::collections::HashMap<String, ([u8; 32], Arc<crate::reality_live::Live>)>;
+impl GenerationView for View {
+    type Document = ServerDocument;
+    type Authorization = StagedAuthorization;
+
+    fn revision(&self) -> Result<u64, LiveAuthError> {
+        self.live.revision()
+    }
+
+    fn publish(&self, authorization: StagedAuthorization) -> Result<u64, LiveAuthError> {
+        self.live.publish(authorization)
+    }
+
+    fn close_new_admission(&self) -> Result<(), LiveAuthError> {
+        self.live.close_new_admission()
+    }
+
+    fn document(&self) -> &Arc<ServerDocument> {
+        &self.document
+    }
+
+    fn quota_limits(&self) -> theia_server::quota::Limits {
+        crate::quota::limits(&self.document.server.policy)
+    }
+}
+
+impl Carrier for crate::reality_live::Live {
+    type Status = crate::reality_generation::Status;
+
+    fn status(&self) -> Option<Self::Status> {
+        crate::reality_live::Live::status(self)
+    }
+
+    fn retire(&self) {
+        crate::reality_live::Live::retire(self);
+    }
+}
+
+pub(crate) type RealityMap = theia_server::runtime_generation::RealityMap<crate::reality_live::Live>;
 
 pub(crate) struct State {
-    current: RwLock<Arc<View>>,
-    // Only advisory metadata crosses IPC; the actual previous TLS private
-    // configs live exclusively in the single supervisor, never in replies.
-    rollback_until: RwLock<Option<Instant>>,
-    restart_rollback: RwLock<Option<(u64, Instant, Instant)>>,
-    auth_rollback: RwLock<Option<AuthRollback>>,
-    reality: RwLock<RealityMap>,
+    generation: Runtime<View, crate::reality_live::Live>,
     reality_ledger: Option<Arc<crate::quota::Ledger>>,
+}
+
+// Product composition keeps preparation/validation methods here; the runtime
+// owns all publication locks and transaction methods.
+impl std::ops::Deref for State {
+    type Target = Runtime<View, crate::reality_live::Live>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.generation
+    }
 }
 
 pub(crate) struct GeodataStage {
@@ -46,28 +84,19 @@ pub(crate) struct GeodataStage {
     path: std::path::PathBuf,
 }
 
-struct AuthRollback {
-    document: Arc<ServerDocument>,
-    revision: u64,
-    until: Instant,
-}
-
 impl State {
     pub(crate) fn new(initial: View) -> Self {
         Self {
-            current: RwLock::new(Arc::new(initial)),
-            rollback_until: RwLock::new(None),
-            restart_rollback: RwLock::new(None),
-            auth_rollback: RwLock::new(None),
-            reality: RwLock::new(RealityMap::new()),
+            generation: Runtime::new(initial),
             reality_ledger: None,
         }
     }
 
     pub(crate) fn with_reality(mut self, entries: RealityMap) -> Self {
-        self.reality = RwLock::new(entries);
+        self.generation = self.generation.with_reality(entries);
         self
     }
+
     pub(crate) fn with_reality_ledger(mut self, ledger: Arc<crate::quota::Ledger>) -> Self {
         self.reality_ledger = Some(ledger);
         self
@@ -97,89 +126,7 @@ impl State {
         };
         self.commit_quota(previous, expected, next, stage, ledger)
     }
-    pub(crate) fn reality_status(
-        &self,
-        id: &str,
-        manifest: [u8; 32],
-    ) -> Option<Option<crate::reality_generation::Status>> {
-        let (view, live) = {
-            let view = self.current.read().ok()?.clone();
-            let map = self.reality.read().ok()?;
-            let (expected, live) = map.get(id)?;
-            if *expected != manifest {
-                return None;
-            }
-            (view, live.clone())
-        };
-        // Never hold the runtime lock while reading the route table:
-        // same-port Apply acquires these locks in the opposite order.
-        let status = live.status();
-        let current = self.current.read().ok()?;
-        if !Arc::ptr_eq(&current, &view) {
-            return None;
-        }
-        Some(status)
-    }
-
-    /// Advisory rollback readiness. Never returns certificates, keys or
-    /// fingerprints; a fresh CAS recheck is mandatory on Apply.
-    pub(crate) fn rollback_status(&self) -> Option<(u64, u64)> {
-        let view = self.current.read().ok()?;
-        let until = (*self.rollback_until.read().ok()?)?;
-        let remaining = until.checked_duration_since(Instant::now())?;
-        let revision = view.live.revision().ok()?;
-        Some((revision, remaining.as_secs().saturating_add(1)))
-    }
-
-    pub(crate) fn set_restart_rollback(&self, slot: Option<(u64, Instant, Instant)>) {
-        if let Ok(mut guard) = self.restart_rollback.write() {
-            *guard = slot;
-        }
-    }
-    pub(crate) fn restart_rollback_status(&self) -> Option<(u64, u64)> {
-        let view = self.current.read().ok()?;
-        let revision = view.live.revision().ok()?;
-        let mut slot = self.restart_rollback.write().ok()?;
-        let (expected, ready, until) = (*slot)?;
-        let now = Instant::now();
-        if expected != revision || now >= until {
-            *slot = None;
-            return None;
-        }
-        if now < ready {
-            return None;
-        }
-        Some((
-            revision,
-            until
-                .saturating_duration_since(now)
-                .as_secs()
-                .saturating_add(1)
-                .min(300),
-        ))
-    }
-    pub(crate) fn set_rollback_until(&self, deadline: Option<Instant>) {
-        if let Ok(mut slot) = self.rollback_until.write() {
-            *slot = deadline;
-        }
-    }
-
-    pub(crate) fn snapshot(&self) -> Result<Arc<View>, LiveAuthError> {
-        self.current
-            .read()
-            .map(|guard| Arc::clone(&guard))
-            .map_err(|_| LiveAuthError::Unavailable)
-    }
-
-    pub(crate) fn still_current(&self, view: &Arc<View>, revision: u64) -> bool {
-        let Ok(guard) = self.current.read() else {
-            return false;
-        };
-        Arc::ptr_eq(&guard, view) && view.live.revision() == Ok(revision)
-    }
-
-    /// No stale in-flight IPC Apply can publish into an old generation and
-    /// receive a false success response after a listener cutover.
+    /// Validate and stage the product document before entering the runtime CAS.
     pub(crate) fn apply_auth(
         &self,
         view: &Arc<View>,
@@ -187,44 +134,24 @@ impl State {
         expected: u64,
     ) -> Result<u64, LiveAuthError> {
         let stage = self.stage_managed_auth(view, candidate, expected)?;
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&guard, view) {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let revision = self.publish_managed_auth(view, candidate, stage)?;
-        *rollback = if view.document.server.policy.routing == candidate.server.policy.routing
+        let retain_rollback = view.document.server.policy.routing == candidate.server.policy.routing
             && view
                 .document
                 .server
                 .inbounds
                 .iter()
-                .any(|i| i.reality.is_some())
-        {
-            Some(AuthRollback {
-                document: view.document.clone(),
-                revision,
-                until: Instant::now() + std::time::Duration::from_secs(300),
-            })
-        } else {
-            None
-        };
-        // The running TLS sockets, quotas and AuthCell remain the same.
-        // Rebase the management snapshot so a later TLS-only rotation
-        // compares against the MOST RECENT auth state, not startup TOML.
-        *guard = Arc::new(View {
-            document: Arc::new(candidate.clone()),
-            inbounds: view.inbounds,
-            preflight: Arc::new(view.preflight.rebased(candidate.clone())),
-            live: Arc::new(view.live.with_new_baseline(candidate.clone())),
-        });
-        Ok(revision)
+                .any(|i| i.reality.is_some());
+        self.generation.commit_auth(
+            view,
+            retain_rollback,
+            || self.publish_managed_auth(view, candidate, stage),
+            || View {
+                document: Arc::new(candidate.clone()),
+                inbounds: view.inbounds,
+                preflight: Arc::new(view.preflight.rebased(candidate.clone())),
+                live: Arc::new(view.live.with_new_baseline(candidate.clone())),
+            },
+        )
     }
 
     /// Only replace the dataset manifest and increment its policy revision.
@@ -305,31 +232,19 @@ impl State {
             auth,
             path,
         } = stage;
-        let mut current = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&current, &view) || view.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        // No roster/quota/identity changes. Publish only after the exact-byte
-        // disk CAS succeeds. The AuthCell lock rejects a stale prepared stage.
-        view.live.publish_with(auth, || {
-            config::guarded_write(
-                &path,
-                &Config::Server(next_view.document.as_ref().clone()),
-                &source,
-            )
-            .map(|_| ())
-            .map_err(|_| LiveAuthError::Unavailable)
-        })?;
-        *rollback = None;
-        *current = next_view;
-        Ok(())
+        self.generation
+            .commit_geodata(&view, expected, next_view.clone(), || {
+                // Publish only after the exact-byte disk CAS succeeds.
+                view.live.publish_with(auth, || {
+                    config::guarded_write(
+                        &path,
+                        &Config::Server(next_view.document.as_ref().clone()),
+                        &source,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| LiveAuthError::Unavailable)
+                })
+            })
     }
 
     fn stage_managed_auth(
@@ -368,44 +283,7 @@ impl State {
         }
     }
 
-    pub(crate) fn auth_rollback_status(&self) -> Option<(u64, u64)> {
-        let current = self.current.read().ok()?;
-        let mut slot = self.auth_rollback.write().ok()?;
-        let revision = current.live.revision().ok()?;
-        let remaining = slot.as_ref().and_then(|item| {
-            (item.revision == revision)
-                .then(|| item.until.checked_duration_since(Instant::now()))
-                .flatten()
-        });
-        if let Some(remaining) = remaining {
-            Some((revision, remaining.as_secs().saturating_add(1).min(300)))
-        } else {
-            *slot = None;
-            None
-        }
-    }
-
-    /// Clone only the previous authorization document, not TLS or trust
-    /// snapshots. Revalidation runs outside the commit locks.
-    pub(crate) fn auth_rollback_candidate(
-        &self,
-        view: &Arc<View>,
-        expected: u64,
-    ) -> Option<Arc<ServerDocument>> {
-        let current = self.current.read().ok()?;
-        if !Arc::ptr_eq(&current, view) || view.live.revision() != Ok(expected) {
-            return None;
-        }
-        let slot = self.auth_rollback.read().ok()?;
-        let item = slot.as_ref()?;
-        if item.revision != expected || item.until <= Instant::now() {
-            return None;
-        }
-        Some(item.document.clone())
-    }
-
-    /// One-shot rollback is a NEW auth revision. Never restore a previous
-    /// publication, health, admission key or quota. Saved TOML is untouched.
+    /// One-shot rollback is a NEW auth revision; saved TOML is untouched.
     pub(crate) fn rollback_auth(
         &self,
         view: &Arc<View>,
@@ -413,198 +291,20 @@ impl State {
         expected: u64,
     ) -> Result<u64, LiveAuthError> {
         let stage = self.stage_managed_auth(view, candidate, expected)?;
-        let mut current = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&current, view) || view.live.revision() != Ok(expected) {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut slot = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let Some(item) = slot.as_ref() else {
-            return Err(LiveAuthError::StaleRevision);
-        };
-        if item.revision != expected
-            || item.until <= Instant::now()
-            || !Arc::ptr_eq(&item.document, candidate)
-        {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let next = self.publish_managed_auth(view, candidate, stage)?;
-        *current = Arc::new(View {
-            document: candidate.clone(),
-            inbounds: view.inbounds,
-            preflight: Arc::new(view.preflight.rebased(candidate.as_ref().clone())),
-            live: Arc::new(view.live.with_new_baseline(candidate.as_ref().clone())),
-        });
-        *slot = None;
-        Ok(next)
+        self.generation.commit_auth_rollback(
+            view,
+            candidate,
+            expected,
+            || self.publish_managed_auth(view, candidate, stage),
+            || View {
+                document: candidate.clone(),
+                inbounds: view.inbounds,
+                preflight: Arc::new(view.preflight.rebased(candidate.as_ref().clone())),
+                live: Arc::new(view.live.with_new_baseline(candidate.as_ref().clone())),
+            },
+        )
     }
 
-    /// Same-port identity rotation: one short writer CAS for the persisted
-    /// management snapshot and a staged authorization revision. The caller
-    /// has pre-built BOTH H2+H3 configs and already acquired all H2 locks,
-    /// so the final transport swap itself is infallible and synchronous.
-    ///
-    /// Old tunnels keep their negotiated TLS and shared authorization cell.
-    /// Rejected stale/foreign snapshots do not invoke the swap closure.
-    pub(crate) fn commit_tls_rotation(
-        &self,
-        previous: &Arc<View>,
-        expected: u64,
-        next: View,
-        authorization: StagedAuthorization,
-        swap_new_tls: impl FnOnce(),
-    ) -> Result<u64, LiveAuthError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&guard, previous) || previous.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let next_revision = expected
-            .checked_add(1)
-            .ok_or(LiveAuthError::RevisionExhausted)?;
-        let actual = previous.live.publish(authorization)?;
-        if actual != next_revision {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        swap_new_tls();
-        *guard = Arc::new(next);
-        Ok(actual)
-    }
-
-    /// Same listener set, different independently enrolled REALITY root.
-    /// The supervisor holds the route and previous admission gate locks.
-    /// Only one changed manifest is installed; no old root rollback slot.
-    pub(crate) fn commit_reality_replacement(
-        &self,
-        previous: &Arc<View>,
-        expected: u64,
-        next: View,
-        authorization: StagedAuthorization,
-        replacement: (&str, [u8; 32], [u8; 32]),
-        swap: impl FnOnce(),
-    ) -> Result<u64, LiveAuthError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&guard, previous) || previous.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut reality = self
-            .reality
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let (id, old_manifest, new_manifest) = replacement;
-        let entry = reality.get_mut(id).ok_or(LiveAuthError::Unavailable)?;
-        if entry.0 != old_manifest || old_manifest == new_manifest {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let revision = previous.live.publish(authorization)?;
-        swap();
-        entry.0 = new_manifest;
-        *rollback = None;
-        *guard = Arc::new(next);
-        Ok(revision)
-    }
-
-    /// M4.2j: one guarded quota limit/revision publication. The shared
-    /// ledger counts ALL held H2+H3 permits, including those created before
-    /// cutover. A cap smaller than occupancy creates admission debt; no
-    /// currently authenticated stream or transport is forcibly revoked.
-    pub(crate) fn commit_quota(
-        &self,
-        previous: &Arc<View>,
-        expected: u64,
-        next: View,
-        authorization: StagedAuthorization,
-        ledger: &crate::quota::Ledger,
-    ) -> Result<u64, LiveAuthError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&guard, previous) || previous.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let expected_next = expected
-            .checked_add(1)
-            .ok_or(LiveAuthError::RevisionExhausted)?;
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let held = ledger
-            .prepare_resize(crate::quota::limits(&next.document.server.policy))
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        // No fallible quota action after revision publication: held.commit
-        // sets two small integers under the already acquired ledger lock.
-        let revision = previous.live.publish(authorization)?;
-        debug_assert_eq!(revision, expected_next);
-        held.commit();
-        *rollback = None;
-        *guard = Arc::new(next);
-        Ok(revision)
-    }
-
-    /// Partial listener edit: retained contexts keep the same AuthCell
-    /// and ledger; removed grants disappear at the same revision. New
-    /// listeners were fully bound before this method, but are not serving.
-    pub(crate) fn commit_partial_layout(
-        &self,
-        previous: &Arc<View>,
-        expected: u64,
-        next: View,
-        auth: StagedAuthorization,
-        removed: &std::collections::HashSet<String>,
-        added: RealityMap,
-    ) -> Result<u64, LiveAuthError> {
-        let mut current = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&current, previous) || previous.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut reality = self
-            .reality
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if added.keys().any(|id| reality.contains_key(id)) {
-            return Err(LiveAuthError::RequiresRestart);
-        }
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let revision = previous.live.publish(auth)?;
-        reality.retain(|id, (_, carrier)| {
-            if removed.contains(id) {
-                carrier.retire();
-                false
-            } else {
-                true
-            }
-        });
-        reality.extend(added);
-        *rollback = None;
-        *current = Arc::new(next);
-        Ok(revision)
-    }
-
-    /// Linearization point for a prepared fresh-port listener generation.
-    /// In-flight and future requests on the former generation are denied
-    /// NEW admission before the protected IPC view points to the successor.
     #[cfg(test)]
     pub(crate) fn commit_restart(
         &self,
@@ -613,45 +313,6 @@ impl State {
         next: View,
     ) -> Result<(), LiveAuthError> {
         self.commit_restart_with_reality(previous, expected, next, RealityMap::new())
-    }
-
-    pub(crate) fn commit_restart_with_reality(
-        &self,
-        previous: &Arc<View>,
-        expected: u64,
-        next: View,
-        reality: RealityMap,
-    ) -> Result<(), LiveAuthError> {
-        let mut guard = self
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if !Arc::ptr_eq(&guard, previous) || previous.live.revision()? != expected {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        if next.live.revision()?
-            != expected
-                .checked_add(1)
-                .ok_or(LiveAuthError::RevisionExhausted)?
-        {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let mut old_reality = self
-            .reality
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let mut rollback = self
-            .auth_rollback
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        previous.live.close_new_admission()?;
-        for (_, carrier) in old_reality.values() {
-            carrier.retire();
-        }
-        *old_reality = reality;
-        *rollback = None;
-        *guard = Arc::new(next);
-        Ok(())
     }
 }
 
@@ -679,6 +340,7 @@ pub(crate) struct RestartRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn reality_auth_rollback_is_single_use_and_monotonic() {
