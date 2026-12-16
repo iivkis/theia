@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod authorization;
 pub mod error;
 pub mod listener_supervision;
 pub mod quota;

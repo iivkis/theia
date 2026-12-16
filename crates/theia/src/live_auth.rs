@@ -11,9 +11,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    sync::Arc,
 };
 
+use theia_server::authorization::{Cell, Revisioned, Stage};
 pub use theia_server::error::LiveAuthError;
 
 /// Fully owned, immutable snapshot. No token bytes, only configured digests.
@@ -23,6 +24,12 @@ pub(crate) struct AuthSnapshot {
     pub(crate) grants: HashMap<String, HashSet<String>>,
     pub(crate) routing: HashMap<String, Arc<Published>>,
     routing_settings: Option<Settings>,
+}
+
+impl Revisioned for AuthSnapshot {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 impl AuthSnapshot {
@@ -94,50 +101,33 @@ impl AuthSnapshot {
     }
 }
 
-/// Short synchronous RwLock for one Arc load/replace only. It is NEVER held
-/// during token hashing, network I/O, quota acquisition, PEM or TOML reads.
+/// Product projection of the shared server authorization publication.
 pub(crate) struct AuthCell {
-    current: RwLock<Arc<AuthSnapshot>>,
-    changed: tokio::sync::Notify,
+    inner: Arc<Cell<AuthSnapshot>>,
 }
 
 impl AuthCell {
+    fn new(snapshot: AuthSnapshot) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Cell::new(snapshot),
+        })
+    }
+
     pub(crate) fn isolated(
         inbound: &Inbound,
         users: &[User],
         policy: &ServerPolicy,
         scope: Option<&str>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            current: RwLock::new(Arc::new(AuthSnapshot::for_inbound(
-                inbound, users, policy, scope,
-            ))),
-            changed: tokio::sync::Notify::new(),
-        })
+        Self::new(AuthSnapshot::for_inbound(inbound, users, policy, scope))
     }
 
     pub(crate) fn load(&self) -> Result<Arc<AuthSnapshot>, LiveAuthError> {
-        self.current
-            .read()
-            .map(|guard| Arc::clone(&guard))
-            .map_err(|_| LiveAuthError::Unavailable)
+        self.inner.load()
     }
 
-    /// Register before checking the exact publication to avoid lost wakeups.
-    /// The periodic check also observes independent identity gate changes.
     pub(crate) async fn wait_invalid(&self, current: impl Fn() -> bool) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if !current() {
-                return;
-            }
-            tokio::select! {
-                _ = &mut changed => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
-            }
-        }
+        self.inner.wait_invalid(current).await;
     }
 }
 
@@ -150,11 +140,7 @@ pub struct LiveAuthorization {
 
 /// Move-only preparation bound to one server's specific AuthCell. Constructed
 /// only from a fully validated candidate; dropping it is a no-op.
-pub struct StagedAuthorization {
-    owner: Arc<AuthCell>,
-    expected_revision: u64,
-    snapshot: Arc<AuthSnapshot>,
-}
+pub struct StagedAuthorization(Stage<AuthSnapshot>);
 
 impl LiveAuthorization {
     pub fn new(baseline: ServerDocument) -> Result<Self, LiveAuthError> {
@@ -179,10 +165,7 @@ impl LiveAuthorization {
         let initial = AuthSnapshot::for_document(&baseline, revision, None)?;
         Ok(Self {
             baseline,
-            shared: Arc::new(AuthCell {
-                current: RwLock::new(Arc::new(initial)),
-                changed: tokio::sync::Notify::new(),
-            }),
+            shared: AuthCell::new(initial),
         })
     }
 
@@ -213,22 +196,14 @@ impl LiveAuthorization {
         if !candidate.server.enabled {
             return Err(LiveAuthError::InvalidCandidate);
         }
-        let next = expected_revision
-            .checked_add(1)
-            .ok_or(LiveAuthError::RevisionExhausted)?;
         let rebased = Self {
             baseline: candidate.clone(),
             shared: Arc::clone(&self.shared),
         };
-        let stage = StagedAuthorization {
-            owner: Arc::clone(&self.shared),
+        let stage = StagedAuthorization(self.shared.inner.prepare(
             expected_revision,
-            snapshot: Arc::new(AuthSnapshot::for_document(
-                candidate,
-                next,
-                Some(self.shared.load()?.as_ref()),
-            )?),
-        };
+            |next, previous| AuthSnapshot::for_document(candidate, next, Some(previous)),
+        )?);
         Ok((rebased, stage))
     }
 
@@ -236,26 +211,19 @@ impl LiveAuthorization {
     /// Already authenticated stream permits remain held until natural drain
     /// or the bounded grace deadline. This is NOT hard tunnel revocation.
     pub(crate) fn close_new_admission(&self) -> Result<(), LiveAuthError> {
-        let mut guard = self
-            .shared
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        let previous = &**guard;
-        let mut users = previous.users.clone();
-        for user in &mut users {
-            user.disabled = true;
-        }
-        *guard = Arc::new(AuthSnapshot {
-            revision: previous.revision,
-            users,
-            grants: HashMap::new(),
-            routing: previous.routing.clone(),
-            routing_settings: previous.routing_settings.clone(),
-        });
-        drop(guard);
-        self.shared.changed.notify_waiters();
-        Ok(())
+        self.shared.inner.retire_admission(|previous| {
+            let mut users = previous.users.clone();
+            for user in &mut users {
+                user.disabled = true;
+            }
+            AuthSnapshot {
+                revision: previous.revision,
+                users,
+                grants: HashMap::new(),
+                routing: previous.routing.clone(),
+                routing_settings: previous.routing_settings.clone(),
+            }
+        })
     }
 
     pub(crate) fn shared(&self) -> Arc<AuthCell> {
@@ -282,7 +250,7 @@ impl LiveAuthorization {
     }
 
     pub fn revision(&self) -> Result<u64, LiveAuthError> {
-        Ok(self.shared.load()?.revision)
+        self.shared.inner.revision()
     }
 
     /// Given a candidate and an expected active revision, validate and build
@@ -300,7 +268,7 @@ impl LiveAuthorization {
         if self.revision()? != expected_revision {
             return Err(LiveAuthError::StaleRevision);
         }
-        let next_revision = expected_revision
+        expected_revision
             .checked_add(1)
             .ok_or(LiveAuthError::RevisionExhausted)?;
         assess_reload(&self.baseline, candidate).map_err(|error| match error {
@@ -309,16 +277,10 @@ impl LiveAuthorization {
                 LiveAuthError::RequiresRestart
             }
         })?;
-        let snapshot = Arc::new(AuthSnapshot::for_document(
-            candidate,
-            next_revision,
-            Some(self.shared.load()?.as_ref()),
-        )?);
-        Ok(StagedAuthorization {
-            owner: Arc::clone(&self.shared),
+        Ok(StagedAuthorization(self.shared.inner.prepare(
             expected_revision,
-            snapshot,
-        })
+            |next, previous| AuthSnapshot::for_document(candidate, next, Some(previous)),
+        )?))
     }
 
     /// Linearization point. All inbound/H2/H3 contexts load from the single
@@ -334,23 +296,7 @@ impl LiveAuthorization {
         staged: StagedAuthorization,
         persist: impl FnOnce() -> Result<(), LiveAuthError>,
     ) -> Result<u64, LiveAuthError> {
-        if !Arc::ptr_eq(&self.shared, &staged.owner) {
-            return Err(LiveAuthError::ForeignStage);
-        }
-        let mut guard = self
-            .shared
-            .current
-            .write()
-            .map_err(|_| LiveAuthError::Unavailable)?;
-        if guard.revision != staged.expected_revision {
-            return Err(LiveAuthError::StaleRevision);
-        }
-        let revision = staged.snapshot.revision;
-        persist()?;
-        *guard = staged.snapshot;
-        drop(guard);
-        self.shared.changed.notify_waiters();
-        Ok(revision)
+        self.shared.inner.publish_with(staged.0, persist)
     }
 }
 
@@ -459,10 +405,7 @@ mod tests {
 
         // No wrap to zero and no ambiguous successful commit receipt at the
         // revision boundary; the loaded state must remain unchanged.
-        {
-            let mut guard = live.shared.current.write().unwrap();
-            *guard = Arc::new(AuthSnapshot::for_document(&changed, u64::MAX, None).unwrap());
-        }
+        let live = LiveAuthorization::new_at_revision(changed.clone(), u64::MAX).unwrap();
         assert!(matches!(
             live.stage(&changed, u64::MAX),
             Err(LiveAuthError::RevisionExhausted)
