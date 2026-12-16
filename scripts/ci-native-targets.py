@@ -63,6 +63,7 @@ def groups(metadata):
 LEAVES = {
     "theia-wire": set(),
     "theia-control": set(),
+    "theia-platform": {"libc", "theia-quic", "tokio", "windows-sys"},
     "theia-policy": {"regex", "serde", "sha2", "toml"},
     "theia-tui": {"ratatui", "crossterm"},
     "theia-transport": {"theia-wire", "theia-quic", "h2", "rustls-pki-types", "rustls-webpki", "rcgen"},
