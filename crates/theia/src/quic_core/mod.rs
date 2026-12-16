@@ -3,8 +3,8 @@
 
 // Platform/TLS adapters compose the independently compiled protocol core.
 pub use theia_quic::quic_core::{
-    ack, ack_tx, bbr, congestion, ecn, flow, frames, key_material, key_update, lifecycle, loss, mtu,
-    packet, parameters, path, recovery, scheduler, scope, send_flow, spaces, stream, wire,
+    ack, ack_tx, bbr, congestion, ecn, flow, frames, key_material, key_update, lifecycle, loss,
+    mtu, packet, parameters, path, recovery, scheduler, scope, send_flow, spaces, stream, wire,
 };
 
 pub mod datagram;

@@ -525,12 +525,7 @@ impl Scheduler {
         self.ledger.burn(number, now).map_err(|_| Error::Ledger)
     }
 
-    pub fn reject_mtu(
-        &mut self,
-        number: u64,
-        size: usize,
-        now: Instant,
-    ) -> Result<(), Error> {
+    pub fn reject_mtu(&mut self, number: u64, size: usize, now: Instant) -> Result<(), Error> {
         self.burn_unsent(number, now)?;
         let before = self.mtu.current();
         self.mtu.local_reject(size, now);
@@ -739,12 +734,7 @@ impl Scheduler {
     }
 
     /// Only application-space schedulers receive negotiated ACK timing.
-    pub fn application_ack_timing(
-        &mut self,
-        exponent: u64,
-        max_delay_ms: u64,
-        confirmed: bool,
-    ) {
+    pub fn application_ack_timing(&mut self, exponent: u64, max_delay_ms: u64, confirmed: bool) {
         self.ack_delay_exponent = exponent.min(20) as u32;
         self.max_ack_delay = Duration::from_millis(max_delay_ms.min((1 << 14) - 1));
         self.path

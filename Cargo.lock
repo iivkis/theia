@@ -1356,6 +1356,7 @@ dependencies = [
  "sha2",
  "smoltcp",
  "subtle",
+ "theia-control",
  "theia-policy",
  "theia-quic",
  "theia-relay",
@@ -1369,6 +1370,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "theia-control"
+version = "0.1.0"
 
 [[package]]
 name = "theia-policy"

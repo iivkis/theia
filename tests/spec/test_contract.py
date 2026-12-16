@@ -327,7 +327,7 @@ class SpecContractTests(unittest.TestCase):
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
-        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
+        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-control", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
         self.assertEqual(set(workspace["default-members"]), set(workspace["members"]))
         self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())

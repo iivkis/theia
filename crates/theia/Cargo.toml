@@ -20,9 +20,10 @@ required-features = ["server-runtime"]
 # Default developer/coverage graph retains all existing regression code.
 # MVP distributables explicitly use --no-default-features.
 default = ["client-runtime", "server-runtime", "experimental-btls-h2", "native-ingress-lab"]
-server-runtime = []
+server-runtime = ["theia-control/server-runtime"]
 # Neither server profile compiles client QR decoding or the native L3 stack.
 client-runtime = [
+    "theia-control/client-runtime",
     "dep:png", "dep:quircs", "dep:smoltcp",
     "windows-sys/Win32_Devices_DeviceAndDriverInstallation",
     "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform",
@@ -36,6 +37,7 @@ native-ingress-lab = ["client-runtime"]
 linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
+theia-control = { path = "../theia-control", default-features = false }
 theia-policy = { path = "../theia-policy" }
 theia-quic = { path = "../theia-quic" }
 theia-relay = { path = "../theia-relay" }

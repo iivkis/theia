@@ -21,5 +21,4 @@ mod tests {
             "TLS identity or ALPN verification failed"
         );
     }
-
 }
