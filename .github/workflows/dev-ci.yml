@@ -1,0 +1,100 @@
+name: Dev fast checks
+on:
+  pull_request:
+    branches: [tests/dev]
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-fast-checks
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: Dev fast checks
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+      - name: Verify exact test merge
+        env:
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/tests/dev
+          test "$GITHUB_SHA" = "$MERGED_SHA"
+          test "$(git rev-parse HEAD)" = "$MERGED_SHA"
+      - name: Fast specification and infrastructure regressions
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts tests drivers/windows/wintun
+          bash scripts/check-spec.sh
+          python3 tests/ci/check_workflow_parallel.py
+          for suite in test_access_key_guest_ip test_ci_wsl test_tun_owner_peer test_windows_release_imports test_tun_client_artifact test_ci_actor_artifact test_ci_scope test_independent_h2_probe test_ci_format_repair test_ci_timing test_ci_boringssl test_ci_boringssl_cache test_ci_coverage test_ci_coverage_tui test_ci_coverage_interop test_axiom_evidence test_ci_rust_toolchain test_ci_cargo_lock test_ci_native_targets; do
+            python3 -m unittest discover -s tests/ci -p "$suite.py"
+          done
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dev-fast-core-v1
+          cache-workspace-crates: "false"
+      - name: Resolve locked workspace and validate boundaries
+        run: |
+          cargo tree --locked --workspace --all-features --target all -e normal,build,dev --prefix none > /dev/null
+          python3 scripts/ci-native-targets.py
+      - name: Test independent workspace libraries
+        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Record development evidence
+        if: always()
+        run: |
+          printf 'Development test merge: %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Fast checks only; not full native MVP acceptance.\n' >> "$GITHUB_STEP_SUMMARY"
+
+  native-check:
+    name: Dev compile (${{ matrix.role }})
+    # Explicit optional compile-only feedback on the same dev test branch.
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.body, 'Dev-Native: true')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            role: server
+          - os: windows-latest
+            role: client
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+      - name: Verify exact test merge
+        shell: bash
+        env:
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/tests/dev
+          test "$GITHUB_SHA" = "$MERGED_SHA"
+          test "$(git rev-parse HEAD)" = "$MERGED_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dev-native-check-${{ matrix.role }}-v1
+          cache-workspace-crates: "false"
+      - name: Check target role without linking product binaries
+        shell: bash
+        env:
+          ROLE: ${{ matrix.role }}
+        run: cargo check --locked -p theia --no-default-features --features "$ROLE-runtime" --bin "theia-$ROLE"
