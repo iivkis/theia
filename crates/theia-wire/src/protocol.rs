@@ -91,7 +91,7 @@ pub enum Frame {
     Padding(Vec<u8>),
 }
 
-pub(crate) fn valid_dns(host: &str) -> bool {
+pub fn valid_dns(host: &str) -> bool {
     host.len() <= 253
         && !host.is_empty()
         && host.is_ascii()
@@ -454,7 +454,7 @@ impl Session {
         self.phase == Phase::Open
     }
 
-    pub(crate) fn udp(&self) -> bool {
+    pub fn udp(&self) -> bool {
         self.udp
     }
 

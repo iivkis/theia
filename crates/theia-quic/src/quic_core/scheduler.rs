@@ -21,7 +21,7 @@ const MAX_FRAMES: usize = 128;
 const TERMINAL_RESERVE: usize =
     super::send_flow::MAX_ACTIVE_SEND_DIRECTIONS + super::flow::MAX_RECEIVE_DIRECTIONS as usize;
 // Count encoded bytes conservatively at their maximum per frame.
-const APPLICATION_FRAMES: usize = crate::transport_policy::QUIC_SEND_WINDOW_BYTES as usize / 1100;
+const APPLICATION_FRAMES: usize = crate::limits::QUIC_SEND_WINDOW_BYTES as usize / 1100;
 const MAX_ALIASES: usize = 4096;
 const MAX_PTO: u32 = 8;
 const MAX_HISTORY: usize = 8192;
@@ -207,7 +207,7 @@ impl Scheduler {
         )
     }
 
-    pub(crate) fn fork_space(&self) -> Self {
+    pub fn fork_space(&self) -> Self {
         let mut path = self.path.lock().expect("path lock");
         let space = path.next_space;
         path.next_space = path
@@ -217,7 +217,7 @@ impl Scheduler {
         Self::new(self.path.clone(), space)
     }
 
-    pub(crate) fn after_retry(mut self, next: u64, now: Instant) -> Self {
+    pub fn after_retry(mut self, next: u64, now: Instant) -> Self {
         // Retry is possible only before Handshake keys. Reset path model,
         // retain the shared handle and never restart the wire PN sequence.
         self.restart_path(now);
@@ -228,7 +228,7 @@ impl Scheduler {
 
     /// Check actual coalesced flight bytes before allocating any wire PN.
     /// PTO is an explicitly bounded exception, not ordinary send credit.
-    pub(crate) fn permits_flight(&self, ordinary: u64, probe: u64, now: Instant) -> bool {
+    pub fn permits_flight(&self, ordinary: u64, probe: u64, now: Instant) -> bool {
         let path = self.path.lock().expect("path lock");
         probe <= MTU
             && (ordinary == 0
@@ -243,7 +243,7 @@ impl Scheduler {
 
     /// Cross-IP migration occurs only after Handshake discard. Reset model
     /// and flight but never the wire PN or the connection-local TX sequence.
-    pub(crate) fn restart_path(&mut self, now: Instant) {
+    pub fn restart_path(&mut self, now: Instant) {
         let mut path = self.path.lock().expect("path lock");
         debug_assert_eq!(path.window.in_flight(), self.ledger.bytes_in_flight());
         let next_tx = path.next_tx;
@@ -268,7 +268,7 @@ impl Scheduler {
         self.last_eliciting = None;
     }
 
-    pub(crate) fn enable_application_buffer(&mut self) {
+    pub fn enable_application_buffer(&mut self) {
         self.frame_limit = APPLICATION_FRAMES;
     }
 
@@ -285,7 +285,7 @@ impl Scheduler {
         self.enqueue_bounded(bytes, self.frame_limit)
     }
 
-    pub(crate) fn enqueue_terminal(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+    pub fn enqueue_terminal(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
         use super::{
             frames::{decode, Frame},
             spaces::Space,
@@ -314,7 +314,7 @@ impl Scheduler {
         Ok(())
     }
 
-    pub(crate) fn stream_pending(&self, stream: u64) -> bool {
+    pub fn stream_pending(&self, stream: u64) -> bool {
         use super::{
             frames::{decode, Frame},
             spaces::Space,
@@ -325,7 +325,7 @@ impl Scheduler {
         })
     }
 
-    pub(crate) fn has_queued(&self) -> bool {
+    pub fn has_queued(&self) -> bool {
         !self.queue.is_empty()
     }
 
@@ -349,7 +349,7 @@ impl Scheduler {
     /// The receive half has a final size and will never accept data again.
     /// STOP_SENDING and MAX_STREAM_DATA for this direction are obsolete;
     /// do not keep retransmitting them or confuse them with send RESET.
-    pub(crate) fn cancel_receive_stream(&mut self, stream: u64) {
+    pub fn cancel_receive_stream(&mut self, stream: u64) {
         use super::{
             frames::{decode, Frame},
             spaces::Space,
@@ -413,7 +413,7 @@ impl Scheduler {
     /// Coalesce length-delimited reliable application frames into the
     /// discovered packet size. Each original frame retains its own alias;
     /// after a path MTU reduction they can be retransmitted individually.
-    pub(crate) fn candidate_batch(
+    pub fn candidate_batch(
         &mut self,
         now: Instant,
         capacity: usize,
@@ -456,15 +456,15 @@ impl Scheduler {
         Ok(Some((ids, bytes, probe)))
     }
 
-    pub(crate) fn enable_mtu(&mut self, peer_cap: u64, now: Instant) {
+    pub fn enable_mtu(&mut self, peer_cap: u64, now: Instant) {
         self.mtu = Discovery::new(peer_cap, now);
     }
 
-    pub(crate) fn current_mtu(&self) -> usize {
+    pub fn current_mtu(&self) -> usize {
         self.mtu.current()
     }
 
-    pub(crate) fn reset_mtu(&mut self, now: Instant) {
+    pub fn reset_mtu(&mut self, now: Instant) {
         self.ecn.disable();
         self.path.lock().expect("path lock").undo = None;
         let before = self.mtu.current();
@@ -472,19 +472,19 @@ impl Scheduler {
         self.apply_mtu(before);
     }
 
-    pub(crate) fn disable_mtu(&mut self) {
+    pub fn disable_mtu(&mut self) {
         let before = self.mtu.current();
         self.mtu = Discovery::default();
         self.apply_mtu(before);
     }
 
-    pub(crate) fn enable_ecn(&mut self, supported: bool) {
+    pub fn enable_ecn(&mut self, supported: bool) {
         self.ecn.enable(supported);
     }
-    pub(crate) fn should_mark_ecn(&self) -> bool {
+    pub fn should_mark_ecn(&self) -> bool {
         self.ecn.should_mark()
     }
-    pub(crate) fn record_ecn(&mut self, number: u64, mark: super::ecn::Mark, now: Instant) {
+    pub fn record_ecn(&mut self, number: u64, mark: super::ecn::Mark, now: Instant) {
         self.ecn.sent(number, mark, now);
     }
 
@@ -501,7 +501,7 @@ impl Scheduler {
         self.mtu.deadline()
     }
 
-    pub(crate) fn mtu_probe(&self, now: Instant) -> Option<usize> {
+    pub fn mtu_probe(&self, now: Instant) -> Option<usize> {
         (now >= self.mtu_deadline()?)
             .then(|| self.mtu.candidate())
             .flatten()
@@ -521,11 +521,11 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn burn_unsent(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+    pub fn burn_unsent(&mut self, number: u64, now: Instant) -> Result<(), Error> {
         self.ledger.burn(number, now).map_err(|_| Error::Ledger)
     }
 
-    pub(crate) fn reject_mtu(
+    pub fn reject_mtu(
         &mut self,
         number: u64,
         size: usize,
@@ -538,7 +538,7 @@ impl Scheduler {
         Ok(())
     }
 
-    pub(crate) fn record_mtu_probe(
+    pub fn record_mtu_probe(
         &mut self,
         number: u64,
         bytes: usize,
@@ -567,7 +567,7 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn record_batch(
+    pub fn record_batch(
         &mut self,
         number: u64,
         bytes: usize,
@@ -661,13 +661,13 @@ impl Scheduler {
         path.window.in_flight().saturating_add(MTU) <= path.window.cwnd()
     }
 
-    pub(crate) fn can_send_candidate(&self) -> bool {
+    pub fn can_send_candidate(&self) -> bool {
         self.ledger.can_record_candidate()
     }
 
     /// Unvalidated path probes have their own bounded amplification and
     /// retry policy. They consume the shared wire PN but not active flight.
-    pub(crate) fn record_candidate_path(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+    pub fn record_candidate_path(&mut self, number: u64, now: Instant) -> Result<(), Error> {
         self.ledger
             .record_candidate(number, now)
             .map_err(|_| Error::Ledger)
@@ -680,7 +680,7 @@ impl Scheduler {
         self.record_unreliable(number, bytes, now, None)
     }
 
-    pub(crate) fn record_padded_ack(
+    pub fn record_padded_ack(
         &mut self,
         number: u64,
         bytes: usize,
@@ -739,7 +739,7 @@ impl Scheduler {
     }
 
     /// Only application-space schedulers receive negotiated ACK timing.
-    pub(crate) fn application_ack_timing(
+    pub fn application_ack_timing(
         &mut self,
         exponent: u64,
         max_delay_ms: u64,
@@ -754,7 +754,7 @@ impl Scheduler {
         self.confirmed = confirmed;
     }
 
-    pub(crate) fn confirm_handshake(&mut self) {
+    pub fn confirm_handshake(&mut self) {
         self.confirmed = true;
     }
 
@@ -766,7 +766,7 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
+    pub fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
         self.ledger
             .validate_ack(ack, now)
             .map_err(|_| Error::Ledger)
@@ -1034,7 +1034,7 @@ impl Scheduler {
         self.apply_loss(result, now)
     }
 
-    pub(crate) fn measured_rtt(&self) -> Option<Duration> {
+    pub fn measured_rtt(&self) -> Option<Duration> {
         let path = self.path.lock().expect("path lock");
         path.rtt.minimum().map(|_| path.rtt.smoothed())
     }
@@ -1047,7 +1047,7 @@ impl Scheduler {
             .pto(self.ack_delay_limit(), 0)
     }
 
-    pub(crate) fn pto_deadline(&self) -> Option<Instant> {
+    pub fn pto_deadline(&self) -> Option<Instant> {
         if !self.ledger.has_eliciting_flight() {
             return None;
         }
@@ -1056,7 +1056,7 @@ impl Scheduler {
             .checked_add(path.rtt.pto(self.ack_delay_limit(), path.pto_count))
     }
 
-    pub(crate) fn pacing_deadline(&self) -> Option<Instant> {
+    pub fn pacing_deadline(&self) -> Option<Instant> {
         let path = self.path.lock().expect("path lock");
         (path.window.in_flight().saturating_add(MTU) <= path.window.cwnd())
             .then_some(path.next_send)

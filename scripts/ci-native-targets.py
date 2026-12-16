@@ -58,6 +58,33 @@ def groups(metadata):
     return result
 
 
+# Extracted libraries must remain dependency leaves. This protects the
+# compile boundary instead of merely counting directories in the workspace.
+LEAVES = {
+    "theia-wire": set(),
+    "theia-relay": {"tokio"},
+    "theia-quic": {"ring", "subtle", "zeroize", "libc"},
+}
+
+
+def workspace_boundaries(metadata):
+    members = set(metadata["workspace_members"])
+    packages = {p["name"]: p for p in metadata["packages"] if p["id"] in members}
+    if not {"theia", *LEAVES} <= packages.keys():
+        raise ValueError("missing extracted workspace crates")
+    for name, allowed in LEAVES.items():
+        package = packages[name]
+        if {d["name"] for d in package["dependencies"]} != allowed:
+            raise ValueError(f"unexpected dependency in independent crate {name}")
+        if [t["kind"] for t in package["targets"]] != [["lib"]]:
+            raise ValueError(f"unexpected target in independent crate {name}")
+    app = packages["theia"]
+    local = {d["name"] for d in app["dependencies"]
+             if d.get("path") is not None}
+    if not set(LEAVES) <= local:
+        raise ValueError("application must depend on extracted workspace crates")
+
+
 def main():
     try:
         metadata = json.loads(subprocess.check_output(
@@ -65,6 +92,7 @@ def main():
             text=True,
         ))
         grouped = groups(metadata)
+        workspace_boundaries(metadata)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Native target partition rejected: {error}")
     for name, targets in sorted(grouped.items()):

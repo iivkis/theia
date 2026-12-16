@@ -15,7 +15,7 @@ const MAX_STREAM_COUNT: u64 = 1 << 60;
 const RECENT_CLOSED: usize = 64;
 const MAX_TOTAL_WINDOW: usize = 18 * 1024 * 1024;
 const MAX_ADAPTIVE_STREAM: usize = 256 * 1024;
-const MAX_ADAPTIVE_CONNECTION: u64 = crate::transport_policy::QUIC_CONNECTION_RECEIVE_BYTES as u64;
+const MAX_ADAPTIVE_CONNECTION: u64 = crate::limits::QUIC_CONNECTION_RECEIVE_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -103,7 +103,7 @@ impl ReceiveFlow {
     /// Called once, before any stream opens, after the TLS handshake.
     /// Each active receive direction has a fixed maximum allocation, even
     /// when cumulative MAX_STREAMS grows over the life of the connection.
-    pub(crate) fn enable_autotune(&mut self) -> Result<(), Error> {
+    pub fn enable_autotune(&mut self) -> Result<(), Error> {
         if self.adaptive_cap.is_some()
             || !self.streams.is_empty()
             || self.stream_limit != self.window as u64
@@ -120,7 +120,7 @@ impl ReceiveFlow {
         Ok(())
     }
 
-    pub(crate) fn can_open_local_bidi(&self) -> bool {
+    pub fn can_open_local_bidi(&self) -> bool {
         self.streams
             .keys()
             .filter(|id| **id & 1 != self.peer_bit)
@@ -180,7 +180,7 @@ impl ReceiveFlow {
         self.used
     }
 
-    pub(crate) fn peer_streams(&self) -> Vec<u64> {
+    pub fn peer_streams(&self) -> Vec<u64> {
         self.streams
             .keys()
             .copied()
@@ -190,7 +190,7 @@ impl ReceiveFlow {
 
     /// Receiving a higher peer stream ID implicitly opens all lower IDs
     /// of that type. Allocate only after the actual frame was validated.
-    pub(crate) fn register_implicit(&mut self, id: u64) -> Result<(), Error> {
+    pub fn register_implicit(&mut self, id: u64) -> Result<(), Error> {
         self.check_id(id)?;
         if id & 1 != self.peer_bit {
             return Ok(());
@@ -211,7 +211,7 @@ impl ReceiveFlow {
         Ok(())
     }
 
-    pub(crate) fn is_closed(&self, id: u64) -> bool {
+    pub fn is_closed(&self, id: u64) -> bool {
         id <= MAX_VARINT
             && id / 4 < self.opened[(id & 3) as usize]
             && !self.streams.contains_key(&id)
@@ -290,7 +290,7 @@ impl ReceiveFlow {
 
     /// STOP_SENDING is issued at most once for an active receive direction.
     /// Closed directions and terminal RESET/FIN do not need another STOP.
-    pub(crate) fn needs_stop(&self, id: u64) -> Result<bool, Error> {
+    pub fn needs_stop(&self, id: u64) -> Result<bool, Error> {
         self.check_id(id)?;
         if self.is_closed(id) {
             return Ok(false);
@@ -299,13 +299,13 @@ impl ReceiveFlow {
         Ok(stream.needs_stop())
     }
 
-    pub(crate) fn abandon(&mut self, id: u64) -> Result<(), Error> {
+    pub fn abandon(&mut self, id: u64) -> Result<(), Error> {
         self.streams.get_mut(&id).ok_or(Error::StreamId)?.abandon();
         Ok(())
     }
 
     /// Terminal reset evidence is independent of receive-credit queue space.
-    pub(crate) fn reset_code(&self, id: u64) -> Option<u64> {
+    pub fn reset_code(&self, id: u64) -> Option<u64> {
         self.streams.get(&id).and_then(ReceiveBuffer::reset_code)
     }
 
@@ -328,7 +328,7 @@ impl ReceiveFlow {
         self.read_replenish_at(id, output, Instant::now(), Duration::ZERO)
     }
 
-    pub(crate) fn read_replenish_at(
+    pub fn read_replenish_at(
         &mut self,
         id: u64,
         output: &mut [u8],
@@ -374,7 +374,7 @@ impl ReceiveFlow {
     /// Preview only the credit frames that actually change an advertised
     /// limit. The sole session owner uses the same plan for queue admission
     /// and retirement, including at the maximum cumulative limit.
-    pub(crate) fn retirement_credit(&self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
+    pub fn retirement_credit(&self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
         let stream = self.streams.get(&id)?;
         if !stream.terminal() {
             return None;
@@ -400,7 +400,7 @@ impl ReceiveFlow {
     /// after the application has released a terminal receive direction.
     /// Active allocation stays bounded while cumulative IDs grow to the
     /// protocol maximum. Closed streams cannot be reopened by late frames.
-    pub(crate) fn retire(&mut self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
+    pub fn retire(&mut self, id: u64) -> Option<(Option<u64>, Option<u64>)> {
         let (grant, data) = self.retirement_credit(id)?;
         self.streams.get_mut(&id)?.release_terminal()?;
         let terminal = self.streams.remove(&id)?;
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn production_receive_limits_allow_all_concurrent_directions() {
-        use crate::transport_policy as policy;
+        use crate::limits as policy;
         let bidi = u64::from(policy::MAX_BIDI_STREAMS);
         let uni = u64::from(policy::MAX_QUIC_UNI_STREAMS);
         let window = u64::from(policy::QUIC_STREAM_RECEIVE_BYTES);

@@ -4,10 +4,10 @@
 use std::{future::poll_fn, io, pin::Pin, task::Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-pub(crate) const MAX_BATCH: usize = 4096;
+pub const MAX_BATCH: usize = 4096;
 
 #[derive(Default)]
-pub(crate) struct ReadyBatch {
+pub struct ReadyBatch {
     eof: bool,
     deferred: Option<io::Error>,
 }
@@ -16,7 +16,7 @@ impl ReadyBatch {
     /// Wait for the first actual byte or EOF, then try at most one additional
     /// read of already-available data. Pending returns the first bytes now.
     /// EOF and errors after progress are delivered on the next call.
-    pub(crate) async fn read<R: AsyncRead + Unpin>(
+    pub async fn read<R: AsyncRead + Unpin>(
         &mut self,
         source: &mut R,
         buffer: &mut [u8; MAX_BATCH],

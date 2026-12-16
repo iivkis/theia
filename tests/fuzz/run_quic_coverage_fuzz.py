@@ -140,8 +140,9 @@ def main():
     crash.mkdir(parents=True, exist_ok=True)
     profdata, cov = llvm_tools()
     binary = build(args.target_dir.resolve())
-    sources = sorted(p for p in (ROOT / "crates/theia/src/quic_core").glob("*.rs")
-                     if p.name != "mod.rs")
+    sources = sorted(p for directory in ("crates/theia/src/quic_core",
+                                         "crates/theia-quic/src/quic_core")
+                     for p in (ROOT / directory).glob("*.rs") if p.name != "mod.rs")
     revision = run(["git", "rev-parse", "HEAD"]).stdout.decode().strip()
     rng = random.Random(args.seed)
     seeds = [b"", b"\x01", b"\x02\x00\x00\x00\x00", b"\x40" + bytes(63),

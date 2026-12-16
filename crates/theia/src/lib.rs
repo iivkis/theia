@@ -53,7 +53,7 @@ mod own_tls;
 mod padding;
 pub mod pki;
 pub mod product;
-pub mod protocol;
+pub use theia_wire::protocol;
 #[cfg(feature = "client-runtime")]
 mod qr_import;
 pub mod quic_core;
@@ -92,8 +92,7 @@ pub mod reference_cli;
 pub mod reference_health;
 #[cfg(feature = "server-runtime")]
 pub mod reference_maintenance;
-mod relay_batch;
-mod relay_liveness;
+use theia_relay::{relay_batch, relay_liveness};
 #[cfg(feature = "server-runtime")]
 pub mod reload_preflight;
 #[cfg(feature = "server-runtime")]

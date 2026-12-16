@@ -1356,6 +1356,9 @@ dependencies = [
  "sha2",
  "smoltcp",
  "subtle",
+ "theia-quic",
+ "theia-relay",
+ "theia-wire",
  "time",
  "tokio",
  "tokio-btls",
@@ -1363,6 +1366,27 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "theia-quic"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ring",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "theia-relay"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "theia-wire"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

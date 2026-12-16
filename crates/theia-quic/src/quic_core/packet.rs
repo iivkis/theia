@@ -165,11 +165,11 @@ impl Writer {
         Self { keys, next: 0 }
     }
 
-    pub(crate) fn with_next(keys: CodecKeys, next: u64) -> Self {
+    pub fn with_next(keys: CodecKeys, next: u64) -> Self {
         Self { keys, next }
     }
 
-    pub(crate) fn next(&self) -> u64 {
+    pub fn next(&self) -> u64 {
         self.next
     }
 

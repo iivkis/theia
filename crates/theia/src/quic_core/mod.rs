@@ -1,40 +1,24 @@
 //! Native QUIC v1/v2 transport foundation and HTTP/3 integration.
 #![forbid(unsafe_code)]
 
-pub mod ack;
-pub mod ack_tx;
-pub mod bbr;
-pub mod congestion;
+// Platform/TLS adapters compose the independently compiled protocol core.
+pub use theia_quic::quic_core::{
+    ack, ack_tx, bbr, congestion, ecn, flow, frames, key_material, key_update, lifecycle, loss, mtu,
+    packet, parameters, path, recovery, scheduler, scope, send_flow, spaces, stream, wire,
+};
+
 pub mod datagram;
 pub(crate) mod dial;
-pub mod ecn;
 pub mod endpoint;
-pub mod flow;
-pub mod frames;
 pub mod h3_adapter;
 pub mod handshake;
 pub mod handshake_udp;
 pub mod ingress;
 pub mod initial;
-pub mod key_material;
-pub mod key_update;
-pub mod lifecycle;
 pub mod listener;
-pub mod loss;
-pub mod mtu;
 pub mod negotiation;
-pub mod packet;
-pub mod parameters;
-pub mod path;
-pub mod recovery;
-pub mod scheduler;
-pub mod scope;
-pub mod send_flow;
-pub mod spaces;
-pub mod stream;
 #[cfg(test)]
 mod tls;
-pub mod wire;
 
 #[cfg(test)]
 mod mutation_tests {

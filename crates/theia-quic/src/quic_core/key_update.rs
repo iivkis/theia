@@ -68,7 +68,7 @@ impl Sender {
 
     /// The caller obtained generation from an authenticated receive-key
     /// transition. A response is not a new locally initiated update.
-    pub(crate) fn respond(&mut self, generation: u64) -> Result<(), Error> {
+    pub fn respond(&mut self, generation: u64) -> Result<(), Error> {
         if generation <= self.generation {
             return Ok(());
         }

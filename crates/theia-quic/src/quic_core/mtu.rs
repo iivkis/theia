@@ -8,7 +8,7 @@ pub const MAX_UDP_PAYLOAD: usize = 1452;
 const INTERVAL: Duration = Duration::from_secs(1);
 const STEP: usize = 16;
 
-pub(crate) struct Discovery {
+pub struct Discovery {
     peer_cap: usize,
     first_packet: u64,
     current: usize,
@@ -35,7 +35,7 @@ impl Default for Discovery {
 }
 
 impl Discovery {
-    pub(crate) fn new(peer_cap: u64, now: Instant) -> Self {
+    pub fn new(peer_cap: u64, now: Instant) -> Self {
         let cap = peer_cap.clamp(BASE as u64, MAX_UDP_PAYLOAD as u64) as usize;
         Self {
             peer_cap: cap,
@@ -45,11 +45,11 @@ impl Discovery {
         }
     }
 
-    pub(crate) fn current(&self) -> usize {
+    pub fn current(&self) -> usize {
         self.current
     }
 
-    pub(crate) fn candidate(&self) -> Option<usize> {
+    pub fn candidate(&self) -> Option<usize> {
         if self.pending.is_some() || self.upper.saturating_sub(self.current) < STEP {
             return None;
         }
@@ -59,24 +59,24 @@ impl Discovery {
         )
     }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         self.candidate()?;
         self.next
     }
 
-    pub(crate) fn sent(&mut self, number: u64, size: usize) {
+    pub fn sent(&mut self, number: u64, size: usize) {
         self.pending = Some((number, size));
         self.next = None;
     }
 
-    pub(crate) fn reset_path(&mut self, now: Instant, first_packet: u64) {
+    pub fn reset_path(&mut self, now: Instant, first_packet: u64) {
         *self = Self::new(self.peer_cap as u64, now);
         self.first_packet = first_packet;
     }
 
     /// The kernel rejected this datagram before transmission. The caller
     /// burns its packet number; reliable frames remain queued at base size.
-    pub(crate) fn local_reject(&mut self, size: usize, now: Instant) {
+    pub fn local_reject(&mut self, size: usize, now: Instant) {
         self.upper = self.upper.min(size.saturating_sub(1)).max(BASE);
         if self.current > self.upper {
             self.current = BASE;
@@ -87,7 +87,7 @@ impl Discovery {
         self.next = now.checked_add(INTERVAL);
     }
 
-    pub(crate) fn feedback(&mut self, outcome: &Outcome, now: Instant) {
+    pub fn feedback(&mut self, outcome: &Outcome, now: Instant) {
         if let Some((number, size)) = self.pending {
             if outcome.acknowledged.iter().any(|p| p.number == number) {
                 self.current = size;
@@ -136,7 +136,7 @@ impl Discovery {
     }
 }
 
-pub(crate) fn message_too_large(error: &std::io::Error) -> bool {
+pub fn message_too_large(error: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
         error.raw_os_error() == Some(libc::EMSGSIZE)

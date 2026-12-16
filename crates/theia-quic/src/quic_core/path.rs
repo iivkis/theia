@@ -56,7 +56,7 @@ impl PeerIds {
 
     /// Seed sequence zero from the authenticated handshake. An absent
     /// reset token is not replaced with a guessed or synthetic token.
-    pub(crate) fn with_initial(
+    pub fn with_initial(
         cid: &[u8],
         token: Option<[u8; 16]>,
         limit: usize,
@@ -72,7 +72,7 @@ impl PeerIds {
         Ok(ids)
     }
 
-    pub(crate) fn current(&self) -> Option<&[u8]> {
+    pub fn current(&self) -> Option<&[u8]> {
         if let Some(initial) = &self.initial {
             return Some(&initial.cid);
         }
@@ -81,14 +81,14 @@ impl PeerIds {
             .map(|(_, id)| id.cid.as_slice())
     }
 
-    pub(crate) fn has_spare(&self) -> bool {
+    pub fn has_spare(&self) -> bool {
         self.entries.len() + usize::from(self.initial.is_some()) > 1
     }
 
     /// Select the lowest unused CID and retire the previous sequence. The
     /// monotone floor prevents a retransmitted NEW_CONNECTION_ID from
     /// resurrecting a CID already used on a different physical path.
-    pub(crate) fn rotate(&mut self) -> Option<u64> {
+    pub fn rotate(&mut self) -> Option<u64> {
         if !self.has_spare() {
             return None;
         }
@@ -103,7 +103,7 @@ impl PeerIds {
 
     /// Constant-time comparison of the trailing token against live peer
     /// CIDs. Caller must first rule out successful packet protection.
-    pub(crate) fn matches_reset(&self, packet: &[u8]) -> bool {
+    pub fn matches_reset(&self, packet: &[u8]) -> bool {
         if packet.len() < 21 || packet[0] & 0xc0 != 0x40 {
             return false;
         }
@@ -192,7 +192,7 @@ impl PeerIds {
 /// Proof for an explicitly initiated local socket change. The caller
 /// must authenticate every packet on the connected candidate and validate
 /// ACK ranges against the shared send ledger before using this state.
-pub(crate) struct InitiatorProof {
+pub struct InitiatorProof {
     challenge: [u8; 8],
     answered: bool,
     responses: Vec<u64>,
@@ -200,7 +200,7 @@ pub(crate) struct InitiatorProof {
 }
 
 impl InitiatorProof {
-    pub(crate) fn new(challenge: [u8; 8]) -> Self {
+    pub fn new(challenge: [u8; 8]) -> Self {
         Self {
             challenge,
             answered: false,
@@ -209,16 +209,16 @@ impl InitiatorProof {
         }
     }
 
-    pub(crate) fn response(&mut self, value: [u8; 8]) {
+    pub fn response(&mut self, value: [u8; 8]) {
         self.answered |= value == self.challenge;
     }
 
-    pub(crate) fn can_respond(&self) -> bool {
+    pub fn can_respond(&self) -> bool {
         self.responses.len() < 6
     }
 
     /// Call only after successful candidate UDP send.
-    pub(crate) fn sent_response(&mut self, number: u64) -> Result<(), Error> {
+    pub fn sent_response(&mut self, number: u64) -> Result<(), Error> {
         if !self.can_respond() || self.responses.last().is_some_and(|last| *last >= number) {
             return Err(Error::Limit);
         }
@@ -226,18 +226,18 @@ impl InitiatorProof {
         Ok(())
     }
 
-    pub(crate) fn acknowledge(&mut self, ack: &super::ack::Ack) {
+    pub fn acknowledge(&mut self, ack: &super::ack::Ack) {
         self.remote_validated |= self
             .responses
             .iter()
             .any(|number| ack.acknowledges(*number));
     }
 
-    pub(crate) fn peer_confirmed(&self) -> bool {
+    pub fn peer_confirmed(&self) -> bool {
         self.remote_validated
     }
 
-    pub(crate) fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.answered && self.remote_validated
     }
 }
@@ -282,7 +282,7 @@ impl Paths {
         self.begin_with_timeout(address, received, now, CHALLENGE_TTL)
     }
 
-    pub(crate) fn begin_with_timeout(
+    pub fn begin_with_timeout(
         &mut self,
         address: SocketAddr,
         received: u64,
@@ -357,7 +357,7 @@ impl Paths {
 
     /// Reservations charge the amplification budget and throttle retries,
     /// but only a successful kernel send makes a response eligible.
-    pub(crate) fn challenge_sent(&mut self, address: SocketAddr, challenge: [u8; 8], now: Instant) {
+    pub fn challenge_sent(&mut self, address: SocketAddr, challenge: [u8; 8], now: Instant) {
         if let Some(candidate) = self.candidate.as_mut() {
             if candidate.address == address
                 && candidate.challenge == challenge
