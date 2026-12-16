@@ -200,10 +200,13 @@ impl LiveAuthorization {
             baseline: candidate.clone(),
             shared: Arc::clone(&self.shared),
         };
-        let stage = StagedAuthorization(self.shared.inner.prepare(
-            expected_revision,
-            |next, previous| AuthSnapshot::for_document(candidate, next, Some(previous)),
-        )?);
+        let stage = StagedAuthorization(
+            self.shared
+                .inner
+                .prepare(expected_revision, |next, previous| {
+                    AuthSnapshot::for_document(candidate, next, Some(previous))
+                })?,
+        );
         Ok((rebased, stage))
     }
 
@@ -277,10 +280,13 @@ impl LiveAuthorization {
                 LiveAuthError::RequiresRestart
             }
         })?;
-        Ok(StagedAuthorization(self.shared.inner.prepare(
-            expected_revision,
-            |next, previous| AuthSnapshot::for_document(candidate, next, Some(previous)),
-        )?))
+        Ok(StagedAuthorization(
+            self.shared
+                .inner
+                .prepare(expected_revision, |next, previous| {
+                    AuthSnapshot::for_document(candidate, next, Some(previous))
+                })?,
+        ))
     }
 
     /// Linearization point. All inbound/H2/H3 contexts load from the single
