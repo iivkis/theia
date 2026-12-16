@@ -708,7 +708,20 @@ try {
     # Device removal can settle asynchronously. Never remove an unknown
     # interface or alter host routing to make this check pass.
     $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
-    while (@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -like 'Theia-*' }).Count -ne 0) {
+    while ($true) {
+        $inventoryComplete = $false
+        try {
+            $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
+            $inventoryComplete = $true
+        } catch {
+            # CIM can enumerate an adapter whose registry key was just deleted.
+            # An incomplete inventory is not evidence that the adapter is gone.
+            if ($_.FullyQualifiedErrorId -cne 'Windows System Error 1018,Get-NetAdapter') { throw }
+            Write-Host 'Native Wintun cleanup: adapter inventory invalidated by registry deletion (1018); retrying.'
+        }
+        if ($inventoryComplete -and @($adapters | Where-Object { $_.Name -like 'Theia-*' }).Count -eq 0) {
+            break
+        }
         if ($cleanupClock.ElapsedMilliseconds -ge 15000) { throw 'Native Wintun adapter cleanup did not settle.' }
         Start-Sleep -Milliseconds 250
     }
