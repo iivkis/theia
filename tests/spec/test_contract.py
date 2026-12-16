@@ -327,7 +327,7 @@ class SpecContractTests(unittest.TestCase):
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
-        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-tui", "crates/theia-wire"})
+        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
         self.assertEqual(set(workspace["default-members"]), set(workspace["members"]))
         self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())
@@ -408,7 +408,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertLess(dial.index("admit_tcp_dial(&socket, peer)?"), dial.index(connect))
         self.assertLess(dial.index("admit_tcp_dial_for(&socket, peer, true)?"), dial.index(connect))
         self.assertIn("Ok((stream, lease))", dial)
-        policy = read("crates/theia/src/transport_policy.rs")
+        policy = read("crates/theia-transport/src/transport_policy.rs")
         self.assertIn("MAX_BIDI_STREAMS: u32 = 32", read("crates/theia-quic/src/limits.rs"))
         self.assertIn("pub use theia_quic::limits::", policy)
         for term in ("MAX_HEADER_LIST_BYTES: u32 = 8192",
@@ -994,7 +994,7 @@ class SpecContractTests(unittest.TestCase):
         proxy = read("crates/theia/src/local_proxy.rs")
         auto = read("crates/theia/src/local_proxy/auto.rs")
         regression = read("crates/theia/src/local_proxy/selector_tests.rs")
-        errors = read("crates/theia/src/net/error.rs")
+        errors = read("crates/theia-transport/src/error.rs")
         quic = read("crates/theia/src/quic_core/dial.rs")
         self.assertIn("Err(ClientError::QuicUnreachable)", auto)
         self.assertIn("self.sent.load", quic)

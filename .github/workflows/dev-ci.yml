@@ -1,8 +1,7 @@
 name: Dev fast checks
 on:
-  pull_request:
+  push:
     branches: [tests/dev]
-    types: [closed]
 
 permissions:
   contents: read
@@ -14,22 +13,24 @@ concurrency:
 jobs:
   fast:
     name: Dev fast checks
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.ref == 'refs/heads/tests/dev' && github.event.deleted == false
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify exact test merge
         env:
-          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/tests/dev
           test "$GITHUB_SHA" = "$MERGED_SHA"
           test "$(git rev-parse HEAD)" = "$MERGED_SHA"
+          test "$(git show -s --format=%P HEAD | wc -w)" -eq 2
       - name: Fast specification and infrastructure regressions
         run: |
           set -euo pipefail
@@ -51,7 +52,7 @@ jobs:
           cargo tree --locked --workspace --all-features --target all -e normal,build,dev --prefix none > /dev/null
           python3 scripts/ci-native-targets.py
       - name: Test independent workspace libraries
-        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui
+        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Record development evidence
@@ -63,7 +64,7 @@ jobs:
   native-check:
     name: Dev compile (${{ matrix.role }})
     # Explicit optional compile-only feedback on the same dev test branch.
-    if: github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.body, 'Dev-Native: true')
+    if: github.ref == 'refs/heads/tests/dev' && github.event.deleted == false && contains(github.event.head_commit.message, '[native]')
     strategy:
       fail-fast: false
       matrix:
@@ -77,17 +78,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify exact test merge
         shell: bash
         env:
-          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/tests/dev
           test "$GITHUB_SHA" = "$MERGED_SHA"
           test "$(git rev-parse HEAD)" = "$MERGED_SHA"
+          test "$(git show -s --format=%P HEAD | wc -w)" -eq 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

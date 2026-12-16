@@ -51,7 +51,7 @@ mod net;
 mod network_scope;
 mod own_tls;
 mod padding;
-pub mod pki;
+pub use theia_transport::pki;
 pub mod product;
 pub use theia_wire::protocol;
 #[cfg(feature = "client-runtime")]
@@ -112,7 +112,7 @@ mod shared_port;
 mod split_http;
 mod tcp_bbr;
 mod traffic;
-pub mod transport_policy;
+pub use theia_transport::transport_policy;
 pub mod tui;
 pub(crate) mod tui_candidate_batch;
 pub(crate) mod tui_candidates;

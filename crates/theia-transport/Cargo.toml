@@ -1,0 +1,15 @@
+[package]
+name = "theia-transport"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+theia-wire = { path = "../theia-wire" }
+theia-quic = { path = "../theia-quic" }
+h2 = "=0.4.19"
+rustls-pki-types = "=1.16.0"
+webpki = { package = "rustls-webpki", version = "=0.103.17", features = ["ring", "std"] }
+
+[dev-dependencies]
+rcgen = "=0.13.2"
