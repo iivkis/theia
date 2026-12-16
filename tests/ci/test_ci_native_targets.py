@@ -50,7 +50,7 @@ class NativeTargetsTests(unittest.TestCase):
             })
         native.workspace_boundaries(value)
         groups = native.groups(value)
-        self.assertEqual(len(groups["unit"]), 5)
+        self.assertEqual(len(groups["unit"]), 2 + len(native.LEAVES))
         for name in native.LEAVES:
             self.assertIn((name, "lib", name.replace("-", "_")), groups["unit"])
         foreign = deepcopy(value)

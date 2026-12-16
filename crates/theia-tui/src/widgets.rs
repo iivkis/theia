@@ -10,17 +10,17 @@ use ratatui::{
 
 // One restrained, terminal-independent dark palette. Colour is supplementary:
 // focus, warning, selected and disabled states also have textual markers.
-pub(crate) const BG: Color = Color::Rgb(17, 22, 30);
-pub(crate) const SURFACE: Color = Color::Rgb(27, 34, 46);
-pub(crate) const INPUT: Color = Color::Rgb(42, 53, 70);
-pub(crate) const FOCUS: Color = Color::Rgb(39, 76, 82);
-pub(crate) const TEXT: Color = Color::Rgb(224, 231, 239);
-pub(crate) const MUTED: Color = Color::Rgb(158, 173, 190);
-pub(crate) const ACCENT: Color = Color::Rgb(121, 219, 184);
-pub(crate) const WARNING: Color = Color::Rgb(244, 194, 118);
-pub(crate) const ERROR: Color = Color::Rgb(255, 146, 152);
+pub const BG: Color = Color::Rgb(17, 22, 30);
+pub const SURFACE: Color = Color::Rgb(27, 34, 46);
+pub const INPUT: Color = Color::Rgb(42, 53, 70);
+pub const FOCUS: Color = Color::Rgb(39, 76, 82);
+pub const TEXT: Color = Color::Rgb(224, 231, 239);
+pub const MUTED: Color = Color::Rgb(158, 173, 190);
+pub const ACCENT: Color = Color::Rgb(121, 219, 184);
+pub const WARNING: Color = Color::Rgb(244, 194, 118);
+pub const ERROR: Color = Color::Rgb(255, 146, 152);
 
-pub(crate) fn canvas(frame: &mut Frame<'_>, area: Rect) {
+pub fn canvas(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Clear, area);
     frame.render_widget(
         Block::default().style(Style::default().fg(TEXT).bg(BG)),
@@ -30,7 +30,7 @@ pub(crate) fn canvas(frame: &mut Frame<'_>, area: Rect) {
 
 /// Shared role chrome; this deliberately has no dependency on role state or
 /// commands. Server, SmartTheia and standalone all supply verified text.
-pub(crate) fn shell_header(
+pub fn shell_header(
     frame: &mut Frame<'_>,
     area: Rect,
     brand: &str,
@@ -56,7 +56,7 @@ pub(crate) fn shell_header(
     );
 }
 
-pub(crate) fn section_navigation(
+pub fn section_navigation(
     frame: &mut Frame<'_>,
     area: Rect,
     labels: &[&str],
@@ -94,7 +94,7 @@ pub(crate) fn section_navigation(
 
 /// A flat section with an inset header, preserving the traditional one-cell
 /// inner geometry used by lists and tables. No visible rectangular outline.
-pub(crate) fn section(title: &str, active: bool) -> Block<'_> {
+pub fn section(title: &str, active: bool) -> Block<'_> {
     Block::default()
         .title(Span::styled(
             title,
@@ -109,7 +109,7 @@ pub(crate) fn section(title: &str, active: bool) -> Block<'_> {
 
 /// Reports share semantic title and key styling without interpreting their
 /// contents as commands. In particular, an invitation can never trigger an action.
-pub(crate) fn report_section(title: &str, active: bool) -> Block<'_> {
+pub fn report_section(title: &str, active: bool) -> Block<'_> {
     let lower = title.to_lowercase();
     let color = if lower.contains("ошибка")
         || lower.contains("не удалось")
@@ -138,7 +138,7 @@ pub(crate) fn report_section(title: &str, active: bool) -> Block<'_> {
         .style(Style::default().fg(TEXT).bg(BG))
 }
 
-pub(crate) fn report_row<'a>(value: &'a str, style: Style, first: bool) -> Line<'a> {
+pub fn report_row<'a>(value: &'a str, style: Style, first: bool) -> Line<'a> {
     if first {
         if let Some((key, rest)) = value.split_once(':') {
             if matches!(
@@ -177,7 +177,7 @@ pub(crate) fn report_row<'a>(value: &'a str, style: Style, first: bool) -> Line<
     Line::styled(value, style)
 }
 
-pub(crate) fn key_line(keys: &str) -> Line<'_> {
+pub fn key_line(keys: &str) -> Line<'_> {
     let mut spans = Vec::new();
     for (i, part) in keys.split(" · ").enumerate() {
         if i > 0 {
@@ -204,14 +204,14 @@ pub(crate) fn key_line(keys: &str) -> Line<'_> {
     Line::from(spans)
 }
 
-pub(crate) struct Field {
+pub struct Field {
     pub id: usize,
     pub label: &'static str,
     pub value: String,
     pub hint: &'static str,
 }
 
-pub(crate) struct Form {
+pub struct Form {
     pub fields: Vec<Field>,
     pub selected: usize,
     pub lead: String,
@@ -320,7 +320,7 @@ impl Form {
         }
     }
 
-    pub(crate) fn hit(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
+    pub fn hit(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
         let g = self.geometry(area);
         if x < g.rows.x || x >= g.rows.right() || y < g.rows.y || y >= g.rows.bottom() {
             return None;
@@ -349,7 +349,7 @@ impl Form {
         (table, start, capacity)
     }
 
-    pub(crate) fn hit_reference_choices(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
+    pub fn hit_reference_choices(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
         let (table, start, capacity) = self.reference_window(area);
         if x < table.x || x >= table.right() || y <= table.y || y >= table.bottom() {
             return None;
@@ -361,7 +361,7 @@ impl Form {
         self.fields.get(start + offset).map(|field| field.id)
     }
 
-    pub(crate) fn render_reference_choices(&self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn render_reference_choices(&self, frame: &mut Frame<'_>, area: Rect) {
         canvas(frame, area);
         let (table, start, capacity) = self.reference_window(area);
         frame.render_widget(
@@ -466,11 +466,11 @@ impl Form {
         );
     }
 
-    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, title: &str) {
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect, title: &str) {
         self.render_as(frame, area, title, false);
     }
 
-    pub(crate) fn render_picker(&self, frame: &mut Frame<'_>, area: Rect, title: &str) {
+    pub fn render_picker(&self, frame: &mut Frame<'_>, area: Rect, title: &str) {
         self.render_as(frame, area, title, true);
     }
 
@@ -716,7 +716,7 @@ impl Form {
 /// Read-only confirmation data, separate from the operation and its approval.
 /// Every candidate is shown, including those not selected by the existing plan.
 #[derive(Clone)]
-pub(crate) struct ReferenceRow {
+pub struct ReferenceRow {
     pub name: String,
     pub address: String,
     pub score: u8,
@@ -726,7 +726,7 @@ pub(crate) struct ReferenceRow {
     pub selected: Option<usize>,
 }
 
-pub(crate) struct ReferenceReview {
+pub struct ReferenceReview {
     pub rows: Vec<ReferenceRow>,
     pub details: Vec<(&'static str, String)>,
     pub note: String,
@@ -734,7 +734,7 @@ pub(crate) struct ReferenceReview {
 }
 
 impl ReferenceReview {
-    pub(crate) fn lines(&self, width: u16) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = vec![Line::styled(
             "Результаты проверки",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -961,14 +961,14 @@ fn append_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: u16, style:
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ActionItem {
+pub struct ActionItem {
     pub key: char,
     pub label: &'static str,
 }
 
 /// The selected action is only a navigation choice. Owners must dispatch
 /// through their existing key handlers, including all confirmation gates.
-pub(crate) struct Actions<'a> {
+pub struct Actions<'a> {
     pub items: &'a [ActionItem],
     pub selected: usize,
 }
@@ -980,7 +980,7 @@ impl Actions<'_> {
             .saturating_sub(rows.saturating_sub(1))
             .min(self.items.len().saturating_sub(rows))
     }
-    pub(crate) fn hit(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
+    pub fn hit(&self, area: Rect, x: u16, y: u16) -> Option<usize> {
         if x <= area.x
             || x >= area.right().saturating_sub(1)
             || y <= area.y
@@ -991,11 +991,11 @@ impl Actions<'_> {
         let i = self.start(area) + usize::from(y - area.y - 1);
         (i < self.items.len()).then_some(i)
     }
-    pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
         self.render_with_focus(frame, area, true);
     }
 
-    pub(crate) fn render_with_focus(&self, frame: &mut Frame<'_>, area: Rect, focused: bool) {
+    pub fn render_with_focus(&self, frame: &mut Frame<'_>, area: Rect, focused: bool) {
         use ratatui::widgets::{List, ListItem};
         canvas(frame, area);
         let selected = self.selected.min(self.items.len().saturating_sub(1));
@@ -1040,7 +1040,7 @@ impl Actions<'_> {
 
 /// Shared confirmation choices: a pointer or an arrow selects, only Enter
 /// dispatches through the owning workflow. Keep the negative choice first.
-pub(crate) fn confirmation_bar(
+pub fn confirmation_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     heading: &str,
@@ -1092,7 +1092,7 @@ pub(crate) fn confirmation_bar(
 
 /// Fit actions immediately below the wrapped report, leaving room for
 /// scrolling long reports and selecting every action on compact terminals.
-pub(crate) fn action_layout_rows(area: Rect, count: usize, rows: usize) -> Option<[Rect; 2]> {
+pub fn action_layout_rows(area: Rect, count: usize, rows: usize) -> Option<[Rect; 2]> {
     if count == 0 || area.height < 8 {
         return None;
     }
@@ -1104,7 +1104,7 @@ pub(crate) fn action_layout_rows(area: Rect, count: usize, rows: usize) -> Optio
     Some([report, controls])
 }
 
-pub(crate) fn action_key(
+pub fn action_key(
     items: &[ActionItem],
     focus: &mut usize,
     code: crossterm::event::KeyCode,
@@ -1137,7 +1137,7 @@ pub(crate) fn action_key(
 }
 
 /// Keep the typed end visible for long inputs without splitting Unicode.
-pub(crate) fn fit_value(value: &str, width: u16, tail: bool) -> String {
+pub fn fit_value(value: &str, width: u16, tail: bool) -> String {
     let clean: String = value
         .chars()
         .map(|c| if c.is_control() { '�' } else { c })

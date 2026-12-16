@@ -138,7 +138,7 @@ mod tui_share;
 mod tui_staged_material;
 #[cfg(all(windows, feature = "client-runtime"))]
 pub(crate) mod tui_system_proxy;
-mod tui_widgets;
+use theia_tui::widgets as tui_widgets;
 mod udp_metadata;
 mod udp_relay;
 #[cfg(target_os = "windows")]

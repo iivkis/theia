@@ -166,7 +166,7 @@ impl PacketMeta {
 
 /// Explicit isolated fixture destinations. Never use a caller-supplied
 /// filter expression, hostname, wildcard or broad carrier permit.
-pub(crate) fn validate_redirect_lab_targets(targets: &[std::net::SocketAddr]) -> bool {
+pub fn validate_redirect_lab_targets(targets: &[std::net::SocketAddr]) -> bool {
     !targets.is_empty()
         && targets.len() <= 8
         && targets.iter().all(|target| reflect_address(*target))
@@ -175,7 +175,7 @@ pub(crate) fn validate_redirect_lab_targets(targets: &[std::net::SocketAddr]) ->
             .enumerate()
             .all(|(i, target)| !targets[..i].contains(target))
 }
-pub(crate) fn reflect_address(address: std::net::SocketAddr) -> bool {
+pub fn reflect_address(address: std::net::SocketAddr) -> bool {
     let ip = address.ip();
     address.port() != 0
         && !ip.is_unspecified()
@@ -195,7 +195,7 @@ pub(crate) fn reflect_address(address: std::net::SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::{Action, Rule};
+    use crate::{Action, Rule};
 
     fn tcp4() -> Vec<u8> {
         let mut b = vec![0u8; 43];

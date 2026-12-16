@@ -24,11 +24,11 @@ pub fn default_diagnostic_domains() -> Vec<String> {
     .collect()
 }
 
-pub(crate) fn is_default_diagnostic_domains(domains: &[String]) -> bool {
+pub fn is_default_diagnostic_domains(domains: &[String]) -> bool {
     domains == default_diagnostic_domains().as_slice()
 }
 
-pub(crate) fn parse_domains(input: &str) -> Option<Vec<String>> {
+pub fn parse_domains(input: &str) -> Option<Vec<String>> {
     let domains: Vec<String> = input
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|s| !s.is_empty())
@@ -327,7 +327,7 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::Action;
+    use crate::Action;
 
     fn field(tag: u8, value: &[u8]) -> Vec<u8> {
         assert!(value.len() < 128);

@@ -13,7 +13,7 @@ spec.loader.exec_module(tui)
 
 
 def run(env, target, name, execute=tui.invoke):
-    command = ("cargo", "llvm-cov", "test", "--workspace", "--all-features",
+    command = ("cargo", "llvm-cov", "test", "-p", "theia", "--all-features",
                "--locked", "--no-report", *target, "--", name,
                "--ignored", "--exact", "--nocapture")
     env = dict(env)

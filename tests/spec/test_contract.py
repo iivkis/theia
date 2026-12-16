@@ -327,7 +327,8 @@ class SpecContractTests(unittest.TestCase):
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
-        self.assertEqual(workspace["members"], ["crates/theia"])
+        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-tui", "crates/theia-wire"})
+        self.assertEqual(set(workspace["default-members"]), set(workspace["members"]))
         self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())
         package = toml("crates/theia/Cargo.toml")["package"]
@@ -364,9 +365,9 @@ class SpecContractTests(unittest.TestCase):
 
     def test_m13_pure_smarttheia_protocol_has_golden_tests(self):
         library = read("crates/theia/src/lib.rs")
-        implementation = read("crates/theia/src/protocol.rs")
+        implementation = read("crates/theia-wire/src/protocol.rs")
         tests = read("crates/theia/tests/protocol.rs")
-        self.assertIn("pub mod protocol;", library)
+        self.assertIn("pub use theia_wire::protocol;", library)
         for term in ("MAX_PAYLOAD: usize = 65_536", "HEADER_LEN: usize = 6",
                      "pub fn encode(", "pub fn decode(", "pub fn feed_each(",
                      "pub struct Decoder", "pub struct Session", "fn tunnel_open(",
@@ -408,7 +409,9 @@ class SpecContractTests(unittest.TestCase):
         self.assertLess(dial.index("admit_tcp_dial_for(&socket, peer, true)?"), dial.index(connect))
         self.assertIn("Ok((stream, lease))", dial)
         policy = read("crates/theia/src/transport_policy.rs")
-        for term in ("MAX_BIDI_STREAMS: u32 = 32", "MAX_HEADER_LIST_BYTES: u32 = 8192",
+        self.assertIn("MAX_BIDI_STREAMS: u32 = 32", read("crates/theia-quic/src/limits.rs"))
+        self.assertIn("pub use theia_quic::limits::", policy)
+        for term in ("MAX_HEADER_LIST_BYTES: u32 = 8192",
                      "builder.max_concurrent_streams(MAX_BIDI_STREAMS)",
                      "builder.max_header_list_size(MAX_HEADER_LIST_BYTES)"):
             self.assertIn(term, policy)
@@ -664,10 +667,10 @@ class SpecContractTests(unittest.TestCase):
 
     def test_resolved_policy_consensus_is_shared_without_merging_role_defaults(self):
         prefix = "crates/theia/src/"
-        policy = read(prefix + "routing.rs")
+        policy = read("crates/theia-policy/src/lib.rs")
         local = read(prefix + "anti_dpi.rs")
         egress = read(prefix + "local_proxy/egress.rs")
-        self.assertIn("pub(crate) fn classify_resolved(", policy)
+        self.assertIn("pub fn classify_resolved(", policy)
         self.assertIn("Classification::Default => default", policy)
         self.assertIn("Classification::Unresolved => return Ok(Classification::Unresolved)", policy)
         self.assertRegex(local, r"\.classify_resolved\(name, addresses, Action::Direct\)")
@@ -805,7 +808,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertGreaterEqual(auth.count("self.shared.changed.notify_waiters()"), 2)
         self.assertIn("Frame::OpenOk", shared)
         self.assertIn(".run(upload, download, ServerError::TimedOut)", shared)
-        self.assertIn("tokio::try_join!(upload, download)", read("crates/theia/src/relay_liveness.rs"))
+        self.assertIn("tokio::try_join!(upload, download)", read("crates/theia-relay/src/relay_liveness.rs"))
         tests = read("crates/theia/tests/h3_server.rs")
         self.assertIn("production_h3_client_and_server_relay_exact_bytes", tests)
         self.assertIn("production_h3_client_rejects_tls_bearer_and_acl_failures", tests)
@@ -827,7 +830,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("session::relay_tcp(", client)
         self.assertIn(".run(upload, download, ClientError::Timeout)",
                       read("crates/theia/src/xhttp/session.rs"))
-        self.assertIn("tokio::try_join!(upload, download)", read("crates/theia/src/relay_liveness.rs"))
+        self.assertIn("tokio::try_join!(upload, download)", read("crates/theia-relay/src/relay_liveness.rs"))
         tests = read("crates/theia/tests/h3_server.rs")
         self.assertIn("production_h3_client_and_server_relay_exact_bytes", tests)
         self.assertIn("production_h3_client_rejects_tls_bearer_and_acl_failures", tests)
@@ -882,7 +885,7 @@ class SpecContractTests(unittest.TestCase):
             source = read(prefix + "xhttp/" + role + ".rs")
             self.assertIn("relay_liveness::checked_future(", source)
         self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
-                      read(prefix + "relay_liveness.rs"))
+                      read("crates/theia-relay/src/relay_liveness.rs"))
 
     def test_quic_packet_cancel_and_cumulative_credit_contract(self):
         prefix = "crates/theia/src/quic_core/"
@@ -921,13 +924,13 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("impl PacketGate for DriverPacketGate", bridge)
         self.assertIn("selected_packet_gate_never_polls_socket_after_published_reset", bridge)
         self.assertIn("cancelled_open_churn_keeps_queue_bounded_without_allocating_streams", bridge)
-        scheduler = read(prefix + "scheduler.rs")
+        scheduler = read("crates/theia-quic/src/quic_core/scheduler.rs")
         self.assertIn("cancelled_batch_aliases_and_pto_never_resurrect_stream_data", scheduler)
         self.assertIn("cancelled_selected_packet_burns_number_without_touching_ready_set_or_flight", scheduler)
         self.assertIn("cancelled_stream_churn_never_refunds_cumulative_send_credit",
-                      read(prefix + "send_flow.rs"))
+                      read("crates/theia-quic/src/quic_core/send_flow.rs"))
         self.assertIn("partially_consumed_reset_replenishes_connection_credit_exactly_once",
-                      read(prefix + "flow.rs"))
+                      read("crates/theia-quic/src/quic_core/flow.rs"))
 
     def test_quic_terminal_queue_and_connection_retirement_contract(self):
         prefix = "crates/theia/src/"
@@ -942,12 +945,12 @@ class SpecContractTests(unittest.TestCase):
         retire = endpoint[endpoint.index("pub(crate) fn retire_stream("):]
         self.assertLess(retire.index("scheduler.cancel_receive_stream(id)"),
                         retire.index("receive.retire(id)"))
-        scheduler = read(prefix + "quic_core/scheduler.rs")
+        scheduler = read("crates/theia-quic/src/quic_core/scheduler.rs")
         self.assertIn("TERMINAL_RESERVE", scheduler)
         self.assertIn("terminal_controls_can_cancel_full_data_queue_without_new_credit", scheduler)
         self.assertIn("retiring_receive_half_cancels_only_its_obsolete_controls", scheduler)
         self.assertIn("stop_is_idempotent_and_does_not_grant_credit_before_final_size",
-                      read(prefix + "quic_core/flow.rs"))
+                      read("crates/theia-quic/src/quic_core/flow.rs"))
         bridge = read(prefix + "quic_core/h3_adapter.rs")
         self.assertIn("completed_open_cannot_escape_after_connection_close", bridge)
         self.assertIn("explicit_abort_can_reset_fin_queued_while_normal_drop_preserves_fin", bridge)
@@ -967,7 +970,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("udp_reciprocal_fin_waits_for_eof_and_rejects_trailing_frames", client)
         self.assertIn("udp_peer_fin_cancels_partial_frame_without_appending_fin", client)
         self.assertIn("terminal_eof_rejects_trailing_frames_and_missing_http_end",
-                      read(prefix + "relay_liveness.rs"))
+                      read("crates/theia-relay/src/relay_liveness.rs"))
         self.assertIn("maintenance_cancellation_drops_pending_demand_and_inflight_prepare",
                       read(prefix + "xhttp/slots.rs"))
         diagnostic = read(prefix + "routing/dpi/diagnostic.rs")
@@ -1045,7 +1048,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("crate::tcp_bbr::bind", server)
         self.assertIn("crate::tcp_bbr::select(&socket)", server)
         self.assertIn("Congestion::Bbr => Scheduler::with_bbr", read("crates/theia/src/quic_core/handshake_udp.rs"))
-        self.assertIn("cubic_curve_and_window_recovery", read("crates/theia/src/quic_core/congestion.rs"))
+        self.assertIn("cubic_curve_and_window_recovery", read("crates/theia-quic/src/quic_core/congestion.rs"))
         self.assertFalse((ROOT / "crates/theia/tests/support/quinn_reference.rs").exists())
 
     def test_native_quic_has_no_normal_quinn_dependency(self):

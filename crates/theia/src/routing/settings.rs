@@ -60,8 +60,7 @@ impl Settings {
         if self.revision < 2 || !snapshot::validate_diagnostic_domains(&self.diagnostic_domains) {
             return Err(Error::Invalid);
         }
-        let (_, site_codes, ip_codes) = super::compile_selectors(&self.rules)?;
-        let requires_data = !site_codes.is_empty() || !ip_codes.is_empty();
+        let requires_data = super::Policy::requires_geodata(&self.rules)?;
         match (&self.geodata_directory, &self.datasets) {
             (Some(directory), Some(manifest))
                 if crate::bounded_input::explicit_file_path(Path::new(directory))

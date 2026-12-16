@@ -1,0 +1,11 @@
+[package]
+name = "theia-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+regex = "=1.13.2"
+serde = { version = "=1.0.228", features = ["derive"] }
+sha2 = "=0.10.9"
+toml = "=0.8.23"
