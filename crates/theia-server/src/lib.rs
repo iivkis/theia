@@ -3,5 +3,6 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod listener_supervision;
 pub mod quota;
 pub mod runtime_generation;

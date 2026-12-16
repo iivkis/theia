@@ -58,7 +58,8 @@ impl Carrier for crate::reality_live::Live {
     }
 }
 
-pub(crate) type RealityMap = theia_server::runtime_generation::RealityMap<crate::reality_live::Live>;
+pub(crate) type RealityMap =
+    theia_server::runtime_generation::RealityMap<crate::reality_live::Live>;
 
 pub(crate) struct State {
     generation: Runtime<View, crate::reality_live::Live>,
@@ -134,7 +135,8 @@ impl State {
         expected: u64,
     ) -> Result<u64, LiveAuthError> {
         let stage = self.stage_managed_auth(view, candidate, expected)?;
-        let retain_rollback = view.document.server.policy.routing == candidate.server.policy.routing
+        let retain_rollback = view.document.server.policy.routing
+            == candidate.server.policy.routing
             && view
                 .document
                 .server

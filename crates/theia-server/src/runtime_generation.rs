@@ -222,7 +222,11 @@ impl<V: GenerationView, R: Carrier> Runtime<V, R> {
 
     /// Clone only the previous authorization document, not TLS or trust
     /// snapshots. Revalidation runs outside the commit locks.
-    pub fn auth_rollback_candidate(&self, view: &Arc<V>, expected: u64) -> Option<Arc<V::Document>> {
+    pub fn auth_rollback_candidate(
+        &self,
+        view: &Arc<V>,
+        expected: u64,
+    ) -> Option<Arc<V::Document>> {
         let current = self.current.read().ok()?;
         if !Arc::ptr_eq(&current, view) || view.revision() != Ok(expected) {
             return None;
@@ -587,10 +591,8 @@ mod tests {
     #[test]
     fn foreign_stage_and_stale_view_never_swap_tls_or_retire_listeners() {
         let listener = Arc::new(Listener::default());
-        let state = State::new(View::new(10, 1)).with_reality(HashMap::from([(
-            "old".into(),
-            ([1; 32], listener.clone()),
-        )]));
+        let state = State::new(View::new(10, 1))
+            .with_reality(HashMap::from([("old".into(), ([1; 32], listener.clone()))]));
         let first = state.snapshot().unwrap();
         let foreign = View::new(10, 1);
         assert_eq!(
@@ -605,13 +607,8 @@ mod tests {
         );
         assert!(state.still_current(&first, 1));
         assert_eq!(
-            state.commit_tls_rotation(
-                &first,
-                1,
-                first.rebase(Arc::new(11)),
-                first.stage(1),
-                || {},
-            ),
+            state
+                .commit_tls_rotation(&first, 1, first.rebase(Arc::new(11)), first.stage(1), || {},),
             Ok(2)
         );
         let current = state.snapshot().unwrap();
