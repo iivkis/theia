@@ -235,7 +235,7 @@ jobs:
           cache-bin: false
           save-if: false
       - name: Verify full native graph has no retired QUIC or TLS engines
-        if: matrix.lane == 'native'
+        if: (runner.os == 'Linux' && matrix.lane == 'native') || (runner.os == 'Windows' && matrix.lane == 'client-profile')
         shell: bash
         run: |
           cargo tree --locked -p theia -e normal,build,dev --all-features --target all --prefix none > normal-dependencies.txt
@@ -244,7 +244,7 @@ jobs:
             exit 1
           fi
       - name: Verify isolated MVP dependency profiles
-        if: matrix.lane == 'native'
+        if: (runner.os == 'Linux' && matrix.lane == 'native') || (runner.os == 'Windows' && matrix.lane == 'client-profile')
         shell: bash
         run: |
           set -euo pipefail
@@ -327,7 +327,7 @@ jobs:
           # Suppress only workspace-package debug tables on this E2E build.
           # Dependency profiles, exact source and native test execution stay intact.
           $eventFile = Join-Path $env:RUNNER_TEMP 'access-key-cargo-events.jsonl'
-          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --test windows_pipe_cross_sid --lib --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+          $testEvents = @(cargo test --workspace --locked --test access_key_cross_host --test windows_pipe_cross_sid --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
             Tee-Object -FilePath $eventFile |
             ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify compiled native access-key harness' }
@@ -342,14 +342,6 @@ jobs:
           if ($sidTests.Count -ne 1 -or !(Test-Path -LiteralPath $sidTests[0].executable -PathType Leaf)) {
             throw 'Expected exactly one compiled native Cross-SID harness'
           }
-          $actorTests = @($testEvents | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia' -and
-              $_.target.kind -contains 'lib' -and $_.profile.test -eq $true -and $_.executable
-          })
-          if ($actorTests.Count -ne 1 -or !(Test-Path -LiteralPath $actorTests[0].executable -PathType Leaf)) {
-            throw 'Expected exactly one compiled native actor unit harness'
-          }
-          "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           # Retain the actual workspace path so the disposable user can
           # execute the same binary without an extra build or copied image.
           "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -395,6 +387,24 @@ jobs:
           path: ${{ runner.temp }}/theia-boringssl
           if-no-files-found: error
           retention-days: 1
+      - name: Compile native actor unit harness after E2E publication
+        if: runner.os == 'Windows' && matrix.lane == 'native'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Same locked feature/profile graph: Cargo reuses dependency outputs.
+          # Cross-host E2E and Clippy can already run with exact-attempt artifacts.
+          $actorEvents = @(cargo test --workspace --locked --lib --no-run --message-format=json --config 'profile.dev.package.theia.debug=0' --config 'profile.test.package.theia.debug=0' |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot compile native actor unit harness' }
+          $actorTests = @($actorEvents | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'theia' -and
+              $_.target.kind -contains 'lib' -and $_.profile.test -eq $true -and $_.executable
+          })
+          if ($actorTests.Count -ne 1 -or !(Test-Path -LiteralPath $actorTests[0].executable -PathType Leaf)) {
+            throw 'Expected exactly one compiled native actor unit harness'
+          }
+          "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Real elevated TUN installer and repair lifecycle (mandatory)
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: powershell
@@ -426,11 +436,11 @@ jobs:
           python scripts/ci-role-sources.py --role client --target-os windows --events $events
           if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
       - name: Detect source-built native dependency archives
-        if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
+        if: success() && runner.os == 'Windows' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
         id: boringssl-native-ready
         run: python scripts/ci-boringssl-cache.py ready
       - name: Save exact BoringSSL native dependency archives
-        if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-ready.outputs.ready == 'true'
+        if: success() && runner.os == 'Windows' && steps.boringssl-native-ready.outputs.ready == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.boringssl-native-key.outputs.path }}
