@@ -23,8 +23,8 @@ from run_axiom_slots import parse_samples, quantile
 from contextlib import ExitStack, contextmanager
 from itertools import product
 
-LOSS_SOURCE = Path("crates/theia/src/quic_core/loss.rs")
-SCHEDULER_SOURCE = Path("crates/theia/src/quic_core/scheduler.rs")
+LOSS_SOURCE = Path("crates/theia-quic/src/quic_core/loss.rs")
+SCHEDULER_SOURCE = Path("crates/theia-quic/src/quic_core/scheduler.rs")
 HARNESS_SOURCE = Path("crates/theia/tests/native_quic_network.rs")
 CAUSAL_TEST = "server::hardening_tests::axiom_native_slot_benchmark"
 RECOVERY_TEST = "native_quic_two_host_release"
