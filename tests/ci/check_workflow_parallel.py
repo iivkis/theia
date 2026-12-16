@@ -453,13 +453,15 @@ for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke
     require("restore-keys:" not in payload, "native dependency cache must never restore a prefix")
     if name == "access-key-build":
         contains(payload, "ci-boringssl-cache.py ready",
-                 "success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'",
-                 "if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-ready.outputs.ready == 'true'",
+                 "success() && runner.os == 'Windows' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'",
+                 "if: success() && runner.os == 'Windows' && steps.boringssl-native-ready.outputs.ready == 'true'",
                  "actions/cache/save@v4")
-        require(payload.index("Compile-check isolated Windows client profile")
+        require(max(payload.index("Compile-check isolated Windows client profile"),
+                    payload.index("Cross-logon Windows pipe kernel-denial E2E (mandatory)"),
+                    payload.index("Real elevated TUN installer and repair lifecycle (mandatory)"))
                 < payload.index("Detect source-built native dependency archives")
                 < payload.index("Save exact BoringSSL native dependency archives"),
-                "publish only after successful native role verification")
+                "publish only after successful isolated role or full native lifecycle verification")
     else:
         native_writer = ("(matrix.shard == 1 || runner.os == 'Windows')"
                          if name == "coverage-native" else "matrix.shard == 1")
@@ -514,11 +516,20 @@ require(workflow.count("windows-cross-sid-ci.ps1") == 1
         and "windows-cross-sid-ci.ps1" not in job("windows-smoke"),
         "run the mandatory real Cross-SID test once in the existing F-14 native lane")
 contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON artifact paths"),
-         "--test access_key_cross_host --test windows_pipe_cross_sid --lib --no-run",
+         "--test access_key_cross_host --test windows_pipe_cross_sid --no-run",
          "$_.target.name -eq 'windows_pipe_cross_sid'", "$sidTests.Count -ne 1",
-         "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)",
-         "$_.target.kind -contains 'lib'", "$_.profile.test -eq $true",
+         "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)")
+actor_step = required_step(access_build, "Compile native actor unit harness after E2E publication")
+contains(actor_step, "if: runner.os == 'Windows' && matrix.lane == 'native'",
+         "cargo test --workspace --locked --lib --no-run --message-format=json",
+         "profile.dev.package.theia.debug=0", "profile.test.package.theia.debug=0",
+         "if ($LASTEXITCODE -ne 0)", "$_.target.kind -contains 'lib'", "$_.profile.test -eq $true",
          "$actorTests.Count -ne 1", "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)")
+require(access_build.index("name: access-key-windows-compiled-a")
+        < access_build.index("name: access-key-windows-boringssl-a")
+        < access_build.index("Compile native actor unit harness after E2E publication")
+        < access_build.index("Real elevated TUN installer and repair lifecycle (mandatory)"),
+        "publish cross-host and Clippy artifacts before compiling actor unit harness")
 sid_launcher = (ROOT / "scripts/windows-cross-sid-probe.ps1").read_text(encoding="utf-8")
 sid_test = (ROOT / "crates/theia/tests/windows_pipe_cross_sid.rs").read_text(encoding="utf-8")
 contains(sid_launcher, "Start-Process -FilePath $harness -Credential $credential",
@@ -599,7 +610,8 @@ for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
     contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
 for name in ("Verify full native graph has no retired QUIC or TLS engines",
              "Verify isolated MVP dependency profiles"):
-    contains(required_step(access_build, name), "if: matrix.lane == 'native'")
+    contains(required_step(access_build, name),
+             "if: (runner.os == 'Linux' && matrix.lane == 'native') || (runner.os == 'Windows' && matrix.lane == 'client-profile')")
 require("Compile-check isolated Windows server profile" not in workflow,
         "no dedicated Windows server compilation in mandatory CI")
 contains(required_step(access_build, "Build genuine Linux server for Windows cross-OS access-key E2E"),
