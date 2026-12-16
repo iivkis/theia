@@ -97,7 +97,7 @@ impl H3Client {
             certificate_pin: None,
             stream_up: false,
             auto_mode: None,
-            pool: crate::connection_pool::Pool::default(),
+            pool: crate::connection_pool::default_pool(),
             slots: crate::xhttp::slots::Cache::default(),
             reuse_connections: false,
         })
@@ -214,7 +214,7 @@ impl H3Client {
             certificate_pin: None,
             stream_up: false,
             auto_mode: None,
-            pool: crate::connection_pool::Pool::with_rotation(&value.descriptor().rotation),
+            pool: crate::connection_pool::with_rotation(&value.descriptor().rotation),
             slots: crate::xhttp::slots::Cache::default(),
             reuse_connections: false,
         };
@@ -590,7 +590,7 @@ impl H3Client {
         {
             return Err(ClientError::Configuration);
         }
-        self.pool = crate::connection_pool::Pool::default();
+        self.pool = crate::connection_pool::default_pool();
         self.native_lab = Some(version);
         self.native_pins = None;
         Ok(self)
@@ -613,7 +613,7 @@ impl H3Client {
         {
             return Err(ClientError::Configuration);
         }
-        self.pool = crate::connection_pool::Pool::default();
+        self.pool = crate::connection_pool::default_pool();
         self.native_lab = Some(version);
         self.native_pins = Some((local, scope));
         Ok(self)

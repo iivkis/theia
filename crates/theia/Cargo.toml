@@ -81,6 +81,8 @@ tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "net", "
 smoltcp = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [dev-dependencies]
+# Cross-role unit fixtures use the same independently compiled client pool.
+theia-client = { path = "../theia-client" }
 # Actual PNG invitation integration fixture only.
 png = "=0.18.1"
 # Deterministic liveness deadlines; no new package or production feature.

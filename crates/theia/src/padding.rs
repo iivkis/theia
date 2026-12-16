@@ -21,10 +21,10 @@ pub(crate) const OWN_TLS_PADDING: Padding = Padding {
     frame_max: 128,
 };
 pub(crate) const OWN_TLS_ROTATION: crate::descriptor::Rotation = crate::descriptor::Rotation {
-    lifetime_min_s: 15,
-    lifetime_max_s: 20,
-    volume_min_bytes: 32 * 1024 * 1024,
-    volume_max_bytes: 64 * 1024 * 1024,
+    lifetime_min_s: theia_transport::transport_policy::OWN_TLS_ROTATION.lifetime_min_s,
+    lifetime_max_s: theia_transport::transport_policy::OWN_TLS_ROTATION.lifetime_max_s,
+    volume_min_bytes: theia_transport::transport_policy::OWN_TLS_ROTATION.volume_min_bytes,
+    volume_max_bytes: theia_transport::transport_policy::OWN_TLS_ROTATION.volume_max_bytes,
 };
 
 impl Padding {

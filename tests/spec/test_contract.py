@@ -955,7 +955,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("completed_open_cannot_escape_after_connection_close", bridge)
         self.assertIn("explicit_abort_can_reset_fin_queued_while_normal_drop_preserves_fin", bridge)
         self.assertIn("concurrent_retirement_during_reservation_releases_active_count",
-                      read(prefix + "connection_pool.rs"))
+                      read("crates/theia-client/src/connection_pool.rs"))
         self.assertIn("self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)",
                       read(prefix + "h3_client.rs"))
 
