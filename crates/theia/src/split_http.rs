@@ -73,7 +73,7 @@ impl IdentityRoutes {
 const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
 /// A bounded connection lifetime namespace. IDs cannot be recycled, even
 /// after failed or canceled pairs. Rotate the connection before exhaustion.
-pub(crate) const MAX_PAIR_IDS: u32 = 1024;
+pub(crate) use theia_transport::transport_policy::MAX_PAIR_IDS;
 const MAX_PENDING_PAIRS: usize = 16;
 pub(crate) const PAIR_HEADER: &str = "theia-pair-id";
 

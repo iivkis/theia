@@ -213,7 +213,7 @@ impl H2Client {
         client.identity_routes = Some(routes);
         client.padding = d.padding.clone();
         client.own_routes = None;
-        client.pool = crate::connection_pool::Pool::with_rotation(&value.descriptor().rotation);
+        client.pool = crate::connection_pool::with_rotation(&value.descriptor().rotation);
         let modes = value.effective_modes();
         client = if modes.stream_one && modes.stream_up {
             client.with_auto_stream_up(Duration::from_secs(900))?
@@ -544,7 +544,7 @@ impl H2Client {
             )?),
             stream_up: false,
             auto_mode: None,
-            pool: crate::connection_pool::Pool::default(),
+            pool: crate::connection_pool::default_pool(),
             slots: crate::xhttp::slots::Cache::default(),
             reuse_connections: false,
         })

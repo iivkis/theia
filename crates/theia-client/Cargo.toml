@@ -5,9 +5,14 @@ edition = "2021"
 publish = false
 
 [dependencies]
+theia-transport = { path = "../theia-transport" }
+theia-wire = { path = "../theia-wire" }
+ring = "=0.17.14"
+tokio = { version = "=1.52.1", features = ["rt", "macros", "sync", "time"] }
 png = "=0.18.1"
 quircs = "=0.10.3"
 zeroize = "=1.9.2"
 
 [dev-dependencies]
+tokio = { version = "=1.52.1", features = ["test-util"] }
 qrcode = { version = "=0.14.1", default-features = false }
