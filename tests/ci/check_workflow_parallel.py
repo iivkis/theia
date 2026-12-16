@@ -472,13 +472,22 @@ contains(job("specification"), "test_ci_boringssl_cache.py")
 require("CARGO_PROFILE_RELEASE_DEBUG" not in workflow, "release settings must not change")
 for name in ("rust-tests", "windows-smoke"):
     payload = job(name)
-    contains(payload, "shard: [1, 2]", "fail-fast: false", "tool: cargo-nextest@0.9.140",
-             "run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast")
+    contains(payload, "shard: [1, 2]", "fail-fast: false", "tool: cargo-nextest@0.9.140")
     if name == "windows-smoke":
+        contains(required_step(payload, "Build exact Windows unit and binary test inventory"),
+                 "if: matrix.shard == 1", 'CARGO_TERM_VERBOSE: "true"',
+                 "cargo nextest list --workspace --lib --bins --locked --list-type binaries-only --message-format json",
+                 "ci-actor-artifact.py stage", "CI_TESTED_SHA:", "CI_RUST_COMMIT:")
         contains(required_step(payload, "Native Windows unit and binary tests"),
-                 "if: matrix.shard == 1", 'CARGO_TERM_VERBOSE: "true"')
+                 "if: matrix.shard == 1", "cargo nextest run --binaries-metadata",
+                 "--no-fail-fast", "if ($LASTEXITCODE -ne 0)")
+        require(payload.index("Build exact Windows unit and binary test inventory")
+                < payload.index("name: windows-unit-actor-a")
+                < payload.index("Native Windows unit and binary tests"),
+                "publish the actual unit harness before running the same inventory")
     else:
-        contains(required_step(payload, "Native Linux unit and binary tests"), "if: matrix.shard == 1")
+        contains(required_step(payload, "Native Linux unit and binary tests"), "if: matrix.shard == 1",
+                 "run: cargo nextest run --workspace --lib --bins --locked --no-fail-fast")
     if name == "windows-smoke":
         contains(payload, "if: matrix.shard == 2\n        run: python scripts/ci-coverage-tui.py --native-windows-integration")
     else:
@@ -519,17 +528,17 @@ contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON
          "--test access_key_cross_host --test windows_pipe_cross_sid --no-run",
          "$_.target.name -eq 'windows_pipe_cross_sid'", "$sidTests.Count -ne 1",
          "THEIA_CROSS_SID_IMAGE=$($sidTests[0].executable)")
-actor_step = required_step(access_build, "Compile native actor unit harness after E2E publication")
+actor_step = required_step(access_build, "Receive exact Windows unit actor harness")
 contains(actor_step, "if: runner.os == 'Windows' && matrix.lane == 'native'",
-         "cargo test --workspace --locked --lib --no-run --message-format=json",
-         "profile.dev.package.theia.debug=0", "profile.test.package.theia.debug=0",
-         "if ($LASTEXITCODE -ne 0)", "$_.target.kind -contains 'lib'", "$_.profile.test -eq $true",
-         "$actorTests.Count -ne 1", "THEIA_NATIVE_ACTOR_IMAGE=$($actorTests[0].executable)")
+         "GH_TOKEN:", "CI_TESTED_SHA:", "CI_RUST_COMMIT:", "ci-actor-artifact.py receive")
 require(access_build.index("name: access-key-windows-compiled-a")
         < access_build.index("name: access-key-windows-boringssl-a")
-        < access_build.index("Compile native actor unit harness after E2E publication")
+        < access_build.index("Receive exact Windows unit actor harness")
         < access_build.index("Real elevated TUN installer and repair lifecycle (mandatory)"),
-        "publish cross-host and Clippy artifacts before compiling actor unit harness")
+        "publish cross-host and Clippy artifacts before receiving the shared unit harness")
+require("cargo test --workspace --locked --lib --no-run" not in access_build,
+        "do not recompile the Windows unit harness in native installer lane")
+contains(job("specification"), "test_ci_actor_artifact.py")
 sid_launcher = (ROOT / "scripts/windows-cross-sid-probe.ps1").read_text(encoding="utf-8")
 sid_test = (ROOT / "crates/theia/tests/windows_pipe_cross_sid.rs").read_text(encoding="utf-8")
 contains(sid_launcher, "Start-Process -FilePath $harness -Credential $credential",
