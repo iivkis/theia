@@ -1381,6 +1381,7 @@ dependencies = [
  "qrcode",
  "quircs",
  "ring",
+ "theia-relay",
  "theia-transport",
  "theia-wire",
  "tokio",

@@ -158,7 +158,10 @@ pub trait FrameWriter: Send {
         frame: &'a Frame,
         check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
-        Box::pin(theia_relay::relay_liveness::checked_future(self.send(frame), check))
+        Box::pin(theia_relay::relay_liveness::checked_future(
+            self.send(frame),
+            check,
+        ))
     }
     /// Write FIN and finish the HTTP request body, preserving end semantics.
     fn finish(&mut self) -> impl Future<Output = Result<(), ClientError>> + Send;
@@ -166,7 +169,10 @@ pub trait FrameWriter: Send {
         &'a mut self,
         check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
-        Box::pin(theia_relay::relay_liveness::checked_future(self.finish(), check))
+        Box::pin(theia_relay::relay_liveness::checked_future(
+            self.finish(),
+            check,
+        ))
     }
     /// Never append a FIN to an interrupted frame. H3 drops its request.
     fn abort(&mut self) {}
