@@ -1,11 +1,10 @@
 //! Verified, content-addressed XTLS datasets. The active pointer is a
 //! cooperating CAS publication; a failed refresh never replaces the old pair.
 //! Call from a supervised runtime or an explicitly confirmed operator action.
-use super::{Policy, RoutingError, Rule};
+use super::{Policy, Rule};
 use flate2::read::MultiGzDecoder;
 use http::{header, StatusCode, Uri};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -31,36 +30,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(86400);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error {
-    Io,
-    Network,
-    Tls,
-    Format,
-    Integrity,
-    Limit,
-    Conflict,
-    Routing(RoutingError),
-}
-impl From<RoutingError> for Error {
-    fn from(value: RoutingError) -> Self {
-        Self::Routing(value)
-    }
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "geodata: {self:?}")
-    }
-}
-impl std::error::Error for Error {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub release: String,
-    pub geosite_sha256: [u8; 32],
-    pub geoip_sha256: [u8; 32],
-}
+pub use theia_config::routing::geodata::{Error, Manifest};
 #[derive(Debug)]
 pub struct Pair {
     manifest: Manifest,

@@ -2,7 +2,7 @@
 use crate::{
     client::ClientError,
     config::{Inbound, ServerPolicy},
-    routing::{snapshot, Settings},
+    routing::{settings, snapshot},
 };
 use http::header;
 use std::{
@@ -120,7 +120,7 @@ impl Published {
 
     pub(crate) fn for_scope(scope: &str, policy: &ServerPolicy) -> Result<Self, ()> {
         let (snapshot, wire) = match &policy.routing {
-            Some(settings) => Settings::prepare(settings, scope).map_err(|_| ())?,
+            Some(settings) => settings::prepare(settings, scope).map_err(|_| ())?,
             None => snapshot::Snapshot::build(scope, 1, &[], &[], &[]).map_err(|_| ())?,
         };
         Ok(Self {

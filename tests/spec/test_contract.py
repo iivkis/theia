@@ -250,7 +250,7 @@ class SpecContractTests(unittest.TestCase):
                       "NotApproved", "fingerprint", "TLS1.3"):
             with self.subTest(token=token):
                 self.assertIn(token.lower(), tests.lower())
-        self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
+        self.assertIn('profile.security_mode.is_plain()', read("crates/theia-config/src/client.rs"))
 
     def test_m35b1_code_contract_does_not_claim_active_scan_or_reality(self):
         code = read("crates/theia/src/camouflage_discovery.rs")
@@ -263,22 +263,22 @@ class SpecContractTests(unittest.TestCase):
         for token in ("google.com", "samsung.com", "amd.com",
                       "zero-I/O", "REALITY"):
             self.assertIn(token.lower(), (code + tests).lower())
-        self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
+        self.assertIn('profile.security_mode.is_plain()', read("crates/theia-config/src/client.rs"))
 
     def test_reality_picker_discovers_server_range_and_popular_domains_without_manual_seed(self):
         # Research and docs do not enable any new production security mode.
-        self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
+        self.assertIn('profile.security_mode.is_plain()', read("crates/theia-config/src/client.rs"))
 
     def test_future_reality_like_and_tls_in_tls_are_p0_but_not_claimed_live(self):
         client = toml("examples/client.toml")["client"]
         self.assertTrue(all(p["security_mode"] == "own-tls" for p in client["profiles"]))
-        self.assertIn('profile.security_mode.is_plain()', read("crates/theia/src/config.rs"))
+        self.assertIn('profile.security_mode.is_plain()', read("crates/theia-config/src/client.rs"))
 
     def test_saved_ingress_mode_is_not_auto_enabled(self):
         client = toml("examples/client.toml")["client"]
         self.assertEqual(client["ingress_mode"], "system_proxy")
         self.assertNotIn("system_proxy", client["proxy"])
-        self.assertIn("ingress_defaults_and_legacy_proxy_keys_are_rejected", read("crates/theia/src/config.rs"))
+        self.assertIn("ingress_defaults_and_legacy_proxy_keys_are_rejected", read("crates/theia-config/src/lib.rs"))
         self.assertIn("wininet_system_proxy_requires_independent_confirmation", read("crates/theia/src/lib.rs"))
 
     def test_native_tls_and_quic_contracts_replace_retired_spikes(self):
@@ -327,7 +327,7 @@ class SpecContractTests(unittest.TestCase):
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
-        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-client", "crates/theia-control", "crates/theia-platform", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-server", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
+        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-client", "crates/theia-config", "crates/theia-control", "crates/theia-platform", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-server", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
         self.assertEqual(set(workspace["default-members"]), set(workspace["members"]))
         self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())
@@ -357,7 +357,13 @@ class SpecContractTests(unittest.TestCase):
         manifest = tomllib.loads(read("crates/theia/Cargo.toml"))
         self.assertIn("serde", manifest["dependencies"])
         self.assertIn("toml", manifest["dependencies"])
-        implementation = read("crates/theia/src/config.rs")
+        self.assertIn("theia-config", manifest["dependencies"])
+        self.assertIn("pub use theia_config::{", read("crates/theia/src/config.rs"))
+        implementation = "\n".join(read(path) for path in (
+            "crates/theia-config/src/lib.rs", "crates/theia-config/src/common.rs",
+            "crates/theia-config/src/client.rs", "crates/theia-config/src/server.rs",
+            "crates/theia/src/config.rs",
+        ))
         for required in ("deny_unknown_fields", "allowed_user_ids", "overlaps(",
                          "Ipv6Addr::UNSPECIFIED", "atomic_write", "file.sync_all()",
                          "secret", "IngressMode", "MAX_BYTES"):
@@ -448,7 +454,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("raise SystemExit", gate)
 
     def test_retired_profiles_are_excluded_from_product_configuration(self):
-        source = read("crates/theia/src/config.rs")
+        source = read("crates/theia-config/src/lib.rs") + read("crates/theia-config/src/client.rs")
         self.assertIn("retired_security_modes_are_rejected_even_with_experimental_backend", source)
         self.assertNotIn("CertificatePin::parse_profile(&profile.security_mode)", source)
         editor = read("crates/theia/src/tui_editor.rs")
@@ -888,6 +894,8 @@ class SpecContractTests(unittest.TestCase):
             source = read(path)
             self.assertIn("relay_liveness::checked_future(", source)
         self.assertIn("theia_client::session::finish_open(", read(prefix + "xhttp/session.rs"))
+        self.assertIn("impl FrameWriter for H2FrameWriter", read(prefix + "client.rs"))
+        self.assertIn("impl FrameWriter for H3FrameWriter", read(prefix + "h3_client.rs"))
         self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
                       read("crates/theia-relay/src/relay_liveness.rs"))
 
@@ -960,7 +968,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("explicit_abort_can_reset_fin_queued_while_normal_drop_preserves_fin", bridge)
         self.assertIn("concurrent_retirement_during_reservation_releases_active_count",
                       read("crates/theia-client/src/connection_pool.rs"))
-        self.assertIn("self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)",
+        self.assertIn("self.0.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED)",
                       read(prefix + "h3_client.rs"))
 
     def test_shared_xhttp_checked_io_and_terminal_udp_contract(self):
@@ -1133,7 +1141,7 @@ class SpecContractTests(unittest.TestCase):
         )
         self.assertNotIn("SmartRealityV1", invite)
         self.assertIn("deny_unknown_fields", invite)
-        self.assertNotIn("reality_key", read("crates/theia/src/config.rs"))
+        self.assertNotIn("reality_key", read("crates/theia-config/src/server.rs"))
         self.assertNotIn("handle_identity_request", read("crates/theia/src/server.rs"))
         self.assertNotIn("handle_identity_request", read("crates/theia/src/h3_server.rs"))
         self.assertNotIn("with_server_identity", read("crates/theia/src/client.rs"))
@@ -1142,7 +1150,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("retired_local_tls_reality_invitation_and_profile_fail_closed",
                       read("crates/theia/src/invite.rs"))
         self.assertIn("retired_security_modes_are_rejected_even_with_experimental_backend",
-                      read("crates/theia/src/config.rs"))
+                      read("crates/theia-config/src/lib.rs"))
 
     def test_native_boringssl_exporter_and_retired_security_modes(self):
         admission = read("crates/theia/src/reality_admission.rs")
@@ -1154,7 +1162,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("boringssl_quic_refuses_wrong_name_root_or_alpn_without_exporter", quic)
         self.assertIn("h2_exporter_proof_replay_is_refused_on_same_and_fresh_connection",
                       read("crates/theia/tests/security_profile.rs"))
-        config = read("crates/theia/src/config.rs")
+        config = read("crates/theia-config/src/lib.rs") + read("crates/theia-config/src/client.rs")
         invite = read("crates/theia/src/invite.rs")
         self.assertIn("retired_security_modes_are_rejected_even_with_experimental_backend", config)
         self.assertIn("unknown_keys_versions_and_malformed_input_fail", config)

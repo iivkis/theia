@@ -57,7 +57,7 @@ jobs:
           fi
           python3 scripts/ci-native-targets.py --role-graphs
       - name: Test independent workspace libraries
-        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control -p theia-platform -p theia-client -p theia-server
+        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control -p theia-platform -p theia-client -p theia-server -p theia-config
       - name: Check formatting
         # Collect rustfmt evidence even when a new workspace package needs a lock delta.
         if: ${{ !cancelled() && steps.fast-toolchain.outcome == 'success' }}

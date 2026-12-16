@@ -37,6 +37,7 @@ native-ingress-lab = ["client-runtime"]
 linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
+theia-config = { path = "../theia-config" }
 theia-client = { path = "../theia-client", optional = true }
 theia-control = { path = "../theia-control", default-features = false }
 theia-platform = { path = "../theia-platform" }

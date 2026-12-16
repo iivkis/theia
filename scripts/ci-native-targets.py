@@ -63,6 +63,7 @@ def groups(metadata):
 LEAVES = {
     "theia-wire": set(),
     "theia-control": set(),
+    "theia-config": {"serde", "toml", "theia-control", "theia-policy"},
     "theia-client": {"png", "quircs", "zeroize", "qrcode", "ring", "tokio", "theia-relay", "theia-transport", "theia-wire"},
     "theia-server": {"theia-transport", "tokio"},
     "theia-platform": {"libc", "theia-quic", "tokio", "windows-sys"},
