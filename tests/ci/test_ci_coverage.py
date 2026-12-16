@@ -106,6 +106,13 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(wait_cov.native_artifacts(records[:1], 2, "cross-host", 42), {names[1]})
         self.assertEqual(wait_cov.native_artifacts(records[:2], 2, "clippy", 42), {names[2]})
         self.assertEqual(wait_cov.native_artifacts(records, 2, "clippy", 42), set())
+        actor = {**records[0], "name": "windows-unit-actor-a2", "id": 4}
+        self.assertEqual(wait_cov.native_artifacts(records, 2, "actor", 42), {actor["name"]})
+        self.assertEqual(wait_cov.native_artifacts(records + [actor], 2, "actor", 42), set())
+        with self.assertRaises(ValueError):
+            wait_cov.native_artifacts([actor, actor], 2, "actor", 42)
+        failed_actor = {"name": "windows-smoke (shard 1/2)", "status": "completed", "conclusion": "failure"}
+        self.assertEqual(wait_cov.failed_native_jobs([failed_actor], "actor"), [failed_actor["name"]])
         for bad in (records + [records[0]],
                     [{**records[0], "expired": True}] + records[1:],
                     [{**records[0], "workflow_run": {"id": 43}}] + records[1:],
