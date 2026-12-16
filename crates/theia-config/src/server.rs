@@ -1,7 +1,7 @@
 //! Server TOML schema and admission-independent structural validation.
 use crate::common::{
-    ensure, explicit_file_path, listen, overlaps, valid_dns, valid_file_ref, valid_id, valid_prefix,
-    valid_remote, validate_shared, Check, ConfigError, Management, SecurityMode, Ui,
+    ensure, explicit_file_path, listen, overlaps, valid_dns, valid_file_ref, valid_id,
+    valid_prefix, valid_remote, validate_shared, Check, ConfigError, Management, SecurityMode, Ui,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
@@ -60,10 +60,9 @@ impl RealityBinding {
             && self.identity_sha256 != [0; 32]
             && self.manifest_sha256 != [0; 32]
             && self.health_store != self.bundle
-            && [&self.health_store, &self.bundle].into_iter().all(|p| {
-                explicit_file_path(Path::new(p))
-                    && !p.chars().any(char::is_control)
-            })
+            && [&self.health_store, &self.bundle]
+                .into_iter()
+                .all(|p| explicit_file_path(Path::new(p)) && !p.chars().any(char::is_control))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,8 +155,7 @@ impl ServerDocument {
             }
             let udp = listen(&inbound.quic_listen, &format!("{field}.quic_listen"))?;
             let tcp = listen(&inbound.h2_listen, &format!("{field}.h2_listen"))?;
-            let reality =
-                inbound.security_mode == SecurityMode::SmartReality;
+            let reality = inbound.security_mode == SecurityMode::SmartReality;
             ensure(
                 reality || inbound.security_mode.is_plain(),
                 format!("{field}.security_mode"),
@@ -167,10 +165,7 @@ impl ServerDocument {
                 if reality {
                     inbound.path_prefix.is_none()
                 } else {
-                    inbound
-                        .path_prefix
-                        .as_deref()
-                        .is_some_and(valid_prefix)
+                    inbound.path_prefix.as_deref().is_some_and(valid_prefix)
                 },
                 format!("{field}.path_prefix"),
                 "own TLS requires an explicit /v1/<prefix>; REALITY uses the signed descriptor",

@@ -1,8 +1,8 @@
 //! Client TOML schema and structural validation. No runtime or secret I/O.
 use crate::common::{
     ensure, explicit_file_path, parse_anchor, valid_dns, valid_file_ref, valid_id, valid_prefix,
-    valid_remote, valid_secret_ref, validate_proxy, validate_shared, Check, IngressMode, LocalProxy,
-    Management, SecurityMode, Ui,
+    valid_remote, valid_secret_ref, validate_proxy, validate_shared, Check, IngressMode,
+    LocalProxy, Management, SecurityMode, Ui,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
@@ -126,9 +126,10 @@ impl ClientDocument {
                 "expected env:NAME or absolute file: reference",
             )?;
             ensure(
-                profile.tls_ca.as_ref().is_none_or(|path| {
-                    valid_file_ref(path) || parse_anchor(path).is_some()
-                }),
+                profile
+                    .tls_ca
+                    .as_ref()
+                    .is_none_or(|path| valid_file_ref(path) || parse_anchor(path).is_some()),
                 format!("{field}.tls_ca"),
                 "expected absolute PEM CA reference or canonical pinned anchor",
             )?;
@@ -136,10 +137,7 @@ impl ClientDocument {
                 if profile.security_mode == SecurityMode::SmartReality {
                     profile.path_prefix.is_none()
                 } else {
-                    profile
-                        .path_prefix
-                        .as_deref()
-                        .is_some_and(valid_prefix)
+                    profile.path_prefix.as_deref().is_some_and(valid_prefix)
                 },
                 format!("{field}.path_prefix"),
                 "own TLS requires an explicit /v1/<prefix>; REALITY uses the signed descriptor",
@@ -207,4 +205,3 @@ impl ClientDocument {
         validate_proxy(&self.client.proxy, "client.proxy")
     }
 }
-
