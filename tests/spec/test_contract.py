@@ -884,9 +884,10 @@ class SpecContractTests(unittest.TestCase):
             source = re.sub(r"\s+", "", read(prefix + adapter + ".rs"))
             self.assertIn("await_generation_drain(&mutdrain)=>None,", source)
             self.assertIn("result=pair.join(id,leg,", source)
-        for role in ("session", "server_session"):
-            source = read(prefix + "xhttp/" + role + ".rs")
+        for path in ("crates/theia-client/src/session.rs", prefix + "xhttp/server_session.rs"):
+            source = read(path)
             self.assertIn("relay_liveness::checked_future(", source)
+        self.assertIn("theia_client::session::finish_open(", read(prefix + "xhttp/session.rs"))
         self.assertIn("carrier_credit_resume_cannot_poll_after_revocation",
                       read("crates/theia-relay/src/relay_liveness.rs"))
 
