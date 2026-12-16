@@ -3,3 +3,10 @@ name = "theia-server"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+theia-transport = { path = "../theia-transport" }
+tokio = { version = "=1.52.1", features = ["rt", "macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "=1.52.1", features = ["test-util"] }

@@ -64,7 +64,7 @@ LEAVES = {
     "theia-wire": set(),
     "theia-control": set(),
     "theia-client": {"png", "quircs", "zeroize", "qrcode", "ring", "tokio", "theia-transport", "theia-wire"},
-    "theia-server": set(),
+    "theia-server": {"theia-transport", "tokio"},
     "theia-platform": {"libc", "theia-quic", "tokio", "windows-sys"},
     "theia-policy": {"regex", "serde", "sha2", "toml"},
     "theia-tui": {"ratatui", "crossterm"},

@@ -1074,44 +1074,12 @@ fn routed_candidates(
     Ok(permitted)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GenerationPhase {
-    Prepared,
-    Active,
-    Drain,
-}
-
-pub(crate) const GENERATION_DRAIN: Duration = Duration::from_secs(20);
-
-pub(crate) async fn await_generation_activation(
-    phase: &mut watch::Receiver<GenerationPhase>,
-) -> bool {
-    loop {
-        let current = *phase.borrow_and_update();
-        match current {
-            GenerationPhase::Active => return true,
-            GenerationPhase::Drain => return false,
-            GenerationPhase::Prepared => {}
-        }
-        if phase.changed().await.is_err() {
-            return false;
-        }
-    }
-}
-
-/// A closed controller is also a drain request. A receiver cloned after
-/// publication must observe Drain even if no further notification arrives.
-pub(crate) fn generation_draining(phase: &watch::Receiver<GenerationPhase>) -> bool {
-    *phase.borrow() == GenerationPhase::Drain || phase.has_changed().is_err()
-}
-
-pub(crate) async fn await_generation_drain(phase: &mut watch::Receiver<GenerationPhase>) {
-    while !generation_draining(phase) {
-        if phase.changed().await.is_err() {
-            break;
-        }
-    }
-}
+pub(crate) use theia_server::listener_supervision::{
+    await_generation_activation, await_generation_drain, generation_draining, GenerationPhase,
+    GENERATION_DRAIN,
+};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use theia_server::listener_supervision::ListenerTasks;
 
 /// Native TLS listeners, including renewing identity fixtures.
 #[derive(Clone)]
@@ -2341,9 +2309,7 @@ struct HotReality {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct RunningGeneration {
-    tasks: JoinSet<(String, Result<(), ServerError>)>,
-    phases: HashMap<String, watch::Sender<GenerationPhase>>,
-    draining: std::collections::HashSet<String>,
+    tasks: ListenerTasks,
     identities: Vec<HotIdentity>,
     // Exact QUIC configs installed on the endpoints. Saved previous configs
     // support a one-shot TLS undo without reading external PEM files again.
@@ -2355,9 +2321,7 @@ struct RunningGeneration {
 impl RunningGeneration {
     fn launch(listeners: Vec<ReadyListener>, phase: GenerationPhase) -> Self {
         let mut running = Self {
-            tasks: JoinSet::new(),
-            phases: HashMap::new(),
-            draining: Default::default(),
+            tasks: ListenerTasks::default(),
             identities: Vec::new(),
             active_h3: Vec::new(),
             reality: Vec::new(),
@@ -2372,7 +2336,6 @@ impl RunningGeneration {
                 ReadyListener::Reality(_, _, _, _, carrier) => carrier.inbound_id().to_owned(),
             };
             let (sender, receiver) = watch::channel(phase);
-            self.phases.insert(id.clone(), sender);
             let mut tasks = JoinSet::new();
             match listener {
                 ReadyListener::Plain(tcp, acceptor, udp, context, h3_config) => {
@@ -2460,51 +2423,20 @@ impl RunningGeneration {
                     });
                 }
             }
-            // Own every transport task for this inbound in a scoped group.
-            // Dropping the parent cancels the entire group, including on
-            // panic. An active group exiting unexpectedly is fatal.
-            self.tasks.spawn(async move {
-                let mut phase = receiver;
-                let result = loop {
-                    if *phase.borrow() == GenerationPhase::Drain {
-                        break Ok(());
-                    }
-                    tokio::select! {
-                        change=phase.changed()=>{
-                            if change.is_err(){break Ok(());}
-                        }
-                        joined=tasks.join_next()=>{
-                            if *phase.borrow()==GenerationPhase::Drain{break Ok(());}
-                            break match joined{Some(Ok(Err(e)))=>Err(e),_=>Err(ServerError::Io)};
-                        }
-                    }
-                };
-                if result.is_ok() {
-                    let _ = timeout(GENERATION_DRAIN + Duration::from_secs(2), async {
-                        while tasks.join_next().await.is_some() {}
-                    })
-                    .await;
-                }
-                tasks.shutdown().await;
-                (id, result)
-            });
+            self.tasks.spawn(id, sender, tasks);
         }
     }
     fn is_healthy_before_activation(&mut self) -> bool {
-        self.tasks.try_join_next().is_none()
+        self.tasks.is_healthy_before_activation()
     }
     fn start(&self) {
-        for phase in self.phases.values() {
-            phase.send_replace(GenerationPhase::Active);
-        }
+        self.tasks.start();
     }
     fn drain(&self) {
         for hot in &self.reality {
             hot.carrier.retire();
         }
-        for phase in self.phases.values() {
-            phase.send_replace(GenerationPhase::Drain);
-        }
+        self.tasks.drain();
     }
     fn remove_inbounds(&mut self, removed: &std::collections::HashSet<String>) {
         // Revoke admissions on all removed REALITY contexts before signalling
@@ -2517,12 +2449,7 @@ impl RunningGeneration {
                 true
             }
         });
-        for id in removed {
-            if let Some(phase) = self.phases.get(id) {
-                self.draining.insert(id.clone());
-                phase.send_replace(GenerationPhase::Drain);
-            }
-        }
+        self.tasks.remove_inbounds(removed);
         let old = std::mem::take(&mut self.identities);
         let configs = std::mem::take(&mut self.active_h3);
         for (hot, cfg) in old.into_iter().zip(configs) {
@@ -2548,14 +2475,10 @@ impl RunningGeneration {
         (self.identities, self.active_h3) = entries.into_iter().unzip();
     }
     fn has_draining(&self) -> bool {
-        !self.draining.is_empty()
+        self.tasks.has_draining()
     }
     fn finish_draining(&mut self, id: &str) -> bool {
-        if !self.draining.remove(id) {
-            return false;
-        }
-        self.phases.remove(id);
-        true
+        self.tasks.finish_draining(id)
     }
 }
 
@@ -2616,10 +2539,7 @@ pub(crate) async fn registered_reality_drain_fixture(
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn reap_previous(mut previous: RunningGeneration) {
     previous.drain();
-    let _ = timeout(GENERATION_DRAIN + Duration::from_secs(2), async {
-        while previous.tasks.join_next().await.is_some() {}
-    })
-    .await;
+    previous.tasks.wait_drained().await;
     previous.tasks.abort_all();
 }
 
@@ -3262,7 +3182,7 @@ async fn run_supervised_file(
     let mut running = RunningGeneration::launch(initial.listeners, GenerationPhase::Active);
     if let Some(control) = &mut control {
         if let Some(ready) = control.ready.take() {
-            let _ = ready.send(running.phases.len());
+            let _ = ready.send(running.tasks.inbound_count());
         }
     }
     crate::diag!(Info, "server.supervisor", "generation_active");
@@ -3287,9 +3207,7 @@ async fn run_supervised_file(
                     service.0.abort();
                     let _ = (&mut service.0).await;
                 }
-                let _ = timeout(GENERATION_DRAIN + Duration::from_secs(2), async {
-                    while running.tasks.join_next().await.is_some() {}
-                }).await;
+                running.tasks.wait_drained().await;
                 running.tasks.shutdown().await;
                 if let Some(mut old) = retiring.take() {
                     let _ = (&mut old.0).await;
