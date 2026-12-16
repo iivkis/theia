@@ -36,6 +36,9 @@ native-ingress-lab = ["client-runtime"]
 linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
+theia-quic = { path = "../theia-quic" }
+theia-relay = { path = "../theia-relay" }
+theia-wire = { path = "../theia-wire" }
 btls = "=0.5.6"
 btls-sys = "=0.5.6"
 foreign-types = "=0.5.0"

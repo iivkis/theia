@@ -65,7 +65,7 @@ struct Sample {
     probe_id: Option<u64>,
 }
 
-pub(crate) struct Undo {
+pub struct Undo {
     mode: Mode,
     phase: ProbePhase,
     cwnd: u64,
@@ -191,7 +191,7 @@ impl Bbr {
         })
     }
 
-    pub(crate) fn checkpoint(&self) -> Undo {
+    pub fn checkpoint(&self) -> Undo {
         Undo {
             mode: self.mode,
             phase: self.phase,
@@ -204,7 +204,7 @@ impl Bbr {
         }
     }
 
-    pub(crate) fn undo_loss(&mut self, old: Undo, now: Instant) {
+    pub fn undo_loss(&mut self, old: Undo, now: Instant) {
         // Do not rewind delivery accounting or min-RTT observations.
         // None represents an unbounded model parameter.
         fn restore(current: Option<u64>, saved: Option<u64>) -> Option<u64> {
@@ -235,7 +235,7 @@ impl Bbr {
         }
     }
 
-    pub(crate) fn discard(&mut self, tx: u64) {
+    pub fn discard(&mut self, tx: u64) {
         self.samples.remove(&tx);
         self.lost_samples.remove(&tx);
     }
@@ -243,7 +243,7 @@ impl Bbr {
     pub fn mode(&self) -> Mode {
         self.mode
     }
-    pub(crate) fn set_mtu(&mut self, mtu: u64) {
+    pub fn set_mtu(&mut self, mtu: u64) {
         self.mtu = mtu;
         self.cwnd = self.cwnd.max(4 * mtu);
         self.loss_ceiling = self.loss_ceiling.map(|limit| limit.max(4 * mtu));
@@ -252,7 +252,7 @@ impl Bbr {
 
     /// Conservative CE response, at most once per packet-timed round.
     /// This does not claim BBRv3 ECN/L4S conformance.
-    pub(crate) fn persistent_congestion(&mut self, now: Instant) {
+    pub fn persistent_congestion(&mut self, now: Instant) {
         let floor = 4 * self.mtu;
         self.cwnd = floor;
         self.loss_ceiling = Some(floor);
@@ -265,7 +265,7 @@ impl Bbr {
         self.set_phase(ProbePhase::Down, now);
     }
 
-    pub(crate) fn ecn_congestion(&mut self, now: Instant) {
+    pub fn ecn_congestion(&mut self, now: Instant) {
         if self.last_ecn_round == Some(self.round) {
             return;
         }

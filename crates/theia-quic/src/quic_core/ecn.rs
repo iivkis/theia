@@ -141,7 +141,7 @@ impl Validator {
 /// after successful kernel send and authenticated ledger insertion. On
 /// migration or exhausted evidence, fall back to Not-ECT for this session.
 #[derive(Default)]
-pub(crate) struct PathEcn {
+pub struct PathEcn {
     enabled: bool,
     validator: Validator,
     pending: BTreeMap<u64, Instant>,
@@ -150,15 +150,15 @@ pub(crate) struct PathEcn {
 }
 
 impl PathEcn {
-    pub(crate) fn enable(&mut self, supported: bool) {
+    pub fn enable(&mut self, supported: bool) {
         self.enabled = supported;
     }
-    pub(crate) fn disable(&mut self) {
+    pub fn disable(&mut self) {
         self.enabled = false;
         self.pending.clear();
         self.validator.fail();
     }
-    pub(crate) fn should_mark(&self) -> bool {
+    pub fn should_mark(&self) -> bool {
         self.enabled
             && match self.validator.state() {
                 State::Testing => self.testing_sent < 10,
@@ -166,7 +166,7 @@ impl PathEcn {
                 State::Failed => false,
             }
     }
-    pub(crate) fn sent(&mut self, pn: u64, mark: Mark, now: Instant) {
+    pub fn sent(&mut self, pn: u64, mark: Mark, now: Instant) {
         if !self.enabled {
             return;
         }
@@ -179,7 +179,7 @@ impl PathEcn {
         self.first.get_or_insert(now);
         self.testing_sent = self.testing_sent.saturating_add(1);
     }
-    pub(crate) fn tick(&mut self, now: Instant, pto: Duration) {
+    pub fn tick(&mut self, now: Instant, pto: Duration) {
         if self.enabled
             && self.validator.state() == State::Testing
             && self
@@ -189,7 +189,7 @@ impl PathEcn {
             self.disable();
         }
     }
-    pub(crate) fn acknowledge(
+    pub fn acknowledge(
         &mut self,
         ack: &Ack,
         largest_sent_at: Option<Instant>,

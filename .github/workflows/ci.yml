@@ -834,7 +834,10 @@ jobs:
         if: matrix.shard == 1
         shell: pwsh
         run: |
-          cargo nextest run --binaries-metadata "$env:RUNNER_TEMP/theia-unit-binaries.json" --locked --no-fail-fast
+          $cargoMetadata = Join-Path $env:RUNNER_TEMP 'theia-unit-cargo-metadata.json'
+          cargo metadata --locked --format-version 1 > $cargoMetadata
+          if ($LASTEXITCODE -ne 0) { throw 'Locked Windows Cargo metadata failed' }
+          cargo nextest run --binaries-metadata "$env:RUNNER_TEMP/theia-unit-binaries.json" --cargo-metadata "$cargoMetadata" --no-fail-fast
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows unit and binary tests failed' }
       - name: Native Windows integration tests
         if: matrix.shard == 2

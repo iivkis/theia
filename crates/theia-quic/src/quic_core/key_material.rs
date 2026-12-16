@@ -229,16 +229,16 @@ pub trait HeaderProtection: Send + Sync {
 }
 
 pub struct CodecKeys {
-    pub(crate) header: Box<dyn HeaderProtection>,
-    pub(crate) packet: Box<dyn PacketProtection>,
+    pub header: Box<dyn HeaderProtection>,
+    pub packet: Box<dyn PacketProtection>,
 }
 
 pub struct KeyPair {
-    pub(crate) local: CodecKeys,
-    pub(crate) remote: CodecKeys,
+    pub local: CodecKeys,
+    pub remote: CodecKeys,
 }
 
-pub(crate) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<KeyPair, Error> {
+pub fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Result<KeyPair, Error> {
     Ok(KeyPair {
         local: initial(version, dcid, server)?.keys()?.into(),
         remote: initial(version, dcid, !server)?.keys()?.into(),
@@ -246,8 +246,8 @@ pub(crate) fn initial_pair(version: Version, dcid: &[u8], server: bool) -> Resul
 }
 
 pub struct DirectionalKeys {
-    pub(crate) header: aead::quic::HeaderProtectionKey,
-    pub(crate) packet: PacketKey,
+    pub header: aead::quic::HeaderProtectionKey,
+    pub packet: PacketKey,
 }
 
 impl From<DirectionalKeys> for CodecKeys {
@@ -306,7 +306,7 @@ impl PacketProtection for PacketKey {
 
 /// Header protection operates only on the first byte and the encoded PN.
 /// In particular, unmasking a short PN must not modify ciphertext bytes.
-pub(crate) fn header_mask(
+pub fn header_mask(
     key: &aead::quic::HeaderProtectionKey,
     sample: &[u8],
     first: &mut u8,
@@ -378,7 +378,7 @@ impl PacketKey {
     }
 
     #[cfg(test)]
-    pub(crate) fn iv(&self) -> &[u8; 12] {
+    pub fn iv(&self) -> &[u8; 12] {
         &self.iv
     }
 }

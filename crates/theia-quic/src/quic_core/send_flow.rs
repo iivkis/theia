@@ -68,7 +68,7 @@ impl SendFlow {
 
     /// Authenticated peer limits apply before the first stream is opened.
     /// A peer-local bidi stream is remote-initiated from our perspective.
-    pub(crate) fn from_peer(
+    pub fn from_peer(
         server: bool,
         limits: super::parameters::Limits,
         peer_bidi: u64,
@@ -164,23 +164,23 @@ impl SendFlow {
         Ok(())
     }
 
-    pub(crate) fn grant_peer_bidi(&mut self, value: u64) {
+    pub fn grant_peer_bidi(&mut self, value: u64) {
         self.peer_bidi = self.peer_bidi.max(value.min(MAX_STREAM_COUNT));
     }
 
-    pub(crate) fn terminal(&self, id: u64) -> bool {
+    pub fn terminal(&self, id: u64) -> bool {
         self.streams.get(&id).is_some_and(|stream| stream.fin)
     }
 
-    pub(crate) fn lifetime_exhausted(&self, bidi: bool) -> bool {
+    pub fn lifetime_exhausted(&self, bidi: bool) -> bool {
         (if bidi { self.next_bidi } else { self.next_uni }) >= MAX_STREAM_COUNT
     }
 
-    pub(crate) fn retire(&mut self, id: u64) {
+    pub fn retire(&mut self, id: u64) {
         self.streams.remove(&id);
     }
 
-    pub(crate) fn is_closed(&self, id: u64) -> bool {
+    pub fn is_closed(&self, id: u64) -> bool {
         if id > MAX_VARINT || self.streams.contains_key(&id) {
             return false;
         }
@@ -201,7 +201,7 @@ impl SendFlow {
         Ok(())
     }
 
-    pub(crate) fn available(&self, id: u64) -> usize {
+    pub fn available(&self, id: u64) -> usize {
         self.streams.get(&id).filter(|s| !s.fin).map_or(0, |s| {
             s.limit
                 .saturating_sub(s.offset)
@@ -241,7 +241,7 @@ impl SendFlow {
     /// STOP_SENDING or a local reset terminates the send direction. The
     /// final offset includes all bytes already committed to send credit.
     /// The caller cancels queued STREAM frames and reliably sends RESET.
-    pub(crate) fn reset_code(&self, id: u64) -> Option<u64> {
+    pub fn reset_code(&self, id: u64) -> Option<u64> {
         self.streams.get(&id).and_then(|stream| stream.reset)
     }
 

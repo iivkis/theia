@@ -480,6 +480,7 @@ for name in ("rust-tests", "windows-smoke"):
                  "ci-actor-artifact.py stage", "CI_TESTED_SHA:", "CI_RUST_COMMIT:")
         contains(required_step(payload, "Native Windows unit and binary tests"),
                  "if: matrix.shard == 1", "cargo nextest run --binaries-metadata",
+                 "cargo metadata --locked --format-version 1", "--cargo-metadata",
                  "--no-fail-fast", "if ($LASTEXITCODE -ne 0)")
         require(payload.index("Build exact Windows unit and binary test inventory")
                 < payload.index("name: windows-unit-actor-a")
@@ -815,7 +816,7 @@ contains(live, "async fn production_h2_h3_asymmetric_traffic_half_close_and_idle
          "for transport in [Transport::H2, Transport::H3]", "cases.spawn(async move", "Case::LongUpload,",
          "Case::LongDownload,", "(23, Duration::from_secs(2))", "if long { 40 } else { 30 }", "Duration::from_secs(55)")
 require("#[ignore" not in live, "real liveness remains mandatory")
-contains((ROOT / "crates/theia/src/relay_liveness.rs").read_text(encoding="utf-8"),
+contains((ROOT / "crates/theia-relay/src/relay_liveness.rs").read_text(encoding="utf-8"),
          "async fn sustained_progress_beyond_300_seconds_in_either_direction()",
          "#[tokio::test(start_paused = true)]", "for _ in 0..32", "Duration::from_secs(320)",
          "activity.run(progress, inactive", "activity.run(inactive, progress, \"idle\")")

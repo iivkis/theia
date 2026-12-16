@@ -14,12 +14,12 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 
-pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reauthorize carrier operations before every resumed poll and before
 /// reporting success. The carrier owns cancellation of unfinished bytes.
-pub(crate) async fn checked_future<T, E>(
+pub async fn checked_future<T, E>(
     operation: impl Future<Output = Result<T, E>>,
     check: impl Fn() -> Result<(), E>,
 ) -> Result<T, E> {
@@ -38,7 +38,7 @@ pub(crate) async fn checked_future<T, E>(
 
 /// Check authorization every time the I/O operation is polled, not just
 /// before its first await. Shared by both XHTTP roles and direct relay.
-pub(crate) async fn poll_io_checked<T, E>(
+pub async fn poll_io_checked<T, E>(
     mut operation: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
     mut check: impl FnMut() -> Result<(), E>,
     io_error: impl Fn(std::io::Error) -> E,
@@ -54,7 +54,7 @@ pub(crate) async fn poll_io_checked<T, E>(
 
 /// A complete payload may require several short writes. Every resumed
 /// poll and every remaining slice is checked against the same authority.
-pub(crate) async fn write_all_checked<E>(
+pub async fn write_all_checked<E>(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),
     mut bytes: &[u8],
     mut check: impl FnMut() -> Result<(), E>,
@@ -77,7 +77,7 @@ pub(crate) async fn write_all_checked<E>(
 
 /// Validate a complete terminal HTTP body. Decoder and trailers validation
 /// belong to the carrier reader; any additional protocol frame is invalid.
-pub(crate) async fn terminal_eof<T, E>(
+pub async fn terminal_eof<T, E>(
     next: impl Future<Output = Result<Option<T>, E>>,
     timeout_error: E,
     trailing_error: E,
@@ -91,37 +91,37 @@ pub(crate) async fn terminal_eof<T, E>(
     }
 }
 
-pub(crate) struct Activity {
+pub struct Activity {
     last: Mutex<Instant>,
     half_closes: AtomicU8,
 }
 
 impl Activity {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             last: Mutex::new(Instant::now()),
             half_closes: AtomicU8::new(0),
         }
     }
 
-    pub(crate) fn data(&self, bytes: usize) {
+    pub fn data(&self, bytes: usize) {
         if bytes != 0 {
             self.fin();
         }
     }
 
-    pub(crate) fn fin(&self) {
+    pub fn fin(&self) {
         // Never hold this small synchronous lock across an await.
         *self.last.lock().unwrap_or_else(|error| error.into_inner()) = Instant::now();
     }
 
     /// Called once per direction, after its FIN is successfully forwarded.
-    pub(crate) fn half_closed(&self) {
+    pub fn half_closed(&self) {
         self.fin();
         self.half_closes.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn both_finished(&self) -> bool {
+    pub fn both_finished(&self) -> bool {
         self.half_closes.load(Ordering::Acquire) >= 2
     }
 
@@ -138,7 +138,7 @@ impl Activity {
         }
     }
 
-    pub(crate) async fn run<E>(
+    pub async fn run<E>(
         &self,
         upload: impl Future<Output = Result<(), E>>,
         download: impl Future<Output = Result<(), E>>,
@@ -155,7 +155,7 @@ impl Activity {
 /// While the opposite direction is active, FIN is only a half-close. Once
 /// both FINs have been forwarded, require HTTP EOF promptly. Keep polling
 /// the SAME decoder future if the opposite FIN arrives mid-frame/trailers.
-pub(crate) async fn receive_tail<T, E>(
+pub async fn receive_tail<T, E>(
     tail: impl Future<Output = Result<T, E>>,
     mut opposite_finished: oneshot::Receiver<()>,
     timeout_error: E,

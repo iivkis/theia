@@ -158,7 +158,7 @@ pub struct Ledger {
 
 impl Ledger {
     /// Retry resets recovery, but never the packet-number sequence.
-    pub(crate) fn with_next(next: u64) -> Self {
+    pub fn with_next(next: u64) -> Self {
         Self {
             next,
             ..Self::default()
@@ -213,7 +213,7 @@ impl Ledger {
 
     /// Abandon flight accounting for the old physical path, but never
     /// reset the connection-wide packet number or permit ACKs of unsent PN.
-    pub(crate) fn restart_path(&mut self) {
+    pub fn restart_path(&mut self) {
         self.sent.clear();
         self.bytes_in_flight = 0;
         self.largest_ack = None;
@@ -225,7 +225,7 @@ impl Ledger {
 
     /// A definitive local EMSGSIZE means this number was never transmitted.
     /// Keep a bounded set for ACK validation; fail closed rather than forget.
-    pub(crate) fn burn(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+    pub fn burn(&mut self, number: u64, now: Instant) -> Result<(), Error> {
         if number != self.next || number > MAX_VARINT {
             return Err(Error::Sequence);
         }
@@ -244,11 +244,11 @@ impl Ledger {
     /// Candidate validation shares the wire PN space but not recovery
     /// credit. Its independent path budget is enforced by the caller.
     /// Never forget a retained number while an active ACK may cover it.
-    pub(crate) fn can_record_candidate(&self) -> bool {
+    pub fn can_record_candidate(&self) -> bool {
         self.candidate_sent.len() < MAX_OUTSTANDING && self.next <= MAX_VARINT
     }
 
-    pub(crate) fn record_candidate(&mut self, number: u64, now: Instant) -> Result<(), Error> {
+    pub fn record_candidate(&mut self, number: u64, now: Instant) -> Result<(), Error> {
         if number != self.next || number > MAX_VARINT {
             return Err(Error::Sequence);
         }
@@ -266,7 +266,7 @@ impl Ledger {
 
     /// Ignore candidate-only ACK ranges for the active loss frontier.
     /// The full original ACK still undergoes unsent/range validation.
-    pub(crate) fn largest_recovery_ack(&self, ack: &Ack) -> Option<u64> {
+    pub fn largest_recovery_ack(&self, ack: &Ack) -> Option<u64> {
         for range in &ack.ranges {
             let mut last = range.last;
             while last >= range.first {
@@ -282,13 +282,13 @@ impl Ledger {
         None
     }
 
-    pub(crate) fn has_eliciting_flight(&self) -> bool {
+    pub fn has_eliciting_flight(&self) -> bool {
         self.sent.iter().any(|packet| packet.ack_eliciting)
     }
 
     /// First packet number not yet committed or burned on this connection.
     /// Path-local evidence can use it without resetting the wire space.
-    pub(crate) fn next_packet_number(&self) -> u64 {
+    pub fn next_packet_number(&self) -> u64 {
         self.next
     }
 
@@ -299,7 +299,7 @@ impl Ledger {
     /// Send timestamp for ECN congestion feedback (RFC 9002 Appendix B.7).
     /// Read before ACK processing retires ACK-only timestamps. The caller
     /// must validate the entire ACK before using this evidence.
-    pub(crate) fn sent_at(&self, number: u64) -> Option<Instant> {
+    pub fn sent_at(&self, number: u64) -> Option<Instant> {
         self.congestion_history
             .get(&number)
             .map(|(at, _)| *at)
@@ -327,7 +327,7 @@ impl Ledger {
     /// Validate ACK ranges against the shared wire PN without changing
     /// active RTT, loss, aliases or PTO. Path proofs may inspect only
     /// already-sent numbers before committing their recovery state.
-    pub(crate) fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
+    pub fn validate_ack(&self, ack: &Ack, now: Instant) -> Result<(), Error> {
         let first = ack.ranges.first().ok_or(Error::Ack)?;
         if ack.ranges.len() > super::ack::MAX_ACK_RANGES as usize + 1 || first.last >= self.next {
             return Err(Error::Ack);
@@ -350,7 +350,7 @@ impl Ledger {
     }
 
     /// The RFC 9002 ACK handler updates RTT before time-threshold loss detection.
-    pub(crate) fn acknowledge_with_delay(
+    pub fn acknowledge_with_delay(
         &mut self,
         ack: &Ack,
         now: Instant,
@@ -484,7 +484,7 @@ impl Ledger {
     /// An unresolved or ACKed ack-eliciting packet breaks the run; ignored
     /// ACK-only numbers do not. Bounded history eviction is conservative.
     #[cfg(test)]
-    pub(crate) fn persistent_end(
+    pub fn persistent_end(
         &self,
         first_rtt: Instant,
         threshold: Duration,

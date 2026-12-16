@@ -36,6 +36,32 @@ class NativeTargetsTests(unittest.TestCase):
         value["packages"][0]["targets"].append({"name": "new", "kind": ["test"]})
         self.assertIn(("app", "test", "new"), native.groups(value)["integration"])
 
+    def test_extracted_crates_are_real_unit_targets_and_dependency_leaves(self):
+        value = metadata()
+        app = value["packages"][0]
+        app["name"] = "theia"
+        app["dependencies"] = [{"name": name, "path": name} for name in native.LEAVES]
+        for name, dependencies in native.LEAVES.items():
+            value["workspace_members"].append(name)
+            value["packages"].append({
+                "id": name, "name": name,
+                "targets": [{"name": name.replace("-", "_"), "kind": ["lib"]}],
+                "dependencies": [{"name": dep, "path": None} for dep in dependencies],
+            })
+        native.workspace_boundaries(value)
+        groups = native.groups(value)
+        self.assertEqual(len(groups["unit"]), 5)
+        for name in native.LEAVES:
+            self.assertIn((name, "lib", name.replace("-", "_")), groups["unit"])
+        foreign = deepcopy(value)
+        foreign["packages"][1]["dependencies"].append({"name": "theia", "path": "app"})
+        with self.assertRaises(ValueError):
+            native.workspace_boundaries(foreign)
+        missing = deepcopy(value)
+        missing["packages"][0]["dependencies"].pop()
+        with self.assertRaises(ValueError):
+            native.workspace_boundaries(missing)
+
     def test_unknown_targets_and_incomplete_workspace_fail_closed(self):
         for kind in ("bench", "example", "proc-macro"):
             value = metadata()

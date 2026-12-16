@@ -74,7 +74,7 @@ impl SlowStart {
 }
 
 /// Congestion response checkpoint, excluding authoritative flight bytes.
-pub(crate) struct Undo {
+pub struct Undo {
     cwnd: u64,
     ssthresh: u64,
     last_max: f64,
@@ -124,7 +124,7 @@ impl Window {
         })
     }
 
-    pub(crate) fn set_mtu(&mut self, mtu: u64) {
+    pub fn set_mtu(&mut self, mtu: u64) {
         debug_assert!((1200..=super::mtu::MAX_UDP_PAYLOAD as u64).contains(&mtu));
         let scale = self.mtu as f64 / mtu as f64;
         self.last_max *= scale;
@@ -138,7 +138,7 @@ impl Window {
         self.slow = SlowStart::default();
     }
 
-    pub(crate) fn can_reserve_size(&self, bytes: u64) -> bool {
+    pub fn can_reserve_size(&self, bytes: u64) -> bool {
         bytes != 0
             && bytes <= super::mtu::MAX_UDP_PAYLOAD as u64
             && self
@@ -147,7 +147,7 @@ impl Window {
                 .is_some_and(|n| n <= self.cwnd)
     }
 
-    pub(crate) fn reserve_discovery(&mut self, bytes: u64) -> Result<(), Error> {
+    pub fn reserve_discovery(&mut self, bytes: u64) -> Result<(), Error> {
         if !self.can_reserve_size(bytes) {
             return Err(Error::Limit);
         }
@@ -155,7 +155,7 @@ impl Window {
         Ok(())
     }
 
-    pub(crate) fn checkpoint(&self) -> Undo {
+    pub fn checkpoint(&self) -> Undo {
         Undo {
             cwnd: self.cwnd,
             ssthresh: self.ssthresh,
@@ -166,7 +166,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn undo_loss(&mut self, prior: Undo) {
+    pub fn undo_loss(&mut self, prior: Undo) {
         if self.cwnd >= prior.cwnd {
             return;
         }
@@ -255,7 +255,7 @@ impl Window {
         self.growth_credit = 0.0;
     }
 
-    pub(crate) fn application_limited(&mut self) {
+    pub fn application_limited(&mut self) {
         // Conservative rebase on idle/flow-control limit: no wall-clock
         // windfall on the next ACK. Keep the remembered saturation point.
         self.epoch = None;
@@ -263,11 +263,11 @@ impl Window {
         self.idle_since = None;
     }
 
-    pub(crate) fn mark_idle(&mut self, now: Instant) {
+    pub fn mark_idle(&mut self, now: Instant) {
         self.idle_since.get_or_insert(now);
     }
 
-    pub(crate) fn resume(&mut self, now: Instant) {
+    pub fn resume(&mut self, now: Instant) {
         if let Some(idle) = self.idle_since.take() {
             if let Some((epoch, initial)) = self.epoch {
                 self.epoch = epoch
@@ -277,7 +277,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn rtt_sample(&mut self, pn: u64, last_sent: u64, rtt: Duration) {
+    pub fn rtt_sample(&mut self, pn: u64, last_sent: u64, rtt: Duration) {
         if self.cwnd < self.ssthresh && self.slow.sample(pn, last_sent, rtt) {
             self.ssthresh = self.cwnd;
             self.prior_cwnd = self.cwnd as f64 / self.mtu as f64;
@@ -287,7 +287,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn ecn(&mut self, sent: Instant, now: Instant) -> Result<(), Error> {
+    pub fn ecn(&mut self, sent: Instant, now: Instant) -> Result<(), Error> {
         if self.loss(sent, now)? && self.cwnd == 2 * self.mtu {
             // QUIC minimum window remains two packets. Further CE reduces
             // the pacing rate, rather than violating the minimum cwnd.
@@ -297,7 +297,7 @@ impl Window {
         Ok(())
     }
 
-    pub(crate) fn clean_ecn_ack(&mut self, now: Instant, rtt: Duration) {
+    pub fn clean_ecn_ack(&mut self, now: Instant, rtt: Duration) {
         if self.ecn_backoff != 0
             && self.last_ecn.is_some_and(|at| {
                 now.saturating_duration_since(at) >= rtt.max(Duration::from_millis(1))
@@ -308,7 +308,7 @@ impl Window {
         }
     }
 
-    pub(crate) fn pacing_interval(&self, bytes: u64, rtt: Duration) -> Duration {
+    pub fn pacing_interval(&self, bytes: u64, rtt: Duration) -> Duration {
         let factor = f64::from(1u32 << self.ecn_backoff);
         rtt.mul_f64(factor * bytes as f64 / self.cwnd as f64)
             .max(Duration::from_micros(1))

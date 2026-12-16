@@ -9,7 +9,7 @@ pub struct NetworkScope {
 }
 
 impl NetworkScope {
-    pub(crate) const fn loopback() -> Self {
+    pub const fn loopback() -> Self {
         Self {
             pins: None,
             server: None,
@@ -34,7 +34,7 @@ impl NetworkScope {
         })
     }
 
-    pub(crate) fn external_server(local: IpAddr) -> Option<Self> {
+    pub fn external_server(local: IpAddr) -> Option<Self> {
         unicast(local).then_some(Self {
             pins: None,
             server: Some(local),
@@ -43,7 +43,7 @@ impl NetworkScope {
 
     /// A wildcard authorizes only the concrete unicast destination supplied
     /// by the kernel on receive. It never authorizes an unspecified source.
-    pub(crate) fn listener(bind: IpAddr) -> Option<Self> {
+    pub fn listener(bind: IpAddr) -> Option<Self> {
         if bind.is_unspecified() {
             Some(Self {
                 pins: None,
@@ -54,19 +54,19 @@ impl NetworkScope {
         }
     }
 
-    pub(crate) fn allows_bind(self, ip: IpAddr) -> bool {
+    pub fn allows_bind(self, ip: IpAddr) -> bool {
         self.server == Some(ip) || self.allows_local(ip)
     }
 
-    pub(crate) fn is_external_server(self) -> bool {
+    pub fn is_external_server(self) -> bool {
         self.server.is_some()
     }
 
-    pub(crate) fn is_pinned(self) -> bool {
+    pub fn is_pinned(self) -> bool {
         self.pins.is_some()
     }
 
-    pub(crate) fn allows_local(self, ip: IpAddr) -> bool {
+    pub fn allows_local(self, ip: IpAddr) -> bool {
         if let Some(local) = self.server {
             return if local.is_unspecified() {
                 unicast(ip) && ip.is_ipv4() == local.is_ipv4()
@@ -78,7 +78,7 @@ impl NetworkScope {
             .map_or_else(|| ip.is_loopback(), |(local, _)| local.contains(&ip))
     }
 
-    pub(crate) fn allows_peer(self, ip: IpAddr) -> bool {
+    pub fn allows_peer(self, ip: IpAddr) -> bool {
         if let Some(local) = self.server {
             return unicast(ip) && ip.is_ipv4() == local.is_ipv4();
         }
@@ -86,7 +86,7 @@ impl NetworkScope {
             .map_or_else(|| ip.is_loopback(), |(_, peer)| peer.contains(&ip))
     }
 
-    pub(crate) fn permits(self, local: SocketAddr, peer: SocketAddr) -> bool {
+    pub fn permits(self, local: SocketAddr, peer: SocketAddr) -> bool {
         self.allows_local(local.ip())
             && self.allows_peer(peer.ip())
             && local.is_ipv4() == peer.is_ipv4()

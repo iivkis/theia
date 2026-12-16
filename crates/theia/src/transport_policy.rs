@@ -2,11 +2,10 @@
 //! This is a Theia security policy, not a browser fingerprint or parity claim.
 pub const VERSION: u32 = 1;
 pub const MAX_HEADER_LIST_BYTES: u32 = 8192;
-pub const MAX_BIDI_STREAMS: u32 = 32;
-pub const MAX_QUIC_UNI_STREAMS: u32 = 8;
-pub const QUIC_STREAM_RECEIVE_BYTES: u32 = 256 * 1024;
-pub const QUIC_CONNECTION_RECEIVE_BYTES: u32 = 4 * 1024 * 1024;
-pub const QUIC_SEND_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+pub use theia_quic::limits::{
+    MAX_BIDI_STREAMS, MAX_QUIC_UNI_STREAMS, QUIC_CONNECTION_RECEIVE_BYTES,
+    QUIC_SEND_WINDOW_BYTES, QUIC_STREAM_RECEIVE_BYTES,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Carrier {
