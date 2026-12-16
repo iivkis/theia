@@ -327,7 +327,7 @@ class SpecContractTests(unittest.TestCase):
     def test_cli_workspace_and_real_dispatch_contract(self):
         root = toml("Cargo.toml")
         workspace = root["workspace"]
-        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-control", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
+        self.assertEqual(set(workspace["members"]), {"crates/theia", "crates/theia-control", "crates/theia-platform", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"})
         self.assertEqual(set(workspace["default-members"]), set(workspace["members"]))
         self.assertEqual(set(workspace["exclude"]), {"spikes/wintun-stack", "vendor/btls-sys"})
         self.assertTrue((ROOT / "Cargo.lock").is_file())
@@ -1039,10 +1039,12 @@ class SpecContractTests(unittest.TestCase):
 
     def test_bbr_first_cubic_fallback_policy(self):
         tcp = read("crates/theia/src/tcp_bbr.rs")
-        self.assertIn("libc::TCP_CONGESTION", tcp)
+        controller = read("crates/theia-platform/src/tcp_controller.rs")
+        self.assertIn("theia_platform::tcp_controller", tcp)
+        self.assertIn("libc::TCP_CONGESTION", controller)
         self.assertIn("preferred_controller_on_listener_and_both_tcp_peers", tcp)
-        self.assertIn("Controller::Cubic", tcp)
-        self.assertIn("os_managed_unverified", tcp)
+        self.assertIn("Controller::Cubic", controller)
+        self.assertIn("os_managed_unverified", controller)
         self.assertIn("crate::tcp_bbr::connect", read("crates/theia/src/client.rs"))
         server = read("crates/theia/src/server.rs")
         self.assertIn("crate::tcp_bbr::bind", server)
