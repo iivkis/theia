@@ -1357,6 +1357,7 @@ dependencies = [
  "smoltcp",
  "subtle",
  "theia-control",
+ "theia-platform",
  "theia-policy",
  "theia-quic",
  "theia-relay",
@@ -1374,6 +1375,16 @@ dependencies = [
 [[package]]
 name = "theia-control"
 version = "0.1.0"
+
+[[package]]
+name = "theia-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "theia-quic",
+ "tokio",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "theia-policy"
