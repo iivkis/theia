@@ -1380,6 +1380,10 @@ dependencies = [
  "png",
  "qrcode",
  "quircs",
+ "ring",
+ "theia-transport",
+ "theia-wire",
+ "tokio",
  "zeroize",
 ]
 
