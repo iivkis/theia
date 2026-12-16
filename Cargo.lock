@@ -1431,6 +1431,10 @@ dependencies = [
 [[package]]
 name = "theia-server"
 version = "0.1.0"
+dependencies = [
+ "theia-transport",
+ "tokio",
+]
 
 [[package]]
 name = "theia-transport"

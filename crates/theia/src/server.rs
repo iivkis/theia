@@ -1074,12 +1074,12 @@ fn routed_candidates(
     Ok(permitted)
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use theia_server::listener_supervision::ListenerTasks;
 pub(crate) use theia_server::listener_supervision::{
     await_generation_activation, await_generation_drain, generation_draining, GenerationPhase,
     GENERATION_DRAIN,
 };
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use theia_server::listener_supervision::ListenerTasks;
 
 /// Native TLS listeners, including renewing identity fixtures.
 #[derive(Clone)]
