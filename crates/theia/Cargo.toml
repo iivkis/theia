@@ -20,11 +20,11 @@ required-features = ["server-runtime"]
 # Default developer/coverage graph retains all existing regression code.
 # MVP distributables explicitly use --no-default-features.
 default = ["client-runtime", "server-runtime", "experimental-btls-h2", "native-ingress-lab"]
-server-runtime = ["theia-control/server-runtime"]
+server-runtime = ["theia-control/server-runtime", "dep:theia-server"]
 # Neither server profile compiles client QR decoding or the native L3 stack.
 client-runtime = [
     "theia-control/client-runtime",
-    "dep:png", "dep:quircs", "dep:smoltcp",
+    "dep:theia-client", "dep:smoltcp",
     "windows-sys/Win32_Devices_DeviceAndDriverInstallation",
     "windows-sys/Win32_NetworkManagement_WindowsFilteringPlatform",
     "windows-sys/Win32_System_Services",
@@ -37,11 +37,13 @@ native-ingress-lab = ["client-runtime"]
 linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
+theia-client = { path = "../theia-client", optional = true }
 theia-control = { path = "../theia-control", default-features = false }
 theia-platform = { path = "../theia-platform" }
 theia-policy = { path = "../theia-policy" }
 theia-quic = { path = "../theia-quic" }
 theia-relay = { path = "../theia-relay" }
+theia-server = { path = "../theia-server", optional = true }
 theia-transport = { path = "../theia-transport" }
 theia-tui = { path = "../theia-tui" }
 theia-wire = { path = "../theia-wire" }
@@ -55,10 +57,8 @@ flate2 = "=1.1.9"
 toml = "=0.8.23"
 ratatui = "=0.29.0"
 crossterm = "=0.28.1"
-# Local QR generation and bounded offline image decoding, no external process.
+# Local QR generation; image decoding belongs to the client crate.
 qrcode = { version = "=0.14.1", default-features = false }
-png = { version = "=0.18.1", optional = true }
-quircs = { version = "=0.10.3", optional = true }
 base64 = "=0.22.1"
 bytes = "=1.10.1"
 h2 = "=0.4.19"
@@ -81,6 +81,8 @@ tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "net", "
 smoltcp = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 
 [dev-dependencies]
+# Actual PNG invitation integration fixture only.
+png = "=0.18.1"
 # Deterministic liveness deadlines; no new package or production feature.
 tokio = { version = "=1.52.1", features = ["test-util"] }
 

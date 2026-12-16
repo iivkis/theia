@@ -2058,7 +2058,7 @@ impl GenerationLimits {
             global: Arc::new(Semaphore::new(policy.max_connections_total as usize)),
             connections: Arc::new(Semaphore::new(policy.max_connections_total as usize)),
             per_user: Arc::new(per_user),
-            ledger: crate::quota::Ledger::new(policy, &document.server.users),
+            ledger: crate::quota::new(policy, &document.server.users),
             peer_budget: Arc::new(PeerBudget::default()),
         }
     }
@@ -3586,7 +3586,7 @@ async fn run_reality_document_inner(
     }
     let live = Arc::new(LiveAuthorization::new(document.clone()).map_err(|_| ServerError::Config)?);
     let policy = &document.server.policy;
-    let ledger = crate::quota::Ledger::new(policy, &document.server.users);
+    let ledger = crate::quota::new(policy, &document.server.users);
     let global = Arc::new(Semaphore::new(policy.max_connections_total as usize));
     let connections = Arc::new(Semaphore::new(policy.max_connections_total as usize));
     let peers = Arc::new(PeerBudget::default());
@@ -5602,7 +5602,10 @@ mod hardening_tests {
 
         let mut quota = rotation.clone();
         quota.server.policy.max_connections_total += 1;
-        let occupied = limits.ledger.acquire_session("alice").unwrap();
+        let occupied = limits
+            .ledger
+            .acquire_session_checked("alice", || true)
+            .unwrap();
         let invalid_quota = request(rotation.clone(), ChangeKind::Quota, None);
         assert!(commit_live_quota(&runtime, &invalid_quota, &limits.ledger).is_err());
         let quota_request = request(quota.clone(), ChangeKind::Quota, None);
@@ -5610,7 +5613,10 @@ mod hardening_tests {
             commit_live_quota(&runtime, &quota_request, &limits.ledger),
             Ok(3)
         );
-        assert!(limits.ledger.acquire_session("alice").is_none());
+        assert!(limits
+            .ledger
+            .acquire_session_checked("alice", || true)
+            .is_none());
         drop(occupied);
         let deadline = slot.expires;
         slot.expires = Instant::now();

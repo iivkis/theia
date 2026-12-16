@@ -41,6 +41,7 @@ jobs:
             python3 -m unittest discover -s tests/ci -p "$suite.py"
           done
       - uses: dtolnay/rust-toolchain@stable
+        id: fast-toolchain
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -54,10 +55,12 @@ jobs:
             MERGED_SHA="$GITHUB_SHA" python3 scripts/ci-cargo-lock.py
             exit 1
           fi
-          python3 scripts/ci-native-targets.py
+          python3 scripts/ci-native-targets.py --role-graphs
       - name: Test independent workspace libraries
-        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control -p theia-platform
+        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control -p theia-platform -p theia-client -p theia-server
       - name: Check formatting
+        # Collect rustfmt evidence even when a new workspace package needs a lock delta.
+        if: ${{ !cancelled() && steps.fast-toolchain.outcome == 'success' }}
         run: cargo fmt --all -- --check
       - name: Record development evidence
         if: always()

@@ -1,0 +1,13 @@
+[package]
+name = "theia-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+png = "=0.18.1"
+quircs = "=0.10.3"
+zeroize = "=1.9.2"
+
+[dev-dependencies]
+qrcode = { version = "=0.14.1", default-features = false }

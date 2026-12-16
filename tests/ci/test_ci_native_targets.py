@@ -62,6 +62,18 @@ class NativeTargetsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.workspace_boundaries(missing)
 
+    def test_role_graph_excludes_foreign_crate_and_client_image_dependencies(self):
+        native.role_graph("client", {"theia", "theia-client", "png", "quircs"})
+        native.role_graph("server", {"theia", "theia-server"})
+        for role, names in (
+            ("client", {"theia", "theia-client", "theia-server"}),
+            ("server", {"theia", "theia-server", "theia-client"}),
+            ("server", {"theia", "theia-server", "png"}),
+            ("server", {"theia"}),
+        ):
+            with self.subTest(role=role, names=names), self.assertRaises(ValueError):
+                native.role_graph(role, names)
+
     def test_unknown_targets_and_incomplete_workspace_fail_closed(self):
         for kind in ("bench", "example", "proc-macro"):
             value = metadata()

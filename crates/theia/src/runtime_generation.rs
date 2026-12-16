@@ -358,7 +358,7 @@ impl State {
     ) -> Result<u64, LiveAuthError> {
         if let Some(ledger) = &self.reality_ledger {
             let roster = ledger
-                .prepare_roster(&candidate.server.users)
+                .prepare_roster(candidate.server.users.iter().map(|user| user.id.as_str()))
                 .map_err(|_| LiveAuthError::Unavailable)?;
             let revision = view.live.publish(stage)?;
             roster.commit();
@@ -545,7 +545,7 @@ impl State {
             .write()
             .map_err(|_| LiveAuthError::Unavailable)?;
         let held = ledger
-            .prepare_resize(&next.document.server.policy)
+            .prepare_resize(crate::quota::limits(&next.document.server.policy))
             .map_err(|_| LiveAuthError::Unavailable)?;
         // No fallible quota action after revision publication: held.commit
         // sets two small integers under the already acquired ledger lock.
@@ -741,7 +741,7 @@ mod tests {
         doc.server.inbounds[0]
             .allowed_user_ids
             .push(other.id.clone());
-        let ledger = crate::quota::Ledger::new(&doc.server.policy, &doc.server.users);
+        let ledger = crate::quota::new(&doc.server.policy, &doc.server.users);
         let live = Arc::new(LiveAuthorization::new(doc.clone()).unwrap());
         let state = State::new(View {
             document: Arc::new(doc.clone()),
@@ -754,7 +754,7 @@ mod tests {
             live,
         })
         .with_reality_ledger(ledger.clone());
-        let held = ledger.acquire_session(&user.id).unwrap();
+        let held = ledger.acquire_session_checked(&user.id, || true).unwrap();
         let original = state.snapshot().unwrap();
         let mut removed = doc.clone();
         removed.server.users.retain(|u| u.id != user.id);
@@ -762,13 +762,13 @@ mod tests {
             inbound.allowed_user_ids.retain(|id| id != &user.id);
         }
         assert_eq!(state.apply_auth(&original, &removed, 1), Ok(2));
-        assert!(ledger.acquire_session(&user.id).is_none());
+        assert!(ledger.acquire_session_checked(&user.id, || true).is_none());
         assert!(state.apply_auth(&original, &doc, 1).is_err());
         let current = state.snapshot().unwrap();
         assert_eq!(state.apply_auth(&current, &doc, 2), Ok(3));
-        assert!(ledger.acquire_session(&user.id).is_none());
+        assert!(ledger.acquire_session_checked(&user.id, || true).is_none());
         drop(held);
-        assert!(ledger.acquire_session(&user.id).is_some());
+        assert!(ledger.acquire_session_checked(&user.id, || true).is_some());
         let mut invalid = doc.clone();
         invalid.server.inbounds[0].tls_cert = "file:replacement.pem".into();
         let current = state.snapshot().unwrap();
@@ -914,9 +914,9 @@ mod tests {
         let before = state.snapshot().unwrap();
         assert!(state.still_current(&before, 1));
         assert!(!state.still_current(&before, 2));
-        let ledger = crate::quota::Ledger::new(&active.server.policy, &active.server.users);
+        let ledger = crate::quota::new(&active.server.policy, &active.server.users);
         let user = &active.server.users[0].id;
-        let occupied = ledger.acquire_session(user).unwrap();
+        let occupied = ledger.acquire_session_checked(user, || true).unwrap();
         let mut quota = active.clone();
         quota.server.policy.max_connections_per_user = 1;
         quota.server.policy.max_connections_total = 1;
@@ -925,9 +925,9 @@ mod tests {
             state.commit_quota(&before, 1, make_view(&quota, rebased), stage, &ledger),
             Ok(2)
         );
-        assert!(ledger.acquire_session(user).is_none());
+        assert!(ledger.acquire_session_checked(user, || true).is_none());
         drop(occupied);
-        assert!(ledger.acquire_session(user).is_some());
+        assert!(ledger.acquire_session_checked(user, || true).is_some());
         assert!(!state.still_current(&before, 1));
         let current = state.snapshot().unwrap();
         assert!(state.still_current(&current, 2));
