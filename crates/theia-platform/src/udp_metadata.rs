@@ -1,20 +1,20 @@
 //! Small OS boundary for native QUIC. The protocol core stays safe Rust.
 //! On unsupported platforms do not claim DF/ECN support. No global settings.
-use crate::quic_core::ecn::Mark;
+use theia_quic::quic_core::ecn::Mark;
 use std::{io, net::SocketAddr};
 use tokio::net::UdpSocket;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Options {
-    pub(crate) df: bool,
-    pub(crate) ecn: bool,
-    pub(crate) pktinfo: bool,
+pub struct Options {
+    pub df: bool,
+    pub ecn: bool,
+    pub pktinfo: bool,
     #[cfg(target_os = "windows")]
     recvmsg: windows_sys::Win32::Networking::WinSock::LPFN_WSARECVMSG,
 }
 
 impl Options {
-    pub(crate) fn configure(socket: &UdpSocket) -> Self {
+    pub fn configure(socket: &UdpSocket) -> Self {
         #[cfg(target_os = "linux")]
         {
             linux::configure(socket)
@@ -30,7 +30,7 @@ impl Options {
         }
     }
 
-    pub(crate) async fn receive(
+    pub async fn receive(
         self,
         socket: &UdpSocket,
         out: &mut [u8],
@@ -41,7 +41,7 @@ impl Options {
 
     /// Preserve the actual destination on wildcard sockets. Missing
     /// ancillary metadata must never be replaced with a guessed route.
-    pub(crate) async fn receive_to(
+    pub async fn receive_to(
         self,
         socket: &UdpSocket,
         out: &mut [u8],
@@ -65,7 +65,7 @@ impl Options {
         Ok((n, peer, bound, Mark::NotEct))
     }
 
-    pub(crate) async fn send(
+    pub async fn send(
         self,
         socket: &UdpSocket,
         data: &[u8],
@@ -76,7 +76,7 @@ impl Options {
             .await
     }
 
-    pub(crate) async fn send_from(
+    pub async fn send_from(
         self,
         socket: &UdpSocket,
         data: &[u8],

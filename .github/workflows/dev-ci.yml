@@ -49,10 +49,14 @@ jobs:
           cache-workspace-crates: "false"
       - name: Resolve locked workspace and validate boundaries
         run: |
-          cargo tree --locked --workspace --all-features --target all -e normal,build,dev --prefix none > /dev/null
+          if ! cargo tree --locked --workspace --all-features --target all -e normal,build,dev --prefix none > /dev/null; then
+            # Reuse the read-only main diagnostic to obtain Cargo's exact lock diff.
+            MERGED_SHA="$GITHUB_SHA" python3 scripts/ci-cargo-lock.py
+            exit 1
+          fi
           python3 scripts/ci-native-targets.py
       - name: Test independent workspace libraries
-        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control
+        run: cargo test --locked --lib -p theia-wire -p theia-quic -p theia-relay -p theia-policy -p theia-tui -p theia-transport -p theia-control -p theia-platform
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Record development evidence

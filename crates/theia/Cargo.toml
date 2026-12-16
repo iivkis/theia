@@ -38,6 +38,7 @@ linux-ebpf-lab = ["native-ingress-lab"]
 
 [dependencies]
 theia-control = { path = "../theia-control", default-features = false }
+theia-platform = { path = "../theia-platform" }
 theia-policy = { path = "../theia-policy" }
 theia-quic = { path = "../theia-quic" }
 theia-relay = { path = "../theia-relay" }
