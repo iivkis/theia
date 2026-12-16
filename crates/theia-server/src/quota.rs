@@ -169,10 +169,7 @@ impl Ledger {
     /// Acquire before CAS; only commit new caps AFTER authorization revision
     /// successfully publishes. The guard is held across publication so
     /// admission cannot race into the old free permits during a shrink.
-    pub fn prepare_resize(
-        &self,
-        policy: Limits,
-    ) -> Result<PreparedResize<'_>, QuotaError> {
+    pub fn prepare_resize(&self, policy: Limits) -> Result<PreparedResize<'_>, QuotaError> {
         Self::validate_limits(policy)?;
         let guard = self.usage.lock().map_err(|_| QuotaError::Unavailable)?;
         Ok(PreparedResize {

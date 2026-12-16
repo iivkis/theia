@@ -1343,7 +1343,6 @@ dependencies = [
  "libc",
  "png",
  "qrcode",
- "quircs",
  "ratatui",
  "rcgen",
  "regex",
@@ -1356,11 +1355,13 @@ dependencies = [
  "sha2",
  "smoltcp",
  "subtle",
+ "theia-client",
  "theia-control",
  "theia-platform",
  "theia-policy",
  "theia-quic",
  "theia-relay",
+ "theia-server",
  "theia-transport",
  "theia-tui",
  "theia-wire",
@@ -1369,6 +1370,16 @@ dependencies = [
  "tokio-btls",
  "toml",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "theia-client"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "qrcode",
+ "quircs",
  "zeroize",
 ]
 
@@ -1412,6 +1423,10 @@ version = "0.1.0"
 dependencies = [
  "tokio",
 ]
+
+[[package]]
+name = "theia-server"
+version = "0.1.0"
 
 [[package]]
 name = "theia-transport"
