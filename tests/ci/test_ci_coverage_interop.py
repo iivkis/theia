@@ -20,7 +20,7 @@ class CoverageInteropTests(unittest.TestCase):
         interop.run(WINDOWS, ("--lib",), NAME, execute)
         execute.assert_called_once_with(
             dict(WINDOWS, CARGO_NET_OFFLINE="true"),
-            ("cargo", "llvm-cov", "test", "--workspace", "--all-features",
+            ("cargo", "llvm-cov", "test", "-p", "theia", "--all-features",
              "--locked", "--no-report", "--lib", "--", NAME, "--ignored", "--exact", "--nocapture"))
 
     def test_exact_integration_target_and_linux_environment(self):
@@ -28,7 +28,7 @@ class CoverageInteropTests(unittest.TestCase):
         env = {"RUNNER_OS": "Linux"}
         interop.run(env, ("--test", "fixture"), NAME, execute)
         execute.assert_called_once_with(
-            env, ("cargo", "llvm-cov", "test", "--workspace", "--all-features",
+            env, ("cargo", "llvm-cov", "test", "-p", "theia", "--all-features",
                   "--locked", "--no-report", "--test", "fixture", "--", NAME,
                   "--ignored", "--exact", "--nocapture"))
 

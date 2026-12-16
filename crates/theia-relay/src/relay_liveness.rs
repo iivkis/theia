@@ -96,6 +96,12 @@ pub struct Activity {
     half_closes: AtomicU8,
 }
 
+impl Default for Activity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Activity {
     pub fn new() -> Self {
         Self {

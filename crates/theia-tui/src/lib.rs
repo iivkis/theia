@@ -1,0 +1,5 @@
+//! Reusable terminal presentation primitives without runtime or OS ownership.
+
+#![forbid(unsafe_code)]
+
+pub mod widgets;

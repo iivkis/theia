@@ -673,7 +673,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 5, 2, 4]",
          "path: ~/.cargo/registry/index", "windows-coverage-registry-index-v1-",
          "success() && runner.os == 'Windows' && matrix.shard == 1 && steps.coverage-index.outputs.cache-hit != 'true'",
          "THEIA_WINDOWS_PROXY_E2E_ALLOWED",
-         "--no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact",
+         "cargo llvm-cov test -p theia --all-features --locked --no-report --lib -- windows_system_proxy::tests::native_wininet_cas_recovery_and_foreign_override --ignored --exact",
          "--no-report --test tui_real_terminal -- compiled_client_proxy_conpty_lifecycle --ignored --exact",
          "Instrumented real WinINet CAS and recovery failed or did not execute",
          "Instrumented real ConPTY lifecycle failed or did not execute",
@@ -690,7 +690,7 @@ contains(cov, "os: [ubuntu-latest, windows-latest]", "shard: [3, 1, 5, 2, 4]",
 require("coverage-rustls" not in cov, "retired vendored TLS cache must not return")
 contains(job("specification"), "test_ci_coverage_interop.py")
 interop_source = (ROOT / "scripts/ci-coverage-interop.py").read_text(encoding="utf-8")
-contains(interop_source, '"cargo", "llvm-cov", "test", "--workspace", "--all-features"',
+contains(interop_source, '"cargo", "llvm-cov", "test", "-p", "theia", "--all-features"',
          '"--locked", "--no-report", *target, "--", name',
          '"--ignored", "--exact", "--nocapture"',
          'tui.run_windows_cached', 'len(passed) != 1', 'len(tui.SUCCESS.findall(output)) != 1')

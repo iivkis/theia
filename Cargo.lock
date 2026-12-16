@@ -1356,8 +1356,10 @@ dependencies = [
  "sha2",
  "smoltcp",
  "subtle",
+ "theia-policy",
  "theia-quic",
  "theia-relay",
+ "theia-tui",
  "theia-wire",
  "time",
  "tokio",
@@ -1365,6 +1367,16 @@ dependencies = [
  "toml",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "theia-policy"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -1382,6 +1394,14 @@ name = "theia-relay"
 version = "0.1.0"
 dependencies = [
  "tokio",
+]
+
+[[package]]
+name = "theia-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "ratatui",
 ]
 
 [[package]]

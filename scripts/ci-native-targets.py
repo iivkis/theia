@@ -62,6 +62,8 @@ def groups(metadata):
 # compile boundary instead of merely counting directories in the workspace.
 LEAVES = {
     "theia-wire": set(),
+    "theia-policy": {"regex", "serde", "sha2", "toml"},
+    "theia-tui": {"ratatui", "crossterm"},
     "theia-relay": {"tokio"},
     "theia-quic": {"ring", "subtle", "zeroize", "libc"},
 }
