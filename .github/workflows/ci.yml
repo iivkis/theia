@@ -197,9 +197,6 @@ jobs:
             lane: native
             job_name: Access-key native build (ubuntu-24.04)
           - os: windows-latest
-            lane: server-profile
-            job_name: Isolated Windows server (windows-latest)
-          - os: windows-latest
             lane: client-profile
             job_name: Isolated Windows client (windows-latest)
     runs-on: ${{ matrix.os }}
@@ -246,34 +243,35 @@ jobs:
             echo "::error::Retired QUIC/TLS engine leaked into native or test dependencies"
             exit 1
           fi
-      - name: Verify isolated dependency profiles on Linux and Windows
+      - name: Verify isolated MVP dependency profiles
         if: matrix.lane == 'native'
         shell: bash
         run: |
           set -euo pipefail
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            for role in server client; do
-              graph="$role-$target-dependencies.txt"
-              cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
-              if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' "$graph"; then
-                echo "::error::Excluded dependency in $role $target graph"
-                exit 1
-              fi
-              for dep in btls btls-sys tokio-btls; do
-                grep -q "^$dep v" "$graph"
-              done
-              if [ "$role" = server ]; then
-                if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
-                  echo "::error::Client dependency in server $target graph"
-                  exit 1
-                fi
-              else
-                for dep in png quircs smoltcp; do
-                  grep -q "^$dep v" "$graph"
-                done
-              fi
-            done
+          case "$RUNNER_OS" in
+            Linux) role=server; target=x86_64-unknown-linux-gnu ;;
+            Windows) role=client; target=x86_64-pc-windows-msvc ;;
+            *) echo "::error::Unsupported MVP runner"; exit 1 ;;
+          esac
+          graph="$role-$target-dependencies.txt"
+          cargo tree --locked -p theia --no-default-features --features "$role-runtime" --target "$target" -e normal,build --prefix none > "$graph"
+          if grep -E '^(quinn|quinn-proto|quinn-udp|h3-quinn|rustls|tokio-rustls) v' "$graph"; then
+            echo "::error::Excluded dependency in $role $target graph"
+            exit 1
+          fi
+          for dep in btls btls-sys tokio-btls; do
+            grep -q "^$dep v" "$graph"
           done
+          if [ "$role" = server ]; then
+            if grep -E '^(png|quircs|smoltcp) v' "$graph"; then
+              echo "::error::Client dependency in server $target graph"
+              exit 1
+            fi
+          else
+            for dep in png quircs smoltcp; do
+              grep -q "^$dep v" "$graph"
+            done
+          fi
       - name: Build genuine Linux server for Windows cross-OS access-key E2E
         if: runner.os == 'Linux'
         run: |
@@ -281,12 +279,16 @@ jobs:
           # Integration-test builds already produce the real role binaries.
           # Reuse Cargo's exact executable paths rather than building the
           # shared native core again or guessing a deps filename.
-          cargo test --workspace --locked --test access_key_reality_fixture --no-run --message-format=json > "$RUNNER_TEMP/access-key-linux-events.jsonl"
+          cargo test --workspace --locked --no-default-features --features server-runtime --test access_key_reality_fixture --no-run --message-format=json > "$RUNNER_TEMP/access-key-linux-events.jsonl"
           python3 - <<'PY'
           import json, os, shutil
           from pathlib import Path
           base = Path(os.environ["RUNNER_TEMP"])
           events = [json.loads(line) for line in (base / "access-key-linux-events.jsonl").read_text().splitlines()]
+          if any(event.get("reason") == "compiler-artifact"
+                 and event.get("target", {}).get("name") == "theia-client"
+                 for event in events):
+              raise SystemExit("Unexpected client artifact in Linux server profile")
           dest = base / "access-key-linux"
           dest.mkdir()
           for name, kind, is_test in (
@@ -401,21 +403,19 @@ jobs:
         if: runner.os == 'Windows' && matrix.lane == 'native'
         shell: pwsh
         run: ./scripts/windows-cross-sid-ci.ps1 -Harness "$env:THEIA_CROSS_SID_IMAGE"
-      # Type-check both roles on each native OS, checking the compiler's exact
-      # source list. No test or coverage exclusions.
-      - name: Compile-check isolated Linux profiles
+      # Verify exact source isolation for each product on its MVP platform.
+      # Mixed-role test harnesses and portable coverage remain separate.
+      - name: Compile-check isolated Linux server profile
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          for role in server client; do
-            events="role-check-${role}.jsonl"
-            if ! cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json > "$events"; then
-              cat "$events"
-              exit 1
-            fi
-            python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"
-          done
+          events="role-check-server.jsonl"
+          if ! cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > "$events"; then
+            cat "$events"
+            exit 1
+          fi
+          python3 scripts/ci-role-sources.py --role server --target-os linux --events "$events"
       - name: Compile-check isolated Windows client profile
         if: runner.os == 'Windows' && matrix.lane == 'client-profile'
         shell: pwsh
@@ -425,15 +425,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated client compilation failed' }
           python scripts/ci-role-sources.py --role client --target-os windows --events $events
           if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }
-      - name: Compile-check isolated Windows server profile
-        if: runner.os == 'Windows' && matrix.lane == 'server-profile'
-        shell: pwsh
-        run: |
-          $events = "role-check-server.jsonl"
-          cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json > $events
-          if ($LASTEXITCODE -ne 0) { Get-Content $events; throw 'Isolated server compilation failed' }
-          python scripts/ci-role-sources.py --role server --target-os windows --events $events
-          if ($LASTEXITCODE -ne 0) { throw 'server source isolation failed' }
       - name: Detect source-built native dependency archives
         if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'
         id: boringssl-native-ready
@@ -1063,7 +1054,7 @@ jobs:
           required_jobs = {
               "specification", "Access-key Linux VM server to native Windows client",
               "Native prerequisite (windows-clippy)", "Production line coverage >= 50%",
-              "Isolated Windows server (windows-latest)", "Isolated Windows client (windows-latest)",
+              "Isolated Windows client (windows-latest)",
               *(f"rust-tests (Linux, shard {n}/2)" for n in (1, 2)),
               *(f"windows-smoke (shard {n}/2)" for n in (1, 2)),
               *(f"Access-key native build ({os_name})" for os_name in ("ubuntu-24.04", "windows-latest")),

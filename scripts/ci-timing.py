@@ -85,6 +85,10 @@ SEMANTIC_ROLE_MVP_JOBS = frozenset(
     for name in PARALLEL_ROLE_MVP_JOBS
 )
 
+# Historical dual-role inventory and the supported-platform MVP inventory.
+DUAL_ROLE_MVP_JOBS = SEMANTIC_ROLE_MVP_JOBS | {"Isolated Windows client (windows-latest)"}
+PLATFORM_MVP_JOBS = DUAL_ROLE_MVP_JOBS - {"Isolated Windows server (windows-latest)"}
+
 
 class EvidenceError(ValueError):
     """Incomplete or incomparable timing evidence."""
@@ -135,7 +139,11 @@ def summarize(run: dict, response: dict) -> dict:
     if merged and isinstance(jobs, list):
         names = {job.get("name") for job in jobs if isinstance(job, dict)
                  and isinstance(job.get("name"), str)}
-        if names == SEMANTIC_ROLE_MVP_JOBS:
+        if names == PLATFORM_MVP_JOBS:
+            expected_jobs = PLATFORM_MVP_JOBS
+        elif names == DUAL_ROLE_MVP_JOBS:
+            expected_jobs = DUAL_ROLE_MVP_JOBS
+        elif names == SEMANTIC_ROLE_MVP_JOBS:
             expected_jobs = SEMANTIC_ROLE_MVP_JOBS
         elif names == PARALLEL_ROLE_MVP_JOBS:
             expected_jobs = PARALLEL_ROLE_MVP_JOBS
