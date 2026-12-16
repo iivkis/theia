@@ -456,7 +456,7 @@ for name in ("access-key-build", "coverage-native", "rust-tests", "windows-smoke
                  "success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-key.outputs.enabled == 'true' && steps.boringssl-native-cache.outputs.cache-hit != 'true'",
                  "if: success() && runner.os == 'Windows' && matrix.lane != 'native' && steps.boringssl-native-ready.outputs.ready == 'true'",
                  "actions/cache/save@v4")
-        require(payload.index("Compile-check isolated Windows server profile")
+        require(payload.index("Compile-check isolated Windows client profile")
                 < payload.index("Detect source-built native dependency archives")
                 < payload.index("Save exact BoringSSL native dependency archives"),
                 "publish only after successful native role verification")
@@ -559,10 +559,11 @@ matrix_rows = re.findall(
 require(matrix_rows == [
     ("windows-latest", "native", "Access-key native build (windows-latest)"),
     ("ubuntu-24.04", "native", "Access-key native build (ubuntu-24.04)"),
-    ("windows-latest", "server-profile", "Isolated Windows server (windows-latest)"),
     ("windows-latest", "client-profile", "Isolated Windows client (windows-latest)"),
-], "native access-key matrix must include independent isolated Windows roles")
-contains(job("ci-gate"), '"Isolated Windows server (windows-latest)",', '"Isolated Windows client (windows-latest)",')
+], "native access-key matrix must include only the supported isolated Windows role")
+contains(job("ci-gate"), '"Isolated Windows client (windows-latest)",')
+require("Isolated Windows server" not in workflow and "server-profile" not in access_build,
+        "Windows server is outside the mandatory MVP product matrix")
 require(access_build.count("save-if: false") == 1 and access_build.count("actions/cache/save@v4") == 1,
         "only verified exact native archives may be saved by access-key lanes")
 for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
@@ -570,25 +571,25 @@ for artifact in ("access-key-windows-compiled", "access-key-windows-boringssl"):
                   "        with:\n          name: " + artifact)
 
 
-linux_name = "Compile-check isolated Linux profiles"
-linux_step = required_step(access_build, linux_name)
-contains(linux_step, "if: runner.os == 'Linux'", "for role in server client; do",
-         'cargo check --locked -p theia --no-default-features --features "${role}-runtime" --bin "theia-${role}" --message-format=json',
-         'python3 scripts/ci-role-sources.py --role "$role" --target-os linux --events "$events"',
-         "set -euo pipefail", "exit 1", 'events="role-check-${role}.jsonl"')
-for role, payload, condition in (
-    ("client", access_build, "if: runner.os == 'Windows' && matrix.lane == 'client-profile'"),
-    ("server", access_build, "if: runner.os == 'Windows' && matrix.lane == 'server-profile'"),
-):
-    name = f"Compile-check isolated Windows {role} profile"
-    step = required_step(payload, name)
-    contains(step, condition, "shell: pwsh", f'$events = "role-check-{role}.jsonl"',
-             f"cargo check --locked -p theia --no-default-features --features {role}-runtime --bin theia-{role} --message-format=json > $events",
-             f"python scripts/ci-role-sources.py --role {role} --target-os windows --events $events",
-             "if ($LASTEXITCODE -ne 0) { Get-Content $events; throw",
-             f"if ($LASTEXITCODE -ne 0) {{ throw '{role} source isolation failed' }}")
-    require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
-    require(workflow.count("- name: " + name + "\n") == 1, "one required native lane per role")
+linux_step = required_step(access_build, "Compile-check isolated Linux server profile")
+contains(linux_step, "if: runner.os == 'Linux'",
+         'cargo check --locked -p theia --no-default-features --features server-runtime --bin theia-server --message-format=json',
+         'python3 scripts/ci-role-sources.py --role server --target-os linux --events "$events"',
+         "set -euo pipefail", "exit 1", 'events="role-check-server.jsonl"')
+require("client-runtime" not in linux_step, "no isolated Linux client build in MVP")
+step = required_step(access_build, "Compile-check isolated Windows client profile")
+contains(step, "if: runner.os == 'Windows' && matrix.lane == 'client-profile'",
+         "shell: pwsh", '$events = "role-check-client.jsonl"',
+         "cargo check --locked -p theia --no-default-features --features client-runtime --bin theia-client --message-format=json > $events",
+         "python scripts/ci-role-sources.py --role client --target-os windows --events $events",
+         "if ($LASTEXITCODE -ne 0) { Get-Content $events; throw",
+         "if ($LASTEXITCODE -ne 0) { throw 'client source isolation failed' }")
+require(step.count("if ($LASTEXITCODE -ne 0)") == 2, "both Windows checks must fail closed")
+graph_step = required_step(access_build, "Verify isolated MVP dependency profiles")
+contains(graph_step, 'case "$RUNNER_OS" in',
+         "Linux) role=server; target=x86_64-unknown-linux-gnu ;;",
+         "Windows) role=client; target=x86_64-pc-windows-msvc ;;")
+require("for role in server client" not in graph_step, "no non-MVP isolated dependency graphs")
 contains(required_step(access_build, "Stage Windows E2E binaries from Cargo JSON artifact paths"),
          "profile.dev.package.theia.debug=0", "profile.test.package.theia.debug=0")
 contains(required_step(access_build, "Real elevated TUN installer and repair lifecycle (mandatory)"),
@@ -597,12 +598,13 @@ for name in ("Stage Windows E2E binaries from Cargo JSON artifact paths",
              "Stage exact native BoringSSL libraries and patched headers for Clippy"):
     contains(required_step(access_build, name), "if: runner.os == 'Windows' && matrix.lane == 'native'")
 for name in ("Verify full native graph has no retired QUIC or TLS engines",
-             "Verify isolated dependency profiles on Linux and Windows"):
+             "Verify isolated MVP dependency profiles"):
     contains(required_step(access_build, name), "if: matrix.lane == 'native'")
-require("Compile-check isolated Windows server profile" not in job("windows-smoke"),
-        "do not serialize isolated server compilation after integration tests")
+require("Compile-check isolated Windows server profile" not in workflow,
+        "no dedicated Windows server compilation in mandatory CI")
 contains(required_step(access_build, "Build genuine Linux server for Windows cross-OS access-key E2E"),
-         "--test access_key_reality_fixture --no-run --message-format=json",
+         "--no-default-features --features server-runtime --test access_key_reality_fixture --no-run --message-format=json",
+         "Unexpected client artifact in Linux server profile",
          '("theia-server", "bin", False)', '("access_key_reality_fixture", "test", True)',
          'len(images) != 1')
 contains(access_build, "access-key-linux/theia-server", "access-key-linux/access_key_reality_fixture")

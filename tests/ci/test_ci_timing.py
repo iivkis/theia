@@ -205,6 +205,26 @@ class TimingTests(unittest.TestCase):
             with self.assertRaises(timing.EvidenceError):
                 timing.summarize(run, broken)
 
+    def test_supported_platform_inventory_is_distinct_from_historical_dual_role(self):
+        run, jobs = snapshot(merged=True)
+        template = deepcopy(jobs["jobs"][0])
+        def inventory(names):
+            entries = [{**deepcopy(template), "name": name} for name in sorted(names)]
+            return {"total_count": len(entries), "jobs": entries}
+        current = timing.summarize(run, inventory(timing.PLATFORM_MVP_JOBS))
+        historical = timing.summarize(run, inventory(timing.DUAL_ROLE_MVP_JOBS))
+        self.assertEqual(len(current["jobs"]), 22)
+        self.assertEqual(len(historical["jobs"]), 23)
+        self.assertIn("Isolated Windows client (windows-latest)", current["jobs"])
+        self.assertNotIn("Isolated Windows server (windows-latest)", current["jobs"])
+        with self.assertRaises(timing.EvidenceError):
+            timing.compare(historical, current)
+        for missing in ("Isolated Windows client (windows-latest)",
+                        "Access-key native build (ubuntu-24.04)",
+                        "Coverage instrumented (windows-latest, shard 5/5)"):
+            with self.assertRaises(timing.EvidenceError):
+                timing.summarize(run, inventory(timing.PLATFORM_MVP_JOBS - {missing}))
+
     def test_real_sanitized_api_snapshots_match_observed_durations(self):
         path = SOURCE.parents[1] / "tests" / "ci" / "fixtures" / "timing-snapshots.json"
         snapshots = json.loads(path.read_text(encoding="utf-8"))
