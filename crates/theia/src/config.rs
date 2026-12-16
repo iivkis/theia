@@ -1,5 +1,12 @@
 //! Product configuration storage: protected reads, editor locks and durable CAS.
 //! The schema and structural validation are independently compiled.
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use theia_config::{ensure, Check, MAX_BYTES};
 pub use theia_config::{
     parse, ClientDocument, ClientSettings, Config, ConfigError, Inbound, IngressMode, LocalProxy,
     Management, Profile, RealityBinding, RealityClientBinding, ServerDocument, ServerPolicy,
@@ -8,13 +15,6 @@ pub use theia_config::{
 pub(crate) use theia_config::{
     valid_dns, valid_id, valid_remote, valid_secret_ref, validate_proxy, validate_shared,
 };
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
-use theia_config::{ensure, Check, MAX_BYTES};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

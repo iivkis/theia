@@ -1356,6 +1356,7 @@ dependencies = [
  "smoltcp",
  "subtle",
  "theia-client",
+ "theia-config",
  "theia-control",
  "theia-platform",
  "theia-policy",
@@ -1386,6 +1387,16 @@ dependencies = [
  "theia-wire",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "theia-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "theia-control",
+ "theia-policy",
+ "toml",
 ]
 
 [[package]]

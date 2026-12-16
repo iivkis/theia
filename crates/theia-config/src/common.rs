@@ -280,8 +280,7 @@ pub fn parse_anchor(value: &str) -> Option<[u8; 32]> {
         .iter_mut()
         .zip(hex.as_bytes().as_chunks::<2>().0.iter())
     {
-        *byte =
-            (pair[0] as char).to_digit(16)? as u8 * 16 + (pair[1] as char).to_digit(16)? as u8;
+        *byte = (pair[0] as char).to_digit(16)? as u8 * 16 + (pair[1] as char).to_digit(16)? as u8;
     }
     Some(bytes)
 }
