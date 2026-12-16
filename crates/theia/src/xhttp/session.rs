@@ -21,55 +21,23 @@ use tokio::{
     time::timeout,
 };
 
-pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) use theia_client::session::{
+    admission_wait, begin_hello, CarrierKind, DrainEvidence, Driver, FrameReader, FrameWriter,
+    Handoff, IO_TIMEOUT, OPEN_TIMEOUT,
+};
 
-/// The verified carrier owns its background HTTP driver. Dropping the
-/// last carrier lease must cancel the task, never detach it.
-pub(crate) struct Driver(tokio::task::JoinHandle<()>);
-
-impl Driver {
-    pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
-        Self(tokio::spawn(task))
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        self.0.is_finished()
-    }
+trait CarrierEvent {
+    fn event(self, level: Level, event: &'static str, fields: &[(&'static str, Value)]);
 }
 
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CarrierKind {
-    H2,
-    H3,
-}
-impl CarrierKind {
-    fn h3(self) -> bool {
-        matches!(self, Self::H3)
-    }
-    fn component(self) -> &'static str {
-        match self {
+impl CarrierEvent for CarrierKind {
+    fn event(self, level: Level, event: &'static str, fields: &[(&'static str, Value)]) {
+        let component = match self {
             Self::H2 => "client.h2",
             Self::H3 => "client.h3",
-        }
+        };
+        diagnostics::emit(level, component, event, fields, file!(), line!());
     }
-    fn event(self, level: Level, event: &'static str, fields: &[(&'static str, Value)]) {
-        diagnostics::emit(level, self.component(), event, fields, file!(), line!());
-    }
-}
-
-/// HTTP admission may wait for stream credit; OPEN follows verified HELLO_ACK.
-/// Both adapters must recheck the same carrier contract at each handoff.
-#[derive(Clone, Copy)]
-pub(crate) enum Handoff {
-    HttpAdmission,
-    Open,
 }
 
 pub(crate) fn validate_handoff<C>(
@@ -81,98 +49,24 @@ pub(crate) fn validate_handoff<C>(
     driver_finished: bool,
     handoff: Handoff,
 ) -> Result<(), ClientError> {
-    if expected_scope.is_some() && expected_scope != observed_scope {
-        kind.event(
-            Level::Warn,
-            match handoff {
-                Handoff::HttpAdmission => "scope_changed_before_http_admission",
-                Handoff::Open => "scope_changed_before_open",
-            },
-            &[("op", Value::Count(operation))],
-        );
-        lease.retire();
-        return Err(ClientError::Io);
-    }
-    let transport_error = match kind {
-        CarrierKind::H2 => ClientError::Http2,
-        CarrierKind::H3 => ClientError::Http3,
-    };
-    if driver_finished {
-        lease.retire();
-        return Err(transport_error);
-    }
-    if !lease.accepting_new_streams() {
-        lease.retire();
-        return Err(match handoff {
-            Handoff::HttpAdmission => transport_error,
-            Handoff::Open => ClientError::Io,
-        });
-    }
-    Ok(())
-}
-
-/// Retry evidence is per attempt, not a generic HTTP transport error.
-/// Another lease may publish a genuine graceful refusal while this attempt
-/// is waiting for its first request or the second split leg. Only a
-/// pre-HELLO handoff can inherit that evidence. An explicit remote refusal
-/// of this attempt is still handled independently.
-#[derive(Default)]
-pub(crate) struct DrainEvidence(AtomicBool);
-
-impl DrainEvidence {
-    pub(crate) fn remote<C>(&self, lease: &crate::connection_pool::Lease<C>) {
-        lease.retire_graceful();
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn before_hello<C>(
-        &self,
-        lease: &crate::connection_pool::Lease<C>,
-        result: Result<(), ClientError>,
-    ) -> Result<(), ClientError> {
-        if matches!(result, Err(ClientError::Http2 | ClientError::Http3))
-            && lease.gracefully_retired()
-        {
-            self.0.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    pub(crate) fn finish<T>(
-        &self,
-        result: Result<T, ClientError>,
-        stage: &mut HelloOutcome,
-    ) -> Result<T, ClientError> {
-        if *stage == HelloOutcome::Pending
-            && matches!(&result, Err(ClientError::Http2 | ClientError::Http3))
-            && self.0.load(Ordering::Acquire)
-        {
-            *stage = HelloOutcome::Draining;
-        }
-        result
-    }
-}
-
-/// HTTP stream admission itself may suspend for credit or QPACK writes.
-/// Recheck before every resumed poll, preserving the actual remote error
-/// classification. After success the adapter owns the stream/HTTP status;
-/// do not discard an explicit denial via a post-success check here.
-pub(crate) async fn admission_wait<T, E>(
-    operation: impl Future<Output = Result<T, E>>,
-    check: &(dyn Fn() -> Result<(), ClientError> + Sync),
-    mut map_error: impl FnMut(E) -> ClientError,
-) -> Result<T, ClientError> {
-    tokio::pin!(operation);
-    std::future::poll_fn(|cx| {
-        if let Err(error) = check() {
-            return std::task::Poll::Ready(Err(error));
-        }
-        operation
-            .as_mut()
-            .poll(cx)
-            .map(|result| result.map_err(&mut map_error))
-    })
-    .await
+    theia_client::session::validate_handoff(
+        kind,
+        lease,
+        expected_scope,
+        observed_scope,
+        driver_finished,
+        handoff,
+        |handoff| {
+            kind.event(
+                Level::Warn,
+                match handoff {
+                    Handoff::HttpAdmission => "scope_changed_before_http_admission",
+                    Handoff::Open => "scope_changed_before_open",
+                },
+                &[("op", Value::Count(operation))],
+            );
+        },
+    )
 }
 
 pub(crate) trait OpenAdapter: Sync {
@@ -292,54 +186,6 @@ async fn open_mode<A: OpenAdapter>(
     retry_result(A::KIND, result)
 }
 
-pub(crate) trait FrameWriter: Send {
-    /// Write one complete frame with the carrier's flow control and deadline.
-    fn send<'a>(
-        &'a mut self,
-        frame: &'a Frame,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a;
-    fn send_checked<'a>(
-        &'a mut self,
-        frame: &'a Frame,
-        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
-        Box::pin(crate::relay_liveness::checked_future(
-            self.send(frame),
-            check,
-        ))
-    }
-    /// Write FIN and finish the HTTP request body, preserving end semantics.
-    fn finish(&mut self) -> impl Future<Output = Result<(), ClientError>> + Send;
-    fn finish_checked<'a>(
-        &'a mut self,
-        check: &'a (dyn Fn() -> Result<(), ClientError> + Sync),
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + 'a>> {
-        Box::pin(crate::relay_liveness::checked_future(self.finish(), check))
-    }
-    /// Never append a FIN to an interrupted frame. H3 drops its request.
-    fn abort(&mut self) {}
-}
-pub(crate) trait FrameReader: Send {
-    fn next(&mut self) -> impl Future<Output = Result<Option<Frame>, ClientError>> + Send;
-
-    /// Only a live, empty decoder can supply evidence of HELLO silence.
-    fn hello_silent(&self) -> bool {
-        false
-    }
-}
-
-pub(crate) fn begin_hello() -> Result<(Session, Frame), ClientError> {
-    let mut state = Session::new(crate::protocol::Role::Client);
-    let hello = Frame::Hello {
-        version: protocol::VERSION,
-        capabilities: protocol::CAP_PADDING,
-    };
-    state
-        .apply(Direction::Send, &hello)
-        .map_err(|_| ClientError::Protocol)?;
-    Ok((state, hello))
-}
-
 pub(crate) struct Handshake {
     pub kind: CarrierKind,
     pub operation: u64,
@@ -395,8 +241,7 @@ impl Handshake {
     }
 }
 
-/// Exactly one OPEN after verified HTTP admission and HELLO_ACK.
-/// No transport retry is permitted after this operation begins.
+/// The client library owns the OPEN lifecycle; the app retains diagnostics.
 pub(crate) async fn finish_open(
     kind: CarrierKind,
     operation: u64,
@@ -406,39 +251,17 @@ pub(crate) async fn finish_open(
     open: &Frame,
     check: &(dyn Fn() -> Result<(), ClientError> + Sync),
 ) -> Result<(), ClientError> {
-    check()?;
-    state
-        .apply(Direction::Send, open)
-        .map_err(|_| ClientError::Protocol)?;
-    // Credit waits can outlive the initial handoff check. Never resume
-    // an OPEN frame after scope/retirement invalidation; a partial write
-    // is terminal, not a reason to retry on a new carrier.
-    if let Err(error) = writer.send_checked(open, check).await {
-        writer.abort();
-        return Err(error);
-    }
-    loop {
-        let frame = reader.next().await?.ok_or(ClientError::Protocol)?;
-        state
-            .apply(Direction::Receive, &frame)
-            .map_err(|_| ClientError::Protocol)?;
-        match frame {
-            Frame::Padding(_) => tokio::task::yield_now().await,
-            Frame::OpenOk if state.tunnel_open() => return Ok(()),
-            Frame::OpenError(code) => {
-                kind.event(
-                    Level::Warn,
-                    "remote_open_refused",
-                    &[
-                        ("op", Value::Count(operation)),
-                        ("code", Value::Count(code as u64)),
-                    ],
-                );
-                return Err(ClientError::Open(code));
-            }
-            _ => return Err(ClientError::Protocol),
-        }
-    }
+    theia_client::session::finish_open(state, reader, writer, open, check, |code| {
+        kind.event(
+            Level::Warn,
+            "remote_open_refused",
+            &[
+                ("op", Value::Count(operation)),
+                ("code", Value::Count(code as u64)),
+            ],
+        );
+    })
+    .await
 }
 
 /// Select the current automatic mode without changing the mode cache.
@@ -1458,40 +1281,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_wait_checks_before_resuming_and_keeps_remote_error() {
-        let live = AtomicBool::new(true);
-        let polls = std::cell::Cell::new(0);
-        let (entered, observed) = tokio::sync::oneshot::channel();
-        let pending = async {
-            polls.set(polls.get() + 1);
-            entered.send(()).unwrap();
-            std::future::pending::<Result<(), ()>>().await
-        };
-        let check = || {
-            if live.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                Err(ClientError::Io)
-            }
-        };
-        {
-            let waiting = admission_wait(pending, &check, |_| ClientError::Http3);
-            tokio::pin!(waiting);
-            tokio::select! {
-                _ = &mut waiting => panic!("admission unexpectedly completed"),
-                result = observed => result.unwrap(),
-            }
-            live.store(false, Ordering::Release);
-            assert_eq!(waiting.await, Err(ClientError::Io));
-        }
-        assert_eq!(polls.get(), 1);
-        live.store(true, Ordering::Release);
-        let result =
-            admission_wait(async { Err::<(), _>(403) }, &check, ClientError::Rejected).await;
-        assert_eq!(result, Err(ClientError::Rejected(403)));
-    }
-
-    #[tokio::test]
     async fn revoked_open_credit_wait_aborts_without_retry_or_ack_read() {
         for kind in [CarrierKind::H2, CarrierKind::H3] {
             let (mut state, _) = begin_hello().unwrap();
@@ -1565,24 +1354,6 @@ mod tests {
             *stage = outcome;
             result
         }
-    }
-
-    #[tokio::test]
-    async fn common_http_driver_drop_cancels_owned_task() {
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (lifetime_tx, lifetime_rx) = tokio::sync::oneshot::channel::<()>();
-        let driver = Driver::spawn(async move {
-            let _lifetime = lifetime_tx;
-            entered_tx.send(()).unwrap();
-            std::future::pending::<()>().await;
-        });
-        entered_rx.await.unwrap();
-        assert!(!driver.is_finished());
-        drop(driver);
-        assert!(tokio::time::timeout(Duration::from_secs(2), lifetime_rx)
-            .await
-            .unwrap()
-            .is_err());
     }
 
     #[tokio::test]

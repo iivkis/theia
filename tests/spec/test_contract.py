@@ -476,7 +476,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("Transport::H3 | Transport::Auto", implementation)
         self.assertIn("client.open(address, port, digest).await", implementation)
         self.assertIn("session::finish_open(", client)
-        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia/src/xhttp/session.rs"))
+        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia-client/src/session.rs"))
         self.assertIn("local_connect_and_socks5_relay_real_tcp_with_half_close", tests)
         self.assertIn("local_proxies_never_acknowledge_policy_denial_or_invalid_protocol", tests)
         self.assertIn("client_binary_curl_connect_and_socks5h", tests)
@@ -829,7 +829,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertNotIn("quinn::", client.split("#[cfg(test)]\nmod probe_tests", 1)[0])
         self.assertIn("bearer_header(token)?", client)
         self.assertIn("session::finish_open(", client)
-        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia/src/xhttp/session.rs"))
+        self.assertIn("Frame::OpenOk if state.tunnel_open()", read("crates/theia-client/src/session.rs"))
         self.assertIn("session::relay_tcp(", client)
         self.assertIn(".run(upload, download, ClientError::Timeout)",
                       read("crates/theia/src/xhttp/session.rs"))
@@ -975,7 +975,7 @@ class SpecContractTests(unittest.TestCase):
         self.assertIn("terminal_eof_rejects_trailing_frames_and_missing_http_end",
                       read("crates/theia-relay/src/relay_liveness.rs"))
         self.assertIn("maintenance_cancellation_drops_pending_demand_and_inflight_prepare",
-                      read(prefix + "xhttp/slots.rs"))
+                      read("crates/theia-client/src/session_slots.rs"))
         diagnostic = read(prefix + "routing/dpi/diagnostic.rs")
         self.assertNotIn("udp_relay::send_datagram(", diagnostic)
         self.assertEqual(diagnostic.count("udp_relay::send_checked("), 3)

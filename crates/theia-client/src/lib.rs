@@ -4,3 +4,5 @@
 
 pub mod connection_pool;
 pub mod qr_image;
+pub mod session;
+pub mod session_slots;

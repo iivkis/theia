@@ -88,16 +88,7 @@ pub(crate) fn pair_id<T>(request: &Request<T>) -> Option<u32> {
 }
 pub(crate) const HELLO_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Only an admitted stream-one with no response frame bytes may be retried.
-/// This state is never set by an HTTP, TLS, protocol, OPEN or write error.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum HelloOutcome {
-    #[default]
-    Pending,
-    Silent,
-    Draining,
-    Acked,
-}
+pub(crate) use theia_transport::transport_policy::HelloOutcome;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModeTicket {

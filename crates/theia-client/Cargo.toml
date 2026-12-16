@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+theia-relay = { path = "../theia-relay" }
 theia-transport = { path = "../theia-transport" }
 theia-wire = { path = "../theia-wire" }
 ring = "=0.17.14"
