@@ -5,10 +5,11 @@ members = [
     "crates/theia-policy",
     "crates/theia-quic",
     "crates/theia-relay",
+    "crates/theia-transport",
     "crates/theia-tui",
     "crates/theia-wire",
 ]
-default-members = ["crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-tui", "crates/theia-wire"]
+default-members = ["crates/theia", "crates/theia-policy", "crates/theia-quic", "crates/theia-relay", "crates/theia-transport", "crates/theia-tui", "crates/theia-wire"]
 # Isolated feasibility spikes retain their own dependencies and lockfiles.
 exclude = ["spikes/wintun-stack", "vendor/btls-sys"]
 

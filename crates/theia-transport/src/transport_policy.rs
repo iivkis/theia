@@ -21,11 +21,11 @@ impl Carrier {
         }
     }
 
-    pub(crate) fn accepts_alpn(self, negotiated: Option<&[u8]>) -> bool {
+    pub fn accepts_alpn(self, negotiated: Option<&[u8]>) -> bool {
         negotiated == Some(self.alpn())
     }
 
-    pub(crate) fn h2_client(self) -> h2::client::Builder {
+    pub fn h2_client(self) -> h2::client::Builder {
         assert_eq!(self, Self::H2);
         let mut builder = h2::client::Builder::new();
         builder.enable_push(false);
@@ -33,7 +33,7 @@ impl Carrier {
         builder
     }
 
-    pub(crate) fn h2_server(self) -> h2::server::Builder {
+    pub fn h2_server(self) -> h2::server::Builder {
         assert_eq!(self, Self::H2);
         let mut builder = h2::server::Builder::new();
         builder.max_concurrent_streams(MAX_BIDI_STREAMS);

@@ -58,12 +58,13 @@ def groups(metadata):
     return result
 
 
-# Extracted libraries must remain dependency leaves. This protects the
-# compile boundary instead of merely counting directories in the workspace.
+# Extracted libraries may depend only on explicitly listed packages.
+# This protects acyclic compile boundaries rather than directory counts.
 LEAVES = {
     "theia-wire": set(),
     "theia-policy": {"regex", "serde", "sha2", "toml"},
     "theia-tui": {"ratatui", "crossterm"},
+    "theia-transport": {"theia-wire", "theia-quic", "h2", "rustls-pki-types", "rustls-webpki", "rcgen"},
     "theia-relay": {"tokio"},
     "theia-quic": {"ring", "subtle", "zeroize", "libc"},
 }

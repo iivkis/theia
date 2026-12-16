@@ -42,11 +42,11 @@ impl TrustRoots {
         (accepted, refused)
     }
 
-    pub(crate) fn from_anchors(anchors: Vec<TrustAnchor<'static>>) -> Self {
+    pub fn from_anchors(anchors: Vec<TrustAnchor<'static>>) -> Self {
         Self { anchors }
     }
 
-    pub(crate) fn anchors(&self) -> &[TrustAnchor<'static>] {
+    pub fn anchors(&self) -> &[TrustAnchor<'static>] {
         &self.anchors
     }
 }

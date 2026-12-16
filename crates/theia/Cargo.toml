@@ -39,6 +39,7 @@ linux-ebpf-lab = ["native-ingress-lab"]
 theia-policy = { path = "../theia-policy" }
 theia-quic = { path = "../theia-quic" }
 theia-relay = { path = "../theia-relay" }
+theia-transport = { path = "../theia-transport" }
 theia-tui = { path = "../theia-tui" }
 theia-wire = { path = "../theia-wire" }
 btls = "=0.5.6"
